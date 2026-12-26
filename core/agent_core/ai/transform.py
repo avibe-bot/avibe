@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from core.agent_core.hosted_continuations import effective_deferred_history, hosted_completions, result_fragment
 from core.agent_core.ai.hosted import portable_hosted
 from core.agent_core.ai.provider import ModelEndpoint, OpaquePayload
+from core.agent_core.ai.wire_json import utf8
 from core.agent_core.messages import (
     AssistantMessage,
     AssistantContent,
@@ -70,7 +71,7 @@ def normalize_tool_call_id(tool_call_id: str, protocol: str = "anthropic") -> st
     del protocol
     if _SAFE_TOOL_ID.fullmatch(tool_call_id) and len(tool_call_id) <= 64:
         return tool_call_id
-    digest = hashlib.sha256(tool_call_id.encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.sha256(utf8(tool_call_id)).hexdigest()[:24]
     return f"call_{digest}"
 
 
@@ -80,6 +81,7 @@ def transform_messages(
     supports_images: bool = True,
     protocol: str | None = None,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> TransformResult:
     """Compile canonical history for one target origin.
 
@@ -161,6 +163,7 @@ def transform_messages(
             omit_pending=_omit_refused_pending(
                 message, position, messages, endpoint, target_protocol, parallel_group=position in parallel_groups
             ),
+            speaks_by_send=speaks_by_send,
         )
         # The synthetic results of the current run of hosted calls, and the assistant parts they split off.
         results: list[ToolResultMessage] = []
@@ -495,7 +498,7 @@ def _claim_tool_call_id(
     if candidate in used_tool_ids:
         salt = occurrence
         while candidate in used_tool_ids:
-            digest = hashlib.sha256(f"{source_id}\x00{salt}".encode("utf-8")).hexdigest()[:16]
+            digest = hashlib.sha256(utf8(f"{source_id}\x00{salt}")).hexdigest()[:16]
             prefix = base_id[: max(1, 64 - len(digest) - 1)]
             candidate = f"{prefix}_{digest}"
             salt += 1

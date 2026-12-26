@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
 from config.v2_config import ModelHubSourceConfig
-from vibe.backend_model_catalog import OVERLAY_SEARCH_TOOLS, executor_wire_protocol
+from vibe.backend_model_catalog import OVERLAY_SEARCH_TOOLS
 
 from .adapter import UpstreamRejection
 from .capability_evidence import EvidenceFeature
@@ -86,7 +86,7 @@ def learn(
 
     rejected_type = rejection.unsupported_tool_type
     if rejected_type is not None and rejected_type in declared_tool_types(request):
-        protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+        protocol = source.protocol
         for tool in OVERLAY_SEARCH_TOOLS:
             spec = spec_for(source.vendor, protocol, model_id, tool)
             if spec is not None and spec.declaration_type == rejected_type:

@@ -120,8 +120,8 @@ describe('ApiProvider agent detail transport', () => {
     render(<ApiProvider><CaptureApi /></ApiProvider>);
     await waitFor(() => expect(capturedApi).not.toBeNull());
 
-    apiFetch.mockResolvedValueOnce(response({ ok: true, counts: { tasks: 11, watches: 3, stopped_commands: 1, groups: 2, direct: 1 } }));
-    await expect(capturedApi!.getBotRemovalCounts('cso')).resolves.toEqual({ waits: 13, stoppedCommands: 1, groups: 2, direct: 1 });
+    apiFetch.mockResolvedValueOnce(response({ ok: true, counts: { tasks: 11, watches: 3, stopped_commands: 1, groups: 2, direct: 1, topics: 3 } }));
+    await expect(capturedApi!.getBotRemovalCounts('cso')).resolves.toEqual({ waits: 13, stoppedCommands: 1, groups: 2, direct: 1, topics: 3 });
     expect(apiFetch.mock.calls.at(-1)?.[0]).toBe('/api/bots/cso/remove-preview');
     apiFetch.mockResolvedValueOnce(response({ ok: true }));
     await expect(capturedApi!.getBotRemovalCounts('cso')).rejects.toThrow();

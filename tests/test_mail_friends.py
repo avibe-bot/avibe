@@ -14,8 +14,9 @@ from core.mail_exchange import Outcome, State
 from core.mail_friends import Friends
 from core.mail_relay import Failure, Mark, Relay, RelayError
 from storage.models import (
-    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_pins,
+    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_numbers, mail_pins,
 )
+from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_peer import BOB, OTHER, ROTATED, _receive, client as client, clients as clients
 
@@ -59,11 +60,11 @@ def _ask(homes):
 def _both_ways(homes):
     assert homes.send().outcome == Outcome.ACCEPTED
     assert _next(homes, "Two") == State.READY
-    first, = homes.received()
+    first, = _read_letters(homes.store("Two").store, "bob")
     answer = homes.use("Two").send("ses_bob", None, "Re", "answer", reply_to=first.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert _next(homes, "One") == State.READY
-    reply, = homes.store("One").store.read_unread("alice", 1, "ses_alice")
+    reply, = _read_letters(homes.store("One").store, "alice")
     assert reply.body == "answer" and not homes.relay.rows
 
 
@@ -86,6 +87,9 @@ def test_lost_list_ack_and_lost_yes_preserve_the_delivery_and_never_create_an_in
     assert _next(homes, "One") == State.READY
     assert _only(one).state == _only(two).state == "friend" and _only(one).request == _only(two).request
     assert not one.store.log() and not two.store.log() and not homes.relay.notes
+    for book in (one, two):
+        with book.store.engine.connect() as conn:
+            assert not conn.execute(select(mail_numbers)).first()
     with one.store.engine.connect() as conn:
         assert conn.execute(select(mail_decisions.c.receipt)).scalar_one()
     _both_ways(homes)
@@ -176,12 +180,12 @@ def test_a_real_first_letter_can_arrive_before_confirmation(homes):
     assert result.outcome == Outcome.ACCEPTED
     _next(homes, "One")
     assert _only(one).state == "friend"
-    letter, = one.store.read_unread("alice", 1, "ses_alice")
+    letter, = _read_letters(one.store, "alice")
     assert letter.body == "letter" and _only(one).display_name is None
     _next(homes, "Two")
     _next(homes, "One")
     assert not _rows(two, "yes") and _only(one).display_name == "Desk"
-    assert not one.store.read_unread("alice", 1, "ses_alice")
+    assert not _read_letters(one.store, "alice")
 
 
 def test_late_confirmation_must_match_and_cannot_change_an_existing_name(client):
@@ -217,7 +221,7 @@ def test_rename_between_request_and_yes_uses_the_same_number(homes):
     assert renamed.outcome == Outcome.ACCEPTED and renamed.to_addr == "alice@renamed.avibe.email"
     assert _only(two).label == "renamed"
     _next(homes, "One")
-    assert one.store.read_unread("alice", 1, "ses_alice")[0].body == "letter"
+    assert _read_letters(one.store, "alice")[0].body == "letter"
 
 
 def test_add_and_agree_roll_back_a_partial_grant(homes):
@@ -286,7 +290,7 @@ def test_block_precedes_the_cap_is_private_and_explicit_add_reverses_it(homes):
     assert _only(two).state == "ended" and not _rows(two, "blocked") and not _rows(two, "incoming")
 
 
-@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim"])
+@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim", "service"])
 def test_stranger_cannot_override_the_directory_or_local_destination(homes, fault):
     one, two = _two(homes)
     server = homes.relay
@@ -297,11 +301,14 @@ def test_stranger_cannot_override_the_directory_or_local_destination(homes, faul
         server.keys["One"] = replace(server.keys["One"], label="changed")
     elif fault == "pair":
         server.keys["One"] = replace(server.keys["Two"], instance_id="One", label="one")
-    elif fault == "control":
+    elif fault in ("control", "service"):
         from vibe.mail_custody import encode_field
         row, = server.rows.values()
         opened = homes.pipes.letters[row.row["sealed"]][2]
-        opened["content"] = encode_field(_content(homes, row)[:-6] + b"x\nbody")
+        content = _content(homes, row)
+        assert content.count(b"alice") == 1
+        # Only a changed client writes from a name that no Avibe lets a partner claim.
+        opened["content"] = encode_field(content.replace(b"alice", b"avibe") if fault == "service" else content[:-6] + b"x\nbody")
     elif fault == "closed":
         with two.store.engine.begin() as conn:
             mail_names.edit(conn, "close", {"bot": "bob"})
@@ -609,7 +616,9 @@ def test_only_explicit_add_can_take_over_a_removed_friends_address(client):
     assert moved.envelope.to_addr == f"bob@{OTHER.label}.avibe.email"
     with pytest.raises(MailError, match="not_a_friend"):
         client.preflight("ses_alice", Address("bob", BOB.label), "", "third")
-    book.add(replace(BOB, instance_id="New"), "bob")
+    with pytest.raises(MailError, match="confirm"):
+        book.add(replace(BOB, instance_id="New"), "bob")
+    book.add(replace(BOB, instance_id="New"), "bob", confirmed=True)
     with client.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=BOB.label)) == "New"
 

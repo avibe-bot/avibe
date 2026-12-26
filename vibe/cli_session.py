@@ -489,7 +489,7 @@ def _session_queue_remove(args, invocation: _ServiceInvocation):
     return notify_live_ui
 
 
-#: The one model family each single-vendor native CLI runs; Vibey and OpenCode run every family on their menus.
+#: The one model family a Direct Claude Code or Codex Session runs. A Hub menu may offer it others.
 _NATIVE_BACKEND_VENDORS = {"claude": "anthropic", "codex": "openai"}
 _VENDOR_FAMILY_LABELS = {"anthropic": "Claude", "openai": "GPT"}
 
@@ -649,34 +649,18 @@ def _check_session_route(
 
     Mirrors the Web route picker: a model whose efforts no longer include the current one clears the effort
     (the Session then uses its Agent's default), and fast stays on across a model without a fast tier, which
-    then runs at the standard tier. A Hub menu and Vibey's are authoritative; a Direct Claude Code or Codex
-    catalog may lag a release, so a same-family value it does not list is a warning.
+    then runs at the standard tier. The menu decides what the Session can run. A Hub menu and Vibey's are
+    authoritative; a Direct Claude Code or Codex catalog may lag a release, so a value it does not list is a
+    warning, unless it is known to be another vendor's family.
     """
     from vibe import cli
+    from vibe.models_dev_catalog import model_vendor
 
     authoritative = bool(menu.get("authoritative"))
     notes: list[str] = []
     writes: dict = {}
     target_model = current.get("model")
     if model:
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            from vibe.models_dev_catalog import model_vendor
-
-            vendor = model_vendor(model)
-            if vendor and vendor != expected_vendor:
-                backend_label = cli.display_name_for_backend(backend)
-                family = _VENDOR_FAMILY_LABELS[expected_vendor]
-                raise cli.TaskCliError(
-                    f"a {backend_label} Session runs only {family} models, not '{model}'",
-                    code="model_family_unsupported",
-                    hint=(
-                        f"To use '{model}', start a new Session on an Agent that runs it (a Vibey Agent runs every "
-                        "family) with a brief of the work so far, or switch this Session's Agent in the Web UI."
-                    ),
-                    details={"backend": backend, "model": model},
-                    help_command=help_command,
-                )
         if cli._menu_entry(menu, model) is None:
             message = f"model '{model}' is not on this Session's {backend} menu"
             if authoritative:
@@ -687,6 +671,19 @@ def _check_session_route(
                     details={"backend": backend, "model": model},
                     help_command=help_command,
                 )
+            expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
+            if expected_vendor and model_vendor(model) not in (None, expected_vendor):
+                raise cli.TaskCliError(
+                    f"a {cli.display_name_for_backend(backend)} Session runs only "
+                    f"{_VENDOR_FAMILY_LABELS[expected_vendor]} models, not '{model}'",
+                    code="model_family_unsupported",
+                    hint=(
+                        f"To use '{model}', start a new Session on an Agent that runs it (a Vibey Agent runs every "
+                        "family) with a brief of the work so far, or switch this Session's Agent in the Web UI."
+                    ),
+                    details={"backend": backend, "model": model},
+                    help_command=help_command,
+                )
             notes.append(f"{message}; it may be a typo or newer than the catalog")
         writes["model"] = model
         target_model = model
@@ -694,7 +691,12 @@ def _check_session_route(
     allowed = list(entry.get("reasoning_efforts") or []) if entry else None
     accepted = _accepted_efforts(entry) if entry else None
     if reasoning_effort:
-        if allowed is not None and accepted is not None and reasoning_effort not in accepted and (allowed or authoritative):
+        if entry and entry.get("efforts_unstated"):
+            notes.append(
+                f"nobody states which reasoning efforts '{target_model}' takes; '{reasoning_effort}' is sent, "
+                "and left out if the provider rejects it"
+            )
+        elif allowed is not None and accepted is not None and reasoning_effort not in accepted and (allowed or authoritative):
             message = (
                 f"reasoning effort '{reasoning_effort}' is not offered for model '{target_model}'"
                 + (f"; it offers {', '.join(allowed)}" if allowed else "; it takes none")
@@ -709,7 +711,11 @@ def _check_session_route(
                 )
             notes.append(message)
         writes["reasoning_effort"] = reasoning_effort
-    elif model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted:
+    elif (
+        model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted
+        # Naming the same model again changes nothing about a level chosen for it.
+        and not (model == current.get("model") and entry.get("efforts_unstated"))
+    ):
         writes["reasoning_effort"] = None
         notes.append(
             f"reasoning effort '{current['reasoning_effort']}' is not offered for '{model}', so it was cleared and the "
@@ -762,14 +768,13 @@ def cmd_session_models(args):
             if _route_applies_from(backend) == "next_request"
             else "Changes apply from the next Turn; a running Turn keeps its model, effort, and speed."
         ]
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            notes.append(
-                f"A {cli.display_name_for_backend(backend)} Session runs only {_VENDOR_FAMILY_LABELS[expected_vendor]} "
-                "models; another family needs a new Session."
-            )
         if not menu.get("authoritative"):
             notes.append("This catalog may lag a release; a same-family model it does not list is accepted with a warning.")
+            if expected_vendor := _NATIVE_BACKEND_VENDORS.get(backend):
+                notes.append(
+                    f"A {cli.display_name_for_backend(backend)} Session runs only "
+                    f"{_VENDOR_FAMILY_LABELS[expected_vendor]} models; another family needs a new Session."
+                )
         result = cli.page_sequence(menu.get("models") or [], cli._page_request_from_args(args, help_command=help_command))
         command = ["vibe", "session", "models"]
         cli._add_optional_arg(command, "--session-id", getattr(args, "session_id", None))
@@ -809,7 +814,7 @@ def cmd_session_update(args):
 
 def _session_update(args, invocation: _ServiceInvocation):
     from core.services import sessions as sessions_service
-    from storage.agent_session_rows import reserve_write_lock
+    from storage.agent_session_rows import is_partner_topic, reserve_write_lock
     from storage.workbench_sessions_service import DELIBERATE_TITLE_SOURCES
     from vibe import cli
 
@@ -861,6 +866,19 @@ def _session_update(args, invocation: _ServiceInvocation):
             help_command="vibe session update --help",
             caller_env=invocation.caller_env,
         )
+        if is_partner_topic(session_id):
+            now = []
+            if "title" in updates:
+                now.append(f"title {session_id} {cli.shlex.quote(updates['title'].strip() or 'short title')}")
+            if "scope_id" in updates:
+                now.append(f"move {session_id} {'--project NAME' if updates['scope_id'] else '--no-project'}")
+            if "visibility" in updates:
+                now.append(f"{'restore' if updates['visibility'] == 'foreground' else 'archive'} {session_id}")
+            raise cli.TaskCliError(
+                f"{session_id} is a topic, not a Session", code="use_vibe_topic", help_command="vibe topic --help",
+                hint="This is now: " + "; ".join(f"vibe topic {command}" for command in now) if now
+                else "It has no model, effort or speed of its own: those of the Bot who answers there count in all its topics.",
+            )
         route_menu = None
         route_backend = ""
         if route_requested:
@@ -891,12 +909,6 @@ def _session_update(args, invocation: _ServiceInvocation):
             # Validate first so an archived/missing id is a clean not-found rather
             # than silently writing a title onto a soft-deleted row.
             previous_session = sessions_service.get_active_session(conn, session_id)
-            from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
-            if is_partner_topic(session_id):
-                caller = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
-                if caller and (not if_untitled or visible_bot_session_agent_id(conn, caller) !=
-                               previous_session['metadata']['partner_agent_id']):
-                    raise _session_not_found(session_id)
             title_source = (previous_session.get("metadata") or {}).get("title_source")
             updated = not (if_untitled and title_source in DELIBERATE_TITLE_SOURCES)
             route_fields: dict = {}

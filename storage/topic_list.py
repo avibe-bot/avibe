@@ -4,14 +4,20 @@ from __future__ import annotations
 import base64
 from collections import defaultdict
 import json
+from pathlib import Path
+import re
 
 from sqlalchemy import bindparam, case, func, literal_column, or_, select
 from sqlalchemy.engine import Connection
 
+from core.first_prompt import first_prompt_title
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock
+from storage.agent_session_rows import (
+    WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
+)
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
+from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
 
@@ -26,6 +32,87 @@ class ListError(Exception):
 def require_enabled(conn: Connection) -> None:
     if not topic_list_setting.enabled(conn):
         raise ListError(409, "topic_list_disabled")
+
+
+def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
+    """An empty topic with a partner. The owner's first words name it."""
+    from core.bots import bot_session_id, is_valid_handle
+
+    if not access.partner_topic_owner(context):
+        raise ListError(403, "forbidden")
+    reserve_write_lock(conn)
+    require_enabled(conn)
+    partner = bot_session_id(handle) if is_valid_handle(handle) else None
+    agent = partner and visible_bot_session_agent_id(conn, partner)
+    if not agent:
+        known = partner and conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == partner))
+        raise ListError(409, "bot_unavailable" if known else "unknown_bot")
+    sid = sessions.create_partner_topic(conn, agent_id=agent, title="", project_id=project_id, opened_from=None)
+    return sessions.get_session(conn, sid, authorization_context=context)
+
+
+#: A file named by a camera, a scanner or a screenshot says nothing about the subject.
+_UNTELLING_FILE = re.compile(r"(?i)(?:image|img|photo|file|screenshot|screen shot|dsc)?[0-9_. ()-]*")
+
+
+def given_title(conn: Connection, topic: str) -> str | None:
+    """The title somebody gave it, the owner or the partner. Not the first words that stand for one until then."""
+    title, source = conn.exec_driver_sql("SELECT title, json_extract(metadata_json,'$.title_source') FROM agent_sessions WHERE id=?",
+                                         (topic,)).first() or (None, None)
+    return title if source in sessions.DELIBERATE_TITLE_SOURCES else None
+
+
+def put_away(conn: Connection, topics: list[str]) -> list[dict]:
+    """Those of these topics that are archived: by whom and when, as far as it was written down.
+
+    ``restorable``: its partner can bring it back now. In an archived Project it cannot.
+    """
+    c = agent_sessions.c
+    rows = conn.execute(select(c.id, c.metadata_json).where(
+        c.id.in_(topics), c.visibility == "topic", c.status == "archived")).all() if topics else []
+    facts = {sid: (sessions._load_metadata(raw), sessions._load_metadata(raw).get("archived") or {}) for sid, raw in rows}
+    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta, _ in facts.values()})
+    projects = {sid: access.get_session_project_id(conn, sid) for sid in facts}
+    return [{"address": sid, "at": fact.get("at"),
+             "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by"),
+             "restorable": not projects[sid] or access.is_active_project(conn, projects[sid])}
+            for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
+
+
+def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
+    """The same, told only to a Turn of the owner, and only while topics are on: nobody else can bring one back."""
+    return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
+
+
+def named_put_away(conn: Connection, context, sender: str | None, text: str) -> list[dict]:
+    """The archived topics a message links to. He may have put one away since its partner last looked."""
+    from core.mention_resolution import extract_mention_candidates
+
+    named = extract_mention_candidates(text, include_bare_sessions=False)[0]
+    return [{**topic, "restorable": topic["restorable"] and bool(sender) and person_of(conn, topic["address"]) == sender}
+            for topic in put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])]
+
+
+def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> bool:
+    """Show its first words, or a telling file, for an untitled topic. The partner is asked for a name until it has one."""
+    if session["title"] or (session.get("metadata") or {}).get("title_source"):
+        return False
+    from core.mention_resolution import (
+        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
+
+    # ``@<bot:x>`` by its name. Never the title of another chat: this name is kept, and read by a whole Project, while
+    # that chat may be closed to it, now or later.
+    handles = extract_mention_candidates(text)[1]
+    anybody = AuthorizationContext(instance_role="viewer", is_remote=True)
+    text = omit_mention_markers(render_mentions_as_text(
+        text, resolve_mentions_in_conn(conn, bot_handles=handles, authorization_context=anybody)))
+    lines = [text.strip(), *(stem for item in files if (stem := Path(str(item.get("name") or "")).stem.strip())
+                             and not _UNTELLING_FILE.fullmatch(stem))]
+    title = next((first_prompt_title(line.splitlines()[0].strip()) for line in lines if line), "")
+    c = agent_sessions.c
+    conn.execute(agent_sessions.update().where(c.id == session["id"]).values(
+        {"title": title} if title else {"metadata_json": func.json_set(c.metadata_json, "$.title_source", "derived_first_prompt")}))
+    return bool(title)
 
 
 def _limit(raw: str) -> int:
@@ -75,26 +162,48 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _sentence(row, context: AuthorizationContext) -> dict | None:
-    if row["answer_id"] is None:
-        return None
-    body = messages_service._parse_json_dict(row["content_json"])
-    text = row["content_text"] or body.get("text")
-    if not isinstance(text, str):
-        return None
-    # Persisted labels may since have become private. Omit markers before
-    # truncation instead of exposing raw tokens or fetching a roster per row.
+def _says(line: str) -> bool:
+    return any(ch.isalnum() for ch in line)
+
+
+def _first_lines(row) -> list[str]:
+    """The words of the last answer up to the first line that says something beside a name."""
     from core.mention_resolution import omit_mention_markers
 
-    plain = messages_service.normalize_transcript_text(text, {**body, "references": []})
-    for line in plain.splitlines():
-        line = omit_mention_markers(line)
-        if any(ch.isalnum() for ch in line):
-            value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
-            if context.has_role("member") and type(body.get("revision")) is int and body["revision"] > 0:
-                value["revision"] = body["revision"]
-            return value
-    return None
+    if row["answer_id"] is None:
+        return []
+    body = messages_service._parse_json_dict(row["content_json"])
+    text = row["content_text"] or body.get("text")
+    lines = []
+    if isinstance(text, str):
+        for line in messages_service.normalize_transcript_text(text, {**body, "references": []}).splitlines():
+            lines.append(line)
+            if _says(omit_mention_markers(line)):
+                break
+    return lines
+
+
+def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
+    """Partners, Agents, Sessions and topics by their present name, looked up once for all rows and as this reader may
+    know them. Persisted labels may since have become private: a name he may not know is left out, never a raw mark."""
+    from core.mention_resolution import (
+        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
+    from storage.revision_display import may_answer
+
+    lines = {row["id"]: _first_lines(row) for row in rows}
+    found = [extract_mention_candidates(line, include_bare_sessions=True) for of_row in lines.values() for line in of_row]
+    sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
+    known = resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names, authorization_context=context)
+    sentences = {}
+    for row in rows:
+        line = next(filter(_says, (omit_mention_markers(render_mentions_as_text(one, known)) for one in lines[row["id"]])), None)
+        if line is None:
+            continue
+        sentences[row["id"]] = value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
+        revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
+        if may_answer(context, row["id"]) and type(revision) is int and revision > 0:
+            value["revision"] = revision
+    return sentences
 
 
 def _answer_columns():
@@ -112,9 +221,10 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
         agent_sessions.c.id.in_(ids)
     )).mappings().all()
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
+    sentences = _sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
         editable = access.partner_topic_owner(context) if is_partner_topic(row["id"]) else context.has_role("member")
-        payload.update(partner=payload.get("partner"), sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
                                      "can_move": editable, "can_edit": editable})
@@ -184,13 +294,16 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
 
 
 def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
-    """Same visibility with either navigation setting. Only load work for this page."""
+    """Ordinary chats with either navigation setting; partner topics only for their Owner with topics on."""
     size = 0 if limit == "0" else _limit(limit)
     boundary = _cursor("archive", cursor or None)
     c = agent_sessions.c
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
-    filters = [c.status == "archived", c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID,
+    # Project read access to a live topic does not grant access to its archive.
+    topics = access.partner_topic_owner(context) and access.can_read_partner_topic(conn, context)
+    visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
+    filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
                sessions._not_bot_session(conn)]
     if context.can_manage_instance:
         filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
@@ -206,9 +319,10 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
         return {"total": total, "rows": [], "next": None}
     keys = [(0, at, sid) for sid, at in conn.execute(select(c.id, c.updated_at).where(*filters))]
     page = _page(keys, {}, "archive", size, boundary)
-    rows = {}
+    rows, partners = {}, {}
     for row in conn.execute(
         select(c.id, c.title, c.updated_at, scopes.c.native_id, scopes.c.display_name, scope_settings.c.enabled,
+               case((c.visibility == "topic", c.metadata_json)).label("topic_metadata"),
                sessions.archive_unfinished().label("unfinished"))
         .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
                      .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
@@ -216,7 +330,12 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     ):
         code = sessions.restore_blocker(conn, context, row.id, project_archived=row.enabled == 0, unfinished=row.unfinished)
         rows[row.id] = dict(id=row.id, title=row.title, archived_at=row.updated_at, project_id=row.native_id,
-                            project_name=row.display_name or row.native_id, restorable=code is None, code=code)
+                            project_name=row.display_name or row.native_id, restorable=code is None, code=code, partner=None)
+        if row.topic_metadata:
+            partners[row.id] = sessions._load_metadata(row.topic_metadata)
+    handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta in partners.values()})
+    for sid, meta in partners.items():
+        rows[sid]["partner"] = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
     return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
 
 
@@ -266,7 +385,7 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if is_partner_topic(sid):
         fields["partner"] = sessions.get_session(conn, sid, authorization_context=context)["partner"]
     if answer:
-        fields["sentence"] = _sentence(row._mapping, context)
+        fields["sentence"] = _sentences(conn, [row._mapping], context).get(sid)
     return fields
 
 
@@ -278,31 +397,36 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     return {"row": _rows(conn, [sid], counts, context)[sid]}
 
 
-def shared(conn: Connection, pid: str, binding) -> bool:
+def readers(conn: Connection, pid: str, binding) -> int | None:
+    """How many people besides the owner can read this Project. None: there may be some, but their number is not known here."""
     import time
     from vibe.network_position import BindingState
 
     config, state = binding
     if state is BindingState.UNBOUND:
-        return False
+        return 0
     if state is not BindingState.BOUND:
         raise ListError(503, "unavailable")
     cloud = config.remote_access.vibe_cloud
     if cloud.instance_kind == "organization" or (access.get_project_policy(conn, pid) or {}).get("bindings"):
-        return True
+        return None
     # The instance has no upstream roster. Count only current local grants,
     # not a second login by the actual owner or an expired invitation.
     auth = remote_access_authorizations.c
-    reader = conn.execute(select(auth.subject).where(
+    return conn.scalar(select(func.count(auth.subject.distinct())).where(
         auth.instance_id == cloud.instance_id, auth.authorization_state == "current", auth.scope_kind == "instance",
         or_(auth.expires_at.is_(None), auth.expires_at > int(time.time())),
         func.coalesce(func.json_extract(auth.claims_json, "$.vibe_instance_access_source"),
                       func.json_extract(auth.claims_json, "$.instance_access_source")).is_not("owner"),
-    ).limit(1)).first()
-    return reader is not None
+    ))
 
 
-def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding) -> tuple[dict, dict | None]:
+def shared(conn: Connection, pid: str, binding) -> bool:
+    return readers(conn, pid, binding) != 0
+
+
+def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding,
+         *, actor: str = "person") -> tuple[dict, dict | None]:
     reserve_write_lock(conn)
     require_enabled(conn)
     if not context or not context.has_role("member"):
@@ -342,7 +466,7 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
         anchor = select(c.session_anchor).where(c.id == sid).scalar_subquery()
         if conn.scalar(select(c.id).where(c.scope_id == target, c.session_anchor == anchor)):
             raise ListError(409, "anchor_conflict")
-    sessions.update_session(conn, sid, scope_id=target, authorization_context=context)
+    sessions.update_session(conn, sid, scope_id=target, move_actor=actor, authorization_context=context)
     return read_row(conn, context, sid), {
         "event": "moved", "session_id": sid, "previous_project_id": old.native_id, "project_id": pid,
     }

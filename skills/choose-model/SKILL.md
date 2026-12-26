@@ -2,7 +2,7 @@
 name: choose-model
 slug: choose-model
 description: Choose the model, reasoning effort, and speed for work you hand out or continue. Match them to the work and how fast it is needed. See and switch an existing Session's settings rather than start over, and pass the choice explicitly.
-version: 0.3.8
+version: 0.3.9
 ---
 
 # Choose a Model
@@ -18,7 +18,7 @@ Before you dispatch or continue work, pick the model, reasoning effort, and spee
 - `vibe models sources`, `vibe models routes`, and `vibe models quota` show live source health, routing chains, and subscription quota, for when a listed model is unavailable or cooling down. They are read-only.
 - `vibe session models --session-id <id>` shows a Session's current model, effort, and speed, and exactly what it can switch to. This is the menu the user sees in the Web.
 
-Choose from these chat-model lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT, and an Antigravity Agent runs the models configured on that account. If the family that fits is not configured, use the closest one and tell the user when it matters.
+Choose from these chat-model lists: an Agent runs what its own list shows, of any family. If the family that fits is not configured, use the closest one and tell the user when it matters.
 
 ## 2. Match the work to a family
 Judge by family, not version; a family keeps its character across releases. These profiles come from the Avibe team's daily use.
@@ -60,12 +60,12 @@ When work already under way should move to another model, effort, or speed, swit
 When the switch applies depends on the Session's backend, and the reply says which as `applies_from`:
 
 - **Vibey** (`next_request`): a running Turn takes the switch at its next model request. Do not wait for the Turn or stop it.
-- **Claude Code and Codex** (`next_turn`): the switch applies from the next Turn. If a Turn is running, either let it finish and send the next message with `--queue`, or stop it with `vibe runs cancel <run-id>` and then send. A message sent without `--queue` joins the running Turn, which keeps its old settings.
+- **Claude Code and Codex** (`next_turn`): the switch applies from the next Turn. If a Turn is running, either let it finish and send the next message with `vibe send <session id> --when next`, or stop it with `vibe runs cancel <run-id>` and then send. A message sent without `--when next` joins the running Turn, which keeps its old settings.
 
 Switching works in both directions. After a hard design phase, drop to lower effort for the mechanical follow-up.
 
 Start a new Session instead when:
-- the backend must change: a Claude Code Session cannot run GPT, and a Codex Session cannot run Claude;
+- the backend must change: the model you want is not on this Session's menu;
 - the context is very long and mostly spent. The first Turn on a new model re-reads all of it without the prompt cache, and a fresh brief can be cheaper;
 - the work is separate anyway.
 

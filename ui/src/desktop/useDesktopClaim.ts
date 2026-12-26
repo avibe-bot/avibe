@@ -36,9 +36,12 @@ async function invoke(command: Command, generation: number, action: Record<strin
 const str = (value: unknown): string | null => typeof value === 'string' ? value : null;
 const obj = (value: unknown): Record<string, unknown> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 
-/** Native's grammar for a new name (machine/hosted/projection.rs `new_prefix`): 2 to 46 lowercase
- *  letters, digits and hyphens, no hyphen first or last, and not `--` in third and fourth place. A
- *  name that fails it stays in the field and is never sent: a refused Check ends the review. */
+/** Client-side grammar for a domain name: 3 to 46 lowercase letters, digits and hyphens with at
+ *  least 3 letters or digits (2 to 46 when taking back an already-held name), no hyphen first or
+ *  last, and not `--` in third and fourth place. Native's wire check
+ *  (machine/hosted/projection.rs `new_prefix`) stays 2 to 46 on purpose so existing and held
+ *  two-character names can travel over the wire; avibe.bot remains authoritative. A name that
+ *  fails stays in the field and is never sent: a refused Check ends the review. */
 export const validPrefix = validDomainName;
 const hostFor = (prefix: string) => `${prefix}-app.avibe.bot`;
 
@@ -212,6 +215,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
   const [busyAt, setBusyAt] = useState<number | null>(null);
   const busy = busyAt === generation;
   const nameRef = useRef('');
+  const heldRef = useRef<Set<string>>(new Set());
   // A reply for a document, account or flow that is gone is dropped, never drawn.
   const epoch = useRef(0);
 
@@ -227,6 +231,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     saving.current = null;
     handles.current = { ...NO_HANDLES };
     nameRef.current = '';
+    heldRef.current = new Set();
     setStep(null);
     setBusyAt(null);
   }, [setStep]);
@@ -277,6 +282,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     seen.current = generation;
     epoch.current += 1;
     handles.current = { ...NO_HANDLES };
+    heldRef.current = new Set();
   }, [generation]);
   // (Before the reads below, so a new generation's read is not dropped as the old one's.)
   const showing = enabled && state?.account.status === 'signed_in';
@@ -322,19 +328,21 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
       const eligible: EligibleName[] = Array.isArray(names?.eligible)
         ? names.eligible.flatMap((each) => { const e = obj(each); const prefix = str(e?.prefix); const host = str(e?.hostname); return prefix && host ? [{ prefix, host }] : []; })
         : [];
+      const heldSet = new Set(eligible.map((each) => each.prefix));
+      heldRef.current = heldSet;
       let next: BindStep;
       let shown: Shown = { account, computer, host: null, available: false };
       if (kind === 'new') {
         const selected = str(screen.prefix);
         const prefilled = str(screen.prefilled_prefix);
         // The first read carries avibe.bot's suggestion; check it once so the review names it exactly.
-        const ask = after === 'read' && !selected && prefilled && validPrefix(prefilled) ? prefilled
+        const ask = after === 'read' && !selected && prefilled && validPrefix(prefilled, heldSet.has(prefilled)) ? prefilled
           // The person kept typing while this check was on its way: check what the field says now.
-          : after !== 'read' && selected !== null && selected !== nameRef.current && validPrefix(nameRef.current) ? nameRef.current
+          : after !== 'read' && selected !== null && selected !== nameRef.current && validPrefix(nameRef.current, heldSet.has(nameRef.current)) ? nameRef.current
             : null;
         if (ask) {
           nameRef.current = ask;
-          setStep({ kind: 'name', name: ask, check: 'checking' });
+          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible });
           const reply = await call('desktop_claim_review', { type: 'check', revision, prefix: ask });
           if (!reply) return;
           if (!reply.ok) { setStep(problemFor(reply.code)); return; }
@@ -344,7 +352,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
         }
         const name = after === 'read' ? (selected ?? prefilled ?? '') : nameRef.current;
         nameRef.current = name;
-        if (selected !== null && selected !== name) { setStep({ kind: 'name', name, check: 'invalid' }); return; }
+        if (selected !== null && selected !== name) { setStep({ kind: 'name', name, check: 'invalid', held: eligible }); return; }
         const check = screen.taken === true ? 'taken' : !selected ? 'invalid' : eligible.some((each) => each.prefix === selected) ? 'reclaim' : 'free';
         shown = { account, computer, host: selected ? hostFor(selected) : null, available: check === 'free' || check === 'reclaim' };
         next = { kind: 'name', name, check, held: eligible };
@@ -353,6 +361,16 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
         shown = { account, computer, host, available: true };
         next = { kind: 'existing', host };
       } else if (kind === 'name_holding_limit_reached') {
+        if (after !== 'read' && heldSet.has(nameRef.current)) {
+          const ask = nameRef.current;
+          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible });
+          const reply = await call('desktop_claim_review', { type: 'check', revision, prefix: ask });
+          if (!reply) return;
+          if (!reply.ok) { setStep(problemFor(reply.code)); return; }
+          value = reply.value ?? {};
+          after = 'check';
+          continue;
+        }
         const holding = obj(names?.holding);
         next = {
           kind: 'limit', name: nameRef.current,
@@ -428,6 +446,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
   const start = useCallback(() => run(async () => {
     handles.current = { ...NO_HANDLES };
     nameRef.current = '';
+    heldRef.current = new Set();
     // An accepted sign-in still waiting to be saved comes first: the dialog continues it on a
     // press (no new code), then opens the name.
     if (recovery.current) {
@@ -494,8 +513,11 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     const name = cleanDomainName(typed);
     nameRef.current = name;
     if (timer.current !== null) window.clearTimeout(timer.current);
-    if (!validPrefix(name)) { setStep({ kind: 'name', name, check: 'invalid' }); return; }
-    setStep({ kind: 'name', name, check: 'checking' });
+    if (!validPrefix(name, heldRef.current.has(name))) {
+      setStep((current) => ({ kind: 'name', name, check: 'invalid', ...(current?.kind === 'name' && current.held ? { held: current.held } : {}) }));
+      return;
+    }
+    setStep((current) => ({ kind: 'name', name, check: 'checking', ...(current?.kind === 'name' && current.held ? { held: current.held } : {}) }));
     // Ask avibe.bot once typing pauses; a reply for an older name checks the current one again.
     timer.current = window.setTimeout(() => {
       timer.current = null;
@@ -518,21 +540,30 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
 
   // An authenticator setup's last step on its way (generation it started in).
   const [finalizing, setFinalizing] = useState<number | null>(null);
-  const pick = useCallback((prefix: string) => run(async () => {
+  const pick = useCallback((prefix: string) => {
     const h = handles.current;
-    if (!h.revision || h.checking) return;
     if (timer.current !== null) { window.clearTimeout(timer.current); timer.current = null; }
-    nameRef.current = prefix;
-    h.checking = true;
-    try {
-      const reply = await call('desktop_claim_review', { type: 'check', revision: h.revision, prefix });
-      if (!reply) return;
-      if (!reply.ok) { setStep(problemFor(reply.code)); return; }
-      await showReview(reply.value ?? {}, 'check');
-    } finally {
-      h.checking = false;
+    if (h.checking) {
+      // A check is already in flight: update the field so showReview checks the picked name next.
+      nameRef.current = prefix;
+      setStep((current) => ({ kind: 'name', name: prefix, check: 'checking', ...(current?.kind === 'name' && current.held ? { held: current.held } : {}) }));
+      return;
     }
-  }), [run, call, showReview, setStep]);
+    void run(async () => {
+      if (!h.revision || h.checking) return;
+      nameRef.current = prefix;
+      setStep((current) => ({ kind: 'name', name: prefix, check: 'checking', ...(current?.kind === 'name' && current.held ? { held: current.held } : {}) }));
+      h.checking = true;
+      try {
+        const reply = await call('desktop_claim_review', { type: 'check', revision: h.revision, prefix });
+        if (!reply) return;
+        if (!reply.ok) { setStep(problemFor(reply.code)); return; }
+        await showReview(reply.value ?? {}, 'check');
+      } finally {
+        h.checking = false;
+      }
+    });
+  }, [run, call, showReview, setStep]);
 
   const confirm = useCallback(() => run(async () => {
     const h = handles.current;

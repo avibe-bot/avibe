@@ -1512,7 +1512,8 @@ def fresh_install_tables() -> set[str]:
     with _scratch_tempdir("avibe-mrg-fresh-") as workspace:
         db_path = Path(workspace) / "state" / "vibe.sqlite"
         prepare_fixture_head(db_path)
-        return table_names(db_path) - {ALEMBIC_BOOKKEEPING_TABLE}
+        # SQLite maintains sqlite_sequence for AUTOINCREMENT, not a product table.
+        return table_names(db_path) - {ALEMBIC_BOOKKEEPING_TABLE, "sqlite_sequence"}
 
 
 def stamped_revision(db_path: Path) -> str | None:

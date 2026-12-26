@@ -21,6 +21,7 @@ from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_
 from tests.test_bot_user_delivery import ORIGIN, _make_bot
 from tests.test_internal_server import _build_controller_double
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
+from tests.two_rooms import hearer, room  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe.input_source import resolve_input
 
@@ -36,7 +37,7 @@ from vibe.input_source import resolve_input
     (None, None, 'unknown'),
     ('forged', ['mini'], 'unknown'),
 ])
-def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, expected, registered):
+def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, expected, registered, room):  # noqa: F811
     """MESSAGE-DELIVERY-341, MESSAGE-DELIVERY-343: presentation and `here` survive separately."""
     sid = _make_bot()
     now = int(time.time())
@@ -58,7 +59,7 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
                 kwargs['client_hint'] = 'unknown'  # Registry wins over the conflicting request hint.
         return resolve_input(conn, **kwargs)
 
-    _assert_workbench_turn(sid, hint, surface, expected, authenticated_source,
+    _assert_workbench_turn(room(sid), hint, surface, expected, authenticated_source,
                            here='private-id' if registered and kind else None)
 
 
@@ -68,6 +69,7 @@ def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origi
 
     inputs = []
     origins = []
+    person = hearer(sid)
     handler = SimpleNamespace(_input_user_name=AsyncMock(return_value='Alex'))
     backend = SimpleNamespace(
         controller=None, config=SimpleNamespace(include_user_info=False, include_time_info=False),
@@ -77,7 +79,7 @@ def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origi
     async def consume(context, text):
         turn_id = context.platform_specific['turn_token']
         with create_sqlite_engine().connect() as conn:
-            origins.append(input_origins.for_turn(conn, turn_id, session_id=sid))
+            origins.append(input_origins.for_turn(conn, turn_id, session_id=person))
         metadata = await MessageHandler.prepare_input_metadata(handler, context, human=True)
         # The real Codex native request builder: capture the exact text the transport consumes.
         inputs.extend(CodexAgent._build_native_input(backend, text, [], metadata))
@@ -113,7 +115,11 @@ def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origi
     else:
         assert origins[0].here == here
     assert 'private-id' not in response.text
-    assert inputs[0]['text'] == (
+    heard = inputs[0]['text']
+    if sid != person:
+        line, heard = heard.split('\n', 1)
+        assert line == f'[Topic {sid} "语音卡片"]'
+    assert heard == (
         '[Input: voice dictation; may contain speech-recognition errors]\n'
         f'[Source: {expected}]\n看看发布'
     )

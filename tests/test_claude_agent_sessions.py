@@ -205,6 +205,92 @@ class _StubController:
         )
 
 
+@pytest.mark.parametrize("case", [
+    "aborted_streaming", "aborted_tools", "partial", "retry", "provider", "api_text", "quota", "auth",
+    "later_turn", "new_client", "budget", "diagnostic", "execution", "no_token",
+    "stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "exec_error", "mixed_errors",
+])
+async def test_late_claude_result_after_an_unanswered_interrupt(case):
+    controller = _StubController()
+    controller._get_session_key = lambda _: "session"
+    controller.emit_agent_message = AsyncMock()
+    controller.session_handler.active_sessions = {"key"}
+    agent = ClaudeAgent(controller)
+    token = None if case == "no_token" else "first"
+    ctx = SimpleNamespace(user_id="U", channel_id="C", platform_specific={"turn_token": token})
+    pending = SimpleNamespace(context=ctx)
+    agent._pending_requests["key"] = [pending]
+    message = type("ResultMessage", (), {
+        "subtype": "success", "is_error": True, "duration_ms": 1, "result": "The first words of an answer",
+    })()
+    if case.startswith("aborted_"):
+        message.terminal_reason = case
+    elif case == "provider":
+        message.api_error_status = 503
+    elif case == "api_text":
+        message.result = "API Error: 503 provider unavailable"
+    elif case == "auth":
+        message.result = "OAuth authentication failed."
+    elif case == "quota":
+        pending._claude_rejected_window = SimpleNamespace()
+    elif case == "budget":
+        message.subtype = "error_max_budget_usd"
+    elif case == "execution":
+        message.terminal_reason = "max_turns"
+    elif case == "diagnostic":
+        message.errors = ["Failed to connect to the server"]
+    elif case in {"stream", "tool", "legacy", "logged", "login_answer", "legacy_login_answer", "mixed_errors",
+                  "exec_error", "later_turn", "new_client", "no_token", "retry"}:
+        # Claude Code can send the partial answer only in an Assistant frame.
+        # The error Result has no text and can include unrelated log lines.
+        message.subtype, message.result = "error_during_execution", None
+        message.errors = ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]
+        if case == "exec_error":
+            message.errors = ["queryParams builder failed"]
+        elif case in {"logged", "mixed_errors"}:
+            message.errors.append("Error: connection lost")
+        if case not in {"legacy", "legacy_login_answer", "exec_error", "mixed_errors"}:
+            message.terminal_reason = "aborted_tools" if case == "tool" else "aborted_streaming"
+        agent._last_assistant_text["key"] = (
+            "First open the login page" if case.endswith("login_answer") else "The first words of an answer"
+        )
+
+    class Client:
+        interrupt = AsyncMock(side_effect=TimeoutError("no acknowledgement"))
+        disconnect = AsyncMock()
+
+        async def receive_messages(self):
+            yield message
+
+    client = controller.claude_sessions["key"] = Client()
+    request = SimpleNamespace(context=ctx, composite_session_id="key", stop_failure_reason=None)
+    controller.receiver_tasks["key"] = asyncio.current_task()
+    assert not await agent.handle_stop(request)
+    assert agent._ambiguous_interrupt_keys()["key"] == (client, token)
+    if case == "later_turn":
+        # The reused receiver still has the old token. The pending owner does not.
+        pending.context = SimpleNamespace(platform_specific={"turn_token": "next"})
+    elif case == "new_client":
+        client = controller.claude_sessions["key"] = Client()
+    elif case == "retry":
+        ctx.platform_specific["retry_interrupt_turn"] = token
+        assert not await agent.handle_stop(request)
+        assert client.interrupt.await_count == 2
+    controller.emit_agent_message.reset_mock()
+    await agent._receive_messages(client, "session", "/tmp/work", ctx, composite_key="key")
+    calls = controller.emit_agent_message.await_args_list
+    assert "key" not in agent._pending_requests and "key" not in agent._ambiguous_interrupt_keys()
+    if case in {"aborted_streaming", "aborted_tools", "partial", "retry", "stream", "tool", "legacy", "logged",
+                "login_answer", "legacy_login_answer"}:
+        assert [c.args[1] for c in calls] == ["result"]
+        assert calls[0].kwargs["level"] == "silent" and not calls[0].args[2]
+        output = calls[0].kwargs["output"]
+        assert output.settled_by == "stopped" and not output.completes_run
+    else:
+        assert [c.args[1] for c in calls] == ["notify", "result"]
+        assert calls[-1].kwargs["is_error"]
+
+
 class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
     def assert_backend_failure_emitted(self, emitter, context, display_text, diagnostic):
         self.assertEqual(emitter.await_count, 2)
@@ -2222,6 +2308,8 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
 
         client = SimpleNamespace(
             query=AsyncMock(side_effect=_query_at_native_boundary),
+            _vibe_current_model="selected-model",
+            _vibe_reasoning_effort="high",
             _vibe_runtime_base_session_id="wechat_o9:reviewer",
             _vibe_runtime_session_key=runtime_key,
         )
@@ -2266,6 +2354,9 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             controller.session_handler.get_or_create_claude_session.side_effect = prepare_session
             await agent.handle_message(request)
         await asyncio.sleep(0)
+        self.assertEqual(request_context.platform_specific["run_route"], {
+            "model": "selected-model", "reasoning_effort": "high",
+        })
 
         controller.session_handler.get_or_create_claude_session.assert_awaited_once()
         self.assertEqual(mark_active_calls, [runtime_key])
@@ -2313,7 +2404,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         agent._remove_ack_reaction = AsyncMock()
 
         request = SimpleNamespace(
-            context=SimpleNamespace(),
+            context=SimpleNamespace(platform_specific={}),
             message="hello",
             working_path="/tmp/work",
             base_session_id="wechat_o9",
@@ -2845,6 +2936,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Claude Code quit unexpectedly", persist.call_args.args[2])
         terminal_call = controller.emit_agent_message.await_args
         self.assertIn("SIGABRT", terminal_call.kwargs["terminal_error"])
+        self.assertIs(terminal_call.kwargs["output"].metadata["process_ended"], True)
         self.assertFalse(agent._pending_requests.get(composite_key))
 
     async def test_receiver_eof_contained_teardown_skips_durable_failure_row(self):
@@ -4707,6 +4799,113 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal_call.kwargs["terminal_error"], error_text)
         agent.emit_result_message.assert_not_awaited()
         self.assertNotIn(composite_key, agent._pending_requests)
+
+    async def test_native_rejection_belongs_only_to_the_failed_claude_request(self):
+        from claude_agent_sdk.types import AssistantMessage, RateLimitEvent, RateLimitInfo
+        from modules.agents.native_failure import native_failure_for_context
+
+        stamp = int(datetime.now(timezone.utc).timestamp()) + 3600
+        for status, error, code, reset, succeeds, reason, between in (
+            ("rejected", "rate_limit", 429, stamp, False, "quota_exhausted", None),
+            ("rejected", None, 429, stamp, False, "quota_exhausted", "answer"),
+            ("rejected", None, None, stamp, False, "quota_exhausted", None),
+            ("rejected", None, None, stamp, False, None, "answer"),
+            ("rejected", "server_error", None, stamp, False, "server_error", "answer"),
+            ("rejected", "authentication_failed", None, stamp, False, "unclassified_error", "answer"),
+            ("rejected", "invalid_request", None, stamp, False, "unclassified_error", "answer"),
+            ("rejected", "billing_error", None, stamp, False, "unclassified_error", None),
+            ("rejected", None, 503, stamp, False, "server_error", "answer"),
+            ("rejected", None, 400, stamp, False, "unclassified_error", "answer"),
+            ("rejected", None, 503, stamp, False, "server_error", None),
+            ("rejected", None, 429, stamp, False, "rate_limited", "allowed"),
+            ("rejected", "rate_limit", None, stamp, False, "rate_limited", "allowed_warning"),
+            ("rejected", None, None, -1, False, "quota_exhausted", None),
+            ("rejected", None, None, 10**30, False, "quota_exhausted", None),
+            ("rejected", None, None, stamp, True, None, None),
+            ("allowed_warning", None, None, stamp, True, None, None),
+            ("allowed_warning", "rate_limit", None, stamp, False, "rate_limited", None),
+            ("allowed", None, 429, None, False, "rate_limited", None),
+            ("allowed", None, 503, None, False, "server_error", None),
+            ("allowed", "server_error", None, None, False, "server_error", None),
+            ("allowed", "billing_error", None, None, False, "unclassified_error", None),
+        ):
+            with self.subTest(status=status, error=error, code=code, reset=reset, succeeds=succeeds, between=between):
+                controller = _StubController()
+                controller._get_session_key = lambda context: "avibe::project::p1"
+                controller.emit_agent_message = AsyncMock()
+                agent = ClaudeAgent(controller)
+                agent.emit_result_message = AsyncMock()
+                context = SimpleNamespace(user_id="U1", channel_id="C1", platform_specific={})
+                key = "session-1:/tmp/work"
+                target = SimpleNamespace(platform_specific={"turn_token": "T1"})
+                agent._pending_requests[key] = [SimpleNamespace(context=target)]
+                records = []
+
+                async def record(ctx, diagnostic, *, error_kind=None):
+                    records.append((error_kind, native_failure_for_context(ctx)))
+
+                agent.record_model_hub_native_failure = record
+
+                successor = SimpleNamespace(platform_specific={"turn_token": "T2"})
+
+                async def frames():
+                    info = RateLimitInfo(status=status, rate_limit_type="five_hour", resets_at=reset)
+                    yield RateLimitEvent(rate_limit_info=info, uuid="event", session_id="native-session")
+                    if between == "answer":
+                        yield AssistantMessage(content=[TextBlock(text="paid reply")], model="claude")
+                    elif between:
+                        yield RateLimitEvent(rate_limit_info=RateLimitInfo(status=between), uuid="update", session_id="native-session")
+                    if error:
+                        yield AssistantMessage(content=[TextBlock(text="failed")], model="<synthetic>", error=error)
+                    yield type("ResultMessage", (), {
+                        "subtype": "success", "result": "OK" if succeeds else "failed",
+                        "is_error": not succeeds, "duration_ms": 1, "api_error_status": code,
+                    })()
+                    if succeeds:
+                        self.assertFalse(records)
+                        agent._pending_requests[key] = [SimpleNamespace(context=successor)]
+                        yield type("ResultMessage", (), {
+                            "subtype": "error", "result": "failed", "duration_ms": 1, "api_error_status": 429,
+                        })()
+
+                await agent._receive_messages(SimpleNamespace(receive_messages=frames), "session-1", "/tmp/work",
+                                              context, composite_key=key)
+                if succeeds:
+                    self.assertIsNone(native_failure_for_context(target))
+                    [(kind, fact)] = records
+                    self.assertEqual((kind, fact.turn_id, fact.reset_at), ("rate_limited", "T2", None))
+                else:
+                    [(kind, fact)] = records
+                    self.assertEqual(kind, reason)
+                    if reason is None:
+                        self.assertIsNone(fact)
+                        continue
+                    self.assertEqual((fact.backend, fact.turn_id, fact.reason), ("claude", "T1", reason))
+                    timed = reason == "quota_exhausted" and reset == stamp
+                    self.assertEqual(fact.reset_at, datetime.fromtimestamp(stamp, timezone.utc) if timed else None)
+
+    def test_claude_reset_requires_an_unambiguous_subscription_window(self):
+        from claude_agent_sdk.types import RateLimitInfo
+        from modules.agents.native_failure import claude_failure_reason
+
+        stamp = int(datetime.now(timezone.utc).timestamp()) + 3600
+        for window, extra in (
+            ("overage", {}), (None, {}), ("new_window", {}),
+            ("five_hour", {"raw": {"isUsingOverage": True}}),
+            ("five_hour", {"overage_status": "allowed"}),
+            ("seven_day", {"overage_status": "unknown"}),
+            ("overage", {"overage_status": "rejected"}),
+            (None, {"overage_status": "rejected"}),
+        ):
+            with self.subTest(window=window, extra=extra):
+                info = RateLimitInfo(status="rejected", rate_limit_type=window, resets_at=stamp, **extra)
+                self.assertEqual(claude_failure_reason(SimpleNamespace(error="rate_limit"), info), ("quota_exhausted", None))
+
+        # Handwritten forms reported in anthropics/claude-code #103820, #104690 and #57096.
+        for window in ("seven_day", "five_hour"):
+            info = RateLimitInfo(status="rejected", rate_limit_type=window, resets_at=stamp, overage_status="rejected")
+            self.assertEqual(claude_failure_reason(SimpleNamespace(error="rate_limit"), info),
+                             ("quota_exhausted", datetime.fromtimestamp(stamp, timezone.utc)))
 
     async def test_result_is_error_fails_without_error_subtype(self):
         controller = _StubController()

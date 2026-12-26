@@ -905,6 +905,18 @@ def has_citation_markers(text: Optional[str]) -> bool:
     return bool(text) and _START in text and bool(CITATION_MARKER_RE.search(text))
 
 
+def without_citation_markers(text: str) -> str:
+    """For words an Agent sends with a command. The sources stay with the response that searched, so a marker names
+    nothing there, and a reader would see its raw signs. One shown in a code example is literal text and stays."""
+    if not has_citation_markers(text):
+        return text
+    kept, at = [], 0
+    for match in CITATION_MARKER_RE.finditer(mask_markdown_code(text)):
+        kept.append(text[at:match.start()])
+        at = match.end()
+    return "".join([*kept, text[at:]])
+
+
 def citation_ref_ids(text: Optional[str]) -> list[str]:
     """The refs a message asks to have attributed, in first-appearance order.
 
@@ -1118,7 +1130,7 @@ def register_text_citations(
         if any(citation.end is None for citation in citations or ()):
             candidate = _find_envelope_candidate(text, mask_markdown_code(text))
             if candidate is not None:
-                envelope_start, envelope_end, _ = candidate
+                envelope_start, envelope_end = candidate
                 if envelope_end == len(text) or (
                     envelope_end < len(text) and not text[envelope_end:].strip("\r\n")
                 ):

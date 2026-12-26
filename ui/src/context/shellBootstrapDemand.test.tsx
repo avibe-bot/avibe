@@ -1635,8 +1635,10 @@ describe('Demand-driven shell bootstrap', () => {
       );
       await settle();
 
+      // Pressed twice on a slow line: the menu that asked first is gone, one copy is made.
       await act(async () => {
-        await actions?.forkSession(project.id, session.id);
+        const [first, second] = await Promise.all([1, 2].map(() => actions!.forkSession(project.id, session.id)));
+        expect([first?.id, second]).toEqual(['ses_forked', null]);
       });
       await settle();
 

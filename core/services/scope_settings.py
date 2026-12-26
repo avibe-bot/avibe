@@ -88,13 +88,13 @@ def normalize_scope_routing(routing_payload: dict) -> dict:
     """The route a scope stores for ``routing_payload``.
 
     Claude Code rejects an effort its model does not support, so a Claude
-    route keeps an effort only when that model offers it: from the Model Hub
-    catalog when Claude runs through the Hub, else from the native catalog.
+    route drops one that model is known not to offer: from the Model Hub
+    catalog when Claude runs through the Hub, else from the Direct menu.
     """
     from config.v2_config import is_model_hub_enabled
     from core.handlers.model_hub.service import V2ModelHubConfigStore
     from modules.agents.opencode.utils import normalize_claude_reasoning_effort
-    from vibe import backend_model_catalog
+    from vibe.api import direct_reasoning_efforts
 
     routing = _parse_routing(routing_payload or {})
     backend, agent_model = _route_agent_backend_and_model(routing.agent_name)
@@ -111,12 +111,8 @@ def normalize_scope_routing(routing_payload: dict) -> dict:
             # Unknown Hub rows retain the existing generic normalization;
             # a same-named native model must not grant them Off support.
         else:
-            catalog_efforts = backend_model_catalog.catalog_reasoning_efforts_for_model("claude", model)
-        routing.reasoning_effort = normalize_claude_reasoning_effort(
-            model,
-            routing.reasoning_effort,
-            catalog_efforts,
-        )
+            catalog_efforts = direct_reasoning_efforts("claude", model)
+        routing.reasoning_effort = normalize_claude_reasoning_effort(routing.reasoning_effort, catalog_efforts)
     return routing_to_dict(routing)
 
 

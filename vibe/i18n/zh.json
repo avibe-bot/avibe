@@ -189,6 +189,11 @@
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。"
+    }
+  },
   "mcp": {
     "configure_owned_only": "仅 Avibe 管理的服务器支持配置。",
     "discovery_failed": "MCP 发现失败；请检查服务器配置后重试。"
@@ -409,9 +414,11 @@
         "queueHoldExpired": "[Avibe Harness] 本次 run 在所属 session 的 turn 队列后面排队过久，始终没有开始执行。请检查该 session 是否有卡住的 turn，然后重新触发这次 run。"
       },
       "privateCallback": {
-        "ended": "本次运行已结束。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "failed": "本次运行失败。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "canceled": "本次运行已取消。接手这条消息的回合回复的是用户，没有给你写回内容。"
+        "ended": "本次运行已结束。",
+        "failed": "本次运行失败。",
+        "canceled": "本次运行已取消。",
+        "personInput": "这一轮里也有用户发来的消息，所以这里不显示它的文字。",
+        "unknown": "这一轮里可能也有用户发来的消息，所以这里不显示它的文字。"
       },
       "fallbackResult": {
         "canceled": "本次 run 在产出结果前被取消，因此没有结果。",
@@ -682,7 +689,7 @@
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },
-    "sessionArchived": "该会话已归档，无法再修改。",
+    "sessionArchived": "该会话已归档。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "configuredAssistant": {
       "agentRemoved": "{agent} 用的助手已被移除。请换一个 Agent。",
@@ -695,6 +702,8 @@
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
+    "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",
@@ -838,6 +847,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
     "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
     "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
+    "backendProcessTerminatedRetryable": "{backend} 意外退出了，可以重试。",
+    "backendProcessTerminated": "{backend} 意外退出了。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -1330,7 +1341,7 @@
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
         "desktopTargetUnverified": "Avibe 无法确认桌面操作将发往哪个窗口。请重新观察桌面。",
         "desktopUnavailable": "Windows 桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
-        "desktopSceneUnavailable": "Avibe 无法观察 Mac 桌面。请用户检查电脑操作所需的权限后再观察。",
+        "desktopSceneUnavailable": "Avibe 无法观察桌面。请让用户在 Avibe 设置中查看“电脑操作”的状态，然后重新观察。",
         "protectedWindow": "Avibe 无法操作这个受 Windows 保护的窗口。",
         "unverifiedWindow": "Avibe 无法确认这个 Windows 窗口属于哪个应用。请重新观察后再操作。",
         "administratorRuntimeRefused": "Avibe 正以管理员身份运行，电脑操作已关闭。请正常重新打开 Avibe。",
@@ -2403,11 +2414,19 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
+  "contextReturned": {
+    "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
+  },
+  "partnerTopic": {
+    "opened": "开了新话题",
+    "notSent": "话题里有消息没有发出。",
+    "startFailed": "没能启动，话题里有消息没有发出。"
+  },
   "topicList": {
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",
       "projectArchived": "这个项目已归档，无法在其中新建话题。",
-      "sessionArchived": "该话题已归档，无法再修改。",
+      "sessionArchived": "该话题已归档。",
       "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该话题。请稍后重试。",
       "sessionFork": {
         "agentUnavailable": {

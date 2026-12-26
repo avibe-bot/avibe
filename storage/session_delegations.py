@@ -449,7 +449,7 @@ def dispatched_turn_query(run_id: str):
 _TURN_INDEX = "ix_message_deliveries_turn"
 
 
-def _person_input_query(turn_id: str, *, pinned: bool = True):
+def _person_input_query(turn_id: str, *, pinned: bool = True, own: bool = False):
     # Show deliberately displays the human action as a Harness message, but keeps
     # its specific sender name at admission, separate from the text it delivers.
     from core.show_session_events import SHOW_TRIGGER_KIND
@@ -460,27 +460,34 @@ def _person_input_query(turn_id: str, *, pinned: bool = True):
     # Turn back to a different Session, even if Topics was since disabled.
     # A state-only SEARCH walks every accepted Delivery on negative checks.
     hint = f" INDEXED BY {_TURN_INDEX}" if pinned else ""
+    # A continuation inherits its mark, also from a predecessor whose late input stayed unclear.
+    # That withholds the text, but it is no message of this Turn.
     return text(
         f"SELECT messages.id FROM message_deliveries{hint} "
         "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
         "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
         "AND (messages.author = 'user' OR (messages.author = 'harness' AND (messages.author_name IN :names "
-        "OR (messages.author_name = 'quota_continuation' AND instr(message_deliveries.delivery_history_json, :private_quota) > 0) "
+        "OR (messages.author_name = 'failure_continuation' AND :inherited AND instr(message_deliveries.delivery_history_json, :private_carry) > 0) "
+        "OR (messages.author_name = 'quota_continuation' AND :inherited AND instr(message_deliveries.delivery_history_json, :private_quota) > 0) "
         "OR CASE WHEN instr(message_deliveries.delivery_history_json, :topic) > 0 THEN "
         "CASE WHEN json_valid(message_deliveries.delivery_history_json) THEN "
         "json_extract(message_deliveries.delivery_history_json, '$.events[0].policy.reason') = :topic "
-        "ELSE 1 END END))) LIMIT 1"
-    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON, private_quota='"quota_person_input":true').bindparams(
+        "ELSE :inherited END END))) LIMIT 1"
+    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON, private_quota='"quota_person_input":true',
+                 private_carry='"continued_person_input":true', inherited=not own).bindparams(
         bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True)
     )
 
 
 @track_read_op("person_input")
-def turn_took_person_input(conn: Connection, turn_id: str) -> bool:
-    """Whether this Turn accepted input from a person, at start or in a later steer."""
+def turn_took_person_input(conn: Connection, turn_id: str, *, own: bool = False) -> bool:
+    """Whether this Turn accepted input from a person, at start or in a later steer.
+
+    ``own`` asks for a message on record in this very Turn: what may be said, not what must be withheld.
+    """
     with try_read_index(_TURN_INDEX):
-        return conn.execute(_person_input_query(turn_id)).first() is not None
-    return conn.execute(_person_input_query(turn_id, pinned=False)).first() is not None
+        return conn.execute(_person_input_query(turn_id, own=own)).first() is not None
+    return conn.execute(_person_input_query(turn_id, pinned=False, own=own)).first() is not None
 
 
 def dispatched_turn_reply(conn: Connection, run_id: str) -> str:
@@ -492,7 +499,7 @@ def dispatched_turn_reply(conn: Connection, run_id: str) -> str:
     from storage.message_deliveries import turn_last_reply
 
     turn = conn.execute(dispatched_turn_query(run_id)).mappings().first()
-    if turn is None:
+    if turn is None or _object(turn["terminal_evidence_json"]).get("speaks_by_send") is True:
         return ""
     # The final reply a Turn ends with is in its terminal evidence; a Turn that ends
     # without one records the last reply it delivered (``record_turn_reply``).

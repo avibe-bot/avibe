@@ -622,7 +622,7 @@ export async function recordLocalStorePage(
   chrome?: LocalStoreChatChrome,
 ): Promise<void> {
   if (session?.status === 'archived') {
-    await forgetLocalStoreSession(ticket.sessionId);
+    await forgetLocalStoreSession(ticket.sessionId, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   // Only rows the server stored decide the reach. A claimed-input projection is
@@ -749,7 +749,7 @@ async function putSession(
 export async function recordLocalStoreSession(ticket: LocalStoreTicket, session: WorkbenchSession | null | undefined): Promise<void> {
   if (!session || session.id !== ticket.sessionId) return;
   if (session.status === 'archived') {
-    await forgetLocalStoreSession(session.id);
+    await forgetLocalStoreSession(session.id, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   const writer = await writerFor(ticket);
@@ -921,7 +921,8 @@ async function flushStreamRows(): Promise<void> {
  *  range when the stream that carried it has been continuous since that range
  *  was verified. Rapid arrivals are coalesced into one transaction. */
 export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefined): Promise<void> {
-  if (!row || !isRow(row) || !row.session_id || !isStoredTranscriptRow(row)) return Promise.resolve();
+  if (!row?.session_id || typeof row.id !== 'string') return Promise.resolve();
+  if (!row.removed && (!isRow(row) || !isStoredTranscriptRow(row))) return Promise.resolve();
   const sessionId = row.session_id;
   // Not a read: an arriving row does not make its own session one worth keeping.
   const ticket = ticketFor(sessionId, Date.now());
@@ -932,7 +933,8 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
     const existing = pendingStreamRows.get(row.id);
     if (existing) {
       if (
-        shouldAcceptIncomingRevision(existing.row, row) &&
+        !existing.row.removed &&
+        (row.removed || shouldAcceptIncomingRevision(existing.row, row)) &&
         ticket.observedAt >= existing.ticket.observedAt
       ) {
         existing.row = row;
@@ -990,6 +992,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
       const writtenBySession = new Map<string, WorkbenchMessage[]>();
       const movedOutSessions = new Set<string>();
+      const removedBySession = new Map<string, string[]>();
 
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i]!;
@@ -1005,6 +1008,16 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         const admitted = readPending(sessionId)
           && (forgottenAt == null || (pendingReads.get(sessionId) ?? 0) > forgottenAt);
         const existing = existingRows[i];
+        // Taken away for good, whatever copy is held; an older answer cannot bring it back.
+        if (row.removed) {
+          messages.delete(row.id);
+          tombstones.put({ id: row.id, sessionId, observedAt: ticket.observedAt } satisfies Tombstone);
+          if (existing) {
+            write.sessionDelta.set(existing.sessionId, (write.sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
+            removedBySession.set(existing.sessionId, [...(removedBySession.get(existing.sessionId) ?? []), row.id]);
+          }
+          continue;
+        }
         if (!current && !admitted) {
           // A session the store does not keep. The row may still have moved here
           // from one it keeps (``promote_suppressed_native_message`` rebinds rows):
@@ -1043,12 +1056,20 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       for (const sessionId of writtenBySession.keys()) {
         finalRangesBySession.set(sessionId, rangesBySession.get(sessionId)?.ranges ?? []);
       }
-      return { writtenBySession, finalRangesBySession, movedOutSessions, sessionHasChrome };
+      return { writtenBySession, finalRangesBySession, movedOutSessions, removedBySession, sessionHasChrome };
     });
 
     if (!committed) continue;
-    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0) wroteAny = true;
+    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0 || committed.removedBySession.size > 0) wroteAny = true;
     if (generation === hotGeneration && getLocalSnapshotPrincipal() === reader) {
+      for (const [removedFrom, gone] of committed.removedBySession) {
+        // Out of memory at once, and out of a read that began before this: it finds a newer patch.
+        hotPatches.set(removedFrom, (hotPatches.get(removedFrom) ?? 0) + 1);
+        const held = hot.get(removedFrom);
+        if (!held) continue;
+        hot.set(removedFrom, { ...held, messages: held.messages.filter((message) => !gone.includes(message.id)) });
+        refreshHot(removedFrom);
+      }
       for (const movedSessionId of committed.movedOutSessions) {
         if (hot.has(movedSessionId)) refreshHot(movedSessionId);
       }
@@ -1113,18 +1134,30 @@ export function noteLocalStoreStreamState(live: boolean): void {
 // Forgetting one session
 
 /** Delete everything stored for ``sessionId`` and void every read of it still
- *  in flight: it was archived, left the reader's Inbox, or the server refused it. */
-export async function forgetLocalStoreSession(sessionId: string): Promise<void> {
-  dropHot(sessionId);
+ *  in flight: it was archived, left the reader's Inbox, or the server refused it.
+ *  When ``ifNotNewerThan`` is given (a read that observed ``archived``), skip the
+ *  forget if a newer active session row has already landed (e.g. restored). */
+export async function forgetLocalStoreSession(
+  sessionId: string,
+  options?: { ifNotNewerThan?: number },
+): Promise<void> {
+  const ifNotNewerThan = options?.ifNotNewerThan;
+  if (ifNotNewerThan === undefined) dropHot(sessionId);
   if (pendingStreamRows.size > 0 || inFlightStreamFlush) {
     await flushStreamRows();
     // Re-drop in case the flushed batch scheduled a hot refresh for this session
     // before the forget transaction below removes it from disk.
-    dropHot(sessionId);
+    if (ifNotNewerThan === undefined) dropHot(sessionId);
   }
   // The marker this leaves also stops reads started before it, here or in any
   // tab, from admitting the session's streamed rows.
+  let forgot = false;
   await transact('readwrite', [SESSIONS, MESSAGES, RANGES, TOMBSTONES], async (tx) => {
+    const sessions = tx.objectStore(SESSIONS);
+    if (ifNotNewerThan !== undefined) {
+      const existing = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (existing && existing.observedAt > ifNotNewerThan) return;
+    }
     const messages = tx.objectStore(MESSAGES);
     const keys = await settle(messages.index(BY_SESSION).getAllKeys(sessionKeyRange(sessionId, null, null)));
     for (const key of keys) messages.delete(key);
@@ -1133,8 +1166,27 @@ export async function forgetLocalStoreSession(sessionId: string): Promise<void> 
     for (const key of tombstoneKeys) tombstones.delete(key);
     // The marker other tabs' reads of it are checked against.
     tx.objectStore(RANGES).put({ sessionId, ranges: [], forgottenAt: Date.now() } satisfies StoredRanges);
-    tx.objectStore(SESSIONS).delete(sessionId);
+    sessions.delete(sessionId);
+    forgot = true;
   }, { onQuota: 'wipe' });
+  if (forgot && ifNotNewerThan !== undefined) dropHot(sessionId);
+}
+
+/** Clear an empty forget tombstone when an archived session is brought back so
+ *  immediate post-restore reads and streamed rows are admitted even within the
+ *  same millisecond as the prior forget. */
+export async function reopenLocalStoreSession(sessionId: string): Promise<void> {
+  await transact('readwrite', [RANGES], async (tx) => {
+    const rangesStore = tx.objectStore(RANGES);
+    const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (!current || current.forgottenAt == null) return;
+    if (current.ranges.length === 0) {
+      rangesStore.delete(sessionId);
+    } else {
+      const { forgottenAt: _cleared, ...rest } = current;
+      rangesStore.put(rest satisfies StoredRanges);
+    }
+  });
 }
 
 type SessionActivity = {
@@ -1150,13 +1202,18 @@ type SessionActivity = {
 
 /** A ``session.activity`` event. One that takes the Session out of the
  *  reader's Inbox (archived, or moved to the background) deletes it from the
- *  store. An update patches the stored row's title, pin, and route fields; if a
+ *  store. A restore clears its empty forget tombstone so fresh reads can land.
+ *  An update patches the stored row's title, pin, and route fields; if a
  *  Bot update omits route fields, clear stale cached route fields so opening
  *  the chat never paints the old model first. */
 export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (!data.session_id) return;
   if (data.event === 'archived' || data.visibility === 'background') {
     void forgetLocalStoreSession(data.session_id);
+    return;
+  }
+  if (data.event === 'restored') {
+    void reopenLocalStoreSession(data.session_id);
     return;
   }
   if (data.event === 'updated') void patchStoredSession(data.session_id, data);

@@ -47,9 +47,9 @@ from core.run_settlement import NON_COMPLETING_TURN_SETTLEMENTS
 from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
-from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, session_envelopes as envelope_store, tool_activity_service
-from storage import message_revisions
-from storage.agent_session_rows import reserve_write_lock
+from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage import message_revisions, rooms
+from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
@@ -247,6 +247,26 @@ def publish_inbox_answer(appended_row, inbox_row, presentation=None):
             logger.debug("web push notification scheduling failed", exc_info=True)
 
 
+#: How the live stream types a Turn's steps: its interim words and its tool calls.
+_STEP_ROW_TYPES = frozenset({"assistant", "tool_call"})
+
+
+def _in_its_rooms(row: dict) -> list[dict]:
+    """A partner's step, addressed to each room whose words its Turn took. Any other row stands where it is.
+
+    A Turn that has heard only topics marks its steps private, so they never reach the main chat's readers.
+    """
+    sid = row["session_id"]
+    if row.get("type") not in _STEP_ROW_TYPES or not is_bot_session_id(sid):
+        return [row]
+    metadata = row.get("metadata") or {}
+    source = metadata.get(SOURCE_KEY) or {}
+    with get_cached_sqlite_engine().connect() as conn:
+        topics = rooms.topics_of_turn(conn, metadata.get("turn_id")) if metadata.get("turn_id") else []
+    private = any(str(mid or "").startswith(rooms.TOPIC_INPUT) for mid in (row.get("id"), source.get("response_id")))
+    return [*([] if private else [row]), *({**row, "session_id": topic} for topic in topics)]
+
+
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -262,7 +282,8 @@ def _publish_session_message(row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        bus.publish("message.new", row)
+        for copy in _in_its_rooms(row):
+            bus.publish("message.new", copy)
     except Exception:
         logger.debug("message_mirror: message.new publish failed", exc_info=True)
 
@@ -337,7 +358,8 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     try:
         from core.inbox_events import bus
 
-        bus.publish("message.new", payload)
+        for copy in _in_its_rooms(payload):
+            bus.publish("message.new", copy)
     except Exception:
         logger.debug("message_mirror: activity tool_call publish failed", exc_info=True)
 
@@ -607,42 +629,12 @@ def _trace_ids_from_context(context: MessageContext) -> tuple[Optional[str], Opt
     return turn_id, run_id
 
 
-def persist_room_envelope(conn, call, body: str, envelope: dict[str, str],
-                          native_message_id: str | None) -> dict | None:
-    """Mirror an authorized room send, returning private evidence for a silent close."""
-    session_id = call.session_id
-    if not body:
-        created_at = messages_service.canonical_message_timestamp(_now())
-        matched = envelope_store.record(
-            conn, message_id=None, session_id=session_id, envelope=envelope, created_at=created_at,
-            allow_open=False, close_witness_id=call.response_id,
-        )
-        if matched is not None:
-            return {'closes': envelope['closes'], 'closes_matched': matched, 'created_at': created_at}
-        return None
-    session = _session_row(conn, session_id)
-    if not session:
-        raise LookupError(session_id)
-    author_id, author_name = assistant_history.mirror_author(
-        conn, session['agent_id'], session['agent_name'], session['agent_backend'],
-    )
-    row = messages_service.append(
-        conn, scope_id=session['scope_id'], session_id=session_id, platform='avibe', author='agent',
-        source='agent', author_id=author_id, author_name=author_name, message_type='assistant',
-        text=body, content={'kind': 'assistant', 'envelope': envelope}, native_message_id=native_message_id,
-        metadata={'reply_tool_envelope': True},
-    )
-    envelope_store.record(conn, message_id=row['id'], session_id=session_id,
-                          envelope=envelope, created_at=row['created_at'])
-
-
 def persist_agent_message(
     context: MessageContext,
     canonical_type: str,
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
-    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -666,7 +658,6 @@ def persist_agent_message(
         _persist_agent_message_attempt, _snapshot_context(context), canonical_type, text,
         **deepcopy(dict(
             quick_replies=quick_replies, result_footer=result_footer, citations=citations,
-            envelope=envelope,
             metadata=metadata, native_message_id=native_message_id, existing_row_id=existing_row_id,
             hosted=hosted, turn_reply=turn_reply, presentation=presentation,
             final_reply=final_reply, has_files=has_files, has_secrets=has_secrets,
@@ -691,7 +682,6 @@ def _persist_agent_message_attempt(
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
-    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -737,33 +727,7 @@ def _persist_agent_message_attempt(
     instead use the session's project scope (``agent_session_id`` from
     ``context.platform_specific``), which is what the per-session inbox groups on.
     """
-    if not context.platform:
-        return
-    if not text or not text.strip():
-        # Already on the retryable mirror worker. Never publish a blank message.
-        # Vibey has a committed model row; other backends have only a close effect.
-        session_id = (context.platform_specific or {}).get("agent_session_id")
-        if not envelope or not session_id or not (existing_row_id or envelope.get("closes")):
-            return
-        with get_cached_sqlite_engine().begin() as conn:
-            created_at = messages_service.canonical_message_timestamp(_now())
-            if existing_row_id:
-                reserve_write_lock(conn)
-                hidden = _write_committed_row(
-                    conn, existing_row_id, session_id=session_id, platform=context.platform,
-                    scope_id=None, message_type="assistant", text="",
-                    content={"kind": "assistant", "envelope": envelope}, metadata=None,
-                    native_message_id=None, parent_native_message_id=None, suppress_delivery=True,
-                )
-                if not hidden:
-                    return
-                if "closes_matched" in hidden["content"]["envelope"]:
-                    return  # Replayed committed display; keep the original observation.
-                created_at = hidden["created_at"]
-            envelope_store.record(
-                conn, message_id=existing_row_id, session_id=session_id,
-                envelope=envelope, created_at=created_at, allow_open=False,
-            )
+    if not context.platform or not text or not text.strip():
         return
     metadata = presentation_metadata(presentation, metadata)
     # ``system`` messages are generated by us (init banners, status lines), not the
@@ -946,11 +910,6 @@ def _persist_agent_message_attempt(
                 # render their own native buttons from the same parse).
                 if quick_replies:
                     content = {**(content or {}), "quick_replies": list(quick_replies)}
-                if envelope:
-                    declaration = dict(envelope)
-                    if not row_session_id and envelope.get("closes"):
-                        declaration["closes_matched"] = False
-                    content = {**(content or {}), "envelope": declaration}
                 # Keep the generated duration/token summary as structured content.
                 # IM delivery may still fold it into ``text``, while the Web
                 # transcript can render it beside the timestamp without guessing.
@@ -1032,14 +991,12 @@ def _persist_agent_message_attempt(
                     # output send, so only now may that row become a receipt.
                     guarded = (context.platform == 'avibe' and row_session_id
                                and message_revisions.guard_replay(conn, row_session_id))
-                    if guarded or (envelope and envelope.get("closes")):
+                    if guarded:
                         previous = messages_service.get_native_message(
                             conn, platform=context.platform, scope_id=scope_id, native_message_id=native_message_id,
                         )
-                        if guarded and previous and previous['session_id'] != row_session_id:
+                        if previous and previous['session_id'] != row_session_id:
                             return None  # A shared unscoped native ID cannot move another Session's reply.
-                        if previous and previous["session_id"] == row_session_id:
-                            _keep_close_result(previous["content"], content)
                     appended_row = messages_service.promote_suppressed_native_message(
                         conn,
                         platform=context.platform,
@@ -1052,16 +1009,6 @@ def _persist_agent_message_attempt(
                         metadata=metadata,
                         include_local_error_detail=True,
                     )
-                if envelope and appended_row is not None and "closes_matched" not in appended_row["content"]["envelope"]:
-                    matched = envelope_store.record(
-                        conn,
-                        message_id=str(appended_row["id"]),
-                        session_id=row_session_id,
-                        envelope=envelope,
-                        created_at=str(appended_row["created_at"]),
-                    )
-                    if matched is not None:
-                        appended_row["content"]["envelope"]["closes_matched"] = matched
                 if (appended_row is not None and context.platform == 'avibe' and not suppress_delivery
                         and spec_for(message_type)['transcript']):
                     display = message_revisions.receipt(
@@ -1181,14 +1128,6 @@ _DISPLAY_CONTENT_KEYS = ("text", "kind", "quick_replies", "envelope", "result_fo
 _FINAL_ROW_TYPES = ("result", "error")
 
 
-def _keep_close_result(previous: dict, content: Optional[dict]) -> None:
-    """A receipt promotion must not remeasure an already-applied close."""
-    old = previous.get("envelope")
-    new = (content or {}).get("envelope")
-    if isinstance(old, dict) and new and new.get("closes") == old.get("closes") and "closes_matched" in old:
-        content["envelope"] = {**new, "closes_matched": old["closes_matched"]}
-
-
 def _write_committed_row(
     conn,
     row_id: str,
@@ -1248,7 +1187,6 @@ def _write_committed_row(
         and message_revisions.guard_replay(conn, row['session_id'])
     ):
         return None
-    _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
     body.update({key: value for key, value in (content or {}).items() if key not in ("model", "text")})
     merged_metadata = {key: value for key, value in old_metadata.items() if key != "delivery_suppressed"}
@@ -1263,7 +1201,6 @@ def _write_committed_row(
     }
     if scope_id is not None:
         values.update(platform=platform, scope_id=scope_id)
-    # An envelope-only final has the same hidden display type as a silent final.
     if message_type in _FINAL_ROW_TYPES or (message_type == "assistant" and not text):
         if message_type != row["type"]:
             from storage.context_boundary import bump_display
@@ -1284,6 +1221,10 @@ def _write_committed_row(
         else:
             logger.warning("persist_agent_message: native id %s already belongs to row %s", native_message_id, holder["id"])
     conn.execute(update(messages).where(messages.c.id == row_id).values(**values))
+    if not suppress_delivery and (old_metadata.get('delivery_suppressed') or row['type'] != message_type):
+        from storage import room_numbers
+
+        room_numbers.promoted(conn, row_id)
     return messages_service.get_message(conn, row_id, include_local_error_detail=True)
 
 

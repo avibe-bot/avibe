@@ -1845,6 +1845,14 @@ class ClaudeResultProvenanceTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(receiver_task, return_exceptions=True)
 
     async def test_stop_wins_before_write_without_duplicate_prewrite_settlement(self):
+        await self._assert_stop_before_write("lock")
+
+    async def test_stop_during_subscription_lookup_owns_the_only_settlement(self):
+        for phase in ("server_info", "settings"):
+            with self.subTest(phase=phase):
+                await self._assert_stop_before_write(phase)
+
+    async def _assert_stop_before_write(self, phase):
         key = "session-stop-before-write:/tmp/work"
         agent, _service = _build_agent()
         agent.session_handler.handle_session_error = AsyncMock()
@@ -1901,16 +1909,51 @@ class ClaudeResultProvenanceTests(unittest.IsolatedAsyncioTestCase):
             stop_failure_reason=None,
         )
 
-        admission = agent._steering_lock(key)
-        await admission.acquire()
-        stop_task = asyncio.create_task(agent.handle_stop(stop_request))
-        await asyncio.sleep(0)
-        primary_task = asyncio.create_task(agent.handle_message(request))
-        await asyncio.sleep(0)
-        admission.release()
+        if phase == "lock":
+            admission = agent._steering_lock(key)
+            await admission.acquire()
+            stop_task = asyncio.create_task(agent.handle_stop(stop_request))
+            await asyncio.sleep(0)
+            primary_task = asyncio.create_task(agent.handle_message(request))
+            await asyncio.sleep(0)
+            admission.release()
+            self.assertTrue(await asyncio.wait_for(stop_task, timeout=1))
+            await asyncio.wait_for(primary_task, timeout=1)
+        else:
+            import threading
+            from unittest.mock import patch
 
-        self.assertTrue(await asyncio.wait_for(stop_task, timeout=1))
-        await asyncio.wait_for(primary_task, timeout=1)
+            entered, resume = asyncio.Event(), asyncio.Event()
+            loop, release_reader = asyncio.get_running_loop(), threading.Event()
+
+            async def server_info():
+                if phase == "server_info":
+                    entered.set()
+                    await resume.wait()
+                return {"account": {"email": "person@example.invalid", "organization": "fixture",
+                                    "apiProvider": "firstParty", "subscriptionType": "Claude Max"}}
+
+            def settings(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                release_reader.wait(timeout=3)
+                return {}, {}
+
+            async def detach(runtime_key, *args, expected_client=None, **kwargs):
+                if expected_client is None or agent.claude_sessions.get(runtime_key) is expected_client:
+                    agent.claude_sessions.pop(runtime_key, None)
+
+            client.get_server_info = server_info
+            agent._cleanup_runtime_session = detach
+            with patch("core.handlers.direct_inventory_identity.claude_picker_environment", settings):
+                primary_task = asyncio.create_task(agent.handle_message(request))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=1)
+                    self.assertTrue(await asyncio.wait_for(agent.handle_stop(stop_request), timeout=1))
+                    self.assertNotIn(key, agent.claude_sessions)
+                finally:
+                    release_reader.set()
+                    resume.set()
+                await asyncio.wait_for(primary_task, timeout=1)
 
         client.query.assert_not_awaited()
         self.assertTrue(client.interrupt_called)

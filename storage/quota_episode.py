@@ -41,14 +41,16 @@ _COMPLETED_SINCE = """
 """
 
 
-def _read(conn: Connection, sid: str, *, current: str = "") -> Row:
+def _read(conn: Connection, sid: str, *, current: str = "", retry: str = "") -> Row:
     raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _key(sid)))
     if raw is None:
         return {}
     receipt = json.loads(raw)
-    if not receipt.get("cut") or conn.scalar(text(_COMPLETED_SINCE), {
+    completed = conn.scalar(text(_COMPLETED_SINCE), {
         "sid": sid, "anchor": receipt["anchor"], "current": current,
-    }) != 0:
+    })
+    # Completion rearms unrelated alerts, not the same native wait's line.
+    if not receipt.get("cut") or completed is None or (completed and not (retry and receipt.get("owner") == retry)):
         return {}
     # A damaged or dangling pointer is never permission to suppress a failure.
     for mid in {receipt["first"], receipt["anchor"]}:
@@ -155,8 +157,8 @@ def stage(conn: Connection, row: Row, *, room: list[str] | None = None) -> Row |
 def _progress(conn: Connection, turn: Row, cut: Row, *, room: bool = False) -> bool:
     # Every silent IM ending has a boundary trace, even an empty quota cut.
     return bool(cut.get("reply") or cut.get("tool_calls") or cut.get("tool_results")
-                or cut.get("model_output_possible") or cut.get("stream_started")
-                or store.turn_has_native_output(conn, turn["id"], include_boundary=not room)
+                or (cut.get("model_output_possible") and not cut.get("native_channel")) or cut.get("stream_started")
+                or store.turn_has_native_output(conn, turn["id"], include_boundary=not (room or cut.get("native_channel")))
                 # A mirrored partial answer need not be part of native context.
                 or conn.scalar(select(messages.c.id).where(
                     literal_column(MESSAGE_TURN_ID_SQL) == turn["id"], messages.c.author == "agent",
@@ -198,7 +200,12 @@ def _promote(conn: Connection, mid: str) -> str | None:
     accepted = store.get_delivery(conn, mid)["materialized_at"]
     promoted = conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "agent_initiated")
                             .values(type="harness", content_text=label, delivered_at=accepted))
-    return mid if promoted.rowcount == 1 else None
+    if promoted.rowcount != 1:
+        return None
+    from storage import room_numbers
+
+    room_numbers.promoted(conn, mid)
+    return mid
 
 
 def _first(conn: Connection, sid: str, mid: str, cut: str) -> Row:
@@ -255,18 +262,18 @@ def saved_progress(engine: Engine, spec: Row, sid: str) -> bool:
 
 def _empty_trial(conn: Connection, turn: Row, inputs: list[Row], cut: Row, progress: bool) -> bool:
     return (turn["initial_delivery_id"].startswith("~quota_") and not progress
-            and cut.get("model_output_possible") is False
+            and (cut.get("model_output_possible") is False or bool(cut.get("native_channel")))
             and all(row.get("turn_role") == "initial" for row in inputs)
             and not store.turn_has_unresolved_steer(conn, turn["id"]))
 
 
 def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
     sid, initial = turn["session_id"], turn["initial_delivery_id"]
-    receipt = _read(conn, sid)
-    if not receipt:
-        receipt = _first(conn, sid, mid, turn["terminal_at"])
     evidence = json.loads(turn["terminal_evidence_json"])
     cut = evidence["ending"]
+    receipt = _read(conn, sid, retry=initial if cut.get("native_channel") else "")
+    if not receipt:
+        receipt = _first(conn, sid, mid, turn["terminal_at"])
     # A receipt spans the outage, but its anchor belongs to just one wait.
     # A join keeps the owner; an automatic trial consumes and replaces it.
     # A missing or different owner is never proof the old request still waits.
@@ -278,8 +285,8 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     if progress and not receipt.get("label"):
         receipt["label"] = _promote(conn, initial)
         result["label"] = receipt["label"]
-    # A person's own Turn or steer always needs an answer. Only an exact
-    # automatic re-cut with positive evidence of no progress can disappear.
+    # An automatic native refusal can be quiet without claiming the program
+    # wrote nothing. Only observed activity earns a new progress label.
     quiet = staged and not first and _empty_trial(conn, turn, inputs, cut, progress)
     if quiet:
         if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
@@ -318,6 +325,33 @@ def _automatic_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
 
 def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
     return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
+
+
+def failed_topic_start(conn, turn, delivery, reason, lang):
+    """One main-chat notice, with a private push address but no Retry or diagnostic."""
+    from modules.agents.catalog import display_name_for_backend
+    from storage import messages_service
+    from storage.rooms import shown_id
+    from vibe.i18n import t
+
+    try:
+        with optional_step(conn):
+            key = {'model_hub_disabled': 'errors.modelHubDisabled', 'agent_unavailable': 'errors.assistantRecoveryPending',
+                   'agent_unavailable_no_alternative': 'errors.assistantRecoveryPending'}.get(reason)
+            text = t('partnerTopic.startFailed', lang)
+            if key:
+                text = t(key, lang, backend=display_name_for_backend(turn['backend'])) + ' ' + t('partnerTopic.notSent', lang)
+            supply = reason in ('model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted')
+            meta = {'failure_next_step': 'models'} if supply else {}
+            asked = shown_id(delivery['id'])  # Address the push to who asked, never to an earlier main-chat author.
+            row = messages_service.append(
+                conn, scope_id=None, session_id=turn['session_id'], platform='avibe', author='agent', source='agent',
+                message_type='notify', text=text, metadata={
+                    'event': 'backend_failure', 'failure_id': f"turn:{turn['id']}", '_web_push_topic_input': asked, **meta})
+            _first(conn, turn['session_id'], row['id'], turn['terminal_at'])
+            return _record_effect(conn, turn, {'notice': row['id'], 'push': True})
+    except StepFailed:
+        logger.warning('Could not announce partner start failure for Turn=%s', turn['id'])
 
 
 def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str | None:
@@ -366,6 +400,9 @@ def _release(conn: Connection, sid: str, mid: str) -> str | None:
         with optional_step(conn):
             if conn.execute(update(messages).where(*pending).values(type="notify")).rowcount != 1:
                 raise RuntimeError("pending notice disappeared")
+            from storage import room_numbers
+
+            room_numbers.promoted(conn, mid)
         return mid
     except StepFailed:
         logger.warning("Could not promote quota notice for Message=%s", mid)
@@ -432,9 +469,16 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
     try:
         with optional_step(conn):
             if completed:
-                if trial and not _read(conn, sid, current=tid).get("label"):
+                # Saved progress promotes its own label. Silent Vibey responses
+                # are real transcript entries, not evidence of a visible reply.
+                if (trial and not _read(conn, sid, current=tid).get("label")
+                        and (store.turn_last_reply(conn, tid)
+                             or store._json_object(turn["terminal_evidence_json"]).get("result_text"))):
                     result["label"] = _promote(conn, initial)
-                clear(conn, sid)
+                from storage import quota_continuations as quota
+
+                if trial or not quota.native_wait(quota.pending(conn, sid) or {}):
+                    clear(conn, sid)
             elif owner:
                 ids = quota_notices._notice_ids(conn, turn)
                 if not ids and not staged:
@@ -514,7 +558,7 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
                         cut = linked[1]
                         body = quota_notices.waiting_text(cut, quota_notices.future_reset(cut))
                         waiting_for = owner["id"]
-                        receipt = _read(conn, sid)
+                        receipt = _read(conn, sid, retry=turn["initial_delivery_id"] if cut.get("native_channel") else "")
                         evidence = store._json_object(turn["terminal_evidence_json"])
                         notification = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
                         told = receipt.get("room")

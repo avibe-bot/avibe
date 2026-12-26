@@ -28,6 +28,11 @@ on:
         description: SHA-256 of the signed target installer
         required: true
         type: string
+      run_rollback:
+        description: Also run signed rollback live proof (requires previous_tag with Windows update rollback)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -56,6 +61,7 @@ jobs:
       - name: Observe the installed app's native self-update and relaunch
         shell: pwsh
         env:
+          LIVE_SCENARIO: update
           LIVE_PREVIOUS_TAG: ${{ inputs.previous_tag || 'v3.2.11' }}
           LIVE_PREVIOUS_URL: ${{ inputs.previous_url }}
           LIVE_PREVIOUS_SHA256: ${{ inputs.previous_sha256 }}
@@ -67,6 +73,42 @@ jobs:
         if: always()
         with:
           name: windows-live-update-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-live-update-evidence/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-rollback:
+    if: >-
+      inputs.run_rollback == true &&
+      github.repository == 'avibe-bot/avibe' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    name: Signed Windows x64 rollback
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22.23.4'
+      - name: Test release admission and check path selection
+        run: node --test desktop/scripts/windows-live-update/target.test.mjs
+      - name: Observe signed self-update and automatic rollback on deterministic startup failure
+        shell: pwsh
+        env:
+          LIVE_SCENARIO: rollback
+          LIVE_PREVIOUS_TAG: ${{ inputs.previous_tag || 'v3.2.11' }}
+          LIVE_PREVIOUS_URL: ${{ inputs.previous_url }}
+          LIVE_PREVIOUS_SHA256: ${{ inputs.previous_sha256 }}
+          LIVE_TARGET_TAG: ${{ inputs.target_tag }}
+          LIVE_TARGET_URL: ${{ inputs.target_url }}
+          LIVE_TARGET_SHA256: ${{ inputs.target_sha256 }}
+        run: ./desktop/scripts/windows-live-update/run.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: windows-live-rollback-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/windows-live-update-evidence/*.json
           if-no-files-found: error
           retention-days: 7

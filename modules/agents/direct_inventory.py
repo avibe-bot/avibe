@@ -70,9 +70,11 @@ async def _codex(binary: str, scope: NativeScope) -> list[PickerModel]:
 async def _claude(settings, binary: str, scope: NativeScope, controller) -> list[PickerModel]:
     from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
     from vibe.claude_config import CLAUDE_NATIVE_MCP_DISABLED
-    from core.handlers.direct_inventory_identity import claude_picker_environment
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION, claude_auth_overridden, claude_picker_environment
 
-    _, env = await asyncio.to_thread(claude_picker_environment, settings)
+    file, env = await asyncio.to_thread(claude_picker_environment, settings)
+    if scope.mode == SUBSCRIPTION and (claude_auth_overridden(file, env) or env.get("ANTHROPIC_API_KEY")):
+        raise ValueError("another credential answers for the Claude sign-in")
     with tempfile.TemporaryDirectory() as cwd:
         client = ClaudeSDKClient(
             options=ClaudeAgentOptions(
@@ -96,6 +98,7 @@ async def _claude(settings, binary: str, scope: NativeScope, controller) -> list
                     row["value"], row.get("displayName"), row.get("resolvedModel"), row.get("supportedEffortLevels")
                 )
                 for row in _rows(info, "models")
+                if not row.get("disabled")
             ]
         finally:
             # Keep the native-credential lease until bounded disconnect/reaping

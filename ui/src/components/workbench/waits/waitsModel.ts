@@ -667,7 +667,7 @@ function formatRecentRun(run: HarnessRun, t: TFunction, now: number): WaitRecent
   let statusLabel: string;
   let tone: WaitRecentRunViewModel['tone'];
   if (run.status === 'succeeded') {
-    statusLabel = t('waits.open.runOk');
+    statusLabel = run.exit_code === 0 ? t('waits.open.runOk') : runStatusLabel(run.status, t);
     tone = 'ok';
   } else if (run.status === 'failed') {
     statusLabel = t('waits.open.runFailed');
@@ -975,6 +975,14 @@ function formatOpenedMore(
   return more;
 }
 
+/** A one-time Task whose single scheduled fire is executing already has `enabled: false` and
+ *  `retired_at` set: it is consumed, not paused, so 「继续」 is never offered. */
+export function isConsumedOneShot(item: HarnessTask | HarnessWatch, kind: 'task' | 'watch'): boolean {
+  if (kind !== 'task' || !item.retired_at || item.next_run_at) return false;
+  const task = item as HarnessTask;
+  return task.schedule_type === 'at' || (!task.cron && Boolean(task.run_at));
+}
+
 export function formatOpenedWait(
   item: HarnessTask | HarnessWatch,
   kind: 'task' | 'watch',
@@ -1002,10 +1010,12 @@ export function formatOpenedWait(
   } = opts;
   const waitGroup = openedWaitGroup(item, kind);
   const isRunning = item.lifecycle_state === 'running';
+  const isConsumedOneShotTask = isConsumedOneShot(item, kind);
   const isSchedulingPaused =
-    waitGroup === 'paused' ||
-    (kind === 'task' && waitGroup !== 'finished' && item.enabled === false) ||
-    (waitGroup === 'problem' && item.enabled === false);
+    !isConsumedOneShotTask &&
+    (waitGroup === 'paused' ||
+      (kind === 'task' && waitGroup !== 'finished' && item.enabled === false) ||
+      (waitGroup === 'problem' && item.enabled === false));
   const isPausedForDisplay = !isRunning && isSchedulingPaused;
   const isCommandTask = kind === 'task' && taskIsCommand(item);
   const name = definitionRowTitle(
@@ -1040,17 +1050,18 @@ export function formatOpenedWait(
   const recentRuns = runs.slice(0, 5).map((run) => formatRecentRun(run, t, now));
   const why = formatOpenedWhy(item, kind, waitGroup, t);
   // A wait that fired and is currently being worked on cannot be paused meaningfully.
+  // A consumed one-shot Task whose scheduled fire is executing also cannot be resumed.
   // A running cron Task whose schedule was paused (`enabled === false`) still shows
   // 「运行中」 while offering 「继续」 and hiding 「现在跑一次」 (409 task_paused).
   const pauseAction: 'pause' | 'resume' | null =
-    waitGroup === 'finished' || (kind === 'watch' && isRunning)
+    waitGroup === 'finished' || isConsumedOneShotTask || (kind === 'watch' && isRunning)
       ? null
       : isSchedulingPaused
         ? 'resume'
         : 'pause';
   const resumeBlocked = kind === 'task' && Boolean((item as HarnessTask).resume_blocked);
   // Run now is only on Tasks, and refused by the server (409 task_paused) while disabled.
-  // An ended one-time Task may still be run by hand.
+  // An ended/consumed one-time Task may still be run by hand.
   const canRunNow = kind === 'task' && !isSchedulingPaused;
   const more = formatOpenedMore(item, kind, rawOwner, agent, effortMenus, t);
 

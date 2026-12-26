@@ -21,7 +21,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
-from core.handlers.model_hub.member_declarations import route_metadata
+from core.handlers.model_hub.member_declarations import listed_context, route_metadata
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
@@ -74,6 +74,7 @@ from core.native_dispatch_phase import mark_prewrite_recovery_required
 from modules.agents.catalog import display_name_for_backend
 from vibe.codex_config import format_toml_basic_string
 from vibe.i18n import t
+from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
 
 
 logger = logging.getLogger(__name__)
@@ -106,6 +107,18 @@ _CONTEXT_MODE_ATTR = "_vibe_model_hub_turn_mode"
 _CONTEXT_FAILURE_RECORDED_ATTR = "_vibe_model_hub_failure_recorded"
 #: ``resolve_model_hub_launch(speed=...)``: the tier is the one dispatch copied onto the context.
 _CONTEXT_SPEED: Any = object()
+# Older native clients sometimes expose only a terminal sentence. These are
+# entire diagnostics, never substrings of an exception or a quoted tool log.
+_NATIVE_TERMINALS = {
+    "quota exhausted": "quota_exhausted",
+    "usage quota exceeded": "quota_exhausted",
+    "The usage limit has been reached": "quota_exhausted",
+    "429 rate limit": "rate_limited",
+    "503 server error": "server_error",
+}
+_NATIVE_DELAYS = {"quota_exhausted": 300, "rate_limited": 60, "server_error": 30, "network": 30}
+
+# Legacy gateway-less Hub launches only. Never search native diagnostics.
 _NATIVE_QUOTA_RE = re.compile(
     r"(?:quota|usage|credit|billing).{0,32}(?:exhaust|exceed|limit|deplet|insufficient)|"
     r"(?:exhaust|exceed|limit|deplet|insufficient).{0,32}(?:quota|usage|credit|billing)|"
@@ -118,6 +131,11 @@ _NETWORK_ERROR_RE = re.compile(
     r"(?:timed?\s*out|timeout|connection (?:failed|reset|refused)|network (?:error|unreachable))",
     re.IGNORECASE,
 )
+#: Vibey's own instructions and tools take some 10,000 tokens. A listed length smaller than this leaves no room for a
+#: message and an answer: if it is wrong it would stop a model that works, and if it is right nothing fits anyway.
+_LISTED_CONTEXT_MIN = 16_000
+
+
 @dataclass(frozen=True)
 class ModelHubLaunch:
     backend: BackendName
@@ -145,6 +163,7 @@ class ModelHubLaunch:
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
     developer_instructions_wire: bool = False
+    responses_reasoning: Literal["part", "parts"] | None = None
     # Vibey only: each enabled hosted tool's mode, declaration, executor and replay.
     hosted_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Hub launches: the Source's credential-free identity, from the snapshot its origin came from.
@@ -155,6 +174,7 @@ class ModelHubLaunch:
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_retry_state: ModelHubSourceStateConfig | None = field(default=None, repr=False, compare=False)
+    google_subscription: bool = False
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -177,7 +197,9 @@ class ModelHubLaunch:
             "cache_ttl": self.cache_ttl,
             "cache_ttl_wire": self.cache_ttl_wire,
             "developer_instructions_wire": self.developer_instructions_wire,
+            **({"responses_reasoning": self.responses_reasoning} if self.responses_reasoning else {}),
             "provider": self.provider,
+            **({"google_subscription": True} if self.google_subscription else {}),
             "request_headers": dict(self.gateway_request_metadata),
             **({"native_responses_grant": self.native_responses_grant} if self.native_responses_grant else {}),
             "capabilities": {
@@ -1387,15 +1409,32 @@ class ModelHubRuntimeRouter:
             ),
             protocol=source.protocol if hub else None,
             provider=source.vendor if hub else None,
+            google_subscription=hub and source.kind == "subscription" and source.protocol == "google",
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
+            responses_reasoning=(
+                responses_reasoning_shape(source.vendor, source.base_url)
+                if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
+            ),
             supports_images=(
                 "image" in model.input_modalities if hub and model is not None and model.input_modalities else None
             ),
             source_identity=identity_digest(source) if hub else None,
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
+
+    @staticmethod
+    async def _with_listed_context(launch: ModelHubLaunch, source: ModelHubSourceConfig) -> ModelHubLaunch:
+        """Vibey budgets the Turn itself: a row without a length takes the one its Source lists for the model.
+
+        A native CLI knows its models or keeps its own default. The Source is the one the Turn starts on; like a
+        row's own number, the length does not change when the gateway falls back within a request.
+        """
+        if launch.backend != "vibey" or launch.context_window is not None:
+            return launch
+        listed = await asyncio.to_thread(listed_context, source, launch.target_model)
+        return replace(launch, context_window=listed) if (listed or 0) >= _LISTED_CONTEXT_MIN else launch
 
     async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
@@ -1411,6 +1450,7 @@ class ModelHubRuntimeRouter:
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, resolution.source)
         frozen = await asyncio.to_thread(
             self.service.freeze_turn_hosted_tools, config,
             primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
@@ -1471,6 +1511,7 @@ class ModelHubRuntimeRouter:
         target_model = resolution.target_model
         source = resolution.source
         description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, source)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():
@@ -1686,7 +1727,11 @@ class ModelHubRuntimeRouter:
             setattr(context, _CONTEXT_FAILURE_RECORDED_ATTR, True)
             return False
         decision: ResolutionDecision | None
-        if _NATIVE_QUOTA_RE.search(diagnostic):
+        if launch.channel == "native_cli":
+            reason = error_kind if error_kind is not None else _NATIVE_TERMINALS.get(diagnostic.strip())
+            delay = _NATIVE_DELAYS.get(reason)
+            decision = ResolutionDecision("fallback", reason=reason, cooldown_seconds=delay) if delay else None
+        elif _NATIVE_QUOTA_RE.search(diagnostic):
             decision = ResolutionDecision("fallback", reason="quota_exhausted", cooldown_seconds=300)
         elif _NATIVE_RATE_RE.search(diagnostic):
             decision = ResolutionDecision("fallback", reason="rate_limited", cooldown_seconds=60)

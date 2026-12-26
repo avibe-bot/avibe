@@ -674,7 +674,7 @@ def require_show_page_management(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not show_page_rights(connection, session_id, context)[1]:
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -688,7 +688,7 @@ def require_show_page_sharing_control(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not show_page_rights(connection, session_id, context)[1]:
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -702,14 +702,47 @@ def require_show_page_access_management(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not show_page_rights(connection, session_id, context)[1]:
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
-def _instance_member_or_owner(context: Any) -> bool:
-    """The /show Workbench management capability is the Instance Member role."""
+def show_page_rights(connection: Connection, session_id: str, context: Any) -> tuple[bool, bool]:
+    """Whether this reader may open a page in the Workbench, and whether he may manage it. Every door asks here.
 
-    return bool(context is not None and context.has_role("member"))
+    It is the Instance role alone, Viewer and Member (§3.2). The page of a partner's topic is its Owner's, like the topic.
+    """
+
+    if context is None or not _reads_room(connection, session_id, context):
+        return False, False
+    return context.has_role("viewer"), context.has_role("member")
+
+
+def _reads_room(connection: Connection, session_id: str, context: Any) -> bool:
+    from storage import project_access_service
+    from storage.agent_session_rows import is_partner_topic
+
+    return not is_partner_topic(session_id) or project_access_service.can_read_partner_topic(connection, context)
+
+
+def topic_page_shut(connection: Connection, session_id: str) -> bool:
+    """With topics off nobody finds the topic, so nobody could take its page back: until they are on again it is offline."""
+    from storage import topic_list_setting
+    from storage.agent_session_rows import is_partner_topic
+
+    return is_partner_topic(session_id) and not topic_list_setting.enabled(connection)
+
+
+def require_show_page_room(
+    connection: Connection, session_id: str, *, caller: str | None, topic: bool = False, user_context: Any = None,
+) -> None:
+    """For commands: a partner works on the page of its own open topic, and only for who may read that topic."""
+    from storage import rooms
+    from storage.agent_session_rows import is_partner_topic
+
+    if (topic or is_partner_topic(session_id)) and rooms.card_topic(
+        connection, _resolve_resource_access_context(user_context), caller or rooms.person_of(connection, session_id), session_id,
+    ) is None:
+        raise ShowPageError("There is no such open topic of this Session.", code="room_not_found")
 
 
 def private_url(session_id: str, *, config: V2Config | None = None) -> str | None:
@@ -811,7 +844,7 @@ class ShowPageStore:
         session_id = validate_session_id(session_id)
         with self.engine.connect() as conn:
             row = conn.execute(select(show_pages).where(show_pages.c.session_id == session_id).limit(1)).mappings().first()
-            return _page_from_row(row) if row else None
+            return _page_from_row(conn, row) if row else None
 
     def get_access(self, page_id: str) -> ShowAccess | None:
         page_id = validate_session_id(page_id)
@@ -1084,7 +1117,7 @@ class ShowPageStore:
             row = (
                 conn.execute(select(show_pages).where(show_pages.c.share_id == share_id).limit(1)).mappings().first()
             )
-            return _page_from_row(row) if row else None
+            return _page_from_row(conn, row) if row else None
 
     def require_access(self, session_id: str, *, user_context: Any = None) -> ShowPage:
         """Return a Show Page only to an Instance Viewer (owner/member/viewer).
@@ -1103,8 +1136,15 @@ class ShowPageStore:
             )
             if row is None:
                 raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-            self._require_resource_access(context)
-            return _page_from_row(row)
+            self._require_resource_access(conn, session_id, context)
+            return _page_from_row(conn, row)
+
+    def closed_to(self, session_ids: Iterable[str], user_context: Any) -> set[str]:
+        """Of these Sessions, the topics this reader may not read."""
+
+        context = _resolve_resource_access_context(user_context)
+        with self.engine.connect() as conn:
+            return {session_id for session_id in session_ids if not _reads_room(conn, session_id, context)}
 
     def require_management(self, session_id: str, *, user_context: Any = None) -> ShowPage:
         """Return a Show Page only when the caller may change its resource."""
@@ -1112,6 +1152,8 @@ class ShowPageStore:
         session_id = validate_session_id(session_id)
         context = _resolve_resource_access_context(user_context)
         with self.engine.begin() as conn:
+            if not _reads_room(conn, session_id, context):  # Before looking: whether there is a page is not told either.
+                raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
             row = (
                 conn.execute(select(show_pages).where(show_pages.c.session_id == session_id).limit(1))
                 .mappings()
@@ -1120,7 +1162,7 @@ class ShowPageStore:
             if row is None:
                 raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
             self._require_resource_management(conn, session_id, context)
-            return _page_from_row(row)
+            return _page_from_row(conn, row)
 
     def list(self, *, visibility: str | None = None, user_context: Any = None) -> list[ShowPage]:
         result = self.list_page(visibility=visibility, page_request=None, user_context=user_context)
@@ -1165,9 +1207,11 @@ class ShowPageStore:
                 clauses.append(show_pages.c.offline_at.is_not(None))
             statement = statement.where(or_(*clauses))
         statement = statement.order_by(show_pages.c.updated_at.desc(), show_pages.c.session_id.asc())
+        context = _resolve_resource_access_context(user_context)
         with self.engine.connect() as conn:
-            rows = conn.execute(statement).mappings().all()
-        return page_sequence([_page_from_row(row) for row in rows], page_request)
+            pages = [_page_from_row(conn, row) for row in conn.execute(statement).mappings().all()
+                     if _reads_room(conn, row["session_id"], context)]
+        return page_sequence(pages, page_request)
 
     def read_session_display_meta(self, session_ids: list[str]) -> dict[str, dict[str, str | None]]:
         """Read Show Page session display metadata on this store's pooled SQLite engine."""
@@ -1230,8 +1274,8 @@ class ShowPageStore:
         return meta
 
     @staticmethod
-    def _require_resource_access(user_context: Any) -> None:
-        if not (user_context is not None and user_context.has_role("viewer")):
+    def _require_resource_access(connection: Connection, session_id: str, user_context: Any) -> None:
+        if not show_page_rights(connection, session_id, user_context)[0]:
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
     @staticmethod
@@ -1274,7 +1318,7 @@ class ShowPageStore:
     def _require_project_edit_access(connection: Connection, session_id: str, user_context: Any) -> None:
         """Require Editor access to the Project that owns this session."""
 
-        if user_context.is_instance_owner:
+        if user_context.is_instance_owner and _reads_room(connection, session_id, user_context):
             return
         from storage import project_access_service
         from storage.agent_session_rows import is_bot_session
@@ -1334,8 +1378,8 @@ class ShowPageStore:
         if existing is None:
             return None
         cls._require_project_edit_access(connection, session_id, user_context)
-        cls._require_resource_access(user_context)
-        return _page_from_row(existing)
+        cls._require_resource_access(connection, session_id, user_context)
+        return _page_from_row(connection, existing)
 
     def get_for_use(self, session_id: str, *, user_context: Any = None) -> ShowPage:
         """Read a page the caller may use, WITHOUT creating one.
@@ -1437,10 +1481,6 @@ class ShowPageStore:
         is returned untouched (archive already took it offline).
         """
         session_id = validate_session_id(session_id)
-        from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
-
-        if is_partner_topic(session_id):
-            raise ShowPageError(TOPIC_NOT_RUNNABLE, code=TOPIC_NOT_RUNNABLE)
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
         now = _utc_now_iso()
@@ -1500,7 +1540,7 @@ class ShowPageStore:
                         "Could not allocate a unique share ID.",
                         code="share_id_allocation_failed",
                     )
-        return _page_from_row(row), created
+                return _page_from_row(conn, row), created
 
     def is_archived(self, session_id: str) -> bool:
         """Whether the session is archived (terminal). Archived sessions reject Show Page
@@ -1751,13 +1791,16 @@ class ShowPageStore:
         raise ShowPageError("Could not allocate a unique share ID.", code="share_id_allocation_failed")
 
 
-def _page_from_row(row: Any) -> ShowPage:
+def _page_from_row(connection: Connection, row: Any) -> ShowPage:
+    # A private page needs no more: its topic is found by nobody then, and its link never told whose it is.
+    shut = row["access_mode"] != VISIBILITY_PRIVATE and topic_page_shut(connection, row["session_id"])
+    offline_at = row["offline_at"] or (row["updated_at"] if shut else None)
     return ShowPage(
         session_id=str(row["session_id"]),
         access_mode=str(row["access_mode"]),
         access_revision=int(row["access_revision"]),
         share_id=str(row["share_id"]) if row["share_id"] else None,
-        offline_at=str(row["offline_at"]) if row["offline_at"] else None,
+        offline_at=str(offline_at) if offline_at else None,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )

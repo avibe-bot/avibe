@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import stat
@@ -27,13 +28,17 @@ from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Engine
 
 from config.atomic_io import write_atomic
+from config.json_time import utc_now_iso_z
 from core.live_database_files import read_non_database_bytes, require_non_database_file
+from core.agent_core.ai.provider import MediaUnavailable
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
-from storage.models import agent_sessions, media_objects
+from storage.agent_session_rows import reserve_write_lock
+from storage.models import agent_sessions, media_objects, runtime_records
 
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 #: How old a file no row registers must be before ``sweep`` removes it: longer than any Turn holds a save it has not
@@ -48,10 +53,6 @@ _TEMP_NAME = re.compile(
 _ROOT_LOCK = threading.Lock()
 
 
-class MediaUnavailable(RuntimeError):
-    """A context image's snapshot is missing, revoked, or no longer matches its digest."""
-
-
 class MediaSnapshots:
     """``MediaLoader`` for the provider adapters, plus the snapshot writer."""
 
@@ -63,6 +64,25 @@ class MediaSnapshots:
 
     async def load(self, media_token: str) -> tuple[bytes, str]:
         return await asyncio.to_thread(self._load, media_token)
+
+    def refused_images(self, identity: str, add: set[str] | None = None) -> set[str]:
+        """One bounded, atomic record outside the transcript, invisible to older readers."""
+        key = "vibey_refused_images"
+        with self._engine.begin() as conn:
+            if add:
+                reserve_write_lock(conn)
+            payload = conn.scalar(select(runtime_records.c.payload_json).where(runtime_records.c.id == key))
+            pairs = json.loads(payload) if payload else []
+            if add:
+                pairs = [[source, digest] for source, digest in pairs if source != identity or digest not in add]
+                pairs.extend([identity, digest] for digest in sorted(add))
+                now = utc_now_iso_z()
+                stmt = insert(runtime_records).values(id=key, record_type=key, record_key="v1",
+                                                      payload_json=json.dumps(pairs[-512:]), created_at=now, updated_at=now)
+                conn.execute(stmt.on_conflict_do_update(index_elements=[runtime_records.c.id], set_={
+                    "payload_json": stmt.excluded.payload_json, "updated_at": now,
+                }))
+            return {digest for source, digest in pairs if source == identity}
 
     def _load(self, media_token: str) -> tuple[bytes, str]:
         with self._engine.connect() as conn:
@@ -92,17 +112,10 @@ class MediaSnapshots:
         return ImageBlock(mime_type=mime_type, media_token=token, name=name or Path(path).name)
 
     def image_sink(self, session_id: str):
-        """Keep a read-tool copy under the original file's reader boundary."""
+        """The ``read`` tool's sink: ``(bytes, mime_type, name) -> media token``."""
 
-        def owner(path):
-            canonical = str(Path(path).resolve())
-            with self._engine.connect() as conn:
-                private = media_service.private_topic_file(conn, canonical, session_id)
-                return (private.session_id, private.file_name) if private else (session_id, Path(path).name)
-
-        async def sink(data: bytes, mime_type: str, path: str) -> str:
-            sid, name = await asyncio.to_thread(owner, path)
-            return await self.snapshot(data, mime_type, session_id=sid, name=name)
+        async def sink(data: bytes, mime_type: str, name: str) -> str:
+            return await self.snapshot(data, mime_type, session_id=session_id, name=name)
 
         return sink
 

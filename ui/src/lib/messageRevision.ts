@@ -128,6 +128,8 @@ export function applyMessageUpdateById(
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
   if (index < 0) return current;
+  // A line about the partner that is no longer true.
+  if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
   if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
   next[index] = incoming;
@@ -159,13 +161,11 @@ function mergeReconcileMetadata(
   return changed ? { ...existing, metadata } : existing;
 }
 
-/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields,
- *  but for one: a message a partner has received meanwhile waits no longer. */
+/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields. */
 export function patchReadProvenance(
-  held: WorkbenchMessage,
+  existing: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
-  const existing = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||
@@ -383,21 +383,21 @@ export function drainPendingUnheldRevisions(
 
 /**
  * Client-side rule for the "Rewritten since you last looked" line inside a bubble:
- * due iff the switch is on, `revision > 1`, not withdrawn, the owner had read
+ * due iff the switch is on, `revision > 1`, not withdrawn, not put back to the words he had, the owner had read
  * earlier words (`read_at` non-null AND strictly earlier than `revised_at`),
  * AND `(seen_revision ?? 0) < revision`.
  */
 export function isSinceLineDue(
   message: Pick<
     WorkbenchMessage,
-    'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision'
+    'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
   >,
   reviseLatestEnabled: boolean,
 ): boolean {
   if (!reviseLatestEnabled) return false;
   const rev = revisionOf(message);
   if (rev === null || rev <= 1) return false;
-  if (message.withdrawn === true) return false;
+  if (message.withdrawn === true || message.revision_restored === true) return false;
   if (typeof message.read_at !== 'string' || !message.read_at) return false;
   if (typeof message.revised_at !== 'string' || !message.revised_at) return false;
 
@@ -444,7 +444,7 @@ export interface VisitRevisionTracker {
   peekSinceLine: (
     message: Pick<
       WorkbenchMessage,
-      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision'
+      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
     >,
     reviseLatestEnabled: boolean,
   ) => boolean;
@@ -452,7 +452,7 @@ export interface VisitRevisionTracker {
   latchSinceLine: (
     message: Pick<
       WorkbenchMessage,
-      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision'
+      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
     >,
     reviseLatestEnabled: boolean,
   ) => boolean;
@@ -591,7 +591,7 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
 
 /** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
 export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn'>,
+  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revision_restored'>,
   options: {
     enabled: boolean;
     isWithdrawn: boolean;
@@ -608,6 +608,9 @@ export function formatRevisionHeadStamp(
       ? t('chat.withdrawnStamp', { time: stampTime })
       : t('chat.withdrawnStampNoTime');
   }
+
+  // The words he answered stand there again: nothing about them is rewritten to him.
+  if (message.revision_restored === true) return null;
 
   const rev = revisionOf(message);
   if (rev !== null && rev > 1) {

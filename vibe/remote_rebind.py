@@ -241,7 +241,7 @@ TEXT = {
         "Nothing was bound here."
     ),
     "name_taken": (
-        "That domain became unavailable before the binding finished. Nothing was bound.\n"
+        "This name is already registered. Nothing was bound.\n"
         "Run this and choose another:\n" + COMMAND
     ),
     # The address is the account that confirmed the refusal at avibe.bot, never the Owner's.
@@ -549,7 +549,7 @@ def _context() -> _Context:
         cloud = config.remote_access.vibe_cloud
         url = str(cloud.public_url or "")
         port = int(config.ui.setup_port)
-        bound = bool(cloud.instance_id and cloud.instance_secret)
+        bound = bool(cloud.instance_id and cloud.has_credential('instance_secret'))
     except Exception:
         return _Context("", "", 5123)
     host = ""

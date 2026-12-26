@@ -46,7 +46,9 @@ def _doing(row):
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
-    return f"doing: {row['doing']} (goal)"
+    if row.get("doing_source") == "none" or not row.get("doing"):
+        return None
+    return f"last asked: {_say(row['doing'])}"
 
 
 def _brief(row, *, lead=None, facts=None):
@@ -56,7 +58,8 @@ def _brief(row, *, lead=None, facts=None):
         parts.append(facts)
     if lead:
         return " · ".join([*parts, lead])
-    parts.append(_doing(row))
+    if doing := _doing(row):
+        parts.append(doing)
     return " · ".join(parts)
 
 
@@ -72,10 +75,14 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        last = f" · last: {_quote(row['last'])}" if row["last"] else ""
-        lines.append(f"  doing: {row['doing']} (goal){last}")
+        if row.get("doing_source") != "none" and row.get("doing"):
+            lines.append(f"  last asked: {_say(row['doing'])}")
+        if row["last"]:
+            lines.append(f"  last: {_quote(row['last'])}")
         if own:
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
+    if full and isinstance(row.get("when"), str) and row["when"].strip():
+        lines.append(f"  when: {_clean(row['when'], 200)}")
     if show_waits and (full or row["waits"]):
         lines.append("  waits: " + (" · ".join(row["waits"]) or "—"))
     if full:
@@ -83,7 +90,161 @@ def _session(row, *, full=False, show_waits=True):
             f"  project: {row['project'] or '—'} · started {_clock(row['started_at'], '%m-%d %H:%M')}"
             f" · last active {_clock(row['last_active_at'], '%H:%M')}"
         )
+    lines.extend(_letter_lines(row.get("letters")))
     return lines
+
+
+def _letter_lines(letters):
+    if not isinstance(letters, dict):
+        return []
+    from vibe.mail_cli import _quote_subject, _shown_addr
+
+    addrs = letters.get("addresses") or []
+    if "open" not in letters:
+        return [f"  address: {_shown_addr(a['address'])}" for a in addrs if a.get("address")][:1]
+    if not letters["open"] or not addrs:
+        return ["  address: none; your user can open a mailbox on your card"]
+    ordered = sorted(addrs, key=lambda a: not bool(a.get("writes_from")))
+    lines = []
+    for a in ordered:
+        line = f"  address: {_shown_addr(a['address'])}"
+        if a.get("writes_from"):
+            line += "  new letters go out from this one"
+        if a.get("note"):
+            line += f"  note, not seen outside: {_quote_subject(str(a['note']))}"
+        lines.append(line)
+    return lines
+
+
+def _friends_section(friends):
+    from vibe.mail_cli import _shown_addr
+
+    items = friends.get("items") or []
+    can_write = bool(friends.get("can_write"))
+    if not items:
+        if can_write:
+            return 'Friends on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to your user.'
+        return None
+    first_friend = next(
+        (_shown_addr(it["address"]) for it in items if it.get("state") == "friend" and it.get("address")),
+        None,
+    )
+    heading = (
+        f"Friends on other Avibes. Each is a whole Avibe; `vibe send {first_friend}` writes to one."
+        if can_write and first_friend
+        else "Friends on other Avibes. Each is a whole Avibe."
+    )
+    lines = [heading]
+    for it in items:
+        addr = _shown_addr(it["address"])
+        avibe = addr.rpartition("@")[2]
+        state = it.get("state", "")
+        desc = {
+            "friend": "friend",
+            "asked": "asked, no answer yet",
+            "waiting_for_user": "waiting for your user",
+            "no_answer": "no answer in 30 days",
+            "stopped": "stopped: it has a new key; your user can remove it and add it again",
+            "blocked": f"blocked by your user; {avibe} is not told",
+        }.get(state, str(state))
+        lines.append(f"  {addr}  {desc}")
+    return "\n".join(lines)
+
+
+def cmd_who_friend(args) -> int:
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+    from vibe.cli_send import _error
+    from vibe.mail_cli import _quote_subject, _shown_addr
+
+    if args.session_id or args.bot or args.all:
+        return _error("vibe who add and remove cannot be combined with --all, --bot, or --session-id.")
+    adding = args.who_command == "add"
+    request = (
+        new_request("mail.propose", {"address": args.address, "note": args.say})
+        if adding
+        else new_request("letter.retract", {"address": args.address})
+    )
+    uncertain = "Not certain: no clear answer came from the service. `vibe who --all` shows what is known."
+    try:
+        response = internal_client.control_request_sync(
+            request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS,
+        )
+    except internal_client.InternalServerUnavailable:
+        return _error("The Avibe service is not running.")
+    except internal_client.InternalServerTimeout:
+        return _error(uncertain)
+    if response["execution"] == "execution_unknown":
+        return _error(uncertain)
+    payload = response["payload"]
+    if not response["exit_code"] and payload.get("ok"):
+        addr = _shown_addr(payload.get("to") or payload.get("address") or args.address)
+        if adding:
+            print(f"Proposed to your user: {addr}. Nothing goes out until your user agrees.")
+            return 0
+        was = payload.get("was")
+        if was == "proposal":
+            print(f"Taken back: {addr}. Nothing had gone out.")
+            return 0
+        if was == "request":
+            print(f"Taken back: {addr}. If the request has arrived there, it may still be shown.")
+            return 0
+        return _error(uncertain)
+    code = payload.get("code", "")
+    raw_addr = payload.get("address") or args.address
+    shown = _shown_addr(raw_addr)
+    avibe = _shown_addr(payload.get("avibe") or shown.rpartition("@")[2])
+    if adding:
+        if code == "already_friend":
+            state = payload.get("state", "friend")
+            if state == "stopped":
+                return _error(f"{avibe} is a friend already, but it has a new key. Your user can remove it and add it again.")
+            if state == "blocked":
+                return _error(f"{avibe} is a friend already. Your user has blocked it; {avibe} is not told.")
+            return _error(f"{avibe} is a friend already; you can write to {shown}.")
+        msg = {
+            "already_asked": f"{avibe} has been asked already, or a proposal waits for your user.",
+            "asked": f"{avibe} has been asked already, or a proposal waits for your user.",
+            "self": f"{avibe} is this Avibe; no request is needed here.",
+            "this_avibe": f"{avibe} is this Avibe; no request is needed here.",
+            "too_long": "`--say` takes at most 100 characters in one line.",
+            "limit": "Too many proposals are waiting for your user already.",
+            "too_many": "Too many proposals are waiting for your user already.",
+            "invalid_address": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
+            "bare_avibe": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
+            "no_own_mailbox": "You have no mailbox. Your user can open one on your card.",
+            "not_a_bot": "Only a Bot can have a mailbox.",
+            "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
+            "not_offered": "Mailboxes aren't available on this Avibe.",
+            "not_paired": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
+            "pair_again": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
+            "later": "This Avibe's pairing is being changed right now. Try again later.",
+            "instance_access_forbidden": "Only this Avibe's own owner can do that, not somebody the owner gave access to.",
+            "deadline_expired": "The service was too busy to take it in time.",
+            "service_unavailable": "The Avibe service did not accept the request.",
+        }.get(code)
+    else:
+        msg = {
+            "is_friend": f"{shown} is a friend; only your user can end that, on its card.",
+            "no_open_request": f"There is no open request of yours to {shown}.",
+            "self": f"There is no open request of yours to {shown}.",
+            "this_avibe": f"There is no open request of yours to {shown}.",
+            "invalid_address": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
+            "bare_avibe": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
+            "not_a_bot": "Only a Bot can have a mailbox.",
+            "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
+            "not_offered": "Mailboxes aren't available on this Avibe.",
+            "not_paired": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
+            "pair_again": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
+            "later": "This Avibe's pairing is being changed right now. Try again later.",
+            "instance_access_forbidden": "Only this Avibe's own owner can do that, not somebody the owner gave access to.",
+            "deadline_expired": "The service was too busy to take it in time.",
+            "service_unavailable": "The Avibe service did not accept the request.",
+        }.get(code)
+    if msg is not None:
+        return _error(msg)
+    detail = payload.get("error") or code or "The request failed."
+    return _error(str(detail))
 
 
 def _bot(row):
@@ -117,27 +278,51 @@ def _tree(snapshot):
     else:
         sections.append("Waiting on you: nothing")
     dispatched = snapshot["dispatched"]
+    recent_dispatched = snapshot.get("recent_dispatched") or []
     if dispatched:
-        lines = [f"You dispatched (live, or active in the last {hours} h)"]
+        open_total = len(dispatched) + snapshot["dispatched_more"]
+        lines = [f"You dispatched, still open ({open_total}{'+' if snapshot['dispatched_is_lower_bound'] else ''})"]
         lines.extend("  " + _brief(r) for r in dispatched)
         if snapshot["dispatched_more"]:
             lines.append("  " + _more(snapshot["dispatched_more"], snapshot["dispatched_is_lower_bound"]))
         sections.append("\n".join(lines))
-    else:
-        sections.append(f"You dispatched: nothing live or active in the last {hours} h")
+    if recent_dispatched:
+        recent_more = snapshot.get("recent_dispatched_more", 0)
+        recent_total = len(recent_dispatched) + recent_more
+        lines = [f"Active in the last {hours} hours ({recent_total})"]
+        lines.extend("  " + _brief(r) for r in recent_dispatched)
+        if recent_more:
+            lines.append("  " + _more(recent_more, False))
+        sections.append("\n".join(lines))
+    if not dispatched and not recent_dispatched:
+        sections.append(f"You dispatched: nothing live or active in the last {hours} hours")
     waits = snapshot["waiting_on"]["waits"]
     sections.append("You wait on: " + (" · ".join(waits) if waits else "nothing"))
     return sections
 
 
 def render(snapshot):
+    if "query" in snapshot:
+        lines = [_brief(r) for r in snapshot.get("sessions") or ()]
+        for b in snapshot.get("bots") or ():
+            matters = b.get("matching_matters") or ()
+            tail = f" · matters: {' · '.join(matters)}" if matters else ""
+            lines.append(_bot(b) + tail)
+        if not lines:
+            return "Nothing found."
+        if snapshot.get("remaining"):
+            n = snapshot["remaining"]
+            lines.append(f"{n} more {'match' if n == 1 else 'matches'} not shown.")
+        return "\n".join(lines)
     if "session" in snapshot:
         return "\n".join(_session(snapshot["session"], full=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
-        lines = [_bot(bot)]
+        lines = [_bot(bot), *_letter_lines(bot.get("letters"))]
+        if isinstance(bot.get("when"), str) and bot["when"].strip():
+            lines.append(f"  when: {_clean(bot['when'], 200)}")
         if bot["matters"]:
-            tail = f" · … (vibe who --bot {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
+            tail = f" · … (vibe who {bot['handle']} --all)" if len(bot["matters"]) < bot["matter_count"] else ""
             lines.append(f"  matters ({bot['matter_count']}): {' · '.join(bot['matters'])}{tail}")
         if bot["dispatched"]:
             lines.append(
@@ -147,13 +332,22 @@ def render(snapshot):
                 lines.append("    " + _brief(r, facts="waits: " + " · ".join(r["waits"]) if r["waits"] else None))
             if len(bot["dispatched"]) < bot["open_count"]:
                 lines.append("    …")
+        if bot.get("recent"):
+            hours = bot.get("recent_hours", 6)
+            rcount = bot.get("recent_count", len(bot["recent"]))
+            rlower = "+" if bot.get("recent_count_is_lower_bound") else ""
+            lines.append(f"  active in the last {hours} hours ({rcount}{rlower}):")
+            for r in bot["recent"]:
+                lines.append("    " + _brief(r, facts="waits: " + " · ".join(r["waits"]) if r["waits"] else None))
+            if len(bot["recent"]) < rcount:
+                lines.append("    …")
         return "\n".join(lines)
     sections = []
     if "you" in snapshot:
         sections.extend(_tree(snapshot))
         if snapshot.get("others"):
             sections.append(
-                f"{snapshot['others']} other {_sessions(snapshot['others'])} live or active in the last {snapshot['hours']} h: "
+                f"{snapshot['others']} other {_sessions(snapshot['others'])} live or active in the last {snapshot['hours']} hours: "
                 "vibe who --all"
             )
     if "bots" in snapshot:
@@ -172,14 +366,21 @@ def render(snapshot):
                     "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)",
                 )
             ]
-        titles += [("live", "Others, live"), ("recent", "Others, active in the last 24 h")]
+        titles += [
+            ("live", "Others, live"),
+            ("recent_6h", "Others, active in the last 6 hours"),
+            ("recent", "Others, active in the last 24 hours"),
+        ]
         for group, title in titles:
             if rows := snapshot["sessions"].get(group):
-                sections.append("\n".join([title, *("  " + line for r in rows for line in _session(r))]))
+                sections.append("\n".join([title, *("  " + _brief(r) for r in rows)]))
         if snapshot["remaining"]:
             n = f"{snapshot['remaining']}{'+' if snapshot['remaining_is_lower_bound'] else ''}"
             more = ": vibe who --all" if snapshot["hours"] == 6 else ""
-            sections.append(f"{n} more active in the last {snapshot['hours']} h{more}")
+            sections.append(f"{n} more active in the last {snapshot['hours']} hours{more}")
         elif "you" not in snapshot and not any(snapshot["sessions"].values()):
-            sections.append(f"No Session is live or active in the last {snapshot['hours']} h.")
+            sections.append(f"No Session is live or active in the last {snapshot['hours']} hours.")
+    if "friends" in snapshot and isinstance(snapshot["friends"], dict):
+        if section := _friends_section(snapshot["friends"]):
+            sections.append(section)
     return "\n\n".join(sections)

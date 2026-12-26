@@ -142,7 +142,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
-  const { botForSession, displayName: botDisplayName } = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   const isDesktop = useIsDesktop();
   const { remote } = useInstanceAuthorization();
   const launchApp = useAppLaunch('deep-link');
@@ -182,6 +182,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   };
 
   const [sessionTitle, setSessionTitle] = useState<string>('');
+  const [topicPartner, setTopicPartner] = useState<string | null>(null);
   // Canonical unfiltered context blocks — source of truth for plan serialization,
   // validation, meter, and insertion anchoring even while search is active.
   const [blocks, setBlocks] = useState<ContextRewriteBlock[]>([]);
@@ -320,6 +321,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         if (!active) return;
         const title = res?.title?.trim();
         setSessionTitle(title || '');
+        setTopicPartner(res?.partner ?? null);
       })
       .catch(() => {
         if (active) setSessionTitle('');
@@ -1140,7 +1142,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const resolvedTitle = resolveSessionDisplayTitle({
     sessionId,
     title: sessionTitle,
-    botForSession,
+    // The context is the partner's, also when opened from a topic.
+    botForSession: (id) => (topicPartner ? botForHandle(topicPartner) : botForSession(id)),
     botDisplayName,
     fallback: t('settings.experimental.contextRewrite.sessionFallbackTitle', {
       suffix: sessionId.slice(-6),

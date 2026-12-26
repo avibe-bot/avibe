@@ -19,7 +19,7 @@ from config.json_time import (
 from config.v2_config import V2Config
 from core.services import sessions as workbench_sessions_service
 from storage import messages_service
-from storage import message_deliveries
+from storage import message_deliveries, project_access_service, rooms
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
@@ -146,7 +146,7 @@ def show_event_request_requests_dispatch(request_payload: dict[str, Any]) -> boo
     )
 
 
-def _require_show_dispatch_authority(conn: Any, session_id: str, context: Any) -> None:
+def _require_show_dispatch_authority(conn: Any, place: rooms.Place, context: Any) -> None:
     """Refuse a dispatching Show event the author could not start a turn with.
 
     A dispatching event is a turn queued under the authority recorded with it,
@@ -165,8 +165,10 @@ def _require_show_dispatch_authority(conn: Any, session_id: str, context: Any) -
     from vibe.authorization import InstanceAuthorizationError
 
     try:
+        if place.person is None:
+            raise LookupError(place.room)
         workbench_sessions_service.require_session_turn_authority(
-            conn, session_id, authorization_context=context
+            conn, place.person, authorization_context=context
         )
     except LookupError as exc:
         # Chat access answers "not found" on purpose: someone who cannot reach
@@ -245,6 +247,10 @@ class ShowSessionEventStore:
                 # events (which dispatch as new agent work) into an archived session.
                 if session["status"] == "archived":
                     raise ShowSessionEventError("Agent session is archived.", code="session_archived")
+                place = rooms.place(conn, session_id)
+                # Every event on the page of a topic stands in that topic, also one that wakes nobody.
+                if place.topic and not project_access_service.can_chat_session(conn, access_context, place.topic):
+                    raise ShowSessionEventError("Agent session not found.", code="session_not_found")
                 existing = _existing_event_payload(
                     conn,
                     event_id=event_id,
@@ -263,7 +269,7 @@ class ShowSessionEventStore:
                     return existing
 
                 if show_event_request_requests_dispatch(payload):
-                    _require_show_dispatch_authority(conn, session_id, access_context)
+                    _require_show_dispatch_authority(conn, place, access_context)
 
                 stored_payload = payload
                 if event_type == "assistant.mark.resolved":
@@ -292,6 +298,7 @@ class ShowSessionEventStore:
                     event_payload,
                     anchor,
                     event_id=event_id,
+                    topic=place.topic,
                 )
                 if records_author:
                     event_payload["author"] = _normalize_human_author(author)
@@ -385,11 +392,12 @@ class ShowSessionEventStore:
                             admit_input,
                         )
 
-                        delivery_id = message_deliveries.new_delivery_id()
+                        delivery_id = rooms.heard_id(session_id, message_deliveries.new_delivery_id())
                         admitted = admit_input(
                             conn,
                             InputEnvelope(
-                                session_id=session_id,
+                                session_id=place.person,
+                                room_id=place.topic,
                                 scope_id=session["scope_id"],
                                 sender=InputSender(
                                     messages_service.HARNESS_TYPE,
@@ -460,7 +468,7 @@ class ShowSessionEventStore:
             "transcript_text": transcript_text,
             "message_id": message_id,
             "message": _public_event_message(message),
-            "delivery_id": delivery_id,
+            "delivery_id": delivery_id and rooms.shown_id(delivery_id),
             "delivery": delivery,
             "created_at": created_at,
         }
@@ -1151,12 +1159,18 @@ def _format_annotation_prompt_text(
     return "\n".join(lines)
 
 
+def show_reply_command(event_id: str, topic: str | None) -> str:
+    """A partner hears of a mark on a topic's page in its own Session, so the command names the topic."""
+    return f"vibe show reply {event_id}" + (f" --topic {topic}" if topic else "")
+
+
 def _format_dispatch_text(
     event_type: str,
     payload: dict[str, Any],
     anchor: dict[str, Any],
     *,
     event_id: str,
+    topic: str | None = None,
 ) -> str:
     if event_type not in ANNOTATION_EVENT_TYPES:
         return _format_transcript_text(event_type, payload, anchor)
@@ -1171,7 +1185,7 @@ def _format_dispatch_text(
             [
                 "",
                 "如需在页面上原位回应，可执行：",
-                f"  vibe show reply {event_id} --message-file - <<'MSG_END'",
+                f"  {show_reply_command(event_id, topic)} --message-file - <<'MSG_END'",
                 "<你的回答>",
                 "MSG_END",
                 "（也可以直接修改页面内容来响应，按场景选择。）",
@@ -1252,7 +1266,7 @@ def _row_to_payload(row: dict[str, Any]) -> dict[str, Any]:
         "payload": payload,
         "transcript_text": row.get("transcript_text"),
         "message_id": row.get("message_id"),
-        "delivery_id": row.get("delivery_id"),
+        "delivery_id": row.get("delivery_id") and rooms.shown_id(row["delivery_id"]),
         "created_at": row.get("created_at"),
     }
 
@@ -1277,9 +1291,14 @@ def _existing_event_payload(
     message_id = event.get("message_id")
     message = None
     if isinstance(message_id, str) and message_id:
+        from vibe.authorization import instance_owner_context
+
+        # Rehydrate only this event's own accepted annotation, never an arbitrary
+        # message selected by the event audience. Project it again below.
         window = messages_service.list_session_messages(
             conn,
             session_id=session_id,
+            authorization_context=instance_owner_context(),
             around_id=message_id,
             limit=1,
         )
@@ -1293,7 +1312,7 @@ def _existing_event_payload(
         message_deliveries.public_delivery_payload(delivery)
         if isinstance(delivery_id, str)
         and delivery_id
-        and (delivery := message_deliveries.get_delivery(conn, delivery_id)) is not None
+        and (delivery := message_deliveries.get_delivery(conn, rooms.heard_id(session_id, delivery_id))) is not None
         else None
     )
     return event

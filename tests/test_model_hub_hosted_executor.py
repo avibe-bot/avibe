@@ -406,7 +406,7 @@ ANTIGRAVITY = "src_antigravity1"
 
 def _antigravity_source() -> ModelHubSourceConfig:
     source = _source(
-        ANTIGRAVITY, "Gemini subscription", vendor="gemini", protocol="openai_chat",
+        ANTIGRAVITY, "Gemini subscription", vendor="gemini", protocol="google",
         model_id="gemini-4-neon-high",
     )
     return replace(

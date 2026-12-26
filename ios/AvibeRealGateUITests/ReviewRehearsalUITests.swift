@@ -33,7 +33,6 @@ enum RehearsalInstanceCopy {
     static let botConversationWorking = ["{{name}} is on it — you can keep talking…", "{{name}}正在忙，有话可以接着说…"] // i18n: bots.conversation.working
     static let composeSend = ["Send", "发送"] // i18n: chat.compose.send
     static let composeQueueSend = ["Send to queue", "排队发送"] // i18n: chat.compose.queueSend
-    static let composeStop = ["Stop", "停止"] // i18n: chat.compose.stop
     static let chatBack = ["Back", "返回"] // i18n: chat.back
     static let backToInbox = ["Back to Inbox", "回到收件箱"] // i18n: workbench.notifications.back
     static let onboardingBackToProviders = ["Back to providers", "返回供应商"] // i18n: onboarding.flow.backToProviders
@@ -1238,7 +1237,8 @@ enum RehearsalInstancePredicates {
             ("send", exactLabel(
                 RehearsalInstanceCopy.composeSend
                     + RehearsalInstanceCopy.composeQueueSend
-                    + RehearsalInstanceCopy.composeStop
+                    // An older instance shows its stop button in the same place; no catalog has the words now.
+                    + ["Stop", "停止"]
             )),
             ("main-bot", openMainBotLabel),
             ("new", exactLabel(RehearsalInstanceCopy.newSessionCenter + RehearsalInstanceCopy.navNewChat)),

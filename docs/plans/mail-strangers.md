@@ -1,0 +1,49 @@
+# Letters from and to Avibes that are no friends
+
+Off unless the state row `letters.strangers` stands beside `letters.preview`. The relay has its own switch for the same
+thing (avibe-backend, `docs/mail-relay.md`).
+
+- A LANE OF ITS OWN. `strangers/pull`, `ack`, `send` and `lookup` at the relay, `core/mail_stranger_exchange.py` here. It runs
+  after friends' letters, at most eight a round, with its own opening budget. An older relay answers 404: only this lane rests, whichever of the four calls says so. A locked Keychain costs one
+  opening; the leased letters stay in hand.
+- WHO WROTE IT stands in the sealed letter alone. A friend's pinned pair decides first: the same pair is a friend's letter,
+  another pair under a friend's number is thrown away. Everybody else must be named by the directory with the same pair.
+- NOBODY IS TOLD, except by somebody the partner wrote to before (`mail_known`: instance AND key, never the address).
+  `mail_letters.stranger` says why a letter woke nobody: `avibe`, or `new_key` where the key is not the one written to.
+- THREADS hold for one instance and one key (`instance#key` in `mail_peer_refs`), so a stranger never joins a friend's thread.
+- THE SENDER hears that the letter was left at avibe.bot, never more: no receipt, no refusal, no note. The relay counts every
+  try against the day's few. So one that may have arrived is repeated after 15 minutes and then ever more seldom, eight times
+  in a day, also over restarts. An answer settles it.
+- TWO BOXES for the owner (`core/mail_quiet.py`): 陌生人的来信, and 垃圾箱 for what told nobody (blocked, or a name nobody has).
+  Every row has an end after 30 days, and both boxes a size. Blocking a stranger moves its letters into 垃圾箱, unblocking brings
+  them back; handing one over wakes the partner; a friendship with the same pair makes its letters a friend's.
+- A partner gets a number at the start of its Turn, never a name: a stranger chooses his name himself.
+
+# Ordinary mail
+
+Off unless `letters.outside` stands beside the two rows above. avibe.bot takes in the mail and hands it over sealed, as a letter
+of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary mail coming in"). Nothing can be sent yet.
+
+- TAKEN ONLY from a row the relay marks `outside`, signed by one of the gateway's two keys (`GATEWAY_KEYS` in
+  `core/mail_outside.py`; none is made yet), and never with a sender at `avibe.email`. Kind 1 on such a row, or kind 2 on
+  another, is dropped. The relay's answer says whether mail comes in at all: `open`, `closed`, or `taken` when it belongs
+  to somebody who had the name before; it is kept in the state row `letters.outside_word`.
+- PEOPLE (`core/mail_people.py`) are entries in his Contacts, one address each, put there by him alone. A block means the
+  person: the address without what stands behind a plus. So a stranger's letter offers no block if one of his Contacts is that
+  person, under whatever tag; he is blocked on his card.
+- WHO WAKES A PARTNER: a known address whose domain sent it; also one whose domain offers no proof, three times a day in all.
+  What came of the latter kind behind a block stays among the strangers when the block is lifted, or a pile would wake him.
+  A known address that failed the proof, or could not be checked, lies among the strangers and says so.
+- 垃圾箱: a virus, what the mail service took for spam, a name nobody has, a blocked sender, and what the second look lowers.
+- THE SECOND LOOK (`core/mail_junk.py`): one question to the model of the partner a stranger wrote to, once a letter, at most a
+  hundred a day, of these five for one address and forty for one proven domain or for all that nothing proves, after the letter is stored and outside every lane. A row of kind
+  `junk` in `mail_friend_work` stands for each letter still to be looked at, for six hours. `advertising` or `scam` moves a letter that is still unread
+  into 垃圾箱. No answer, or another word, changes nothing. It can never raise a letter.
+- FILES lie in `state/mail/files/<letter>`, readable by this user alone, under a name made harmless. A directory without a letter
+  goes with the hourly sweep, also while every mailbox is closed. Not while `letters.preview` itself is away: then nothing runs. The owner's pages name them and never show a path or a link. They carry no
+  download mark of macOS, so the system itself does not warn when one is opened.
+- A LINK whose words name another place than it leads to is marked by avibe.bot with `≠`, which no mail can write itself. The page
+  shows the remark apart from the letter's words. In the text a partner reads it stands among them, and a writer can type the same
+  sentence.
+- SWITCH IT ON only where the version before already knows ordinary mail: an older one says above such a letter that it comes from
+  another Avibe whose address is verified.

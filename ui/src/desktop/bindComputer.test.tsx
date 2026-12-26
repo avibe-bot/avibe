@@ -395,7 +395,7 @@ it('a recovery code native cannot take is marked wrong in place: nothing sent, t
 });
 
 it.each<[string, keyof typeof en.domainField]>([
-  ['a', 'short'], ['ab--cd', 'doubleHyphen'], [`${'a'.repeat(47)}`, 'long'], ['-ab', 'hyphenEnds'], ['ab-', 'hyphenEnds'], ['max well', 'invalid'],
+  ['a', 'short'], ['ab', 'short'], ['a-b', 'short'], ['ab--cd', 'doubleHyphen'], [`${'a'.repeat(47)}`, 'long'], ['-ab', 'hyphenEnds'], ['ab-', 'hyphenEnds'], ['max well', 'invalid'],
 ])('keeps %s in the field, says why, and never checks it', async (typed, reason) => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const page = mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')) });
@@ -719,6 +719,83 @@ it('offers held names other than the one already typed', async () => {
   await screen.findByText(en.domainField.reclaim);
   expect(screen.queryByRole('button', { name: 'maxlab' })).toBeNull();
   expect(screen.getByRole('button', { name: 'maxhome' })).toBeTruthy();
+});
+
+it('allows typing or picking a held short own name (ab, a-b) while rejecting other short names', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const names = { holding: { limit: 10, held_count: 3, active_count: 1, at_limit: false, reason: null, earliest_release_at: null },
+    eligible: [
+      { prefix: 'ab', hostname: 'ab-app.avibe.bot', release_at: null },
+      { prefix: 'a-b', hostname: 'a-b-app.avibe.bot', release_at: null },
+    ] };
+  const page = mount({
+    open: { receipt: 'r' },
+    read: review(NEW('maxwell', { prefilled_prefix: 'maxwell', names })),
+    check: (action) => review(NEW(String(action.prefix ?? ''), { prefilled_prefix: 'maxwell', names }), 'rev-2'),
+  });
+  await opened();
+  await screen.findByText(en.domainField.free);
+
+  // Non-held short names (2 chars, or 2 chars + hyphen) stay rejected and are never checked.
+  const field = screen.getByRole('textbox');
+  for (const shortName of ['xy', 'x-y']) {
+    fireEvent.change(field, { target: { value: shortName } });
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(screen.getByText('At least 3 characters')).toBeTruthy();
+  }
+  expect(page.actions.filter((each) => each.type === 'check')).toHaveLength(0);
+
+  // Clicking the held two-letter chip checks and selects it directly.
+  fireEvent.click(screen.getByRole('button', { name: 'ab' }));
+  await screen.findByText(en.domainField.reclaim);
+  expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('ab');
+  expect(page.actions.filter((each) => each.type === 'check')).toContainEqual({ type: 'check', revision: 'rev-1', prefix: 'ab' });
+  expect((screen.getByRole('button', { name: copy.confirm }) as HTMLButtonElement).disabled).toBe(false);
+
+  // Typing a held `a-b` name also checks and settles on reclaim.
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'a-b' } });
+  await act(async () => { vi.advanceTimersByTime(600); });
+  await screen.findByText(en.domainField.reclaim);
+  expect(page.actions.filter((each) => each.type === 'check')).toContainEqual({ type: 'check', revision: 'rev-2', prefix: 'a-b' });
+});
+
+it('pressing a take-back chip while a check is already running checks the picked name next', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const names = { holding: { limit: 10, held_count: 3, active_count: 1, at_limit: false, reason: null, earliest_release_at: null },
+    eligible: [{ prefix: 'maxhome', hostname: 'maxhome-app.avibe.bot', release_at: null }] };
+  let finishFirst!: (value: unknown) => void;
+  const page = mount({
+    open: { receipt: 'r' },
+    read: review(NEW('maxwell', { prefilled_prefix: 'maxwell', names })),
+    check: (action) => {
+      if (action.prefix === 'maxlab') {
+        return new Promise((resolve) => { finishFirst = resolve; });
+      }
+      return review(NEW(String(action.prefix ?? ''), { prefilled_prefix: 'maxwell', names }), 'rev-3');
+    },
+  });
+  await opened();
+  await screen.findByText(en.domainField.free);
+
+  // Type a new name and let its check go in flight.
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'maxlab' } });
+  await act(async () => { vi.advanceTimersByTime(450); });
+  await waitFor(() => expect(page.actions.filter((each) => each.type === 'check')).toEqual([
+    { type: 'check', revision: 'rev-1', prefix: 'maxlab' },
+  ]));
+
+  // Press the take-back chip while `maxlab` is still checking: the press is not dropped.
+  fireEvent.click(screen.getByRole('button', { name: 'maxhome' }));
+  expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('maxhome');
+
+  // When the first check resolves, showReview immediately checks the picked chip and settles on reclaim.
+  await act(async () => { finishFirst(review(NEW('maxlab', { prefilled_prefix: 'maxwell', names }), 'rev-2')); });
+  await screen.findByText(en.domainField.reclaim);
+  expect(page.actions.filter((each) => each.type === 'check')).toEqual([
+    { type: 'check', revision: 'rev-1', prefix: 'maxlab' },
+    { type: 'check', revision: 'rev-2', prefix: 'maxhome' },
+  ]);
+  expect((screen.getByRole('button', { name: copy.confirm }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 it.each(['local_instance_conflict', 'pairing_recovery_required'])('an older attempt still holding this computer (%s) says to wait, not to start again', async (code) => {

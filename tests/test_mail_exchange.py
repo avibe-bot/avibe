@@ -27,8 +27,8 @@ from core.mail_relay import Failure, Receipt, Relay, RelayError
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
 from storage.db import get_cached_sqlite_engine
+from tests.test_mail import _history, _read_letters, _seed
 from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
-from tests.test_mail import _seed
 from tests.test_mail_peer import _friend, _legacy_hold, _opened, _owner
 from vibe import mail_custody as custody, mail_identity as identity
 
@@ -39,6 +39,7 @@ class Homes:
         self.patch = monkeypatch
         self.relay = RelayDouble(monkeypatch)
         self.pipes = Pipes()
+        monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 0)  # Real seconds, only where a test is about them.
         if binary:
             from core import avault_verification as verifier
             from vibe import api
@@ -64,7 +65,7 @@ class Homes:
             engine = get_cached_sqlite_engine()
             tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
             models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                       models.runtime_records, *tables])
+                                                       models.runtime_records, models.agent_messages, *tables])
             with engine.begin() as conn:
                 _seed(conn)
             self.services[name] = MailExchange(engine)
@@ -138,12 +139,13 @@ def _round_trip(homes):
     assert homes.tick("Two") == State.READY
     incoming, = homes.received()
     assert incoming.body == "private message" and incoming.from_addr == "alice@one.avibe.email"
+    _read_letters(homes.store("Two").store, "bob", incoming.id)
     answer = homes.use("Two").send("ses_bob", Address("alice", "one"), "Re", "acknowledged", reply_to=incoming.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert homes.tick("Two") == homes.tick("One") == State.READY
     store = MailStore(homes.use("One").engine)
-    original, = store.list_for("alice", sent=True)
-    reply, = store.read_unread("alice", 1, "ses_alice")
+    original, = _history(store, "alice", "outgoing")
+    reply, = _read_letters(store, "alice")
     assert reply.body == "acknowledged" and reply.in_reply_to == original.message_id
     assert original.outgoing.state == "taken"
     assert not homes.relay.rows and not homes.relay.notes
@@ -159,6 +161,7 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     original = homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    _read_letters(homes.store("Two").store, "bob", parent.id)
     service = homes.use("Two")
     server = homes.relay
     author = server.keys["One"]
@@ -194,9 +197,9 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     config.save()
     assert homes.tick("One") == State.READY
     store = MailStore(homes.use("One").engine)
-    sent, = store.list_for("alice", sent=True)
+    sent, = _history(store, "alice", "outgoing")
     assert sent.id == original.row_id
-    received = {row.body: row for row in store.read_unread("alice", 2, "ses_alice")}
+    received = {row.body: row for row in _read_letters(store, "alice")}
     assert set(received) == {"private answer", "another letter"}
     assert received["private answer"].in_reply_to == sent.message_id
     assert received["another letter"].in_reply_to is None
@@ -208,6 +211,7 @@ def test_reply_missing_author_then_changed_key(homes):
     homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    _read_letters(homes.store("Two").store, "bob", parent.id)
     service = homes.use("Two")
     server = homes.relay
     del server.registered["One"]
@@ -222,7 +226,7 @@ def test_reply_missing_author_then_changed_key(homes):
     assert changed.outcome == Outcome.KEY_CHANGED and changed.to_addr == parent.from_addr and not server.rows
     assert changed.letter_id is changed.row_id is None
     store = homes.store("Two")
-    assert not _owner(store).questions() and not store.store.list_for("bob", sent=True)
+    assert not _owner(store).questions() and not _history(store.store, "bob", "outgoing")
 
 
 def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monkeypatch):
@@ -230,6 +234,7 @@ def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monk
     homes.send()
     homes.tick("Two")
     parent, = homes.received()
+    _read_letters(homes.store("Two").store, "bob", parent.id)
     service = homes.use("Two")
     server = homes.relay
     server.keys["One"] = replace(server.keys["One"], label="elsewhere")
@@ -412,7 +417,7 @@ def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
     assert homes.tick("Two", restart=True) == State.READY
     assert len(homes.received()) == 1 and homes.outcome("Two", pending.letter_id) == Outcome.ACCEPTED
     assert homes.tick("One") == State.READY
-    assert MailStore(homes.use("One").engine).read_unread("alice", 1, "ses_alice")[0].body == "outbound"
+    assert _read_letters(MailStore(homes.use("One").engine), "alice")[0].body == "outbound"
 
 
 def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
@@ -665,15 +670,13 @@ def test_off_settles_pending_batch_before_withdrawal(homes):
     (409, "rebind_required", State.REBIND), (401, "invalid_device_secret", State.AUTH),
     (503, "unavailable", State.RETRY), (404, "not_found", State.ABSENT),
 ])
-def test_unavailable_before_registration_keeps_local_mail(homes, status, code, expected):
+def test_unavailable_before_registration_does_not_queue_a_letter(homes, status, code, expected):
     server = homes.relay
     server.override["get"] = status, {"error": code}
     assert homes.tick("One") == expected
     assert homes.send().outcome == Outcome.UNAVAILABLE
     assert server.calls == {"get": 1} and not homes.pipes.calls
-    local = MailStore(homes.use("One").engine)
-    assert local.create("ses_alice", "bob", "local", "works").route == "local"
-    assert local.read_unread("bob", 1, "ses_bob")[0].body == "works"
+    assert not MailStore(homes.use("One").engine).log()
 
 
 def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
@@ -737,21 +740,26 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
 
 @pytest.mark.parametrize("reply", [False, True])
 def test_waiting_command_result_carries_the_same_uncertainty_as_the_receipt(homes, reply):
-    from core.handlers.mail import _deliver_remote
+    from core.handlers.mail import _send_numbered
 
     homes.start()
     if reply:
         homes.send()
         homes.tick("Two")
         parent, = homes.received()
-        name, session, target, previous = "Two", "ses_bob", None, parent.id
+        _read_letters(homes.store("Two").store, "bob", parent.id)
+        name, session, target, previous = "Two", "ses_bob", Address("alice", "one"), parent.id
     else:
         name, session, target, previous = "One", "ses_alice", Address("bob", "two"), None
     homes.relay.losses["send"] = "after"
-    answer = _deliver_remote(homes.use(name), session, target, "", "subject", "body", previous, "reply" if reply else "send")
+    store = homes.store(name).store
+    answer = _send_numbered(homes.use(name), store, session, target, "body", previous, 1 if reply else None)
     assert answer["outcome"] == "waiting" and answer["attempted_at"] == homes.relay.now.isoformat()
-    letter, = homes.store(name).store.list_for(session.removeprefix("ses_"), sent=True)
-    assert letter.id == answer["id"] and letter.outgoing.attempted_at == answer["attempted_at"]
+    letter, = _history(store, session.removeprefix("ses_"), "outgoing")
+    assert letter.outgoing.attempted_at == answer["attempted_at"]
+    from sqlalchemy import select
+    with store.engine.connect() as conn:
+        assert conn.scalar(select(mail.mail_numbers.c.number).filter_by(row_id=letter.id)) == answer["number"]
 
 
 def test_refusal_after_rate_limit_is_definitive(homes):
@@ -903,10 +911,52 @@ def test_submission_returns_receipt_that_arrived_before_send_finished(homes):
     assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
 
 
+@pytest.mark.parametrize("there", [True, False])
+def test_submission_gives_a_friend_that_is_there_a_moment_to_confirm(homes, monkeypatch, there):
+    monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 5)
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.start()
+    service, waits = homes.use("One"), []
+
+    def pause(seconds):
+        # The round that fetches the receipt must be able to run meanwhile.
+        assert not service.submitting.is_set()
+        waits.append(seconds)
+        if there and len(waits) == 2:
+            homes.tick("Two")
+            homes.tick("One")
+        return len(waits) == 4  # The service stops: answer with what is known.
+
+    monkeypatch.setattr(service.stop, "wait", pause)
+    sent = homes.send()
+    assert (sent.outcome, len(waits)) == ((Outcome.TAKEN, 2) if there else (Outcome.ACCEPTED, 4))
+    assert homes.relay.calls["send"] == 1 and len(homes.received()) == there
+
+
+@pytest.mark.parametrize("why", ["no ring", "unreadable setting", "others wait", "no time left"])
+def test_submission_answers_at_once_when_it_cannot_wait_for_the_receipt(homes, monkeypatch, why):
+    monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 5)
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: why != "no ring")
+    homes.start()
+    service = homes.use("One")
+    monkeypatch.setattr(service.stop, "wait", lambda seconds: pytest.fail("waited"))
+    if why == "unreadable setting":
+        def refused():
+            raise PermissionError
+        monkeypatch.setattr(mail_exchange, "connector_requested", refused)
+    if why == "others wait":
+        assert service._receipt_waits.acquire(blocking=False) and service._receipt_waits.acquire(blocking=False)
+    if why == "no time left":
+        receipt = service._receipt
+        monkeypatch.setattr(service, "_receipt", lambda store, sid, sent, end: receipt(store, sid, sent, 0))
+    sent = homes.send()
+    assert sent.letter_id and sent.outcome == Outcome.ACCEPTED
+
+
 @pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])
 def test_command_reads_ended_submission_after_losing_admission(homes, monkeypatch, reset, expected):
     from core import mail_names
-    from core.handlers.mail import _deliver_remote
+    from core.handlers.mail import _send_numbered
 
     homes.start()
     service = homes.use("One")
@@ -930,9 +980,9 @@ def test_command_reads_ended_submission_after_losing_admission(homes, monkeypatc
         return answer
 
     monkeypatch.setattr(homes.relay, "dispatch", close)
-    result = _deliver_remote(service, "ses_alice", Address("bob", "two"), "", "subject", "body", None, "send")
-    assert result["ok"] is False and result["code"] == result["outcome"] == expected
-    assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+    result = _send_numbered(service, MailStore(service.engine), "ses_alice", Address("bob", "two"), "body", None, None)
+    assert result["ok"] is reset and result["outcome" if reset else "code"] == expected
+    assert result["number"] == 1 and homes.relay.calls["send"] == 1 and not homes.relay.rows
 
 
 @pytest.mark.parametrize("change, status, error", [("stop", 429, "rate_limited"), ("off", 429, "rate_limited"),
@@ -1406,7 +1456,11 @@ def test_validation_precedes_even_first_registration_and_helper(homes, monkeypat
     with pytest.raises(mail.MailError, match="not_a_bot"):
         service.send("not-a-session", target, "valid", "body")
     monkeypatch.setattr(mail, "SENDER_HOURLY", 1)
-    MailStore(service.engine).create("ses_alice", "carol", "local", "text")
+    from tests.test_mail_peer import BOB, _friend
+    peer = homes.store("One")
+    with peer.store.engine.begin() as conn:
+        _friend(conn, BOB, peer.binding)
+    peer.queue("ses_alice", BOB, "carol", "", "text")
     with pytest.raises(mail.MailError, match="rate_limited"):
         homes.send()
     assert not homes.relay.calls and not homes.pipes.calls
@@ -1415,6 +1469,7 @@ def test_validation_precedes_even_first_registration_and_helper(homes, monkeypat
 def test_blocked_author_needs_no_lookup_and_blocked_label_spends_misses(homes):
     store = _hold_after_rotation(homes)
     parent, = homes.received()
+    _read_letters(homes.store("Two").store, "bob", parent.id)
     service = homes.use("Two")
     _owner(store).block("One")
     calls = homes.relay.calls.copy()

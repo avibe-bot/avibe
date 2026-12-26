@@ -1,0 +1,5 @@
+# Remote Access system credentials: read-compatible release
+
+The previous rollback target understands plaintext only. Ship passive reference recognition, active batched resolution, pause/recovery, reset and successor checks before enabling writes. Never copy runtime plaintext to settings, diagnostics or new identity formats. A change in storage alone must not change a cookie, binding, journal, mail scope or push receipt. Unseal before writer locks, pin only matching immutable generations inside them, and defer on unavailable custody. Only verified envelope damage admits local repair. Keep `/ready` unchanged; report incidents via `/api/health`.
+
+Validation: focused legacy/opt-in sealed fixtures, identity parity, cold-reader lock ordering, incident classification, reset consent and cleanup, headless expiry and restart veto. Before cutover: ship the companion clients, exercise signed Mac and Linux rollback, and enable grouped migration only behind post-update readiness, healthy desktop, headless history and pairing/reset exclusion checks. No change to User Vault, avault protocol or hosted custody.

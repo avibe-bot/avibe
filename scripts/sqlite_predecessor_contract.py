@@ -55,7 +55,8 @@ SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 # Independent release-proof expectations for revisions strictly after the device cut.
-# A UNIQUE index or constraint, or an INDEXED BY without a fallback, is never "needs nothing".
+# A UNIQUE index or constraint on a pre-existing table, or an INDEXED BY without a fallback,
+# is never "needs nothing".
 OPENER_NEEDS_NOTHING = frozenset({
     '20261209_0108',  # Five performance indexes; no required schema.
     '20261213_0111',  # Optional restore-point tables; no ordinary opener depends on them.
@@ -74,6 +75,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261220_0129',  # No-op. rc7's optional indexes are harmless to rc6, rc7 and rc8.
     '20261221_0131',  # Optional Turn-end index; no table, column or hard hint change.
     '20261221_0135',  # Optional envelope class seeks; missing index hints retry unhinted.
+    '20261225_0146',  # Neither opener needs the optional proof table (unique within it) or the nullable session link.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',
@@ -95,6 +97,14 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261225_0140',  # Task edits and resume write the cron clock in the definition transaction.
     '20261225_0141',  # Head admission requires all three mail_outbox retry columns in model metadata even with mail off.
     '20261225_0142',  # Pairing reset clears private friend work even with mail off.
+    '20261225_0143',  # Direct Agent Run admission requires the numbered message ledger.
+    '20261225_0144',  # Reads must know which letters may arm notices.
+    '20261225_0145',  # Room references require the additional columns on that ledger.
+    '20261225_0147',  # Exchange assigns a local message number to each new letter.
+    '20261225_0148',  # Every Delivery read names the room column.
+    '20261226_0149',  # Ordinary open checks browser_handover_grants.topic_id in model metadata.
+    '20261226_0150',  # Head admission requires mail_known, and every mail read names the stranger column.
+    '20261226_0151',  # A mail read names the outside column.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

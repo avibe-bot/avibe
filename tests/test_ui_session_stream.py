@@ -31,6 +31,7 @@ from storage import message_deliveries, messages_service
 from storage.models import agent_sessions, messages
 from storage.models import scope_settings
 from storage.settings_service import upsert_scope
+from tests.two_rooms import heard_id, hearer, in_every_room, in_main_chats, open_conversation, wait_here
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import remote_access
 
@@ -40,6 +41,17 @@ def isolated_state(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
     yield tmp_path
+
+
+@pytest.fixture(autouse=True)
+def conversation(request, monkeypatch):
+    """Where the test's chat is held. Most of what a person does here is the same with a partner, in any room."""
+    kind = getattr(request, "param", "chat")
+    monkeypatch.setattr(sys.modules[__name__], "_CONVERSATION", kind)
+    return kind
+
+
+_CONVERSATION = "chat"
 
 
 def _make_session(
@@ -90,6 +102,8 @@ def _make_session(
             agent_id=agent.id,
             agent_name=agent.name,
         )
+    if _CONVERSATION != "chat":
+        return scope_id, open_conversation(_CONVERSATION, project_id="proj_stream")
     return scope_id, session["id"]
 
 
@@ -233,6 +247,7 @@ def _accepted_dispatch(session_id: str) -> AsyncMock:
     return AsyncMock(side_effect=dispatch)
 
 
+@in_every_room
 @pytest.mark.parametrize(
     "payload",
     [
@@ -277,6 +292,7 @@ def test_workbench_side_actions_have_fail_closed_core_message_kinds(
     )
 
 
+@in_every_room
 def test_quick_reply_choice_publishes_the_answered_row_after_it_commits(
     isolated_state,
     tmp_path,
@@ -341,6 +357,7 @@ def test_quick_reply_choice_publishes_the_answered_row_after_it_commits(
     assert [event for event in published if event[0] == "message.updated"] == updates_after_first
 
 
+@in_every_room
 def test_workbench_text_uses_authenticated_author_and_core_message_kind(
     isolated_state,
     tmp_path,
@@ -367,12 +384,13 @@ def test_workbench_text_uses_authenticated_author_and_core_message_kind(
     payload = dispatch.await_args.args[0]
     assert payload["text"] == "/memory status"
     assert payload["author_id"] == "local"
-    assert payload["message_id"] == response_payload["id"]
+    assert payload["message_id"] == heard_id(session_id, response_payload["id"])
     assert payload["message_kind"] == "original"
     assert "memory_cli_admitted" not in payload
     assert "user_id" not in payload
 
 
+@in_every_room
 def test_workbench_dispatch_propagates_attachment_and_resolved_identity(
     isolated_state,
     tmp_path,
@@ -410,12 +428,13 @@ def test_workbench_dispatch_propagates_attachment_and_resolved_identity(
     payload = dispatch.await_args.args[0]
     assert payload["author_id"] == "local"
     assert payload["message_kind"] == "original"
-    assert payload["message_id"] == response.get_json()["id"]
+    assert payload["message_id"] == heard_id(session_id, response.get_json()["id"])
     assert len(payload["files"]) == 1
     assert payload["files"][0]["name"] == "diagram.png"
     assert Path(payload["files"][0]["path"]).read_bytes() == b"attachment-bytes"
 
 
+@in_main_chats
 @pytest.mark.parametrize("pending", [False, True], ids=["ordinary", "waiting"])
 @pytest.mark.parametrize("lookup", [None, 1, 2], ids=["healthy", "target", "writer"])
 def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_path, caplog, pending, lookup):
@@ -427,17 +446,18 @@ def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_pat
     from vibe.ui_server import app
 
     scope, sid = _make_session(tmp_path)
+    person = hearer(sid)
     engine = create_sqlite_engine()
     if pending:
         with engine.begin() as conn:
-            seed_failed_notice(conn, session_id=sid, scope_id=scope, backend="claude", evidence=_evidence(backend="claude"))
-            wait = quota.pending(conn, sid)
+            seed_failed_notice(conn, session_id=person, scope_id=scope, backend="claude", evidence=_evidence(backend="claude"))
+            wait = quota.pending(conn, person)
             assert wait and wait["state"] == "queued"
     reads = 0
 
     def fail(conn, cursor, sql, args, *rest):
         nonlocal reads
-        if f"quota:{sid}" in args and "dedupe_key IN" in sql:
+        if f"quota:{person}" in args and "dedupe_key IN" in sql:
             reads += 1
             if reads == lookup:
                 raise RuntimeError("private view failure")
@@ -452,11 +472,11 @@ def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_pat
     assert response.status_code == 201 and reads >= 2
     sent.assert_awaited_once()
     did = sent.await_args.args[0]["user_message_id"]
-    assert did == response.get_json()["id"]
+    assert did == heard_id(sid, response.get_json()["id"])
     with engine.connect() as conn:
-        person = message_deliveries.get_delivery(conn, did)
-        assert person["state"] == "accepted"
-        message = message_deliveries.execution_delivery_payload(conn, person)
+        sent_row = message_deliveries.get_delivery(conn, did)
+        assert sent_row["state"] == "accepted"
+        message = message_deliveries.execution_delivery_payload(conn, sent_row)
         assert message["author"] == message["source"] == "user" and message["text"] == "hello"
         if pending:
             assert did != wait["id"] and message_deliveries.get_delivery(conn, wait["id"]) == wait
@@ -464,6 +484,7 @@ def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_pat
     assert "private view failure" not in caplog.text
 
 
+@in_every_room
 def test_workbench_send_keeps_its_client_message_id_on_the_answer_and_the_message(
     isolated_state,
     tmp_path,
@@ -492,6 +513,7 @@ def test_workbench_send_keeps_its_client_message_id_on_the_answer_and_the_messag
     assert published["metadata"]["client_message_id"] == "client-1"
 
 
+@in_every_room
 def test_a_refused_send_leaves_its_uploaded_attachment_sendable_again(
     isolated_state,
     tmp_path,
@@ -533,6 +555,7 @@ def test_a_refused_send_leaves_its_uploaded_attachment_sendable_again(
     assert Path(files[0]["path"]).read_bytes() == b"attachment-bytes"
 
 
+@in_every_room
 def test_queued_projection_carries_the_uploaded_file_identity(isolated_state, tmp_path):
     """A queued message names the file it is waiting to send, in the shape the
     queue strip draws (issue #2042).
@@ -632,13 +655,15 @@ def test_queued_projection_carries_the_uploaded_file_identity(isolated_state, tm
     assert Path(specs[0]["path"]).read_bytes() == b"queued-image-bytes"
 
 
+@in_every_room
 def test_route_reads_the_materialized_message_id_for_a_merged_batch(
     isolated_state,
     tmp_path,
 ) -> None:
     from vibe.ui_server import app
 
-    scope_id, session_id = _make_session(tmp_path)
+    _, session_id = _make_session(tmp_path)
+    person = hearer(session_id)
     older_delivery_id = "msg_merged_segment_head"
 
     async def dispatch(payload):
@@ -647,21 +672,13 @@ def test_route_reads_the_materialized_message_id_for_a_merged_batch(
             assert current is not None and current["state"] == "reserved"
             older = message_deliveries.insert_delivery(
                 conn,
-                delivery_id=older_delivery_id,
-                session_id=session_id,
+                delivery_id=heard_id(session_id, older_delivery_id),
+                session_id=person,
                 priority="p3",
                 state="queued",
-                snapshot=message_deliveries.message_snapshot(
-                    scope_id=scope_id,
-                    session_id=session_id,
-                    platform="avibe",
-                    author="user",
-                    source="user",
-                    text="older queued input",
-                    metadata={"_web_push_user_key": "remote:user-a"},
-                    author_id="remote:user-a",
-                    message_kind="original",
-                ),
+                # The same person said it, in the same place.
+                snapshot={**json.loads(current["snapshot_json"]), "content_text": "older queued input",
+                          "content_json": '{"text":"older queued input"}'},
                 dispatch_text="older queued input",
                 now="2026-01-01T00:00:00Z",
             )
@@ -669,7 +686,7 @@ def test_route_reads_the_materialized_message_id_for_a_merged_batch(
             claimed = message_deliveries.claim_start_batch(
                 conn,
                 turn_id=turn_id,
-                session_id=session_id,
+                session_id=person,
                 backend="claude",
                 deliveries=[older, current],
                 dispatch_text="older queued input\nnew input",
@@ -726,6 +743,7 @@ def test_route_reads_the_materialized_message_id_for_a_merged_batch(
     assert body["delivery_id"] != older_delivery_id
 
 
+@in_every_room
 def test_route_enqueues_when_turn_in_progress(isolated_state, tmp_path):
     """When the controller reports a turn already running (202 {queued}), the
     route persists the user row, hands its id to the controller to re-type as
@@ -765,9 +783,10 @@ def test_route_enqueues_when_turn_in_progress(isolated_state, tmp_path):
     # re-type as queued (atomic, no second row).
     dispatch_mock.assert_awaited_once()
     sent = dispatch_mock.await_args.args[0]
-    assert sent["user_message_id"] == body["id"]
+    assert sent["user_message_id"] == heard_id(session_id, body["id"])
 
 
+@in_every_room
 def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state, tmp_path):
     """Scenario: the Web chat draws a message sent while the agent is busy in the
     queue strip at once, and recognises the server's queue row by
@@ -775,7 +794,10 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     lands first. Both carry it."""
     from vibe.ui_server import app
 
-    _, session_id = _make_session(tmp_path)
+    scope_id, session_id = _make_session(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        original = messages_service.append(conn, scope_id=scope_id, session_id=session_id, platform='avibe',
+                                           author='agent', message_type='result', text='Earlier answer')
 
     async def dispatch(payload):
         settled = _settle_reserved_delivery(payload, state="queued")
@@ -785,7 +807,8 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
         client = app.test_client()
         response = client.post(
             f"/api/sessions/{session_id}/messages",
-            json={"text": "while busy", "metadata": {"client_message_id": "client-2"}},
+            json={"text": "while busy", "metadata": {"client_message_id": "client-2"},
+                  "quote": {"message_id": original['id'], "text": "answer"}},
             headers=csrf_headers(client),
         )
     assert response.status_code == 202
@@ -796,24 +819,15 @@ def test_queued_send_keeps_its_client_message_id_on_the_queue_row(isolated_state
     [row] = queue.get_json()["queued"]
     assert row["id"] == response.get_json()["id"]
     assert row["metadata"]["client_message_id"] == "client-2"
+    assert row['quote'] == response.get_json()['quote']
+    assert row['quote']['selection'] == row['quote']['text'] == 'answer'
+    assert '_chat_quote' not in row['content']
 
 
-@pytest.mark.parametrize(
-    ("error_kind", "expected_status", "expected_error", "expected_delivery_state"),
-    (
-        ("timeout", 504, "dispatch_pending", "reserved"),
-        ("ambiguous", 502, "dispatch_pending", "reserved"),
-        ("unavailable", 502, "internal_unavailable", "retired"),
-    ),
-)
+@in_every_room
+@pytest.mark.parametrize("error_kind", ["timeout", "ambiguous", "unavailable", "malformed", "empty_500", "busy_read"])
 def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript(
-    isolated_state,
-    tmp_path,
-    monkeypatch,
-    error_kind,
-    expected_status,
-    expected_error,
-    expected_delivery_state,
+    isolated_state, tmp_path, monkeypatch, error_kind,
 ):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -821,11 +835,25 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     _, session_id = _make_session(tmp_path)
     published = []
 
+    import sqlite3
+
+    read = message_deliveries.get_delivery
+
+    def busy_read(*args):
+        monkeypatch.setattr(message_deliveries, "get_delivery", read)
+        raise sqlite3.OperationalError("database is locked")
+
     async def fail_after_connect(_payload):
+        if error_kind == "busy_read":
+            monkeypatch.setattr(message_deliveries, "get_delivery", busy_read)
         if error_kind == "timeout":
             raise internal_client.InternalServerTimeout("acceptance unknown")
         if error_kind == "unavailable":
             raise internal_client.InternalServerUnavailable("socket missing")
+        if error_kind == "malformed":
+            raise ValueError("500 returned HTML")
+        if error_kind == "empty_500":
+            return {"status_code": 500, "body": {}}
         raise RuntimeError("ambiguous response")
 
     monkeypatch.setattr(
@@ -837,18 +865,21 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
         client = app.test_client()
         response = client.post(
             f"/api/sessions/{session_id}/messages",
-            json={"text": "settle this after the timeout"},
+            json={"text": "settle this after the timeout", "metadata": {"client_message_id": "kept-at-restart"}},
             headers=csrf_headers(client),
         )
 
-    assert response.status_code == expected_status
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == expected_error
+    assert body["dispatch_pending"] is body["queued"] is body["draft_advanced"] is True
+    assert body["id"] == body["delivery_id"]
+    assert body["state"] == body["delivery_state"] == "reserved"
+    assert "dispatch_error" not in body
     assert body["type"] == "user"
     dispatch_mock.assert_awaited_once()
 
     with create_sqlite_engine().connect() as conn:
-        queued = message_deliveries.list_queued(conn, session_id)
+        queued = message_deliveries.list_queued(conn, hearer(session_id))
         visible = messages_service.list_session_messages(
             conn,
             session_id=session_id,
@@ -856,13 +887,50 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
             limit=1,
             types=messages_service.TRANSCRIPT_TYPES,
         )
-        delivery = message_deliveries.get_delivery(conn, body["id"])
+        delivery = message_deliveries.get_delivery(conn, heard_id(session_id, body["id"]))
     assert queued == []
     assert visible["messages"] == []
-    assert delivery is not None and delivery["state"] == expected_delivery_state
+    assert delivery is not None and delivery["state"] == "reserved"
     assert "message.new" not in [event_type for event_type, _data in published]
 
+    if error_kind == "unavailable":
+        from tests.test_internal_server import _reserve_submission
 
+        with create_sqlite_engine().begin() as conn:
+            _reserve_submission(conn, scope_id=None, session_id=hearer(session_id), text="not a composer input")
+        with patch("vibe.internal_client.turn_state", AsyncMock(return_value={"body": {}})):
+            for endpoint in ("queue", "bootstrap"):
+                item, = client.get(f"/api/sessions/{session_id}/{endpoint}").get_json()["queued"]
+                assert item["id"] == body["delivery_id"] and item["state"] == "reserved"
+                assert item["text"] == body["text"] and item["created_at"] == body["created_at"]
+                assert item["author"] == item["source"] == "user"
+                assert item["metadata"]["client_message_id"] == "kept-at-restart"
+                assert "_web_push_user_key" not in item["metadata"]
+
+
+@in_every_room
+@pytest.mark.parametrize("early_stop", [False, True])
+def test_retired_input_is_not_pending_after_lost_wake(isolated_state, tmp_path, early_stop):
+    from vibe import internal_client, ui_server
+
+    _, sid = _make_session(tmp_path)
+
+    async def retire(payload):
+        with create_sqlite_engine().begin() as conn:
+            assert message_deliveries.retire_reserved(conn, hearer(sid), payload["user_message_id"], reason="cancelled")
+        if early_stop:
+            return {"status_code": 202, "body": {"ok": True, "delivery_state": "retired"}}
+        raise internal_client.InternalServerTimeout("ack lost")
+
+    client = ui_server.app.test_client()
+    with patch.object(internal_client, "dispatch_async", side_effect=retire):
+        result = client.post(f"/api/sessions/{sid}/messages", json={"text": "stop"}, headers=csrf_headers(client))
+    assert result.status_code == (202 if early_stop else 409)
+    assert result.get_json()["state"] == "retired"
+    assert "dispatch_pending" not in result.get_json()
+
+
+@in_every_room
 def test_route_definitive_dispatch_rejection_retires_reserved_delivery(
     isolated_state,
     tmp_path,
@@ -888,10 +956,11 @@ def test_route_definitive_dispatch_rejection_retires_reserved_delivery(
     body = response.get_json()
     assert body["dispatch_error"] == "dispatch_failed"
     with create_sqlite_engine().connect() as conn:
-        delivery = message_deliveries.get_delivery(conn, body["id"])
+        delivery = message_deliveries.get_delivery(conn, heard_id(session_id, body["id"]))
     assert delivery is not None and delivery["state"] == "retired"
 
 
+@in_every_room
 @pytest.mark.parametrize("state", ["queued", "pending_steer"])
 def test_route_timeout_observes_controller_queue_without_republishing(
     isolated_state,
@@ -907,7 +976,7 @@ def test_route_timeout_observes_controller_queue_without_republishing(
 
     async def timeout_after_controller_queues(payload):
         if state == "pending_steer":
-            busy = _seed_claimed_batch(scope_id=scope_id, session_id=session_id, texts=["already running"])
+            busy = _seed_claimed_batch(scope_id=scope_id, session_id=hearer(session_id), texts=["already running"])
             with create_sqlite_engine().begin() as conn:
                 delivery = message_deliveries.get_delivery(conn, payload["user_message_id"])
                 message_deliveries.open_pending_steer_batch(
@@ -937,21 +1006,63 @@ def test_route_timeout_observes_controller_queue_without_republishing(
     assert replay.get_json()["id"] == response.get_json()["id"]
     assert replay.get_json()["draft_advanced"] is False
     assert replay.get_json()["draft"]["text"] == "next thought"
-    assert response.status_code == 504
+    assert response.status_code == 200
     body = response.get_json()
-    assert body["dispatch_error"] == "dispatch_pending"
+    assert body["dispatch_pending"] is True
+    assert body["delivery_state"] == state
     assert body["type"] == ("queued" if state == "queued" else "user")
     assert replay.get_json()["delivery_state"] == state
     dispatch_mock.assert_awaited_once()
 
     with create_sqlite_engine().connect() as conn:
-        assert [row["id"] for row in message_deliveries.list_queued(conn, session_id, include_steering=True)] == [
-            body["id"]
+        assert [row["id"] for row in message_deliveries.list_queued(conn, hearer(session_id), include_steering=True)] == [
+            heard_id(session_id, body["id"])
         ]
     assert "message.new" not in [event_type for event_type, _data in published]
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
 
 
+@in_every_room
+@pytest.mark.parametrize("settled", ["removed", "accepted", "refused"])
+def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkeypatch, settled):
+    """A waiting send survives reload; only a real refusal retains a dismissible copy."""
+    from vibe import internal_client, ui_server
+    from tests.test_internal_server import _reserve_submission
+
+    scope, sid = _make_session(tmp_path)
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    base = f"/api/sessions/{sid}"
+    updates = []
+    monkeypatch.setattr("vibe.sse_broker.broker.publish", lambda kind, data: updates.append((kind, data)))
+    wake = AsyncMock(side_effect=internal_client.InternalServerUnavailable("offline"))
+    monkeypatch.setattr(internal_client, "dispatch_async", wake)
+    send = {"text": "keep this", "metadata": {"client_message_id": "reserved"}}
+    response = client.post(base + "/messages", json=send, headers=headers)
+    assert response.status_code == 200
+    key = response.get_json()["id"]
+    assert ("queue.updated", {"session_id": hearer(sid)}) in updates
+    updates.clear()
+    with create_sqlite_engine().begin() as conn:
+        hidden = _reserve_submission(conn, scope_id=scope, session_id=hearer(sid), text="other producer")
+        if settled == "refused":
+            assert message_deliveries.retire_reserved(conn, hearer(sid), heard_id(sid, key), reason="empty_or_invalid_reserved_submission")
+    assert not client.delete(f"{base}/queue/{hidden['id']}", headers=headers).get_json()["removed"]
+    if settled == "accepted":
+        _settle_reserved_delivery(wake.await_args.args[0], state="accepted")
+    elif settled == "refused":
+        item, = client.get(base + "/queue").get_json()["queued"]
+        assert item["id"] == key and item["unconfirmed"] is item["unsent"] is True
+        assert item["text"] == "keep this" and item["metadata"]["client_message_id"] == "reserved"
+    removed = client.delete(f"{base}/queue/{key}", headers=headers).get_json()["removed"]
+    assert removed is (settled != "accepted")
+    assert (("queue.updated", {"session_id": hearer(sid)}) in updates) is removed
+    assert not client.get(base + "/queue").get_json()["queued"]
+    assert client.post(base + "/messages", json=send, headers=headers).status_code == (409 if removed else 200)
+    wake.assert_awaited_once()
+
+
+@in_every_room
 @pytest.mark.parametrize("first_outcome", ["accepted", "unavailable", "rejected"])
 def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tmp_path, first_outcome):
     from concurrent.futures import ThreadPoolExecutor
@@ -996,27 +1107,95 @@ def test_concurrent_client_send_reuses_the_in_flight_delivery(isolated_state, tm
         finally:
             finish.set()
         original = first.result()
+        if first_outcome == "rejected":
+            item, = app.test_client().get(f"/api/sessions/{session_id}/queue").get_json()["queued"]
+            assert item["unsent"] and item["id"] == duplicate.get_json()["id"]
         with create_sqlite_engine().begin() as conn:
             message_deliveries.set_draft(conn, session_id, "new draft")
         recovered = post("after original settled")
         accepted = post("one more retry")
-    assert duplicate.status_code == 503
-    assert duplicate.get_json()["dispatch_error"] == "dispatch_pending"
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["dispatch_pending"] is duplicate.get_json()["queued"] is True
     assert duplicate.get_json()["delivery_id"] == original.get_json()["id"]
-    assert original.status_code == (201 if first_outcome == "accepted" else 502)
-    assert recovered.status_code == (200 if first_outcome == "accepted" else 201)
+    assert original.status_code == {"accepted": 201, "unavailable": 200, "rejected": 502}[first_outcome]
+    # A waiting replay was already acknowledged. A late refusal stays in the
+    # unsent strip until dismissal or a fresh send; no old id can resubmit it.
+    assert recovered.status_code == (409 if first_outcome == "rejected" else 200)
     assert recovered.get_json()["id"] == original.get_json()["id"]
     assert recovered.get_json()["draft_advanced"] is False
     assert recovered.get_json()["draft"]["text"] == "new draft"
-    assert accepted.status_code == 200
+    assert accepted.status_code == (409 if first_outcome == "rejected" else 200)
     assert accepted.get_json()["id"] == original.get_json()["id"]
-    assert dispatch_mock.await_count == (1 if first_outcome == "accepted" else 2)
+    dispatch_mock.assert_awaited_once()
+    if first_outcome == "unavailable":
+        assert accepted.get_json()["dispatch_pending"] is True
     with create_sqlite_engine().connect() as conn:
-        assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == session_id)).all() == [
-            original.get_json()["id"]
+        assert conn.scalars(select(deliveries.c.id).where(deliveries.c.session_id == hearer(session_id))).all() == [
+            heard_id(session_id, original.get_json()["id"])
         ]
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_person_stop_before_write_preserves_one_resend_per_delivery(isolated_state, tmp_path, unknown):
+    """MESSAGE-DELIVERY-022: two clients repeat the same unsent text and file."""
+    import asyncio
+
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from vibe.ui_server import app
+
+    _, sid = _make_session(tmp_path, agent_backend="codex")
+    client = app.test_client()
+    base = f"/api/sessions/{sid}"
+    text = "> quoted words\n\nplease check"
+    content = {"attachments": [{"token": "photo1", "url": "url1"}]}
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock()
+
+    async def dispatch(payload):
+        with engine.begin() as conn:
+            row = message_deliveries.get_delivery(conn, payload["user_message_id"])
+            tid = message_deliveries.new_turn_id()
+            message_deliveries.claim_start_batch(
+                conn, turn_id=tid, session_id=sid, backend="codex",
+                deliveries=[row], dispatch_text=row["dispatch_text"],
+            )
+            if unknown:
+                assert message_deliveries.mark_start_unknown(
+                    conn, tid, expected_version=message_deliveries.get_turn(conn, tid)["version"],
+                    receipt={"reason": "lost_receipt"},
+                )
+        return {"status_code": 202, "body": {"ok": True}}
+
+    def submit(page, key):
+        response = page.post(base + "/messages", headers=csrf_headers(page), json={
+            "text": text, "content": content, "metadata": {"client_message_id": key},
+        })
+        assert response.status_code in (200, 202)
+        return response.get_json()["id"]
+
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)) as wake:
+        first = submit(client, "first")
+        with patch.object(manager, "_publish_queue_update") as update_queue:
+            assert asyncio.run(manager.cancel(sid, person_stop=True))["ok"]
+        update_queue.assert_any_call(sid)
+        manager._run.assert_not_awaited()
+        with engine.connect() as conn:
+            assert not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid))
+        [item] = client.get(base + "/queue").get_json()["queued"]
+        assert item["id"] == first and item["unconfirmed"]
+        assert bool(item.get("unsent")) is not unknown
+        assert item["text"] == text and item["content"]["attachments"] == content["attachments"]
+        second = submit(client, "resend:" + first)
+        assert second != first and submit(app.test_client(), "resend:" + first) == second
+        assert wake.await_count == 2
+        assert client.delete(base + "/queue/" + first, headers=csrf_headers(client)).get_json()["removed"]
+        assert not client.get(base + "/queue").get_json()["queued"]
+
+
+@in_every_room
 def test_recycled_client_id_distinguishes_logical_content(isolated_state, tmp_path):
     from vibe.ui_server import app
 
@@ -1048,6 +1227,7 @@ def test_recycled_client_id_distinguishes_logical_content(isolated_state, tmp_pa
         assert dispatch.await_count == 3
 
 
+@in_every_room
 @pytest.mark.parametrize(
     ("variants", "expected"),
     [
@@ -1611,7 +1791,9 @@ def test_patch_rejects_backend_switch_for_pending_fork(isolated_state, tmp_path)
     assert body["requested_backend"] == "codex"
 
 
+@in_every_room
 def test_chat_bootstrap_returns_first_screen_payload(isolated_state, tmp_path):
+    """MESSAGE-DELIVERY-345: the first screen is the same in an ordinary chat, a main chat and a topic."""
     from storage import messages_service
     from storage.db import create_sqlite_engine
     from vibe.ui_server import app
@@ -1646,16 +1828,11 @@ def test_chat_bootstrap_returns_first_screen_payload(isolated_state, tmp_path):
             message_type="result",
             text="answer",
         )
-        message_deliveries.enqueue_queued(
-            conn,
-            scope_id=scope_id,
-            session_id=session_id,
-            text="follow-up",
-        )
+        wait_here(conn, session_id, "follow-up", scope_id=scope_id)
         message_deliveries.set_draft(conn, session_id, "draft text")
 
     async def in_flight(session_id_inner):
-        assert session_id_inner == session_id
+        assert session_id_inner == hearer(session_id)
         return {
             "status_code": 200,
             "body": {
@@ -1979,6 +2156,7 @@ def test_turn_state_route_preserves_harness_activities_for_editor(isolated_state
     ]
     assert body["background_activities"][1]["label"] == "private waiter prompt"
 
+@in_every_room
 def test_session_draft_compare_and_set_protects_newer_writes_and_clears(
     isolated_state,
     tmp_path,
@@ -2059,6 +2237,7 @@ def test_session_draft_compare_and_set_protects_newer_writes_and_clears(
     assert resurrect.get_json()["draft"] == cleared_draft
 
 
+@in_every_room
 def test_session_draft_reserves_writer_before_cas_reads(isolated_state, tmp_path):
     from core.services import sessions as sessions_service
     from storage.agent_session_rows import reserve_write_lock as real_reserve_write_lock
@@ -2074,9 +2253,9 @@ def test_session_draft_reserves_writer_before_cas_reads(isolated_state, tmp_path
         calls.append("write_lock")
         return real_reserve_write_lock(conn)
 
-    def get_session(conn, target_session_id):
+    def get_session(conn, target_session_id, **scope):
         calls.append("session_read")
-        return real_get_session(conn, target_session_id)
+        return real_get_session(conn, target_session_id, **scope)
 
     with (
         patch("storage.agent_session_rows.reserve_write_lock", reserve_write_lock),
@@ -2091,6 +2270,7 @@ def test_session_draft_reserves_writer_before_cas_reads(isolated_state, tmp_path
     assert response.status_code == 200
     assert calls[:2] == ["write_lock", "session_read"]
 
+@in_every_room
 def test_queue_row_send_now_passes_the_exact_delivery_id(isolated_state, tmp_path):
     from vibe.ui_server import app
 
@@ -2111,11 +2291,12 @@ def test_queue_row_send_now_passes_the_exact_delivery_id(isolated_state, tmp_pat
     assert response.status_code == 409
     assert response.get_json()["code"] == "stale_head"
     send_now.assert_awaited_once_with(
-        session_id,
-        expected_delivery_id="del_requested",
+        hearer(session_id),
+        expected_delivery_id=heard_id(session_id, "del_requested"),
     )
 
 
+@in_every_room
 def test_chat_bootstrap_keeps_timeout_turn_state_unknown(isolated_state, tmp_path):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -2136,6 +2317,7 @@ def test_chat_bootstrap_keeps_timeout_turn_state_unknown(isolated_state, tmp_pat
     assert response.get_json()["turn_state"]["in_flight"] is None
 
 
+@in_every_room
 def test_cancel_route_proxies_to_internal_socket(isolated_state, tmp_path):
     _, session_id = _make_session(tmp_path)
 
@@ -2152,9 +2334,10 @@ def test_cancel_route_proxies_to_internal_socket(isolated_state, tmp_path):
     body = response.json()
     assert body["ok"] is True
     assert body["status"] == "cancel_requested"
-    cancel_mock.assert_awaited_once_with(session_id, person_stop=True)
+    cancel_mock.assert_awaited_once_with(hearer(session_id), person_stop=True)
 
 
+@in_every_room
 def test_cancel_route_returns_503_when_socket_unavailable(isolated_state, tmp_path):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -2174,6 +2357,7 @@ def test_cancel_route_returns_503_when_socket_unavailable(isolated_state, tmp_pa
     assert body["code"] == "internal_unavailable"
 
 
+@in_every_room
 def test_cancel_route_forwards_controller_status_recovery(isolated_state, tmp_path):
     from core.services import sessions as sessions_service
     from storage.db import create_sqlite_engine
@@ -2182,7 +2366,7 @@ def test_cancel_route_forwards_controller_status_recovery(isolated_state, tmp_pa
     _, session_id = _make_session(tmp_path)
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        assert sessions_service.set_agent_status(conn, session_id, "running") is True
+        assert sessions_service.set_agent_status(conn, hearer(session_id), "running") is True
 
     cancel_mock = AsyncMock(
         return_value={
@@ -2204,9 +2388,10 @@ def test_cancel_route_forwards_controller_status_recovery(isolated_state, tmp_pa
     assert body["code"] == "not_in_flight"
     assert body["recovered_agent_status"] is True
     with engine.connect() as conn:
-        assert sessions_service.get_session(conn, session_id)["agent_status"] == "running"
+        assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "running"
 
 
+@in_every_room
 def test_cancel_route_does_not_recover_failed_status_on_not_in_flight(isolated_state, tmp_path):
     from core.services import sessions as sessions_service
     from storage.db import create_sqlite_engine
@@ -2215,7 +2400,7 @@ def test_cancel_route_does_not_recover_failed_status_on_not_in_flight(isolated_s
     _, session_id = _make_session(tmp_path)
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        assert sessions_service.set_agent_status(conn, session_id, "failed") is True
+        assert sessions_service.set_agent_status(conn, hearer(session_id), "failed") is True
 
     cancel_mock = AsyncMock(
         return_value={"status_code": 404, "body": {"ok": False, "code": "not_in_flight"}}
@@ -2230,7 +2415,7 @@ def test_cancel_route_does_not_recover_failed_status_on_not_in_flight(isolated_s
     assert body["code"] == "not_in_flight"
     assert body["recovered_agent_status"] is False
     with engine.connect() as conn:
-        assert sessions_service.get_session(conn, session_id)["agent_status"] == "failed"
+        assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "failed"
 
 
 def test_cancel_route_preserves_not_in_flight_for_missing_session(isolated_state):
@@ -2250,6 +2435,7 @@ def test_cancel_route_preserves_not_in_flight_for_missing_session(isolated_state
     assert body["recovered_agent_status"] is False
 
 
+@in_every_room
 def test_turn_state_route_returns_504_on_probe_timeout(isolated_state, tmp_path):
     from vibe import internal_client
     from vibe.ui_server import app
@@ -2267,6 +2453,7 @@ def test_turn_state_route_returns_504_on_probe_timeout(isolated_state, tmp_path)
     assert response.get_json()["error"]["code"] == "turn_state_timeout"
 
 
+@in_every_room
 def test_turn_state_forwards_controller_status_recovery(isolated_state, tmp_path):
     from core.services import sessions as sessions_service
     from storage.db import create_sqlite_engine
@@ -2275,10 +2462,10 @@ def test_turn_state_forwards_controller_status_recovery(isolated_state, tmp_path
     _, session_id = _make_session(tmp_path)
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        assert sessions_service.set_agent_status(conn, session_id, "running") is True
+        assert sessions_service.set_agent_status(conn, hearer(session_id), "running") is True
 
     async def idle(session_id_inner):
-        assert session_id_inner == session_id
+        assert session_id_inner == hearer(session_id)
         return {
             "status_code": 200,
             "body": {"in_flight": False, "recovered_agent_status": True},
@@ -2293,16 +2480,17 @@ def test_turn_state_forwards_controller_status_recovery(isolated_state, tmp_path
     assert body["in_flight"] is False
     assert body["recovered_agent_status"] is True
     with engine.connect() as conn:
-        assert sessions_service.get_session(conn, session_id)["agent_status"] == "running"
+        assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "running"
 
 
-def test_turn_state_route_preserves_orthogonal_runtime_axes(isolated_state, tmp_path):
+@in_every_room
+def test_turn_state_route_preserves_orthogonal_runtime_axes(isolated_state, tmp_path, conversation):
     from vibe.ui_server import app
 
     _, session_id = _make_session(tmp_path)
 
     async def projected(session_id_inner):
-        assert session_id_inner == session_id
+        assert session_id_inner == hearer(session_id)
         return {
             "status_code": 200,
             "body": {
@@ -2333,12 +2521,14 @@ def test_turn_state_route_preserves_orthogonal_runtime_axes(isolated_state, tmp_
     body = response.get_json()
     assert body["foreground"] == "idle"
     assert body["in_flight"] is False
-    assert body["pending_input_count"] == 2
+    # With a partner, what waits is counted for the room: the two the controller knows of may stand in another.
+    assert body["pending_input_count"] == (2 if conversation == "chat" else 0)
     assert body["pending_activity_output_count"] == 1
     assert [item["id"] for item in body["background_activities"]] == ["task-1"]
     assert body["connection"] == "reconnecting"
 
 
+@in_every_room
 def test_turn_state_idle_does_not_recover_failed_status(isolated_state, tmp_path):
     from core.services import sessions as sessions_service
     from storage.db import create_sqlite_engine
@@ -2347,10 +2537,10 @@ def test_turn_state_idle_does_not_recover_failed_status(isolated_state, tmp_path
     _, session_id = _make_session(tmp_path)
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        assert sessions_service.set_agent_status(conn, session_id, "failed") is True
+        assert sessions_service.set_agent_status(conn, hearer(session_id), "failed") is True
 
     async def idle(session_id_inner):
-        assert session_id_inner == session_id
+        assert session_id_inner == hearer(session_id)
         return {"status_code": 200, "body": {"in_flight": False}}
 
     with patch("vibe.internal_client.turn_state", idle):
@@ -2362,7 +2552,7 @@ def test_turn_state_idle_does_not_recover_failed_status(isolated_state, tmp_path
     assert body["in_flight"] is False
     assert body["recovered_agent_status"] is False
     with engine.connect() as conn:
-        assert sessions_service.get_session(conn, session_id)["agent_status"] == "failed"
+        assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "failed"
 
 
 def test_turn_state_idle_preserves_response_for_missing_session(isolated_state):
@@ -2571,6 +2761,7 @@ def test_patch_yields_the_asgi_loop_while_waiting_for_the_sqlite_writer(isolated
     asyncio.run(exercise())
 
 
+@in_every_room
 def test_patch_session_rejects_non_boolean_pin(isolated_state, tmp_path):
     from vibe.ui_server import app
 
@@ -2769,6 +2960,7 @@ def test_legacy_attachment_upload_rejects_oversized_base64(isolated_state, tmp_p
     assert response.get_json()["max_file_bytes"] == 4
 
 
+@in_every_room
 def test_attachment_upload_preserves_unicode_name_and_binary_body(isolated_state, tmp_path):
     from vibe.ui_server import app
 
@@ -2797,6 +2989,7 @@ def test_attachment_upload_preserves_unicode_name_and_binary_body(isolated_state
     assert Path(row["local_path"]).read_bytes() == b"raw-binary\x00body"
 
 
+@in_every_room
 def test_attachment_upload_rejects_oversized_part_without_partial_file(
     isolated_state,
     tmp_path,
@@ -2832,6 +3025,7 @@ def test_attachment_upload_rejects_oversized_part_without_partial_file(
     assert not upload_dir.exists() or not list(upload_dir.iterdir())
 
 
+@in_every_room
 def test_attachment_upload_cleans_partial_file_after_registration_failure(
     isolated_state,
     tmp_path,
@@ -2861,6 +3055,7 @@ def test_attachment_upload_cleans_partial_file_after_registration_failure(
     assert not upload_dir.exists() or not list(upload_dir.iterdir())
 
 
+@in_every_room
 def test_attachment_upload_cleans_failed_commit_before_releasing_upload_lock(
     isolated_state,
     tmp_path,
@@ -2940,6 +3135,7 @@ def test_attachment_upload_cleans_failed_commit_before_releasing_upload_lock(
     assert list(upload_dir.iterdir()) == [Path(row["local_path"])]
 
 
+@in_every_room
 def test_attachment_upload_retry_reuses_committed_file_and_token(isolated_state, tmp_path):
     from config import paths
     from storage.db import create_sqlite_engine
@@ -3163,6 +3359,7 @@ def test_patch_backend_switch_falls_back_to_row_guard_when_controller_down(isola
     assert response.status_code == 200
     assert response.get_json()["agent_backend"] == "codex"
 
+@in_every_room
 def test_route_fire_and_forgets_dispatch(isolated_state, tmp_path):
     """The web Chat POST persists the user row AND fire-and-forgets the turn via
     ``/internal/dispatch_async``. The reply arrives over the persistent
@@ -3208,7 +3405,7 @@ def test_route_fire_and_forgets_dispatch(isolated_state, tmp_path):
     # The turn was kicked off fire-and-forget with the session + text.
     dispatch_mock.assert_awaited_once()
     sent = dispatch_mock.await_args.args[0]
-    assert sent["session_id"] == session_id
+    assert sent["session_id"] == hearer(session_id)
     assert sent["text"] == "no stream"
     assert sent["author_id"] == "remote:user-a"
     assert sent["message_kind"] == "original"

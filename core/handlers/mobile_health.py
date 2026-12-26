@@ -95,7 +95,8 @@ def refresh_health_owner(store: MobileStore) -> bool:
 
 def _checked_identity(store, *, retire, service_sweep):
     """Only live owner proof can migrate or retire an enrollment."""
-    from config.v2_config import V2Config, config_file_lock
+    from config.v2_config import V2Config
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from vibe.account_session_revoke import pairing_epoch
     from vibe.binding_admission import reset_in_progress
     from vibe.remote_access import device_binding

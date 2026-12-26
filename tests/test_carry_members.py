@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import event, select
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage, message_from_dict
-from core.agent_input import AgentInputMetadata, harness_source
+from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.handlers.inbound_attachments import InboundAttachmentMaterializer
 from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
 from modules.agents.vibey.agent import VibeyAgent
@@ -89,6 +89,34 @@ def _fail_turn(conn):
     )
 
 
+@pytest.mark.parametrize('opaque', [False, True])
+def test_retiring_one_replayed_member_keeps_its_sibling_with_the_response(engine, opaque):
+    from tests.test_agent_transcript import _assistant, _user
+
+    sid = 'ses_authority'
+    with engine.begin() as conn:
+        _batch(conn, ['left request', 'right request'], [[], []])
+    transcript = SQLiteTranscriptStore(engine)
+    original = _user('left request / right request' if opaque else 'left request\n\n---\n\nright request')
+    asyncio.run(transcript.consume_input(sid, 'left', original))
+    asyncio.run(transcript.append_response(sid, _assistant('noted'), final=False, turn_id='turn'))
+    with engine.begin() as conn:
+        _fail_turn(conn)
+        if opaque:
+            # An old mixed input with neither member receipts nor a recognizable separator.
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id.in_(IDS)).values(
+                delivery_history_json='{"version":1,"events":[]}'
+            ))
+        assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
+    [request] = [r.message for r in asyncio.run(transcript.load_for_run(sid)).entries if r.kind == 'input']
+    if opaque:
+        assert request == original
+        return
+    [sibling, note] = request.content
+    assert sibling.text.endswith('right request') and 'left request' not in sibling.text
+    assert note.text == '[A message was here. It was withdrawn after the work below had begun.]'
+
+
 def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monkeypatch):
     from sqlalchemy import event
     from storage import carry_projection as carry
@@ -159,16 +187,35 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     rendered = with_environment(rendered, {"cwd": "/work"})
     asyncio.run(SQLiteTranscriptStore(engine).consume_input("ses_authority", "left", rendered))
     with engine.connect() as conn:
-        stored = json.loads(conn.execute(select(messages.c.content_json).where(messages.c.id == "left")).scalar_one())
+        row = conn.execute(select(messages.c.content_json, messages.c.metadata_json).where(messages.c.id == "left")).one()
+        stored = json.loads(row.content_json)
+        carry_render = json.loads(row.metadata_json)["carry_render"]
+        # Downgrade compatibility: `files` stays strictly two-part [token, int|str]; image lines live under `image_lines`.
+        assert all(isinstance(entry, list) and len(entry) == 2 for entry in carry_render["files"])
+        assert carry_render["image_lines"] == [
+            f"- Image: {tmp_path}/0/same.png (image/png, 1 bytes)",
+            f"- Image: {tmp_path}/2/same.png (image/png, 1 bytes)",
+        ]
         original = message_from_dict(stored["model"]["message"])
         projected = surviving_input(conn, "left", IDS, {"left"}, original)
         assert surviving_input(conn, "left", IDS, {"unrelated"}, original) is original
+        # Public message reads must strip `carry_render` so local attachment paths never reach the browser.
+        from storage import messages_service
+
+        public_rows = messages_service.list_session_messages(conn, session_id="ses_authority", limit=20)
+        left_public = next(item for item in public_rows["messages"] if item["id"] == "left")
+        assert "carry_render" not in (left_public.get("metadata") or {})
+        assert str(tmp_path) not in json.dumps(left_public.get("metadata") or {})
     assert projected.content[0].text == ENV
     assert projected.content[1].text == (
         f"[Harness: {harness_source(SPECS[1])}]\n{body}\n\n[User Attachments]\n"
+        f"- Image: {tmp_path}/2/same.png (image/png, 1 bytes)\n"
         f"- File: {tmp_path}/3/kept.pdf (application/pdf, 1 bytes)"
     )
     assert projected.content[2:] == (pictures[1],)
+    # Replay of consume_input after restart must see identical carry_render JSON (no tuple/list mismatch).
+    replayed = asyncio.run(SQLiteTranscriptStore(engine).consume_input("ses_authority", "left", rendered))
+    assert replayed.row_id == "left"
 
 
 @pytest.mark.parametrize("texts", [("", "one\ntwo"), ("one\ntwo", ""), ("  ", "one\ntwo")])
@@ -381,6 +428,47 @@ def test_legacy_carried_batch_only_splits_with_known_timing_headers(engine, hint
         for i, kept in enumerate(IDS):
             split = surviving_input(conn, "left", IDS, set(IDS) - {kept}, original)
             assert split == (UserMessage((TextBlock(f"[Harness: {harness_source(SPECS[i])}]\n{kept}"),)) if valid else None)
+
+
+@pytest.mark.parametrize("evidence", ["boundaries", "envelopes"])
+@pytest.mark.parametrize("handoff", ["", "[Avibe handoff]\n[{newer}]\n[End of Avibe handoff]"])
+@pytest.mark.parametrize("released,no_reply", [(False, False), (True, False), (False, True), (True, True)])
+def test_legacy_batch_keeps_the_report_hint_its_own_release_wrote(engine, released, no_reply, handoff, evidence):
+    """A stored input is projected again on every load; new hint copy must not change its bytes."""
+    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="agent", source_actor=actor,
+                  no_reply=no_reply) for i, actor in zip(IDS, ("ses_main", "sescaller01"), strict=True)]
+    hints = [
+        "Write back when the work is done, when you need a decision, or when a problem changes the plan; not for "
+        f"progress. Report to {name} with `vibe agent run {target} --message-file - <<'MSG_END'`."
+        if released else
+        f"Write back with `vibe send {address} <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress."
+        for name, target, address in (("@<bot:main>", "--bot main", "ses_main"),
+                                      ("#<sescaller01>", "--session-id sescaller01", "sescaller01"))
+    ]
+    if no_reply:
+        hints = ["No reply needed." if released else "No reply needed. If you do not do it, tell the sender."] * 2
+    # A handoff may quote the other wording; only the batch's own header counts.
+    handoff = handoff.format(newer=harness_hint(specs[0], receiver="ses_authority"))
+    prefix = handoff + "\n\n" if handoff else ""
+    with engine.begin() as conn:
+        _batch(conn, IDS, [[], []], specs=specs)
+        for i, spec in zip(IDS, specs, strict=True):
+            events, digest = [], {}
+            if evidence == "envelopes":
+                snapshot = deliveries.message_snapshot(
+                    scope_id=None, session_id="ses_authority", platform="avibe", author="harness", source="harness",
+                    text=i, message_type="harness", metadata={"scheduled_provenance": {"platform_specific": spec}},
+                )
+                events = [{"carry_envelope": [json.dumps(snapshot), i]}]
+                digest = {"dispatch_sha256": "0" * 64}  # The text alone no longer proves its boundaries.
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == i).values(
+                delivery_history_json=json.dumps({"version": 1, "events": events}), **digest))
+        header = "\n".join([f"[Harness: {'; '.join(map(harness_source, specs))}]", *(f"[{hint}]" for hint in dict.fromkeys(hints))])
+        original = UserMessage((TextBlock(f"{prefix}{header}\nleft\n\n---\n\nright"),))
+        for spec, hint, kept in zip(specs, hints, IDS, strict=True):
+            split = surviving_input(conn, "left", IDS, set(IDS) - {kept}, original)
+            assert split == UserMessage((TextBlock(f"{prefix}[Harness: {harness_source(spec)}]\n[{hint}]\n{kept}"),))
 
 
 @pytest.mark.parametrize("opaque", [False, True])

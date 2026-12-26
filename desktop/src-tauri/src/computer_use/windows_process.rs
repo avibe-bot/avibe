@@ -464,6 +464,40 @@ fn command_line(executable: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     Ok(result)
 }
 
+pub(crate) fn driver_environment(policy: &Path, desktop_policy: Option<&Path>) -> Vec<(OsString, OsString)> {
+    // No PATH, credentials, arbitrary CUA switches or parent environment leaks.
+    let mut env: Vec<_> = [
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+    .collect();
+    env.extend([
+        ("CUA_DRIVER_EMBEDDED".into(), "1".into()),
+        ("CUA_DRIVER_RS_TELEMETRY_ENABLED".into(), "0".into()),
+        ("CUA_DRIVER_RS_UPDATE_CHECK".into(), "0".into()),
+        (
+            "CUA_DRIVER_EMBEDDED_HOST_PID".into(),
+            std::process::id().to_string().into(),
+        ),
+        ("CUA_DRIVER_MANAGED_POLICY_FILE".into(), policy.as_os_str().to_owned()),
+        ("CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS".into(), "500".into()),
+    ]);
+    if let Some(path) = desktop_policy {
+        env.push((
+            "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY".into(),
+            path.as_os_str().to_owned(),
+        ));
+    }
+    env
+}
+
 fn environment_block(environment: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
     // Environment keys are deliberately ASCII: the platform and pinned driver
     // keys needed by the eventual adapter are ASCII, with no ambiguous casing.

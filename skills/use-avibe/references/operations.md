@@ -89,7 +89,8 @@ Scheduled tasks:
 
 Agent runs:
 
-- `vibe agent run` — run one Agent job now. Runs are async by default; pass `--sync` only when the CLI should wait.
+- `vibe agent run` — run one Agent job now, in a fresh or forked Session. Runs are async by default; pass `--sync` only when the CLI should wait.
+- `vibe send <bot or session id>` — write to a Bot or an existing Session; `vibe inbox` and `vibe outbox` show what waits.
 - `vibe session reset --session-id <id> --yes` — Owner-only recovery of a stuck Bot; never run without explicit user confirmation in this conversation. Stops its active Turn, clears model context, keeps Session ID, message history, Show Page, memory, routing, Tasks and Watches. Returns a JSON receipt; if unconfirmed, inspect the conversation before retrying.
 - `vibe runs list [--session-id <id> | --global]`, `vibe runs show <id>`, `vibe runs cancel <id>` — inspect and manage concrete Agent Run records
 
@@ -97,7 +98,7 @@ Watches:
 
 - `vibe watch add`, `vibe watch update <id>`, `vibe watch list [--session-id <id> | --global] [--include-finished] [--page N] [--limit N]`, `vibe watch show <id>`, `vibe watch pause <id>`, `vibe watch resume <id>`, `vibe watch remove <id>`
 
-For any subcommand, prefer `<command> --help` before composing a new invocation. Harness commands default to this Agent Session inside an Avibe-injected Agent shell. Use `--session-id` or `--bot` to message an existing Session (steer by default; `--queue` waits), `--same-scope` or `--scope-id` when creating a Session in a visible scope, and `--no-reply` when no answer or read receipt is wanted (delivery is unchanged). Agent Run callback flags are deprecated no-ops; `--sync` still waits inline and failures still notify the sender. Use `--message` / `--message-file` for user messages. `vibe task add` and `vibe watch add` take `--name`; only `vibe task add` takes `--cron` / `--at` / `--timezone`; `vibe agent run` takes `--sync`; and `vibe watch add` takes its own waiter options (`--shell` or a positional command after `--`, `--cwd`, `--timeout`, `--forever`, `--lifetime-timeout`, `--retry-exit-code`, `--retry-delay`). `vibe task add` also accepts `--shell` or a command after `--`, plus `--on-failure {none,agent}` and a per-run `--timeout`; a pure command task takes no session, scope, or agent flags. Do not copy flags between task, watch, and agent-run commands without checking help.
+For any subcommand, prefer `<command> --help` before composing a new invocation. Harness commands default to this Agent Session inside an Avibe-injected Agent shell. Use `vibe send` to message a Bot or an existing Session (steer by default; `--when next` waits), `--same-scope` or `--scope-id` when creating a Session in a visible scope, and `--no-reply` when no answer or read receipt is wanted (delivery is unchanged). Agent Run callback flags are deprecated no-ops; `--sync` still waits inline and failures still notify the sender. `vibe send` reads its text from standard input or `--text-file`; `vibe agent run`, `vibe task add` and `vibe watch add` take `--message` / `--message-file`. `vibe task add` and `vibe watch add` take `--name`; only `vibe task add` takes `--cron` / `--at` / `--timezone`; `vibe agent run` takes `--sync`; and `vibe watch add` takes its own waiter options (`--shell` or a positional command after `--`, `--cwd`, `--timeout`, `--forever`, `--lifetime-timeout`, `--retry-exit-code`, `--retry-delay`). `vibe task add` also accepts `--shell` or a command after `--`, plus `--on-failure {none,agent}` and a per-run `--timeout`; a pure command task takes no session, scope, or agent flags. Do not copy flags between task, watch, and agent-run commands without checking help.
 
 ## macOS login session
 

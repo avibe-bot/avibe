@@ -55,7 +55,7 @@ from core.agent_core.ai._common import (
     usage_counter_error,
     validate_wire_shape,
 )
-from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED, thread_error_fields
+from core.anthropic_thread_errors import THREAD_FIELDS_DIFFER, THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED, thread_error_fields
 from core.agent_core.ai.provider import (
     Done,
     ModelEndpoint,
@@ -272,6 +272,8 @@ class AnthropicAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            image_trial=request.image_trial,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -330,6 +332,12 @@ class AnthropicAdapter(ProviderAdapter):
             def stream_error(body: str) -> ProviderError:
                 nonlocal explicit_thread_refusal
                 fields = thread_error_fields(400, body)
+                if speculative and fields.get("error_code") == THREAD_FIELDS_DIFFER and threads.note_thread_refusal(route, attempt.fixed):
+                    logger.warning(
+                        "The endpoint for %s model %s refused a thread continuation because fields differ; "
+                        "this route and settings use full requests until the process restarts.",
+                        sending.endpoint.provider, sending.endpoint.model_id,
+                    )
                 if speculative and fields.get("error_code") == THREAD_UNSUPPORTED:
                     explicit_thread_refusal = True
                     if not (message_started or visible or assembler.streamed):
@@ -1033,6 +1041,12 @@ class AnthropicAdapter(ProviderAdapter):
                     http_error_status = status
                     threads.record_http_error(attempt.record, status, body, hub=self._gateway)
                     explicit_thread_refusal = attempt.record.get("error_code") == THREAD_UNSUPPORTED
+                    if speculative and attempt.record.get("error_code") == THREAD_FIELDS_DIFFER and threads.note_thread_refusal(route, attempt.fixed):
+                        logger.warning(
+                            "The endpoint for %s model %s refused a thread continuation because fields differ; "
+                            "this route and settings use full requests until the process restarts.",
+                            sending.endpoint.provider, sending.endpoint.model_id,
+                        )
 
                 driver = drive_sse_stream(
                     self._client,
@@ -1043,6 +1057,7 @@ class AnthropicAdapter(ProviderAdapter):
                     cancel=cancel,
                     assembler=assembler,
                     endpoint=sending.endpoint,
+                    image_trial=sending.image_trial,
                     resolver=self._served_hop_resolver,
                     gateway=self._gateway,
                     translate=translate,
@@ -1096,6 +1111,10 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
+                            if event.refusal is not None and event.refusal.kind == "image":
+                                # A plain replay would send the same refused picture. Let the loop change it.
+                                yield event
+                                return
                             if recovering_thread and event.kind != "aborted":
                                 # No retries at the Agent layer, even if this
                                 # failure ordinarily permits them. Never store
@@ -1118,14 +1137,30 @@ class AnthropicAdapter(ProviderAdapter):
                                     ),
                                 )
                                 return
+                            # A create uploaded the actual search history. If the provider identified a
+                            # bad payload, let the Agent repair it instead of replaying the same bytes.
+                            # A thread-format refusal, by contrast, still needs the plain full replay.
+                            refused_body = {}
+                            if encoded_body and not explicit_thread_refusal and (
+                                event.status == 400 or (event.kind == "invalid_request" and event.status is None)
+                            ):
+                                refused_body = await asyncio.to_thread(json.loads, encoded_body)
+                            repair = search_replay_refusal(event, sending, refused_body)
+                            repair_payload = (
+                                speculative and attempt.mode == "create" and repair is not None
+                                and repair.kind in ("opaque_refused", "search_history")
+                                and threads.contains_search(refused_body.get("messages", []))
+                            )
                             if (
                                 speculative
                                 and not replacement
+                                and not repair_payload
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
                                 and not (explicit_thread_refusal and message_started)
                             ):
+                                del refused_body
                                 if response_usage:
                                     attempt.record["discarded_usage"] = usage_to_dict(response_usage)
                                 failed = (
@@ -1169,14 +1204,8 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.partial else None,
                                 )
                                 return
-                            # An SSE refusal can arrive well after headers. Inspect the actual
-                            # submitted delta, not a re-render under possibly changed policy.
-                            refused_body = {}
-                            if encoded_body and (event.status == 400 or (event.kind == "invalid_request" and event.status is None)):
-                                refused_body = await asyncio.to_thread(json.loads, encoded_body)
                             if event.status == 400:
                                 _log_refused_request_shape(sending, refused_body, continuations)
-                            repair = search_replay_refusal(event, sending, refused_body)
                             del refused_body
                             if repair != event.refusal:
                                 event = replace(event, refusal=repair)
@@ -1242,7 +1271,6 @@ class AnthropicAdapter(ProviderAdapter):
                                         if speculative and u is not None else None,
                                         time.monotonic() + threads.PARENT_SECONDS,
                                         terminal_mark,
-                                        attempt.pinned_drop_block,
                                         observation.carry_projection,
                                     ),
                                 )
@@ -1341,6 +1369,8 @@ class AnthropicAdapter(ProviderAdapter):
                     media_loader=self._media_loader,
                     cancel=cancel,
                     endpoint=sending.endpoint,
+                    image_trial=sending.image_trial,
+                    speaks_by_send=sending.speaks_by_send,
                 )
                 if isinstance(prepared, ProviderError):
                     # A paused response keeps what it streamed, as a failed continuation request does.

@@ -176,6 +176,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal/preview"),
     ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal"),
+    ("POST", "/api/remote-access/rebind/damaged-reset/preview"),
+    ("POST", "/api/remote-access/rebind/damaged-reset"),
     ("POST", "/api/remote-access/unbind/preview"),
     ("POST", "/api/remote-access/unbind/commit"),
     ("POST", "/api/remote-access/claims"),
@@ -208,6 +210,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/mail/friends"),
     ("GET", "/api/mail/friends/count"),
+    ("GET", "/api/mail/friends/read"),
     ("POST", "/api/mail/friends/add"),
     ("POST", "/api/mail/friends/answer"),
     ("POST", "/api/mail/friends/withdraw"),
@@ -216,13 +219,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/friends/find"),
     ("POST", "/api/mail/friends/edit"),
     ("POST", "/api/mail/friends/unblock"),
-    ("GET", "/api/topics/capability"),
-    ("GET", "/api/topics"),
-    ("POST", "/api/topics"),
-    ("GET", "/api/topics/{topic_id}/messages"),
-    ("POST", "/api/topics/{topic_id}/messages"),
-    ("PATCH", "/api/topics/{topic_id}"),
-    ("POST", "/api/topics/{topic_id}/read"),
+    ("POST", "/api/mail/friends/block"),
+    ("GET", "/api/mail/quiet"),
+    ("GET", "/api/mail/quiet/letter"),
+    ("GET", "/api/mail/strangers"),
+    ("GET", "/api/mail/strangers/stranger"),
+    ("POST", "/api/mail/quiet/hand_over"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -530,7 +532,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only Bot removal preview.
     # + 1 Viewer archived chat list.
     # + 10 direct Owner friendship methods.
-    assert len(endpoints) == 524
+    # + 4 direct Owner quiet letter methods.
+    # + 2 Owner-only damaged remote-access reset methods (local operator).
+    assert len(endpoints) == 526
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
