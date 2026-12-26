@@ -63,6 +63,8 @@ export interface Quote {
   kind?: 'image' | 'file';
   name?: string;
   sentence?: boolean;
+  /** He chose to quote it (the bar's 引用): shown wherever it stands. */
+  chosen?: boolean;
   changed?: boolean;
 }
 
@@ -152,8 +154,8 @@ function createLab() {
   const quoted = (row: WorkbenchMessage): WorkbenchMessage => {
     if (!state.draft) return row;
     const quote = quoteOf(state.draft.id, state.draft.text);
-    state = { ...state, draft: null };
-    return quote ? ({ ...row, quote } as WorkbenchMessage) : row;
+    set({ draft: null });
+    return quote ? ({ ...row, quote: { ...quote, chosen: true } } as WorkbenchMessage) : row;
   };
   const endTurn = () => {
     turnOpen = false;

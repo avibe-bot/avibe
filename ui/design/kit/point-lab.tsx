@@ -483,7 +483,7 @@ function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { na
     else {
       memory.flown = answer.id;
       const face = to.bubble.previousElementSibling?.firstElementChild as HTMLElement | null | undefined;
-      if (from && face) fly(root, from, face, state.eyes);
+      if (from && face) fly(from, face, state.eyes);
     }
   }
   if (first && answer) memory.flown = answer.id;
@@ -504,28 +504,46 @@ function apply(root: HTMLElement, state: LabState, memory: Memory, partner: { na
     const parts = partsOf(root, each.id);
     if (!parts) return;
     const between = index === 0 || rows[index - 1].id !== each.quote.message_id;
-    drawQuote(each.id, parts, each.quote.sentence || between || each.quote.state !== 'ok' ? each.quote : null);
+    drawQuote(each.id, parts, each.quote.sentence || each.quote.chosen || between || each.quote.state !== 'ok' ? each.quote : null);
   });
   drawDraft(state);
   void partner;
 }
 
-/** The eyes leave the pill and become the answer's face. */
-function fly(root: HTMLElement, from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
-  const home = root.getBoundingClientRect();
-  const start = from.getBoundingClientRect();
-  const end = face.getBoundingClientRect();
+/** Where an element stands inside `home`, by the page's own layout: a row still on its way in, or a
+ *  transcript that scrolls to show it, does not move the answer. */
+function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } | null {
+  let x = 0;
+  let y = 0;
+  let at: HTMLElement | null = el;
+  while (at && at !== home) {
+    x += at.offsetLeft;
+    y += at.offsetTop;
+    at = at.offsetParent as HTMLElement | null;
+  }
+  return at === home ? { x, y } : null;
+}
+
+/** The eyes leave the pill and become the answer's face. They travel inside the transcript, so that they
+ *  go with it when it scrolls to show the answer. */
+function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
+  const home = face.closest<HTMLElement>('[data-message-id]')?.parentElement;
+  if (!home) return;
+  home.style.position = 'relative';
+  const start = placeIn(from, home);
+  const end = placeIn(face, home);
+  if (!start || !end) return;
   const ghost = document.createElement('span');
-  ghost.className = 'pointer-events-none absolute z-[70] grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
+  ghost.className = 'pointer-events-none absolute z-20 grid place-items-center rounded-full border border-edge bg-surface shadow-elevation-0';
   ghost.style.width = '22px';
   ghost.style.height = '22px';
-  ghost.style.left = `${start.left + start.width / 2 - 11 - home.left}px`;
-  ghost.style.top = `${start.top + start.height / 2 - 11 - home.top}px`;
+  ghost.style.left = `${start.x + from.offsetWidth / 2 - 11}px`;
+  ghost.style.top = `${start.y + from.offsetHeight / 2 - 11}px`;
   ghost.innerHTML = eyesHtml(mode);
-  root.appendChild(ghost);
-  const dx = end.left + end.width / 2 - (start.left + start.width / 2);
-  const dy = end.top + end.height / 2 - (start.top + start.height / 2);
-  const grow = end.width / 22 || 1;
+  home.appendChild(ghost);
+  const dx = end.x + face.offsetWidth / 2 - (start.x + from.offsetWidth / 2);
+  const dy = end.y + face.offsetHeight / 2 - (start.y + from.offsetHeight / 2);
+  const grow = face.offsetWidth / 22 || 1;
   // The face appears as the eyes arrive; the name waits for what travels across its place.
   play(face, [{ opacity: 0 }, { opacity: 0, offset: 0.8 }, { opacity: 1 }], 360, { easing: 'linear' });
   for (const beside of Array.from(face.parentElement?.children ?? [])) {
