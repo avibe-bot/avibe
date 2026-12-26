@@ -22,6 +22,7 @@ import {
   readLocalStoreWindow,
   recordLocalStoreMediaMeta,
   recordLocalStorePage,
+  recordLocalStoreSession,
   recordLocalStoreStreamRow,
   patchLocalStoreSessionRoute,
   wipeLocalStore,
@@ -832,6 +833,7 @@ describe('revision fence in local store', () => {
     expect(await painted()).toEqual(numbers(1, 40));
     // Nor does one that is older than the last answer of the same kind.
     await page(beginLocalStoreRead('ses_a', start + 9), said, true);
+    await recordLocalStoreSession(beginLocalStoreRead('ses_a', start + 10), session()); // A session read says nothing of it.
     await page(beginLocalStoreRead('ses_a', start + 7), reports, false, 'msg_051');
     expect(await painted()).toEqual(numbers(1, 40));
   });

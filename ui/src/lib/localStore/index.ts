@@ -757,6 +757,7 @@ async function putSession(
       lastActiveAt: laterTime(existing?.lastActiveAt ?? '', session.last_active_at || session.updated_at),
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
+      ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
     }
     : { ...existing!, chrome: undefined, chromeObservedAt: undefined };
   sessions.put({
