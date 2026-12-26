@@ -55,6 +55,31 @@ def _assert_inert(conn, sid):
         assert not conn.scalar(select(table.c.id).where(table.c.session_id == sid))
 
 
+def test_a_reader_of_a_topic_reads_no_mark_of_its_page(topic, management_http):
+    """The page is for who works in the topic. So are the notes on it, though they stand in the transcript."""
+    import json
+
+    from core.show_session_events import ShowSessionEventStore
+    from vibe import ui_server
+
+    sid, _ = topic
+    store = ShowSessionEventStore()
+    try:
+        store.append(sid, {'id': 'show_evt_note', 'type': 'human.annotation.created',
+                           'annotation': {'intent': 'comment', 'comment': 'Zebranote'}})
+    finally:
+        store.close()
+    for role in ('viewer', 'member'):
+        read = management_http(role)('GET', f'/api/sessions/{sid}/messages')
+        assert read.status_code == 200 and ('Zebranote' in read.text) is (role == 'member')
+        found = management_http(role)('GET', '/api/search/messages?q=Zebranote').get_json()['total']
+        assert found == int(role == 'member')
+        who = AuthorizationContext(instance_role=role, is_remote=True, subject=role)
+        for kind in ('tool_call', 'assistant'):  # What the partner does is told to who manages it, in its main chat.
+            frame = json.dumps({'type': 'message.new', 'data': {'session_id': sid, 'type': kind, 'text': 'step'}})
+            assert ui_server._workbench_event_visible_to_context(who, 'message.new', frame) is (role == 'member')
+
+
 def test_no_copy_of_a_partner_and_nothing_to_retry_in_a_topic(topic, management_http):
     """What became of a Turn, and its Retry, stand in the main chat alone."""
     sid, _ = topic

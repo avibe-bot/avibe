@@ -3518,6 +3518,7 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
 
 
 _BOT_CONVERSATION_READS = frozenset({"", "/bootstrap", "/messages", "/messages/find", "/activity", "/turn-state"})
+_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "attachments", "queue", "draft"})
 
 
 @app.before_request
@@ -3545,19 +3546,23 @@ def enforce_project_role_capabilities():
             return jsonify({'code': 'not_found'}), 404
         # A topic has what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
-    if context is None or manages(context):
-        return None
-    if resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
+    if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
         session_id = resource[1]
         suffix = "".join(f"/{rest}" for rest in request.path.split("/", 4)[4:])
+        talk = suffix.split("/")[1] in _BOT_CONVERSATION if suffix else request.method in {"GET", "HEAD"}
         with _projects_engine().connect() as conn:
             if is_bot_session(conn, session_id):
-                if project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=True) is None:
+                gone = project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=True) is None
+                if gone and (talk or not manages(context)):  # Nobody talks to a partner that was removed.
                     return jsonify({"ok": False, "error": "not_found"}), 404
+                if manages(context):
+                    return None
                 if not (request.method in {"GET", "HEAD"} and suffix in _BOT_CONVERSATION_READS
                         or (request.method, suffix) == ("POST", "/mark-read")):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
+    if context is None or manages(context):
+        return None
 
     from vibe.authorization import required_instance_role
 
@@ -16456,11 +16461,8 @@ def sessions_queue_remove(session_id: str, message_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
 async def sessions_queue_send_now(session_id: str, message_id: str):
     """Promote the exact queue head represented by the clicked row."""
-    from storage import message_deliveries
-    from storage.agent_session_rows import is_bot_session
     from vibe import internal_client
 
-    context = getattr(g, "authorization_context", None)
     message_id = heard_id(session_id, message_id)
     if (person := await _person_of(session_id)) is None:
         return _nobody_there()
@@ -16661,7 +16663,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return False  # What a partner remembers of a topic. Its steps are told in its main chat, below.
     if is_partner_topic(session_id) and event_type != "show.event":  # Its page has a rule of its own, below.
         # What still waits and its page are for who may work in it. Everything else, whoever reads the topic.
-        if (event_type == 'queue.updated' or data.get('event') == 'show_event') and not manages(context):
+        if (step or event_type == 'queue.updated' or data.get('event') == 'show_event') and not manages(context):
             return False
         return _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":

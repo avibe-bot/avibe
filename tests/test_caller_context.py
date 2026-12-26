@@ -554,9 +554,11 @@ def test_remote_workbench_caller_without_matching_snapshot_fails_closed() -> Non
 
 
 @pytest.mark.parametrize(
-    "trigger", ["scheduled", "watch", "hook", "webhook", "agent_run", "callback"]
+    "trigger,author", [*((kind, "scheduled") for kind in ("scheduled", "watch", "hook", "webhook", "agent_run", "callback")),
+                       # Who stands on the message is a mark on a Show Page, a retry, a definition: never a person.
+                       ("scheduled", "tsk_member123"), ("backend_failure_retry", "workbench"), (None, "show_evt_1")]
 )
-def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger) -> None:
+def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(trigger, author) -> None:
     from modules.im import MessageContext
 
     snapshot = {
@@ -572,7 +574,7 @@ def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(tr
                 "message_metadata": {"resource_user_context": snapshot},
             }
         ),
-        message=MessageContext(user_id="scheduled", channel_id="task-1", platform="avibe"),
+        message=MessageContext(user_id=author, channel_id="task-1", platform="avibe"),
         fallback_platform="avibe",
     )
 
@@ -582,7 +584,8 @@ def test_harness_remote_editor_uses_persisted_snapshot_without_owner_fallback(tr
 
 
 @pytest.mark.parametrize("snapshot", [{}, {"vibe_instance_role": "editor"}, "invalid"])
-def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snapshot) -> None:
+@pytest.mark.parametrize("author", ["scheduled", "show_evt_1", "workbench"])
+def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snapshot, author) -> None:
     from modules.im import MessageContext
 
     context = caller_context_from_platform_payload(
@@ -592,7 +595,7 @@ def test_scheduled_missing_or_malformed_snapshot_never_becomes_local_owner(snaps
                 "message_metadata": {"resource_user_context": snapshot},
             }
         ),
-        message=MessageContext(user_id="scheduled", channel_id="task-1", platform="avibe"),
+        message=MessageContext(user_id=author, channel_id="task-1", platform="avibe"),
         fallback_platform="avibe",
     )
 

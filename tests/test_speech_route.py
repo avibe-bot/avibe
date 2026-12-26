@@ -303,7 +303,7 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
         topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
-    visible = not marked or source == 'owner'
+    visible = not marked or role != 'viewer'
     with engine.begin() as conn:
         accept(conn, tid)
         raw = messages.get_message(conn, row['id'])

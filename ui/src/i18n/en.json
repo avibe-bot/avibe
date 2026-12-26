@@ -5090,6 +5090,7 @@
       "mainBotUnavailableFeedbackDraft": "Please report this problem to Avibe: the main Bot's data is damaged (code {{code}}, version {{version}}).",
       "mainBotUnavailableFeedbackDraftNoVersion": "Please report this problem to Avibe: the main Bot's data is damaged (code {{code}}).",
       "inputPlaceholder": "Tell the agent what you want…",
+      "noProjectForChat": "No projects yet — add one before starting a chat",
       "computerUse": {
         "off": "Computer Use is off",
         "offDetail": "Turn it on from the Avibe icon in the menu bar.",

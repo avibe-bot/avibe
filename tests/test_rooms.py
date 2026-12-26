@@ -12,7 +12,7 @@ import pytest
 
 from storage import message_deliveries as store, messages_service, topic_list_setting, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
-from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import accept, create, end, local_owner, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
@@ -342,6 +342,41 @@ def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door
     with engine.connect() as conn:
         after = store.get_delivery(conn, row['id'])
     assert after['turn_id'] not in (None, tid)
+
+
+@pytest.mark.parametrize('door', ['send_now', 'deliver'])
+@pytest.mark.parametrize('first,then', [('owner', 'member'), ('member', 'owner'), ('member', 'member'), ('local', 'owner')])
+def test_words_join_a_turn_only_of_the_person_it_runs_for(talk, here, management_http, first, then, door):  # noqa: F811
+    """A Turn's commands run with the rights of the person it began for. Another manager's words get a Turn of their own."""
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    says = {'owner': owner, 'member': management_http('member'), 'local': local_owner()}
+    send(says[first], here, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+    asked = send(says[then], here, 'And this', 'b')
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: (tid, 'native')
+    manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        if door == 'send_now':
+            assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                      values={'state': 'queued'})
+    call = (manager.send_now(PERSON, expected_delivery_id=row['id']) if door == 'send_now'
+            else manager.deliver(manager._request_from_delivery(row), context=_context()))
+    try:
+        asyncio.run(call)
+    except AssertionError as steered:
+        assert 'steered' in str(steered)
+    joined = {first, then} != {'owner', 'member'}
+    assert manager._steer.await_count == int(joined)
+    if not joined:
+        assert waiting(owner, here) == [asked['id']]
 
 
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():

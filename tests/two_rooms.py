@@ -78,7 +78,7 @@ def hearer(room: str) -> str:
         return rooms.place(conn, room).person or room
 
 
-def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="queued", priority="p3", did=None) -> dict:
+def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="queued", priority="p3", did=None, metadata=None) -> dict:
     """A person's message in this room that the hearer has not taken yet."""
     from storage import rooms
 
@@ -87,7 +87,7 @@ def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="que
     did = heard_id(room, did or store.new_delivery_id())
     store.insert_delivery(conn, delivery_id=did, session_id=person, priority=priority, state=state, dispatch_text=text, now=now,
                           snapshot=store.message_snapshot(scope_id=scope_id, session_id=person, platform="avibe",
-                                                          author="user", source="user", text=text, room_id=where.topic))
+                                                          author="user", source="user", text=text, room_id=where.topic, metadata=metadata))
     return store.get_delivery(conn, did)
 
 

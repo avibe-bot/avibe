@@ -92,7 +92,7 @@ async def test_topic_reader_gets_text_but_no_revision_coordinates_or_witness(tal
     (sid, mid), = await _answers(talk, 'main')
     _start(engine)
     assert _call(engine, f'{mid}@1', 'updated')['changed']
-    reader = AuthorizationContext(instance_role='member')
+    reader = AuthorizationContext(instance_role='viewer')
     with engine.connect() as conn:
         row = conn.exec_driver_sql('SELECT * FROM messages WHERE id=?', (mid,)).mappings().one()
         message = messages_service._row_to_payload(row, revisions=revision_display.Projection(conn, reader))

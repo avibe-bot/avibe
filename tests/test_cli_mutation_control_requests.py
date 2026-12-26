@@ -136,18 +136,18 @@ def _spoken_setting(args, response, capsys):
 
 
 @pytest.mark.asyncio
-async def test_speaking_requires_room_owner_even_for_queries(controller, capsys):
+async def test_speaking_is_for_who_manages_the_instance_even_for_queries(controller, capsys):
     from tests.scenarios.permissions.test_cli_invocation_authority import _caller_env, _pair_instance
 
     _pair_instance()
-    for role in ('member', 'owner'):  # A delegated owner with email access is not the room owner.
+    for role in ('viewer', 'member', 'owner'):
         env = {**_caller_env(role), 'AVIBE_SESSION_ID': 'ses1234567890'}
         assert cli._cli_invocation_authority(env).instance_role == role
         for suffix in ([], ['on']):
             request = _request('bot.speaking', ['bot', 'speaking', 'main', *suffix], env=env)
             response = await handle_control_request(controller, request.to_payload())
             payload = _spoken_setting(SimpleNamespace(**request.arguments), response, capsys)
-            assert payload == dict(ok=False, code='owner_only')
+            assert (payload.get('code') == 'owner_only') is (role == 'viewer'), payload
 
 
 @pytest.mark.parametrize("operation", sorted(_ARGV))
@@ -511,9 +511,8 @@ async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(cont
             "task.add", ["task", "add", "--cron", "0 * * * *", "--shell", "./sync.sh"],
             env={"AVIBE_SESSION_ID": f"ses-caller-{index}"}, cwd=str(cwd),
         ))
-    # An admitted remote Member naming an Owner-only Bot Session is refused only
-    # if its own authority, not the service's Owner default, reaches the worker.
-    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("member"))
+    # A remote Viewer is refused only if its own authority, not the service's Owner default, reaches the worker.
+    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("viewer"))
     requests.append(_request(
         "task.add", ["task", "add", "--cron", "0 * * * *", "--message", "hi", "--session-id", hidden],
         env=remote.to_env(),
@@ -529,7 +528,7 @@ async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(cont
         stored = controller.scheduled_task_service.store.get_task(reply["payload"]["definition"]["id"])
         assert stored.cwd == request.cwd
         assert stored.metadata["created_by"]["caller"]["session_id"] == request.caller_env["AVIBE_SESSION_ID"]
-    assert replies[2]["payload"]["code"] == "session_not_found"
+    assert replies[2]["payload"]["code"] == "instance_access_forbidden"
     assert len(controller.scheduled_task_service.store.list_tasks()) == 2
     assert dict(os.environ) == env_before
     assert os.getcwd() == cwd_before

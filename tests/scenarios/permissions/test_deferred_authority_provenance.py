@@ -736,10 +736,10 @@ def test_permissions_027_an_unreachable_session_is_refused_before_the_reservatio
         _reserve_dispatch(turn_targets.reachable, "show_evt_viewer_refused", _org_viewer())
     assert viewer_refused.value.code == "session_access_forbidden"
 
-    # Bot sessions are Owner-only: a Member gets "not found" before any write.
+    # A partner's Session is no exception for a Viewer.
     with pytest.raises(ShowSessionEventError) as bot_refused:
-        _reserve_dispatch(turn_targets.bot_session, "show_evt_bot_refused", _org_member())
-    assert bot_refused.value.code == "session_not_found"
+        _reserve_dispatch(turn_targets.bot_session, "show_evt_bot_refused", _org_viewer())
+    assert bot_refused.value.code == "session_access_forbidden"
 
     with turn_targets.engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(show_session_events_table)).scalar_one() == 0
@@ -761,7 +761,8 @@ def test_permissions_027_an_unreachable_session_is_refused_before_the_reservatio
 def test_permissions_027_local_and_management_callers_keep_the_same_targets(turn_targets, caller):
     """PERMISSIONS-027: the new refusal narrows nobody who could already reach the session."""
     context = None if caller == "local" else _remote(caller, instance_kind="organization")
-    event = _reserve_dispatch(turn_targets.standalone, f"show_evt_{caller}", context)
+    for session_id in (turn_targets.standalone, turn_targets.bot_session):
+        event = _reserve_dispatch(session_id, f"show_evt_{caller}_{session_id}", context)
 
     stored = _stored_delivery_metadata(event["delivery_id"])
     assert (RESOURCE_USER_CONTEXT_METADATA_KEY in stored) is (caller != "local")
@@ -785,7 +786,7 @@ def test_permissions_027_the_cli_fails_the_command_when_its_reservation_is_refus
 
     for session_id, context, event_id in (
         (turn_targets.reachable, _org_viewer(), "show_evt_cli_viewer_refused"),
-        (turn_targets.bot_session, _org_member(), "show_evt_cli_member_bot_refused"),
+        (turn_targets.bot_session, _org_viewer(), "show_evt_cli_viewer_bot_refused"),
     ):
         exit_code = _run_cli(
             monkeypatch,

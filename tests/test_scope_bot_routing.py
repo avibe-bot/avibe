@@ -19,7 +19,7 @@ from vibe import api
 from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, instance_owner_context, invocation_authority
 
 OWNER = instance_owner_context()
-MEMBER = AuthorizationContext(instance_role="member")
+VIEWER = AuthorizationContext(instance_role="viewer")
 CHANNEL = {"platform": "telegram", "scope": "channel", "id": "chat"}
 TOPIC = {**CHANNEL, "scope": "thread", "thread_id": "7"}
 DM = {"platform": "telegram", "scope": "user", "id": "pat"}
@@ -143,15 +143,15 @@ def test_invalid_and_lapsed_bot_bindings_never_resolve_as_agents(store):
     assert patch(CHANNEL, bot="receiver", routing={"bot_handle": None})["require_bind"] is True
 
 
-def test_only_explicit_owner_can_set_replace_or_clear_even_when_bind_gate_is_off(store):
+def test_only_who_manages_the_instance_can_set_replace_or_clear_even_when_bind_gate_is_off(store):
     with BotService() as bots:
         bots.create_bot(display_name="Other", handle="other")
     for previous, next_handle in ((None, "main"), ("main", "other"), ("other", None)):
         changes = {"routing": {"bot_handle": next_handle}, "require_bind": False}
         revision = store._service.current_revision()
         with invocation_authority(OWNER):  # ambient CLI authority is not a Web identity
-            for caller in (MEMBER, None):
-                with pytest.raises(InstanceAuthorizationError, match="owner"):
+            for caller in (VIEWER, None):
+                with pytest.raises(InstanceAuthorizationError, match="member"):
                     patch(CHANNEL, context=caller, bot=previous, **changes)
         assert store._service.current_revision() == revision
         row = patch(CHANNEL, bot=previous, **changes)
@@ -369,7 +369,7 @@ def test_bulk_import_cannot_install_or_displace_a_bot(store, monkeypatch):
             (api.save_thread_settings, {"channel_id": "chat", "thread_id": "7", "settings": data}),
             (api.save_users, {"users": {"pat": {"routing": data.get("routing")}}}),
         ):
-            for caller, error in ((MEMBER, InstanceAuthorizationError), (OWNER, StaleScopeAgentBindingError)):
+            for caller, error in ((VIEWER, InstanceAuthorizationError), (OWNER, StaleScopeAgentBindingError)):
                 with pytest.raises(error):
                     fn({"platform": "telegram", **payload}, user_context=caller)
         if data is route:
@@ -377,7 +377,7 @@ def test_bulk_import_cannot_install_or_displace_a_bot(store, monkeypatch):
                 patch(scope, routing=route["routing"], **({} if scope == DM else {"require_bind": False}))
     with pytest.raises(StaleScopeAgentBindingError):
         api.save_settings({"platform": "telegram", "channels": {}}, user_context=OWNER)
-    for caller in (None, MEMBER):
+    for caller in (None, VIEWER):
         with pytest.raises(InstanceAuthorizationError):
             api.remove_user("pat", "telegram", user_context=caller)
     assert api.remove_user("pat", "telegram", user_context=OWNER)["ok"]
@@ -386,16 +386,16 @@ def test_bulk_import_cannot_install_or_displace_a_bot(store, monkeypatch):
 def test_topic_overrides_cannot_mask_or_expose_a_bot_or_be_removed_by_parent_delete(store):
     """TELEGRAM-TOPIC-002: a topic without settings inherits the channel's destination."""
     patch(CHANNEL, routing={"bot_handle": "main"}, require_bind=False)
-    for caller in (None, MEMBER):
+    for caller in (None, VIEWER):
         with pytest.raises(InstanceAuthorizationError):
             patch(TOPIC, context=caller, enabled=True)
     patch(TOPIC, bot="main", routing={"agent_name": "pm"})
     with pytest.raises(InstanceAuthorizationError):
-        api.delete_thread_settings("telegram", "chat", "7", user_context=MEMBER)
+        api.delete_thread_settings("telegram", "chat", "7", user_context=VIEWER)
     assert api.delete_thread_settings("telegram", "chat", "7", user_context=OWNER)["removed"]
     patch(CHANNEL, bot="main", routing={"bot_handle": None})
     patch(TOPIC, routing={"bot_handle": "main"}, require_bind=False)
-    for caller in (None, MEMBER):
+    for caller in (None, VIEWER):
         with pytest.raises(InstanceAuthorizationError):
             api.delete_channel_scope("telegram", "chat", user_context=caller)
     assert api.delete_channel_scope("telegram", "chat", user_context=OWNER)["ok"]
