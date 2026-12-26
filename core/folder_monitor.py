@@ -100,14 +100,7 @@ class FolderMonitor:
 
     def changed(self, path, state):
         if state:
-            if path not in self.live:
-                # A tool names its own directory, not necessarily the project. Only
-                # the enclosing root's own probe may speak for the whole project.
-                for parent in Path(path).parents:
-                    if str(parent) in self.live:
-                        self.probe(str(parent))
-                        return
-            if path not in self.live or (path not in self.silent and path not in self.probes):
+            if path in self.live and path not in self.silent and path not in self.probes:
                 self.refresh = True
             self.silent[path] = state
         else:
@@ -210,7 +203,8 @@ class FolderMonitor:
             while True:
                 self.wake.clear()
                 try:
-                    if self.refresh or (self.silent and self.loop.time() >= retry):
+                    unknown = self.silent.keys() - self.live
+                    if self.refresh or unknown or (self.silent and self.loop.time() >= retry):
                         full, self.refresh = self.refresh, False
                         self.live = await asyncio.to_thread(_in_use) | self.waiting
                         self.waiting.clear()
@@ -218,6 +212,13 @@ class FolderMonitor:
                         if default:
                             self.live.add(os.path.abspath(os.path.expanduser(default)))
                         self.known.intersection_update(self.live)
+                        # Only classify a tool path after discovering new Session roots.
+                        for path in unknown - self.live:
+                            self.silent.pop(path, None)
+                            for parent in Path(path).parents:
+                                if str(parent) in self.live:
+                                    self.probe(str(parent))
+                                    break
                         for path in self.live if full else self.live.intersection(self.silent):
                             self.probe(path)
                         retry = self.loop.time() + 15

@@ -242,6 +242,25 @@ async def test_folder_nested_tool_failure_only_counts_if_project_probe_confirms(
 
 
 @pytest.mark.asyncio
+async def test_folder_new_nested_session_outage_is_not_a_tool_report(start, tmp_path, monkeypatch):
+    project = tmp_path / 'detached'
+    async with start(tmp_path, detached=(project,)) as service:
+        await until(lambda: str(tmp_path) in service.known and not service.probes)
+        # A new Session is using a root below the already-known default directory.
+        monkeypatch.setattr(fm, '_in_use', lambda: {str(tmp_path), str(project)})
+        try:
+            await service.probe(str(project))
+            await until(lambda: service.snapshot and not service.probes)
+            assert [r['folder'] for r in service.snapshot] == [str(project)]
+            assert not await service.blocked(str(tmp_path))
+            project.mkdir()
+            await service.probe(str(project))
+            await until(lambda: not service.snapshot)
+        finally:
+            report_folder(project, None)
+
+
+@pytest.mark.asyncio
 async def test_folder_long_read_does_not_hide_a_disconnected_neighbour(start, tmp_path, monkeypatch):
     import threading
 
