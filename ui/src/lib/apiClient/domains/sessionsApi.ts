@@ -17,6 +17,8 @@ import {
   createSessionDraftsController,
   sessionDraftServerState,
 } from '../sessionDrafts';
+import { joinDraft, splitDraft } from '../../draftWithQuote';
+import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
@@ -33,6 +35,7 @@ import type {
   WorkbenchSessionCreate,
   WorkbenchSessionReadResult,
   WorkbenchSessionUpdate,
+  MessageReaction,
 } from '../types';
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
@@ -174,6 +177,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const reader = sessionDraftQuotes.reader();
       const stored = beginLocalStoreRead(sessionId);
       try {
         const payload = await getJson<WorkbenchSessionBootstrap>(
@@ -194,14 +198,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           return payload;
         }
         const server = sessionDraftServerState(payload?.draft);
-        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        const draft = drafts.persistence.reconcileRead(sessionId, read, server);
+        if (reader === sessionDraftQuotes.reader()) sessionDraftQuotes.read(sessionId, draft, payload?.draft?.quote);
         void drafts.persistence.retry(
           sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
+          (next) => drafts.writeSessionDraft(sessionId, next),
         );
-        return text === server.text
+        return draft === server.text
           ? payload
-          : { ...payload, draft: { ...(payload.draft ?? {}), text } };
+          : { ...payload, draft: { ...(payload.draft ?? {}), text: splitDraft(draft).text } };
       } catch (error) {
         drafts.persistence.releaseRead(sessionId, read);
         throw error;
@@ -506,23 +511,41 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       }
       return res.json();
     },
-    getCachedSessionDraft: (sessionId: string): string | null =>
-      drafts.persistence.peek(sessionId),
+    /** `null` takes his own back. Answers what stands on the message then. */
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null): Promise<{ reactions: MessageReaction[] }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
+      const { payloadJson } = await requestJson<{ reactions: MessageReaction[] }>(
+        path,
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji }) },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!Array.isArray(payloadJson?.reactions)) throw new Error('reaction_not_saved');
+      return payloadJson;
+    },
+    getCachedSessionDraft: (sessionId: string): string | null => {
+      const draft = drafts.persistence.peek(sessionId);
+      if (draft === null) return null;
+      sessionDraftQuotes.read(sessionId, draft, null); // A page that opens without the instance finds both.
+      return splitDraft(draft).text;
+    },
     cacheSessionDraft: (sessionId: string, text: string): void => {
       drafts.recheckSealedReader();
-      drafts.persistence.cache(sessionId, text);
+      drafts.persistence.cache(sessionId, joinDraft(text, sessionDraftQuotes.target(sessionId)));
     },
     getSessionDraft: async (sessionId: string): Promise<{ text: string }> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const reader = sessionDraftQuotes.reader();
       try {
         const payload = await getJson(`/api/sessions/${encodeURIComponent(sessionId)}/draft`);
         const server = sessionDraftServerState(payload);
-        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        const draft = drafts.persistence.reconcileRead(sessionId, read, server);
+        if (reader === sessionDraftQuotes.reader()) sessionDraftQuotes.read(sessionId, draft, payload?.quote);
         void drafts.persistence.retry(
           sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
+          (next) => drafts.writeSessionDraft(sessionId, next),
         );
-        return { text };
+        return { text: splitDraft(draft).text };
       } catch (error) {
         drafts.persistence.releaseRead(sessionId, read);
         throw error;
@@ -531,7 +554,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     setSessionDraft: (sessionId: string, text: string): Promise<{ ok: boolean }> =>
       drafts.persistence.save(
         sessionId,
-        text,
+        joinDraft(text, sessionDraftQuotes.target(sessionId)),
         (draft) => drafts.writeSessionDraft(sessionId, draft),
       ),
     reconcileSessionDraftAfterSend: (

@@ -294,6 +294,9 @@ export type WorkbenchEventHandlers = {
   onError?: (err: Event) => void;
 };
 
+/** `by`: the partner whose chat it is, or a person. `mine`: this reader's own. */
+export type MessageReaction = { emoji: string; by: 'agent' | 'user'; mine?: boolean };
+
 /** The message another one points at, as this reader may see it now. */
 export type MessageQuote = {
   message_id: string;
@@ -305,9 +308,20 @@ export type MessageQuote = {
   text?: string;
   kind?: 'image' | 'file';
   name?: string | null;
+  /** The words are a sentence somebody picked, not the message by its first line. */
+  picked?: boolean;
+  /** The message says more than the words here. */
+  more?: boolean;
+  /** In a draft and in what still waits: the picked words, to send again. */
+  selection?: string | null;
   /** The partner named the message it answers; nobody chose to show it. Worth showing when something stands between. */
   answers?: boolean;
+  /** Which `> ` lines of the answer are words of his, and of which message. */
+  sentences?: QuotedSentence[];
 };
+
+/** `lines` lines from `line` on, counted from 0, of the text that quotes. */
+export type QuotedSentence = { line: number; lines: number; text: string; message_id: string };
 
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {
@@ -317,6 +331,8 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
   seen_at?: string;
+  /** Emojis put on it, in the order they came. */
+  reactions?: MessageReaction[];
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;
@@ -510,7 +526,7 @@ export type WorkbenchSessionBootstrap = {
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];
-  draft: { text: string; updated_at: string | null };
+  draft: { text: string; updated_at: string | null; quote?: MessageQuote };
   turn_state: SessionRuntimeState;
   unread_count?: number;
   first_unread_message_id?: string | null;

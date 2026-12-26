@@ -158,7 +158,7 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.pointerDown(button, press);
     fireEvent.pointerUp(button, press);
 
-    expect(consumer).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(consumer.mock.calls).toEqual([action === 'quote' ? [TEXT, null] : [TEXT]]);
     expect(screen.queryByRole('toolbar')).toBeNull();
   });
 
@@ -179,6 +179,25 @@ describe('chat selection action gesture lifetime', () => {
     expect(screen.queryByRole('toolbar')).not.toBeNull();
     act(() => vi.advanceTimersByTime(800));
     expect(screen.queryByRole('toolbar')).toBeNull();
+  });
+
+  it('quotes a mention as whom it names, not as the name it shows', () => {
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}>
+          <div data-message-id="one"><div data-message-bubble="">
+            Ask <span data-bot-mention="main">Cheese</span> or <span data-agent-mention="vibey">Vibey</span> in <span data-session-mention="sesabc1234567">A title</span>.
+          </div></div>
+        </div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} onAskInNew={ask} />
+      </>,
+    );
+    selectContainer(containerRef.current!.querySelector<HTMLDivElement>('[data-message-bubble]')!);
+    const button = screen.getByRole('button', { name: 'chat.selection.quote' });
+    fireEvent.pointerDown(button, press);
+    fireEvent.pointerUp(button, press);
+    expect(quote.mock.calls).toEqual([['Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.', 'one']]);
   });
 
   it('copies the Markdown the selection was rendered from', async () => {
@@ -328,6 +347,34 @@ describe('chat selection action gesture lifetime', () => {
     expect(screen.queryByRole('button', { name: 'chat.selection.quote' })).not.toBeNull();
   });
 
+  it.each([
+    ['in one bubble', 0, 'one'],
+    ['in one bubble, up to the start of the next', 1, 'one'],
+    ['across a whole other one', 2, null],
+  ])('names the message when the words stand %s', (_, end, from) => {
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}>
+          {['one', 'two', 'three'].map((id) => (
+            <div key={id} data-message-id={id}><div data-message-bubble=""><Markdown content={`Words of ${id}`} /></div></div>
+          ))}
+        </div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} />
+      </>,
+    );
+    const words = (id: string) => screen.getByText(`Words of ${id}`).firstChild!;
+    const range = document.createRange();
+    range.setStart(words('one'), 0);
+    if (end) range.setEnd(words(end === 1 ? 'two' : 'three'), 0);
+    else range.setEnd(words('one'), 5);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    settle();
+    fireEvent.click(screen.getByRole('button', { name: 'chat.selection.quote' }));
+    expect(quote.mock.calls[0][1]).toBe(from);
+  });
+
   it('selects the whole bubble on desktop and stays up over the new selection', async () => {
     coarsePointer = false;
     const container = mountBubble();
@@ -360,7 +407,7 @@ describe('chat selection action gesture lifetime', () => {
     clearSelection();
     fireEvent.pointerUp(button, press);
 
-    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT, null);
     expect(screen.queryByRole('toolbar')).toBeNull();
   });
 
@@ -381,7 +428,7 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.pointerDown(nextButton, press);
     fireEvent.pointerUp(nextButton, press);
 
-    expect(quote).toHaveBeenCalledExactlyOnceWith(NEXT_TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(NEXT_TEXT, null);
   });
 
   it('recomputes after a deferred press is released outside the button', () => {
@@ -404,7 +451,7 @@ describe('chat selection action gesture lifetime', () => {
     act(() => vi.advanceTimersByTime(800));
     fireEvent.pointerUp(button, press);
 
-    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT, null);
   });
 
   it('preserves a complete gesture across selectionchange', () => {
@@ -415,7 +462,7 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent(document, new Event('selectionchange'));
     fireEvent.pointerUp(button, press);
 
-    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT, null);
   });
 
   it('cancels a pending recompute when a press defers selection clearing', () => {
@@ -433,7 +480,7 @@ describe('chat selection action gesture lifetime', () => {
 
     fireEvent.pointerUp(button, press);
 
-    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT, null);
   });
 
   it.each([
@@ -616,7 +663,7 @@ describe('chat selection action gesture lifetime', () => {
   ] as const)('activates %s from a click alone, as assistive technology sends', (action, consumer) => {
     mountToolbar();
     fireEvent.click(screen.getByRole('button', { name: `chat.selection.${action}` }));
-    expect(consumer()).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(consumer().mock.calls).toEqual([action === 'quote' ? [TEXT, null] : [TEXT]]);
   });
 
   it('selects the whole bubble from a click alone', () => {
@@ -654,6 +701,6 @@ describe('chat selection action gesture lifetime', () => {
   it.each(['Enter', ' '])('preserves %s keyboard activation', (key) => {
     mountToolbar();
     fireEvent.keyDown(screen.getByRole('button', { name: 'chat.selection.quote' }), { key });
-    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT);
+    expect(quote).toHaveBeenCalledExactlyOnceWith(TEXT, null);
   });
 });

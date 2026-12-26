@@ -138,6 +138,10 @@ const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
 export const withoutReturnedWords = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => (
   quoteAfter(held, next) === next.quote ? next : { ...next, quote: held.quote }
 );
+const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(read.reactions ?? []) !== JSON.stringify(held.reactions ?? [])
+);
+
 const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
 );
@@ -200,6 +204,7 @@ export function patchReadProvenance(
     (existing.author_id == null && incoming.author_id != null) ||
     (existing.seen_at == null && incoming.seen_at != null) ||
     quoteChanged(existing, incoming) ||
+    reactionsChanged(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -223,6 +228,7 @@ export function patchReadProvenance(
       ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
+      ...(reactionsChanged(existing, incoming) ? { reactions: incoming.reactions } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }

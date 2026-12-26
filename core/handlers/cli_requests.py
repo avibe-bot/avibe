@@ -164,8 +164,7 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
-        if operation == 'room.rewrite':
-            required.add('text')
+        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}}.get(operation, set())
         if (arguments.keys() != required or not all(isinstance(v, str) for v in arguments.values())
                 or (arguments['command'], arguments['room_command']) != path):
             raise ValueError('invalid_request')

@@ -10,6 +10,7 @@ import { createContext, useCallback, useContext, useMemo, useState } from 'react
 import type { ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Loader2, Search } from 'lucide-react';
+import { Drawing } from '../EmojiDrawing';
 import clsx from 'clsx';
 import {
   EmojiPicker,
@@ -129,6 +130,8 @@ function rememberSkinTone(tone: SkinTone): void {
 // --- the list ---------------------------------------------------------------
 
 const CurrentEmoji = createContext<string | null>(null);
+/** Shown as the set draws them (`EmojiDrawing`), not as this system does. */
+const Drawn = createContext(false);
 
 const capitalized = (text: string) => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
@@ -148,6 +151,7 @@ const cellClass = 'grid aspect-square shrink-0 basis-[calc(100%/var(--frimousse-
 
 function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
   const selected = useContext(CurrentEmoji) === emoji.emoji;
+  const drawn = useContext(Drawn);
   return (
     <button
       {...props}
@@ -160,7 +164,7 @@ function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
         className,
       )}
     >
-      {emoji.emoji}
+      {drawn ? <Drawing emoji={emoji.emoji} size={26} /> : emoji.emoji}
     </button>
   );
 }
@@ -202,13 +206,15 @@ export interface BotEmojiCatalogProps {
   onBack?: () => void;
   columns: number;
   autoFocus?: boolean;
+  /** Offer these alone, as they are: no skin tones. */
+  only?: ReadonlySet<string>;
 }
 
-export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus }: BotEmojiCatalogProps) {
+export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus, only }: BotEmojiCatalogProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   const [search, setSearch] = useState('');
-  const [recents] = useState(readRecents);
+  const [recents] = useState(() => readRecents().filter((emoji) => !only || only.has(emoji)));
   const [initialSkinTone] = useState(readSkinTone);
 
   const toneLabels = useMemo<Record<SkinTone, string>>(() => ({
@@ -226,7 +232,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
     const support = emojiSupport(catalog);
     const emojis: EmojiData['emojis'] = [];
     for (const [emoji, group, version, flag, en, zh, skins] of catalog) {
-      if (support && (version > support.version || (flag === 1 && !support.flags))) continue;
+      if (only ? !only.has(emoji) : support && (version > support.version || (flag === 1 && !support.flags))) continue;
       const [own, other] = locale === 'zh' && zh.length > 0 ? [zh, en] : [en, zh];
       emojis.push({
         emoji,
@@ -234,7 +240,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         version,
         label: capitalized(own[0] ?? emoji),
         tags: [...own.slice(1), ...other],
-        skins: skins
+        skins: skins && !only
           ? Object.fromEntries(SKIN_TONES.map((tone, index) => [tone, skins[index]])) as Record<(typeof SKIN_TONES)[number], string>
           : undefined,
       });
@@ -251,7 +257,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         dark: toneLabels.dark,
       },
     };
-  }, [locale, t, toneLabels]);
+  }, [locale, t, toneLabels, only]);
 
   const pick = (emoji: string) => {
     rememberRecent(emoji);
@@ -260,11 +266,12 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
 
   return (
     <CurrentEmoji.Provider value={current}>
+      <Drawn.Provider value={Boolean(only)}>
       <EmojiPicker.Root
         locale={locale}
         resolveEmojiData={resolveEmojiData}
         columns={columns}
-        skinTone={initialSkinTone}
+        skinTone={only ? 'none' : initialSkinTone}
         onEmojiSelect={({ emoji }) => pick(emoji)}
         className="flex min-h-0 flex-1 flex-col gap-2"
       >
@@ -291,7 +298,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
               className="h-8 w-full min-w-0 rounded-lg border border-field-edge bg-field pl-8 pr-2.5 text-[13px] text-foreground outline-none transition placeholder:text-muted focus-visible:border-mint/60 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
             />
           </label>
-          <SkinToneButton toneLabels={toneLabels} />
+          {!only && <SkinToneButton toneLabels={toneLabels} />}
         </div>
         {search.trim() === '' && recents.length > 0 && (
           <div className="flex flex-col">
@@ -308,7 +315,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
                     emoji === current ? 'bg-mint-soft ring-[1.5px] ring-inset ring-mint' : 'hover:bg-wash',
                   )}
                 >
-                  {emoji}
+                  {only ? <Drawing emoji={emoji} size={26} /> : emoji}
                 </button>
               ))}
             </div>
@@ -325,6 +332,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
           <EmojiPicker.List components={LIST_COMPONENTS} className="select-none pb-1" />
         </EmojiPicker.Viewport>
       </EmojiPicker.Root>
+      </Drawn.Provider>
     </CurrentEmoji.Provider>
   );
 }

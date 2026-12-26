@@ -1235,6 +1235,7 @@
       "installing": "Installing…",
       "installed": "{{name}} is ready.",
       "installFailed": "Install failed.",
+      "emojiCredit": "Emoji drawings <set>Noto Emoji</set> · Google · <license>CC BY 4.0</license> · modified",
       "backendsTitle": "Agent backends",
       "backendsDetail": "Claude · OpenCode · Codex · Antigravity — managed in the Backends tab.",
       "manageBackends": "Manage in Backends",
@@ -7337,11 +7338,17 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "seen": "Seen",
+    "reactionTimes": "{{emoji}} {{times}}",
+    "react": {
+      "more": "More emojis",
+      "failed": "The emoji was not saved. Try again."
+    },
     "quote": {
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
-      "back": "Back to where you were"
+      "back": "Back to where you were",
+      "drop": "Remove the quote"
     },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",

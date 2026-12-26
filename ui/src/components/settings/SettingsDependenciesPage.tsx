@@ -521,6 +521,16 @@ export const SettingsDependenciesPage: React.FC = () => {
             }
           />
         </div>
+        {/* The drawings of others that the page itself carries (src/assets/noto). */}
+        <p className="mt-4 px-1 text-[11px] text-muted">
+          <Trans
+            i18nKey="settings.dependencies.emojiCredit"
+            components={{
+              set: <a href="https://googlefonts.github.io/noto-emoji-animation/" target="_blank" rel="noreferrer" className="hover:underline" />,
+              license: <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer" className="hover:underline" />,
+            }}
+          />
+        </p>
     </SettingsPageShell>
   );
 };

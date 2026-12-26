@@ -529,6 +529,8 @@ export interface ComposerProps {
   sessionId?: string;
   /** Home drafts stage local files and transcribe voice without a server session. */
   stageMedia?: boolean;
+  /** What stands above the box and goes with the message: the quote he chose. */
+  above?: React.ReactNode;
   /** Focus the textarea on mount (desktop only — skipped on touch devices so it
    *  never pops the on-screen keyboard). The chat composer remounts per session,
    *  so this also covers opening / switching sessions. */
@@ -596,6 +598,8 @@ export interface ComposerHandle {
   handleVoiceShortcut: (event: KeyboardEvent, allowStart: boolean) => boolean;
   /** Return keyboard focus to the composer input (plain textarea or rich editor). */
   focusInput: () => void;
+  /** What stands in the box now. */
+  readText: () => string;
 }
 
 /** A press on one of the box's controls is that control's, never a hold. */
@@ -639,6 +643,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   actions,
   sessionId,
   stageMedia = false,
+  above,
   autoFocus = false,
   onSearchAgents,
   onSearchSessions,
@@ -2303,6 +2308,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (disabledRef.current) return;
       focusInput();
     },
+    readText: () => valueRef.current,
   }));
 
   useLayoutEffect(() => {
@@ -2830,6 +2836,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       className={cn('relative', COMPOSER_COLUMN, holdBusy && 'z-50', className)}
     >
       {holdLayer}
+      {above}
       {mediaEnabled && attachments.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {attachments.map((att) => (

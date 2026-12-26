@@ -1,5 +1,9 @@
-// What a partner's message answers stands at its top when something is between the two: quiet words over a hairline,
-// a tap goes there. Directly below the question it says nothing. Every sentence is made up.
+// Pointing at a message. What a partner's answer is about stands at its top when something is between the two: quiet
+// words over a hairline, a tap goes there. Directly below the question it says nothing. A quote he chose always stands,
+// and `> ` lines in an answer that are his very words can be tapped where they are. A tap on a bubble brings the bar,
+// a mouse finds the same beside it, and what he quotes waits above the box. Every sentence is made up.
+import type { WorkbenchMessage } from '@/context/ApiContext';
+
 import { frames } from '../../frame';
 import { demoBots, demoProjects } from '../../shell/fixtures';
 import { agentsApi } from '../../shell/teamFixtures';
@@ -19,12 +23,17 @@ const answers = (text: string, minutesAgo: number, to: typeof ASKED, over: objec
   quote: { message_id: to.id, number: 7, author: 'user', author_name: null, at: to.created_at, state: 'ok' as const, text: to.text ?? '', answers: true, ...over },
 });
 
-const fixtures = chatFixtures({
+const talk = (messages: WorkbenchMessage[]) => chatFixtures({
   session: {
     id: TOPIC_ID, title: pick('更新说明', 'Release notes'), visibility: 'topic', partner: partner.handle,
     project_id: null, agent_name: null, agent_backend: null, model: null,
   },
-  messages: [
+  messages,
+  api: { ...agentsApi, '/api/config': { ...settingsConfig, language: undefined }, [`/api/sessions/${TOPIC_ID}/browser-handovers`]: { handovers: [] } },
+  extra: { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true },
+});
+
+const fixtures = talk([
     ASKED,
     userSays(pick('标题也统一一下', 'And make the headings match'), 30),
     agentSays(pick('标题都改好了。', 'The headings match now.'), 28, says),
@@ -32,16 +41,31 @@ const fixtures = chatFixtures({
     PLAN,
     answers(pick('可以，周一上午发。', 'Fine, Monday morning it is.'), 8, PLAN),
     answers(pick('那条撤回的我就不管了。', 'I will leave the one you took back.'), 4, ASKED, { state: 'withdrawn', text: undefined }),
-  ],
-  api: { ...agentsApi, '/api/config': { ...settingsConfig, language: undefined }, [`/api/sessions/${TOPIC_ID}/browser-handovers`]: { handovers: [] } },
-  extra: { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true },
+  ]);
+
+const REPORT = agentSays(pick('七张图都换好了。\n\n还差两件：标题要不要加日期，封面用浅色还是深色。', 'All seven pictures are in.\n\nTwo things are open: whether the headings carry the date, and whether the cover is light or dark.'), 32, says);
+const TITLES = pick('标题要不要加日期', 'whether the headings carry the date');
+const quoting = (text: string, minutesAgo: number, words: string, over: object = {}) => ({
+  ...userSays(text, minutesAgo),
+  quote: { message_id: REPORT.id, number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok' as const, text: words, ...over },
 });
+const DATE = quoting(pick('不用，发的那天自然有日期。', 'No need, the day it goes out says it.'), 24, TITLES, { picked: true });
+const COVER = userSays(pick('封面用浅色的。另外周一几点发？', 'The light cover. And at what time on Monday?'), 22);
+const both = answers(pick('> 封面用浅色的。\n换好了，深色那版我留着没删。\n\n> 另外周一几点发？\n上午十点，发之前我再给你看一眼。', '> The light cover.\nDone, and I kept the dark one.\n\n> And at what time on Monday?\nAt ten, and you see it once more before.'), 20, COVER, {
+  sentences: [0, 3].map((line) => ({ line, lines: 1, text: '', message_id: COVER.id })),
+});
+const chosen = talk([REPORT, DATE, COVER, both]);
+const PARTNERS = '[data-message-bubble] >> nth=0';
 
 const PHONE = { width: 390, height: 844, status: 'shipped' as const, route: chatRoute(TOPIC_ID), render: chatPhone, fixtures };
 
 const designFrames = frames([
   { ...PHONE, name: 'phone', title: '手机 · 隔着别的才写明在回哪条；已撤回的说已撤回' },
   { ...PHONE, name: 'desktop', title: '桌面 · 同一段对话', width: 1280, height: 800, render: chatDesktop },
+  { ...PHONE, name: 'chosen', title: '手机 · 他引用一句；伙伴逐句回，每句都能点', fixtures: chosen },
+  { ...PHONE, name: 'bar', title: '手机 · 点一下气泡', fixtures: chosen, click: [PARTNERS] },
+  { ...PHONE, name: 'draft', title: '手机 · 要引用的停在输入框上面', fixtures: chosen, click: [PARTNERS, '[data-message-bar] button >> nth=0'] },
+  { ...PHONE, name: 'beside', title: '桌面 · 鼠标在气泡旁边找到同样的', width: 1280, height: 800, render: chatDesktop, fixtures: chosen, hover: PARTNERS },
 ]);
 
 export default designFrames;
