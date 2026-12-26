@@ -1295,6 +1295,16 @@ def is_skill_name(name: str) -> bool:
     return 1 <= len(name) <= 64 and _PORTABLE_NAME_RE.fullmatch(name) is not None
 
 
+#: Built-in Skills that were renamed: memories and notes keep the old name, and loading it gives the new Skill.
+_RENAMED_SKILLS = {"choose-model": "delegate-work"}
+
+
+def find_skill(name: str, catalog: Sequence[ManagedSkill]) -> ManagedSkill | None:
+    """The Skill ``name`` loads: the one with that name, else the one a renamed built-in became."""
+    by_name = {skill.name: skill for skill in catalog}
+    return by_name.get(name) or by_name.get(_RENAMED_SKILLS.get(name, ""))
+
+
 def load_skill(
     name: str,
     cwd: str | Path | None = None,
@@ -1304,7 +1314,7 @@ def load_skill(
     if not is_skill_name(name):
         return None
     catalog = resolve_skills(cwd) if resolved_skills is None else resolved_skills
-    winner = next((skill for skill in catalog if skill.name == name), None)
+    winner = find_skill(name, catalog)
     if winner is None:
         return None
 
@@ -1319,7 +1329,7 @@ def load_skill(
         )
         if (
             loaded is None
-            or loaded.name != name
+            or loaded.name != winner.name
             or loaded.body is None
             or loaded.requires_switch != winner.requires_switch
             or _body_has_terminal_controls(loaded.body)

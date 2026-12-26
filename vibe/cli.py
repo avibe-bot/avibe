@@ -836,6 +836,7 @@ def cmd_skill(args) -> int:
 
     from core.managed_skills import (
         catalog_page,
+        find_skill,
         load_skill,
         render_skill_content,
         resolve_skills,
@@ -893,7 +894,7 @@ def cmd_skill(args) -> int:
             skill = None
             observation_error = "internal_error"
             try:
-                skill = next((entry for entry in allowed if entry.name == name), None)
+                skill = find_skill(name, allowed)
                 if skill is None:
                     observation_error = "not_found"
                     missing.append(name)

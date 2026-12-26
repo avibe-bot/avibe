@@ -257,7 +257,7 @@ def test_every_bot_always_passes_a_model_and_effort(bot):
     """A run that starts a Session names its title, model, and effort whenever supported."""
     shared = _blocks(enabled_agents=_ROSTER, bot=bot)["bot-harness-prompt"]
     assert "pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported" in shared
-    assert "`choose-model` helps; user preference comes first" in shared
+    assert "`delegate-work` helps; user preference comes first" in shared
 
 
 def test_a_bot_learns_read_receipts_from_the_roster_once():

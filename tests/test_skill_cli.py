@@ -139,6 +139,27 @@ def test_skill_load_of_known_names_succeeds_with_skill_text_only(monkeypatch, tm
     assert captured.err == ""
 
 
+def test_a_renamed_builtin_still_loads_by_its_old_name(monkeypatch, tmp_path, capsys):
+    """Memories written before the rename say `choose-model`; only a person's own Skill of that name comes first."""
+    cwd = _isolate_catalog(monkeypatch, tmp_path)
+    shipped = managed_skills.publish_builtin_skills(
+        source_root=Path(__file__).resolve().parents[1] / "skills", destination_root=tmp_path / "builtin-skills"
+    )
+    monkeypatch.setenv(managed_skills.BUILTIN_SKILLS_ROOT_ENV, str(shipped))
+    load_old = build_parser().parse_args(["skill", "load", "--", "choose-model"])
+
+    assert cmd_skill(load_old) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith('<skill_content name="delegate-work" ')
+    assert captured.err == ""
+    names = {skill.name for skill in managed_skills.resolve_skills()}
+    assert "delegate-work" in names and "choose-model" not in names
+
+    own = _write_skill(cwd / ".agents" / "skills", "choose-model", "Mine.", "My own.\n")
+    assert cmd_skill(load_old) == 0
+    assert capsys.readouterr().out == _skill_content(own, "My own.\n")
+
+
 def test_cli_json_keeps_non_ascii_text_as_itself(monkeypatch, tmp_path, capsys):
     cwd = _isolate_catalog(monkeypatch, tmp_path)
     _write_skill(cwd / ".agents" / "skills", "docs", "阅读项目文档", "Body\n")
