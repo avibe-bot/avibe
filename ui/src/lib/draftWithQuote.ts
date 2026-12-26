@@ -6,6 +6,10 @@ const MARK = '\u0000';
 /** A message, or the words picked from it. */
 export type QuoteTarget = { message_id: string; text: string | null };
 
+export const sameQuote = (one: QuoteTarget | null, other: QuoteTarget | null): boolean => (
+  one?.message_id === other?.message_id && (one?.text ?? null) === (other?.text ?? null)
+);
+
 export const joinDraft = (text: string, quote: QuoteTarget | null | undefined): string => (
   quote ? `${text}${MARK}${JSON.stringify([quote.message_id, quote.text])}` : text
 );
