@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => ({
   botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
+  refreshRequests: vi.fn(),
   askInNew: null as null | ((text: string) => void),
   capabilities: {
     can_chat: true,
@@ -137,7 +138,7 @@ vi.mock('../../lib/useFileDrop', () => ({
 }));
 
 vi.mock('../../lib/usePendingVaultRequests', () => ({
-  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: vi.fn() }),
+  usePendingVaultRequests: (room: string) => ({ requests: mocks.vaultRequests[room] ?? [], refresh: mocks.refreshRequests }),
 }));
 
 // The session actions menu lists what the page says is writable.
@@ -247,7 +248,7 @@ const Address = () => {
   return <><output data-testid="address">{pathname + search}</output><Link to="/elsewhere">on</Link></>;
 };
 
-const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}) => {
+const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}, page: object = {}, search = '') => {
   const row = {
     title: 'Audit', status: 'active', project_id: null, agent_name: null, agent_backend: null, pinned: false, metadata: {}, ...session,
   } as WorkbenchSession;
@@ -263,16 +264,19 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     turn_state: state(foreground, jobs),
     queued: [],
     draft: { text: '', updated_at: null },
+    ...page,
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
-  return render(
-    <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
+  const tree = () => (
+    <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
       <Routes>
         <Route path="/chat/:sessionId" element={<ChatPage />} />
         <Route path="*" element={<Address />} />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(tree());
+  return { ...view, again: () => view.rerender(tree()) };
 };
 const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
@@ -284,6 +288,9 @@ beforeEach(() => {
       disconnect() {}
     });
   }
+  // jsdom has neither, and a jump to a message uses both.
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  HTMLElement.prototype.scrollIntoView = () => {};
   vi.clearAllMocks();
   mocks.composer = null;
   mocks.bot = cso;
@@ -307,6 +314,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   mocks.bot = null;
   mocks.canManageBots = true;
@@ -452,6 +460,156 @@ describe('a topic with a partner', () => {
     openMenu();
     expect(screen.queryByText('bots.conversation.hideDetails') !== null).toBe(told);
     expect(screen.getByText('chat.stopNow')).toBeTruthy();
+  });
+
+  it.each([
+    ['its main chat', { id: 'ses_cso', visibility: 'foreground' as const }],
+    ['a topic', topic],
+  ])('reads %s again, counted the other way, when "Hide details" is turned', async (_name, session) => {
+    const report = message('r1', session.id, { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const said = message('m1', session.id, { text: 'I looked.' });
+    const page = (hidden: boolean) => ({
+      messages: hidden ? [said] : [said, report], details_hidden: hidden, next_after_id: null, next_before_id: null,
+    });
+    mocks.bot = { ...cso, hide_details: true };
+    const view = mount(session, [said], 'idle', [], {}, { details_hidden: true });
+    await screen.findByText('I looked.');
+    const drawn = () => view.container.querySelector('[data-harness-members~="r1"], [data-message-id="r1"]');
+    // What comes live is not held where it is not drawn, so it pushes nothing out of the window.
+    act(() => mocks.events!.onMessageNew!(report));
+    await act(async () => {});
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
+
+    let answer!: (page: object) => void;
+    mocks.api.listSessionMessages.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(drawn()).toBeNull();
+    await act(async () => answer(page(false)));
+    expect(drawn()).toBeTruthy();
+
+    mocks.api.listSessionMessages.mockResolvedValue(page(true));
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    expect(drawn()).toBeNull();
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('I looked.')).toBeTruthy();
+  });
+
+  /** The requests for a part of the history, answered one by one. */
+  const history = () => {
+    const asked: { params: { aroundId?: string; beforeId?: string; tail?: boolean }; answer: (page: object) => Promise<void> }[] = [];
+    mocks.api.listSessionMessages.mockImplementation((_id: string, params: object) => new Promise((resolve) => {
+      asked.push({ params, answer: (page) => act(async () => resolve({ next_after_id: null, next_before_id: null, ...page })) });
+    }));
+    return asked;
+  };
+  const shown = () => [...document.querySelectorAll<HTMLElement>('[data-message-id]')].map((row) => row.dataset.messageId);
+
+  it('does not mix the page before the last one into the window of a link', async () => {
+    const said = (id: string) => message(id, 'ses_cso', { text: id });
+    const asked = history();
+    for (const side of ['clientHeight', 'scrollHeight'] as const) vi.spyOn(HTMLElement.prototype, side, 'get').mockReturnValue(800);
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [said('m9')], 'idle', [], {}, { next_before_id: 'm9' }, '?msg=m2');
+    await screen.findByText('m9');
+    await waitFor(() => expect(asked).toHaveLength(1));
+    expect(asked[0].params.aroundId).toBe('m2'); // The screen is not full, but the link comes first.
+    fireEvent.wheel(screen.getByTestId('chat-transcript'), { deltaY: -100 }); // He scrolls up meanwhile.
+    await waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked[1].params.beforeId).toBe('m9');
+
+    await asked[0].answer({ messages: [said('m1'), said('m2'), said('m3')], next_after_id: 'm3' });
+    await asked[1].answer({ messages: [said('m8')], next_before_id: 'm8' });
+    await act(() => new Promise((done) => { setTimeout(done, 600); })); // Rows go in above him only once the chat is at rest.
+    expect(shown()).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('takes the Retry of a failure away when a report comes that it does not draw', async () => {
+    const failed = message('n1', 'ses_cso', { type: 'notify', text: 'It failed.', metadata: { event: 'backend_failure', failure_id: 'f1', turn_id: 't1' } });
+    mocks.bot = { ...cso, hide_details: true };
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [failed], 'idle', [], {}, { details_hidden: true, last_detail_at: null });
+    const retry = () => screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+    await waitFor(() => expect(retry().disabled).toBe(false));
+    act(() => mocks.events!.onMessageNew!(message('r1', 'ses_cso', {
+      author: 'harness', source: 'harness', type: 'harness', created_at: '2026-12-25T02:00:00Z', delivered_at: '2026-12-25T02:00:00Z',
+    })));
+    expect(retry().disabled).toBe(true);
+    expect(shown()).toEqual(['n1']);
+  });
+
+  it('takes it away too when the report came while the stream was cut', async () => {
+    const failed = message('n1', 'ses_cso', { type: 'notify', text: 'It failed.', metadata: { event: 'backend_failure', failure_id: 'f1', turn_id: 't1' } });
+    const asked = history();
+    mocks.bot = { ...cso, hide_details: true };
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [failed], 'idle', [], {}, { details_hidden: true, last_detail_at: null });
+    const retry = () => screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+    await waitFor(() => expect(retry().disabled).toBe(false));
+    act(() => mocks.events!.onConnected());
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await asked[0].answer({ messages: [failed], details_hidden: true, last_detail_at: '2026-12-25T02:00:00Z' });
+    expect(retry().disabled).toBe(true);
+    // An answer that went out before it does not bring it back.
+    act(() => mocks.events!.onConnected());
+    await waitFor(() => expect(asked).toHaveLength(2));
+    await asked[1].answer({ messages: [failed], details_hidden: true, last_detail_at: '2026-12-25T00:30:00Z' });
+    expect(retry().disabled).toBe(true);
+  });
+
+  it('reads again a chat that holds nothing but reports, each time "Hide details" is turned', async () => {
+    const report = message('r1', 'ses_cso', { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const asked = history();
+    const view = mount({ id: 'ses_cso', visibility: 'foreground' }, [report], 'idle', [], {}, { details_hidden: false });
+    await waitFor(() => expect(shown()).toEqual(['r1']));
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    await asked[0].answer({ messages: [], details_hidden: true });
+    expect(shown()).toEqual([]);
+    // One that comes now is not held, so turning it back has to read it.
+    const later = { ...report, id: 'r2', created_at: '2026-12-25T02:00:00Z' };
+    act(() => mocks.events!.onMessageNew!(later));
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(asked).toHaveLength(2);
+    await asked[1].answer({ messages: [report, later], details_hidden: false });
+    expect(document.querySelector('[data-harness-members~="r2"], [data-message-id="r2"]')).toBeTruthy();
+  });
+
+  it('reads again where he is when "Hide details" is turned while he reads further up', async () => {
+    const said = (id: string) => message(id, 'ses_cso', { text: id });
+    const report = message('r1', 'ses_cso', { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const asked = history();
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(4000);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const bottom = this.dataset.messageId === 'm1' ? -10 : 100;
+      return { top: 0, bottom: this.dataset.messageId ? bottom : 800, height: 100 } as DOMRect;
+    });
+    mocks.bot = { ...cso, hide_details: true };
+    const view = mount(
+      { id: 'ses_cso', visibility: 'foreground' }, [said('m1'), said('m2'), said('m3')], 'idle', [], {}, { details_hidden: true },
+    );
+    await screen.findByText('m3');
+    const scroller = screen.getByTestId('chat-transcript');
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(asked.map((one) => one.params)).toEqual([{ aroundId: 'm2', cache: false }]);
+    // What a form hangs on changes with the rows, so the requests are asked for after them.
+    expect(mocks.refreshRequests).not.toHaveBeenCalled();
+    await asked[0].answer({ messages: [said('m1'), report, said('m2')], details_hidden: false, next_after_id: 'm2' });
+    expect(mocks.refreshRequests).toHaveBeenCalledTimes(1);
+    expect(shown()).toEqual(['m1', 'r1', 'm2']);
+
+    // Now it is an older window. He stands at the report, which goes: the next one that stays is where he is.
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    expect(asked[1].params).toEqual({ aroundId: 'm2', cache: false });
+    await asked[1].answer({ messages: [said('m1'), said('m2')], details_hidden: true, next_after_id: 'm2' });
+    expect(shown()).toEqual(['m1', 'm2']);
+    expect(asked).toHaveLength(2);
   });
 
   it('shows the steps in its main chat also before a word was said there', async () => {

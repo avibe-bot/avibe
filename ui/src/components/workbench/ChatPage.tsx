@@ -25,7 +25,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
-import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isDetailMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -82,7 +82,8 @@ import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
-import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions } from './useChatFind';
+import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
+import { rowInView, useConversationBot } from './useConversationBot';
 import { bindFrameChord } from '../apps/windowChords';
 import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
@@ -440,6 +441,8 @@ export const ChatPage: React.FC = () => {
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
+  const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
+  const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
   const sessionStatusRef = useLatestRef(session?.status ?? null);
   // The shared Messaging settings use this same capability boundary: Editors
@@ -801,6 +804,8 @@ export const ChatPage: React.FC = () => {
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const deepLinkWindowHandledRef = useRef(false);
+  /** Counts the windows a link put on screen, so an older page still on its way does not join another stretch. */
+  const linkWindowRef = useRef(0);
   // The deep link whose window this device's saved rows showed before the
   // server answered.
   const deepLinkWindowShownRef = useRef<string | null>(null);
@@ -1870,6 +1875,8 @@ export const ChatPage: React.FC = () => {
       const held = messagesRef.current;
       const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
       if (!claimTranscriptSnapshot()) return;
+      // Only when the last one left out came: how the window on screen is counted, a read of the tail does not change.
+      if (res.last_detail_at) noteDetail({ session_id: sessionId, created_at: res.last_detail_at });
       const fresh = res.messages.filter(isTranscriptMessage);
       setMessages((prev) => {
         // The tail endpoint includes the one active claimed projection, if any,
@@ -1907,7 +1914,7 @@ export const ChatPage: React.FC = () => {
     // settled groups from storage (a recovered turn gets its chip; a still-running
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
-  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, noteDetail]);
 
   // When `revise_latest` turns on while a Bot chat is already open, re-read its
   // tail in place so rows fetched while the switch was off pick up revision
@@ -2010,14 +2017,18 @@ export const ChatPage: React.FC = () => {
       // (docs/plans/local-sync-store.md section 4.3).
       const head = messagesRef.current[0];
       const generation = committedTranscriptReadGenerationRef.current;
+      const linkWindow = linkWindowRef.current;
+      // The window this page was read for is no longer the one shown.
+      const replaced = () => sessionId !== sessionIdRef.current
+        || committedTranscriptReadGenerationRef.current !== generation
+        || linkWindowRef.current !== linkWindow
+        || isChatSnapshotPainted() !== painted;
       // Rows go in above the reader only while the transcript is at rest (the
       // Transcript's ``whenSettled``); the reads themselves never wait. Whatever
       // landed meanwhile still decides whether they go in at all.
       const settled = async () => {
         if (whenSettled) await whenSettled();
-        return sessionId === sessionIdRef.current
-          && committedTranscriptReadGenerationRef.current === generation
-          && isChatSnapshotPainted() === painted;
+        return !replaced();
       };
       // Start the server page read immediately in parallel with IndexedDB and
       // momentum-settle waits when online (not reading from an offline painted
@@ -2032,10 +2043,8 @@ export const ChatPage: React.FC = () => {
           )
         : null;
       const local = head && head.id === olderCursor ? await readLocalStoreOlder(sessionId, head, OLDER_PAGE_SIZE) : null;
-      if (sessionId !== sessionIdRef.current) return true; // switched chats mid-read
-      // A live window landed while the store answered (the bootstrap after a
-      // reconnect): this page was read for the window it replaced.
-      if (committedTranscriptReadGenerationRef.current !== generation || isChatSnapshotPainted() !== painted) return true;
+      // Switched chats mid-read, or a live window landed while the store answered (the bootstrap after a reconnect).
+      if (replaced()) return true;
       const saved = (local?.messages ?? []).filter(isTranscriptMessage);
       if (saved.length) {
         if (!(await settled())) return true;
@@ -2069,7 +2078,7 @@ export const ChatPage: React.FC = () => {
       const serverResult = await serverRead;
       if (!serverResult.ok) {
         const error = serverResult.error;
-        if (sessionId !== sessionIdRef.current) return true;
+        if (replaced()) return true;
         if (serverUnreachable(error)) return fromDevice();
         // The server answered with a refusal: the saved rows shown ahead of it go,
         // and the rows it was asked about are its call.
@@ -2084,7 +2093,7 @@ export const ChatPage: React.FC = () => {
         return false;
       }
       const res = serverResult.value;
-      if (sessionId !== sessionIdRef.current) return true; // switched chats mid-fetch
+      if (replaced()) return true;
       const older = res.messages.filter(isTranscriptMessage);
       // The server's page speaks for the stretch the saved rows showed: its rows
       // take their place, in their current version, and a saved row it did not
@@ -2130,6 +2139,7 @@ export const ChatPage: React.FC = () => {
         setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
+        noteServed(sessionId, restored);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
         // Returning to the live tail from a historical window: activity ingestion was
         // suppressed while scrolled away, so resync groups from storage — a turn that
@@ -2144,6 +2154,34 @@ export const ChatPage: React.FC = () => {
     },
     [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, cancelPendingUnreadJump],
   );
+
+  // "Hide details" was turned, here or on another device: the window is read again, counted the other way, where the
+  // reader is. Asked before the switch is saved, the server still answers as before; the partners it then sends anew ask
+  // once more.
+  useEffect(() => {
+    if (!sessionId || servedHidden === null || servedHidden === detailsHidden) return;
+    const row = !historicalWindowRef.current && followingTailRef.current
+      ? null : rowInView(transcriptScrollRef.current, messagesRef.current, detailsHidden);
+    // What a form hangs on changes with the rows, so the requests are asked for once those are here.
+    if (!row) {
+      void reloadLatestMessages().then((read) => { if (read) void refreshVaultRequests(); });
+      return;
+    }
+    let cancelled = false;
+    const claimSnapshot = beginTranscriptSnapshotRead(sessionId);
+    void api.listSessionMessages(sessionId, { aroundId: row.id, cache: false }).then((res) => {
+      const rows = res.messages.filter(isTranscriptMessage);
+      if (cancelled || rows.length === 0 || !claimSnapshot()) return;
+      setMessages((prev) => fenceWindowAgainstHeld(prev, rows));
+      setOlderCursor(res.next_before_id ?? null);
+      setHistoricalWindow(Boolean(res.next_after_id));
+      deepLinkWindowHandledRef.current = Boolean(res.next_after_id);
+      noteServed(sessionId, res);
+      void refreshVaultRequests();
+      if (!row.held) setJumpTarget(row.id);
+    }, () => undefined); // What is shown stays.
+    return () => { cancelled = true; };
+  }, [answers.bot, api, beginTranscriptSnapshotRead, detailsHidden, noteServed, refreshVaultRequests, reloadLatestMessages, servedHidden, sessionId]);
 
   const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
     if (draftPendingRef.current?.sessionId !== targetSessionId) return;
@@ -2594,6 +2632,7 @@ export const ChatPage: React.FC = () => {
         ));
         setOlderCursor(bootstrap.next_before_id ?? null);
         setHistoricalWindow(false);
+        noteServed(sessionId, bootstrap);
       }
       if (visitUnreadCapturedSessionRef.current !== sessionId) {
         visitUnreadCapturedSessionRef.current = sessionId;
@@ -2853,6 +2892,7 @@ export const ChatPage: React.FC = () => {
   const hasSessionId = Boolean(sessionId);
   const workbenchEventsCallbacksRef = useLatestRef({
     appendMessage,
+    detailsHidden,
     reconcile,
     refresh,
     refreshQueue,
@@ -2967,6 +3007,11 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!isTranscriptMessage(msg)) return;
+        // Not drawn here, so not held either: the window is counted in what he sees, like the server's pages.
+        if (cb.detailsHidden && isDetailMessage(msg)) {
+          noteDetail(msg);
+          return;
+        }
         // A send this page gave back as a draft is recognised wherever the reader
         // is in the transcript, so the draft can be taken back.
         const streamedClientId = clientMessageIdOf(msg);
@@ -4212,6 +4257,7 @@ export const ChatPage: React.FC = () => {
       deepLinkWindowShownRef.current = targetMsg;
       // While painted, they leave when its bootstrap lands.
       if (painted) for (const row of window) savedRowsRef.current.add(row);
+      linkWindowRef.current += 1;
       setMessages((prev) => fenceWindowAgainstHeld(prev, window));
       deepLinkWindowHandledRef.current = !local.reachesTail;
       setOlderCursor(local.startReached ? null : window[0].id);
@@ -4240,7 +4286,9 @@ export const ChatPage: React.FC = () => {
         // normal pinned/follow behavior. Rows a saved window showed keep their
         // id, so the target stays where the reader sees it.
         if (painted) for (const row of window) savedRowsRef.current.add(row);
+        linkWindowRef.current += 1;
         setMessages((prev) => fenceWindowAgainstHeld(prev, window));
+        noteServed(requestSessionId, res);
         const reachesHistoricalWindow = Boolean(res.next_after_id);
         deepLinkWindowHandledRef.current = reachesHistoricalWindow;
         setOlderCursor(res.next_before_id ?? null);
@@ -4480,6 +4528,7 @@ export const ChatPage: React.FC = () => {
         if (windowRows.length === 0) return;
         if (claimSnapshot()) {
           setMessages((prev) => fenceWindowAgainstHeld(prev, windowRows));
+          noteServed(reqSessionId, res);
           const reachesHistoricalWindow = Boolean(res.next_after_id);
           setOlderCursor(res.next_before_id ?? null);
           setHistoricalWindow(reachesHistoricalWindow);
@@ -4748,7 +4797,7 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const conversationBot = topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined;
+  const conversationBot = answers.bot;
   // A removed partner leaves its topics to read, under the handle it had.
   const topicPartnerName = topicPartner ? (conversationBot ? botDisplayName(conversationBot) : topicPartner) : null;
   const agentDisplayName = topicPartnerName
@@ -4759,19 +4808,17 @@ export const ChatPage: React.FC = () => {
       && !session?.project_id
       && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
   );
-  // A Bot's conversation reads like talking to a person while its "Hide details"
-  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
-  // before the Bot list has answered. Anything else shows what it always has.
   const details = botConversation
-    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
+    ? conversationDetails(detailsHidden, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
   const shownWorking = working && !partnerTopic;
   const handleLoadFindAroundWindow = useCallback(
-    (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
+    (windowSlice: WindowSliceSnapshot) => {
       // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
       // cannot overwrite a newly loaded Find window if Find was reopened before it settled.
       if (sessionIdRef.current) {
         beginTranscriptSnapshotRead(sessionIdRef.current)();
+        noteServed(sessionIdRef.current, windowSlice);
       }
       setMessages((prev) => fenceWindowAgainstHeld(prev, windowSlice.messages));
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
@@ -5335,6 +5382,9 @@ export const ChatPage: React.FC = () => {
           isLiveRevision={isLiveRevision}
           getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
+          // A link still to be answered brings its own window, and a painted one is about to be replaced.
+          fillHeld={Boolean(deepLinkMessageId) || Boolean(chatSnapshotView && offlineSessionId !== sessionId)}
+          lastDetailAt={lastDetailAt}
           pendingIds={pendingRowIds}
           sentRowFollow={sentRowFollow}
           session={session}

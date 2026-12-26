@@ -10,6 +10,7 @@
 // Everything that does draw a row (the user, the Agent in any form, an
 // annotation) sits between members in this list and so ends the run.
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { isDetailMessage } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
 
@@ -48,7 +49,7 @@ export function groupHarnessRuns<M extends Message>(
   };
   messages.forEach((message, index) => {
     const harness = chatRowKind(message).kind === 'harness';
-    if (harness && hideHarness) return;
+    if (hideHarness && (harness || isDetailMessage(message))) return;
     const opening = index === 0 && !hasOlder;
     if (!opening && harness && !isUnshownInput(message)) {
       run.push({ message, index });
