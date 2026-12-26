@@ -7167,7 +7167,8 @@ async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
         # Validate again at the log boundary. Never interpolate unrecognized input.
         if not isinstance(code, str) or code not in {
             "authorization_cancelled", "authorization_popup_blocked", "authorization_window_closed",
-            "authorization_window_timeout", "passkey_cancelled", "passkey_prf_unavailable",
+            "authorization_window_timeout", "passkey_cancelled", "passkey_prf_mismatch",
+            "passkey_prf_unavailable", "passkey_uv_missing", "passkey_wrong_credential",
             "sandbox_ready_timeout", "sandbox_request_timeout", "sandbox_unavailable",
             "seal_failed", "setup_failed", "setup_popup_blocked", "setup_window_closed", "setup_window_timeout", "unlock_failed",
         }:
@@ -7176,6 +7177,69 @@ async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
         return FastAPIResponse(status_code=204)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+_VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_WINDOW_SECONDS = 60.0
+_VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_MAX_PER_WINDOW = 30
+_VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_MAX_TRACKED_KEYS = 256
+_vault_passkey_diagnostics_ratelimit_lock = threading.Lock()
+_vault_passkey_diagnostics_ratelimit: OrderedDict[str, list[float]] = OrderedDict()
+
+
+def _vault_passkey_diagnostics_rate_key(context: Any, session_binding: str) -> str:
+    subject = getattr(context, "subject", None)
+    if isinstance(subject, str) and subject.strip():
+        return f"owner:{subject.strip()}"
+    return f"binding:{session_binding}"
+
+
+def _vault_passkey_diagnostics_rate_limited(owner_key: str) -> bool:
+    """True when this owner exceeded the passkey diagnostics ingress budget."""
+    now = time.monotonic()
+    with _vault_passkey_diagnostics_ratelimit_lock:
+        bucket = _vault_passkey_diagnostics_ratelimit.get(owner_key)
+        if bucket is None or now - bucket[0] >= _VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_WINDOW_SECONDS:
+            if owner_key not in _vault_passkey_diagnostics_ratelimit:
+                while len(_vault_passkey_diagnostics_ratelimit) >= _VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_MAX_TRACKED_KEYS:
+                    _vault_passkey_diagnostics_ratelimit.popitem(last=False)
+            _vault_passkey_diagnostics_ratelimit[owner_key] = [now, 1]
+            _vault_passkey_diagnostics_ratelimit.move_to_end(owner_key)
+            return False
+        if bucket[1] >= _VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_MAX_PER_WINDOW:
+            return True
+        bucket[1] += 1
+        _vault_passkey_diagnostics_ratelimit.move_to_end(owner_key)
+        return False
+
+
+@app.post("/api/vault/passkey-diagnostics", include_in_schema=False)
+async def vault_passkey_diagnostics_post(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        rate_key = _vault_passkey_diagnostics_rate_key(context, session_binding)
+        if _vault_passkey_diagnostics_rate_limited(rate_key):
+            resp = jsonify({"ok": False, "code": "rate_limited"})
+            resp.headers["Retry-After"] = str(int(_VAULT_PASSKEY_DIAGNOSTICS_RATELIMIT_WINDOW_SECONDS))
+            return resp, 429
+        if not isinstance(request.json, dict):
+            return jsonify({"ok": False, "code": "invalid_request"}), 400
+        try:
+            await asyncio.to_thread(
+                api.record_vault_passkey_diagnostic,
+                request.json,
+                user_context=context,
+            )
+            return FastAPIResponse(status_code=204)
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    response = await _dispatch_native_ui_request(starlette_request, handler)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/vault/agent-bindings:batch", methods=["POST"])

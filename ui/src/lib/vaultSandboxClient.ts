@@ -45,7 +45,7 @@ import {
 import { assertVaultEntryAvailable } from './vaultEntry';
 import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { canRunDesktopVaultPasskey } from './desktopShell';
-import { reportVaultPasskeyHandoff, type VaultPasskeyStage } from './vaultPasskeyDiagnostics';
+import { reportVaultPasskeyHandoff, reportVaultPasskeyUnlockFailure, type VaultPasskeyStage } from './vaultPasskeyDiagnostics';
 import i18next from 'i18next';
 
 import { openLinkInNewContext } from './pwaNavigation';
@@ -936,6 +936,9 @@ export class VaultSandboxClient {
       result = await this.send<T>(op, payload, options, () => { stage = 'reply'; });
     } catch (error) {
       const code = error instanceof VaultSandboxError ? error.code : undefined;
+      if (op !== 'setup' && op !== PASSKEY_ROTATE_CREATE_OP) {
+        reportVaultPasskeyUnlockFailure(code);
+      }
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);
       } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {

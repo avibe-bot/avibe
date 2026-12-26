@@ -6005,6 +6005,23 @@ def get_vault_audit(*, secret_name: Optional[str] = None, limit: int = 100) -> d
     return {"ok": True, "events": events}
 
 
+def record_vault_passkey_diagnostic(payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    try:
+        record = vault_service.validate_passkey_unlock_diagnostic(payload)
+    except ValueError as exc:
+        raise VaultApiError("invalid passkey diagnostic payload", code="invalid_request", status=400) from exc
+    engine = _vault_engine()
+    with engine.begin() as conn:
+        vault_service.record_passkey_unlock_diagnostic(conn, record, user_context=user_context)
+    return {"ok": True}
+
+
 def get_vault_requests(
     *,
     status: Optional[str] = "pending",

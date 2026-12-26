@@ -71,6 +71,9 @@ export type StandardUpgradeFailure =
   | 'cancelled'
   | 'popup_blocked'
   | 'browser_fallback'
+  | 'passkey_wrong_credential'
+  | 'passkey_uv_missing'
+  | 'passkey_prf_mismatch'
   | 'rebox_unavailable'
   | 'sandbox_unavailable'
   | 'setup_required'
@@ -116,6 +119,9 @@ const SANDBOX_REASONS: Record<string, StandardUpgradeFailure> = {
   authorization_cancelled: 'cancelled',
   authorization_window_closed: 'cancelled',
   passkey_cancelled: 'cancelled',
+  passkey_wrong_credential: 'passkey_wrong_credential',
+  passkey_uv_missing: 'passkey_uv_missing',
+  passkey_prf_mismatch: 'passkey_prf_mismatch',
   sandbox_reset: 'cancelled',
   authorization_popup_blocked: 'popup_blocked',
   authorization_window_timeout: 'expired',

@@ -346,7 +346,8 @@ def test_complete_registered_api_management_inventory():
     # + 4 direct Owner quiet letter methods.
     # + 2 Owner-only damaged remote-access reset methods (local operator).
     # + 1 Viewer message versions read, gated by the projected transcript row.
-    assert len(endpoints) == 527
+    # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
+    assert len(endpoints) == 528
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
@@ -467,6 +468,7 @@ def test_complete_registered_api_management_inventory():
     # conversion stay Owner-only (Passkey holder only; never callable by Members).
     for method, path in (
         ("POST", "/api/vault/setup"),
+        ("POST", "/api/vault/passkey-diagnostics"),
         ("POST", "/api/vault/passkey/reset"),
         ("POST", "/api/vault/passkey/change/begin"),
         ("POST", "/api/vault/passkey/change/authorize"),
