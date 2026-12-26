@@ -475,6 +475,11 @@ class AntigravityAgent(AcpRuntimeBase):
         runtime_key: str,
         resolved_model: str,
     ) -> tuple[AntigravityLaunchSpec, dict[str, str], dict[str, Any] | None]:
+        from config.workdirs import ensure_workdir
+        from core.folder_health import read_folder
+
+        if request.working_path:
+            await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
         cli_path = await asyncio.to_thread(
             resolve_antigravity_cli_path,
             _config_cli_path(self.antigravity_config),

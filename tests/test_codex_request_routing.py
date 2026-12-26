@@ -375,3 +375,44 @@ async def test_codex_turn_on_an_unlisted_model_fails_once_with_the_shared_copy(t
     assert prewrite_failure_evidence(context) == {
         "reason": "model_hub_model_unlisted", "requires_explicit_retry": True,
     }
+
+
+@pytest.mark.parametrize("backend", ["codex", "opencode"])
+async def test_silent_directory_notifies_the_chat_not_the_provider(tmp_path, backend):
+    from core.folder_health import FolderTimeout, folder_message
+    from modules.agents.opencode.agent import OpenCodeAgent
+
+    error = FolderTimeout(str(tmp_path / "project"), started=True)
+    controller = unlisted_model_runtime(tmp_path, "en")
+    controller.emit_agent_message = AsyncMock()
+    controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=AsyncMock())
+    context = SimpleNamespace(platform="avibe", platform_specific={})
+    evidence = set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    request = SimpleNamespace(
+        base_session_id="session-1", working_path=error.args[0],
+        context=context, session_key="settings-1", ack_message_id=None, message="keep me",
+    )
+    if backend == "codex":
+        agent = init_generation_state(object.__new__(CodexAgent))
+        agent.controller = controller
+        agent._session_locks = {}
+        agent._session_mgr = SimpleNamespace(set_session_key=Mock(), set_cwd=Mock())
+        agent.ensure_agent_session_id = Mock()
+        agent._bind_runtime_agent_session_id = Mock()
+        agent._launch_inputs = Mock(side_effect=error)
+        agent._remove_ack_reaction = AsyncMock()
+        agent._event_handler = SimpleNamespace(_release_stream_turn=Mock())
+        agent._record_model_hub_native_failure = AsyncMock()
+        await agent.handle_message(request)
+        agent._record_model_hub_native_failure.assert_not_awaited()
+    elif backend == "opencode":
+        agent = object.__new__(OpenCodeAgent)
+        agent.controller = controller
+        agent._prepare_launch = AsyncMock(side_effect=error)
+        agent._resource_failure_for_server = Mock(return_value=None)
+        agent._remove_ack_reaction = AsyncMock()
+        await agent._run_turn(request, SimpleNamespace())
+    controller.agent_auth_service.maybe_emit_auth_recovery_message.assert_not_awaited()
+    assert controller.emit_agent_message.await_args_list[0].args[1:3] == ("notify", folder_message(error.args[0], "en"))
+    assert evidence["failure"] == {"reason": "folder_silent", "requires_explicit_retry": True}
+    assert request.message == "keep me"

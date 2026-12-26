@@ -35,7 +35,6 @@ from storage.agent_session_rows import (
     SESSION_PROJECT_BASE_METADATA_KEY,
     create_agent_session_row,
     get_or_create_agent_session_row,
-    normalize_session_project_base,
     utc_now_iso,
 )
 from storage.configured_assistants import configured_id
@@ -106,6 +105,7 @@ def resolve_agent_run_target(
     base_session_id: Optional[str] = None,
     source: str = "human",
     create_session: bool = True,
+    defer_workdir: bool = False,
 ) -> AgentRunTarget:
     """Resolve cwd/session/scope metadata for one agent turn.
 
@@ -165,7 +165,7 @@ def resolve_agent_run_target(
                             platform=platform,
                             settings_key=settings_key,
                             session_key=session_key,
-                            source="agent_session",
+                            source="agent_session", defer=defer_workdir,
                         ),
                         source=source,
                     ),
@@ -208,7 +208,7 @@ def resolve_agent_run_target(
                         platform=platform,
                         settings_key=settings_key,
                         session_key=session_key,
-                        source="existing_session",
+                        source="existing_session", defer=defer_workdir,
                     ),
                     source=source,
                 ),
@@ -772,6 +772,7 @@ def _authoritative_session_workdir(
     settings_key: str,
     session_key: str,
     source: str,
+    defer: bool,
 ) -> str:
     """Return the existing Session's stored workdir, without fallback."""
 
@@ -785,16 +786,15 @@ def _authoritative_session_workdir(
         raise RuntimeError(f"agent session {session_id} has invalid workdir") from exc
     if not stored:
         raise RuntimeError(f"agent session {session_id} is missing workdir")
-    ensured = _ensure_workdir(
-        stored,
-        platform=platform,
-        settings_key=settings_key,
-        session_key=session_key,
-        source=source,
+    # A lookup (including Stop and recovery) must not even stat a person's
+    # folder. The backend prepares this exact directory at launch.
+    from config.home_record import rebase_into_home
+    usable = rebase_into_home(stored) is None if defer else _ensure_workdir(
+        stored, platform=platform, settings_key=settings_key, session_key=session_key, source=source,
     )
-    if not ensured:
+    if not usable:
         raise RuntimeError(f"agent session {session_id} workdir is not usable: {stored}")
-    return ensured
+    return stored
 
 
 def _target_from_session_row(
@@ -880,7 +880,9 @@ def _normalize_workdir(value: Any) -> Optional[str]:
 
 
 def _project_base_for_workdir(workdir: str, candidate: Any) -> Optional[str]:
-    return normalize_session_project_base(workdir, candidate)
+    # The stored base may be physical while cwd is a symlink. Preserve the
+    # candidate here; the bounded Skill/MCP reader checks physical containment.
+    return _normalize_workdir(candidate)
 
 
 def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optional[str]:
@@ -892,10 +894,10 @@ def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optio
     if isinstance(metadata, dict) and metadata.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is None:
         return None  # Explicitly unscoped before moving; not a legacy missing snapshot.
     stored = metadata.get(SESSION_PROJECT_BASE_METADATA_KEY) if isinstance(metadata, dict) else None
-    return _project_base_for_workdir(workdir, stored) or _project_base_for_workdir(
-        workdir,
-        row.get("_scope_workdir"),
-    )
+    bases = [base for base in (_normalize_workdir(stored), _normalize_workdir(row.get("_scope_workdir"))) if base]
+    # A stale snapshot must not hide the scope. If neither contains the
+    # lexical path, let the bounded reader check physical containment.
+    return next((base for base in bases if Path(workdir).is_relative_to(base)), bases[0] if bases else None)
 
 
 def _resolve_workdir(

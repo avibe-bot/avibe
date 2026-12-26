@@ -1652,7 +1652,12 @@ jobs:
           }
 
           $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheel
-          & .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          # A real 5.1 install catches native stderr becoming a terminating error.
+          # The replacement below exercises pwsh without a third installation.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell installer failed" }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 
           if (-not (Select-String -Path install-output.log -Pattern 'avibe-os installed successfully \(from custom package spec\)' -Quiet)) {
             throw "Installer output missing custom package success message"

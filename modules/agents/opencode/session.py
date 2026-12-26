@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from config.workdirs import ensure_workdir
+from core.folder_health import read_folder
 import re
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -498,8 +498,7 @@ class OpenCodeSessionManager:
         )
 
     async def ensure_working_dir(self, working_path: str) -> None:
-        if not os.path.exists(working_path):
-            ensure_workdir(working_path)
+        await read_folder(working_path, lambda: ensure_workdir(working_path))
 
     async def get_or_create_session_id(self, request: AgentRequest, server: OpenCodeServerClient) -> Optional[str]:
         """Get a cached OpenCode session id, or create a new session.

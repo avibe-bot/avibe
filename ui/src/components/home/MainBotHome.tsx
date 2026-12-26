@@ -20,13 +20,14 @@ import { LazyHomeGuide } from '../../routePages';
 import { MODEL_HUB_SETTINGS_PATH } from '../settings/models/modelHubRoutes';
 import { Button } from '../ui/button';
 import { ErrorBoundary } from '../ui/error-boundary';
-import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
+import { PartnerRoutePicker } from '../workbench/bots/PartnerRoutePicker';
+import { usePartnerRoute } from '../workbench/bots/usePartnerRoute';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../workbench/Composer';
 import { HomeAsks } from './HomeAsks';
 import { useHomeAsks } from './homeCopy';
 import { HomeGreeting } from './HomeGreeting';
 import { HomeLayout } from './HomeLayout';
-import { useMainBotRoute, useNoModel } from './useMainBot';
+import { useNoModel } from './useNoModel';
 
 const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
 
@@ -107,7 +108,7 @@ export function MainBotHome() {
   const unavailable = Boolean(mainBotUnavailable);
   const { projects } = useWorkbenchProjectsTree();
   const composerRef = useRef<ComposerHandle>(null);
-  const route = useMainBotRoute(!unavailable);
+  const route = usePartnerRoute(unavailable ? null : MAIN_BOT_SESSION_ID);
   // The main Bot's own Agent decides which backend has to supply its model.
   const backend = route.agent?.backend ?? route.session?.agent_backend ?? null;
   const noModel = useNoModel(backend, capabilities.can_manage_instance && !unavailable);
@@ -244,7 +245,6 @@ export function MainBotHome() {
   }
 
   const addModel = () => navigate(MODEL_HUB_SETTINGS_PATH, { state: settingsOverlayContinuationState(location) });
-  const session = route.session;
   return (
     <HomeLayout>
       <HomeGreeting bot={mainBot} name={name} introduce={noModel} />
@@ -276,20 +276,10 @@ export function MainBotHome() {
               {t('workbench.home.addModel')}
               <ChevronRight />
             </Button>
-          ) : session && (
-            <AgentRoutePicker
-              presentation="compact"
-              agentLocked
-              value={session}
-              agents={route.agent ? [route.agent] : []}
-              onChange={route.change}
-              saving={route.saving}
-              allowedBackends={session.agent_backend ? [session.agent_backend] : undefined}
-              align="end"
-              triggerClassName="max-w-[min(60vw,360px)]"
-              speed={session.speed ?? null}
-              onSpeedChange={(speed) => route.change({ speed })}
-              shortcutEnabled={surfaceActive && !noModel && !sending}
+          ) : (
+            <PartnerRoutePicker
+              route={route}
+              shortcutEnabled={surfaceActive && !sending}
               onReturnFocus={() => composerRef.current?.focusInput()}
             />
           )}

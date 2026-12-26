@@ -20,6 +20,7 @@ import aiohttp
 import psutil
 
 from config.atomic_io import write_atomic
+from core.folder_health import FolderTimeout, read_folder
 from vibe.opencode_config import normalize_opencode_model_variants
 from . import credentials as _credentials
 from .client import (
@@ -303,7 +304,7 @@ def _extract_session_directory(session: Any) -> Optional[str]:
     return None
 
 
-def _verify_canonical_directory(
+async def _verify_canonical_directory(
     expected_directory: str,
     actual_directory: Optional[str],
     *,
@@ -315,8 +316,8 @@ def _verify_canonical_directory(
             None,
             f"{context} returned no location directory for {expected_directory}",
         )
-    expected_canonical = os.path.realpath(expected_directory)
-    actual_canonical = os.path.realpath(actual_directory)
+    expected_canonical = await read_folder(expected_directory, lambda: os.path.realpath(expected_directory))
+    actual_canonical = await read_folder(actual_directory, lambda: os.path.realpath(actual_directory))
     if actual_canonical != expected_canonical:
         raise OpenCodeSessionDirectoryMismatchError(
             expected_directory,
@@ -630,18 +631,20 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
     async def ensure_directory_ready(self, directory: str) -> None:
         target_directory = os.path.abspath(directory)
-        canonical = os.path.realpath(target_directory)
+        canonical = await read_folder(target_directory, lambda: os.path.realpath(target_directory))
         directories = tuple(dict.fromkeys((directory, target_directory, canonical)))
         timeout = aiohttp.ClientTimeout(total=DIRECTORY_BOOTSTRAP_TIMEOUT)
         try:
             loc_resp = await self._request_json("GET", "/api/location", directory=target_directory, timeout=timeout)
-            _verify_canonical_directory(
+            await _verify_canonical_directory(
                 target_directory,
                 _extract_location_response_directory(loc_resp),
                 context="OpenCode V2 /api/location",
             )
             # Trigger domain plugin setup so V2 runs setup(ctx) and writes the ready marker.
             await self._request_json("GET", "/api/agent", directory=target_directory, timeout=timeout)
+        except FolderTimeout:
+            raise
         except asyncio.TimeoutError as exc:
             raise OpenCodeDirectoryBootstrapTimeoutError(
                 f"OpenCode 2.x did not finish bootstrapping {directory} within {DIRECTORY_BOOTSTRAP_TIMEOUT}s"
@@ -669,7 +672,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         if self._plugin_ready_dir is None or not self._v2_generation_id:
             return
         target_directory = os.path.abspath(directory)
-        canonical = os.path.realpath(target_directory)
+        canonical = await read_folder(target_directory, lambda: os.path.realpath(target_directory))
         directories = tuple(dict.fromkeys((directory, target_directory, canonical)))
         require_hub = bool(self._active_model_hub_provider_ids())
         if await asyncio.to_thread(
@@ -751,7 +754,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             body["title"] = title
         resp = await self._request_json("POST", "/api/session", directory=target_directory, json_body=body)
         session = dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
-        _verify_canonical_directory(
+        await _verify_canonical_directory(
             target_directory,
             _extract_session_directory(session),
             context="OpenCode V2 create_session",
@@ -779,7 +782,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         if status >= 300:
             raise RuntimeError(f"OpenCode V2 POST /api/session/{source_session_id}/fork failed: {resp}")
         forked = dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
-        _verify_canonical_directory(
+        await _verify_canonical_directory(
             target_directory,
             _extract_session_directory(forked),
             context=f"OpenCode V2 fork_session({source_session_id})",
@@ -1179,7 +1182,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             session = (
                 dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
             )
-            _verify_canonical_directory(
+            await _verify_canonical_directory(
                 target_directory,
                 _extract_session_directory(session),
                 context=f"OpenCode V2 session {session_id}",
@@ -1423,7 +1426,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         target_directory = os.path.abspath(directory)
         resp = await self._request_json("GET", "/api/location", directory=target_directory)
         reported = _extract_location_response_directory(resp)
-        return {"directory": os.path.realpath(reported) if reported else ""}
+        return {"directory": await read_folder(reported, lambda: os.path.realpath(reported)) if reported else ""}
 
     async def direct_picker_config(self, directory: str) -> Dict[str, Any]:
         if self._active_model_hub_provider_ids():

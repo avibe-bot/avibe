@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from core.folder_health import read_folder
 from config.workdirs import ensure_workdir
 import signal
 from asyncio.subprocess import Process
@@ -196,8 +197,7 @@ class CodexTransport:
             cmd += ["-c", f"model_catalog_json={format_toml_basic_string(str(self._model_hub_catalog.path))}"]
         logger.info("Launching Codex app-server: %s (cwd=%s)", " ".join(cmd), self._cwd)
 
-        if not os.path.exists(self._cwd):
-            ensure_workdir(self._cwd)
+        await read_folder(self._cwd, lambda: ensure_workdir(self._cwd))
 
         subprocess_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
