@@ -2,6 +2,7 @@ import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
+import { joinDraft, splitDraft, type QuoteTarget } from '../draftWithQuote';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
@@ -15,6 +16,7 @@ import { isPartnerTopicId } from '../partnerTopicId';
 import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
+import type { MessageQuote } from './types';
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
@@ -39,11 +41,14 @@ function clearLegacySessionDraftReplyKeys(): void {
 
 export function sessionDraftServerState(payload: unknown): SessionDraftServerState {
   const row = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  const quote = row?.quote as MessageQuote | undefined;
   return {
-    text: typeof row?.text === 'string' ? row.text : '',
+    text: joinDraft(typeof row?.text === 'string' ? row.text : '', quote?.message_id ? quoteToSend(quote) : null),
     updatedAt: typeof row?.updated_at === 'string' && row.updated_at ? row.updated_at : null,
   };
 }
+
+const sameQuote = (one: QuoteTarget | null, other: QuoteTarget | null) => JSON.stringify(one) === JSON.stringify(other);
 
 export function createSessionDraftsController(transport: ApiTransport) {
   clearLegacySessionDraftReplyKeys();
@@ -86,9 +91,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
   ): Promise<SessionDraftSaveResult> => {
     const controller = new AbortController();
     let timedOut = false;
-    // Told only when he changed it: a save of the text alone leaves the instance's quote as it is.
-    const held = sessionDraftQuotes.held(sessionId);
-    const quote = held.unsaved ? held : null;
+    const { text, quote } = splitDraft(draft.text);
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -99,11 +102,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: draft.text,
-            expected_updated_at: draft.expectedUpdatedAt,
-            ...(quote ? { quote: quote.quote && quoteToSend(quote.quote) } : {}),
-          }),
+          body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote }),
           signal: controller.signal,
         },
         `/api/sessions/${sessionId}/draft`,
@@ -120,11 +119,14 @@ export function createSessionDraftsController(transport: ApiTransport) {
       // whose returned draft text differs from the stored form of what we sent
       // (`storage/message_deliveries.py:4243`) as not saved so the local copy
       // stays dirty and syncs up once the chat is brought back.
-      const expectedStored = draft.text.trim() ? draft.text : '';
-      if (res.ok && hasServerDraft && server.text !== expectedStored) {
+      const stored = splitDraft(server.text);
+      if (res.ok && hasServerDraft && stored.text !== (text.trim() ? text : '')) {
         return { ok: false };
       }
-      if (res.ok && quote) sessionDraftQuotes.saved(sessionId, quote);
+      // The instance finds the quoted words itself. What it holds then counts, also when it can hold none of it.
+      if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
+        sessionDraftQuotes.read(sessionId, server.text, payloadJson.draft.quote);
+      }
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }
         : { ok: false };
@@ -148,20 +150,15 @@ export function createSessionDraftsController(transport: ApiTransport) {
     }
   };
 
-  /** Write what this page still owes. A quote alone too: the texts are the same then, and look saved. */
-  const writeOwedDraft = (sessionId: string, server: SessionDraftServerState): Promise<SessionDraftSaveResult> => {
-    const write = (draft: SessionDraftWrite) => writeSessionDraft(sessionId, draft);
-    return sessionDraftQuotes.held(sessionId).unsaved
-      ? sessionDraftPersistence.save(sessionId, sessionDraftPersistence.peek(sessionId) ?? server.text, write)
-      : sessionDraftPersistence.retry(sessionId, write);
-  };
-
   const rebaseAndRetrySessionDraft = async (
     sessionId: string,
     server: SessionDraftServerState,
   ): Promise<void> => {
     sessionDraftPersistence.rebase(sessionId, server);
-    await writeOwedDraft(sessionId, server);
+    await sessionDraftPersistence.retry(
+      sessionId,
+      (draft) => writeSessionDraft(sessionId, draft),
+    );
   };
 
   const syncSessionDrafts = () => {
@@ -197,7 +194,6 @@ export function createSessionDraftsController(transport: ApiTransport) {
           if (session.remote && session.authenticated && session.authorization_state === 'current') {
             sealedByOtherTab = false;
             sessionDraftPersistence.reopen();
-            sessionDraftQuotes.reopen();
             sessionDraftAttachmentsCache.reopen();
           }
         })
@@ -209,7 +205,6 @@ export function createSessionDraftsController(transport: ApiTransport) {
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
       sessionDraftPersistence.reopen();
-      sessionDraftQuotes.reopen();
       sessionDraftAttachmentsCache.reopen();
     });
     const onStorage = (event: StorageEvent) => {
@@ -236,7 +231,6 @@ export function createSessionDraftsController(transport: ApiTransport) {
     clearSessionDraftCaches,
     readSessionDraftServer,
     writeSessionDraft,
-    writeOwedDraft,
     rebaseAndRetrySessionDraft,
     syncSessionDrafts,
     recheckSealedReader: () => recheckSealedReader(),

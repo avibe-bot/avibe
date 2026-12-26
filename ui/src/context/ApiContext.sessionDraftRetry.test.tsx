@@ -15,6 +15,7 @@ vi.mock('react-i18next', () => ({
 
 import { sessionDraftAttachmentsCache } from '../lib/sessionDraftAttachmentsCache';
 import { SessionDraftLocalCache } from '../lib/sessionDraftLocalCache';
+import { sessionDraftQuotes } from '../lib/sessionDraftQuotes';
 import { rememberSend, UNACKNOWLEDGED_SEND_PREFIX } from '../lib/unacknowledgedSends';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { ApiProvider, useApi } from './ApiContext';
@@ -31,6 +32,7 @@ const CaptureApi = () => {
 
 beforeEach(() => {
   window.localStorage.clear();
+  sessionDraftQuotes.discardAll();
   apiFetch.mockReset();
   showToast.mockReset();
   capturedApi = null;
@@ -101,11 +103,11 @@ describe('ApiProvider session draft reconnect', () => {
     expect(writes).toEqual(expect.arrayContaining([
       {
         path: '/api/sessions/session-a/draft',
-        body: { text: 'offline A', expected_updated_at: 'rev-a' },
+        body: { text: 'offline A', expected_updated_at: 'rev-a', quote: null },
       },
       {
         path: '/api/sessions/session-b/draft',
-        body: { text: 'offline B', expected_updated_at: 'rev-b' },
+        body: { text: 'offline B', expected_updated_at: 'rev-b', quote: null },
       },
     ]));
     expect(cache.read('session-a')?.dirty).toBe(false);
@@ -154,8 +156,8 @@ describe('ApiProvider session draft reconnect', () => {
       .filter(([, init]) => init?.method === 'PUT')
       .map(([, init]) => JSON.parse(String(init?.body)));
     expect(writes).toEqual([
-      { text: 'first', expected_updated_at: null },
-      { text: 'second', expected_updated_at: null },
+      { text: 'first', expected_updated_at: null, quote: null },
+      { text: 'second', expected_updated_at: null, quote: null },
     ]);
   });
 
@@ -202,15 +204,32 @@ describe('ApiProvider session draft reconnect', () => {
     await expect(first).resolves.toMatchObject({ ok: false });
     await expect(second).resolves.toMatchObject({ ok: true });
     expect(writes).toEqual([
-      { text: 'first', expected_updated_at: null },
-      { text: 'second', expected_updated_at: null },
-      { text: 'second', expected_updated_at: 'late-first-revision' },
+      { text: 'first', expected_updated_at: null, quote: null },
+      { text: 'second', expected_updated_at: null, quote: null },
+      { text: 'second', expected_updated_at: 'late-first-revision', quote: null },
     ]);
     expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toMatchObject({
       text: 'second',
       serverUpdatedAt: 'second-revision',
       dirty: false,
     });
+  });
+
+  it('gives the quote of one reader to nobody after him, whatever answer is still on its way', async () => {
+    let answer!: (response: Response) => void;
+    apiFetch.mockImplementation(() => new Promise<Response>((resolve) => { answer = resolve; }));
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    const quote = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: 'then', state: 'ok' as const, text: 'His words', selection: 'His words' };
+    const reading = capturedApi!.getSessionDraft('session-a');
+    sessionDraftQuotes.discardAll(); // The sign-out.
+    answer(Response.json({ text: '', updated_at: 'rev-a', quote }));
+    await reading;
+    expect(sessionDraftQuotes.get('session-a')).toBeNull();
+
+    const next = capturedApi!.getSessionDraft('session-a');
+    answer(Response.json({ text: 'and more', updated_at: 'rev-b', quote }));
+    expect(await next).toEqual({ text: 'and more' });
+    expect(sessionDraftQuotes.get('session-a')).toEqual(quote);
   });
 
   it('rebases and retries text restored after a rejected send', async () => {
@@ -243,6 +262,7 @@ describe('ApiProvider session draft reconnect', () => {
     expect(JSON.parse(String(write?.[1]?.body))).toEqual({
       text: 'submitted',
       expected_updated_at: 'clear-revision',
+      quote: null,
     });
   });
 
@@ -284,8 +304,8 @@ describe('ApiProvider session draft reconnect', () => {
 
     const writes = apiFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
     expect(writes).toEqual([
-      { text: 'next prompt', expected_updated_at: null },
-      { text: 'next prompt', expected_updated_at: 'clear-revision' },
+      { text: 'next prompt', expected_updated_at: null, quote: null },
+      { text: 'next prompt', expected_updated_at: 'clear-revision', quote: null },
     ]);
     const cache = new SessionDraftLocalCache(window.localStorage);
     expect(cache.read('session-a')).toMatchObject({

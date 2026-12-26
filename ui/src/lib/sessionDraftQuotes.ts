@@ -1,106 +1,57 @@
-// The message he is about to answer, or words picked from it. It stands above the box and is part of the chat's draft:
-// the instance keeps it beside the text (`storage/message_quotes.py`), and it goes with the next thing he sends.
+// The quote that stands above the box of each chat. Keeping it is the draft's matter (`draftWithQuote.ts`); this is only
+// what the page shows, as the box is of the text.
 import type { MessageQuote } from '../context/ApiContext';
-import { getSafeLocalStorage } from './safeStorage';
+import { splitDraft, type QuoteTarget } from './draftWithQuote';
 
-type Held = { quote: MessageQuote | null; unsaved: boolean };
-
-const quotes = new Map<string, Held>();
-/** What the instance was not told yet stays on this device until it is, as the text beside it does. */
-const STORED = 'avibe.session-draft-quote.v1.';
-const keyOf = (sessionId: string) => STORED + encodeURIComponent(sessionId);
-function store(sessionId: string, held: Held) {
-  try {
-    if (held.unsaved) getSafeLocalStorage()?.setItem(keyOf(sessionId), JSON.stringify(held.quote));
-    else getSafeLocalStorage()?.removeItem(keyOf(sessionId));
-  } catch {
-    // A full or closed storage: this page still holds it.
-  }
-}
-function put(sessionId: string, held: Held) {
-  quotes.set(sessionId, held);
-  store(sessionId, held);
-}
-/** What this page holds, or an earlier one left behind. */
-function find(sessionId: string): Held | undefined {
-  const held = quotes.get(sessionId);
-  if (held || sealed) return held;
-  try {
-    const left = getSafeLocalStorage()?.getItem(keyOf(sessionId));
-    const quote = left ? JSON.parse(left) as MessageQuote | null : undefined;
-    if (quote === undefined || (quote && typeof quote.message_id !== 'string')) return undefined;
-    quotes.set(sessionId, { quote, unsaved: true });
-  } catch {
-    return undefined;
-  }
-  return quotes.get(sessionId);
-}
-/** What a chat without a quote holds. Another one after a sign-out, so that a read begun before it lands on nothing. */
-let nothing: Held = { quote: null, unsaved: false };
-let sealed = false;
+const shown = new Map<string, MessageQuote>();
+/** How a quoted message reads, as far as this page has seen it. A draft names only which one it is. */
+const known = new Map<string, MessageQuote>();
 const listeners = new Set<() => void>();
-const changed = () => listeners.forEach((listener) => listener());
+let reader = {};
+
+/** What the instance is told of a quote. It finds the words itself, and never takes them from here. */
+export const quoteToSend = (quote: MessageQuote): QuoteTarget => ({ message_id: quote.message_id, text: quote.selection ?? null });
+const nameOf = ({ message_id, text }: QuoteTarget) => JSON.stringify([message_id, text]);
+
+function show(sessionId: string, quote: MessageQuote | null) {
+  if (JSON.stringify(shown.get(sessionId) ?? null) === JSON.stringify(quote)) return;
+  if (quote) shown.set(sessionId, quote);
+  else shown.delete(sessionId);
+  for (const listener of listeners) listener();
+}
 
 export const sessionDraftQuotes = {
   subscribe(listener: () => void) {
     listeners.add(listener);
     return () => void listeners.delete(listener);
   },
-  get: (sessionId: string): MessageQuote | null => find(sessionId)?.quote ?? null,
-  /** He chose it, or put it away. The next save of the draft tells the instance. */
-  set(sessionId: string, quote: MessageQuote | null) {
-    if (sealed) return;
-    put(sessionId, { quote, unsaved: true });
-    changed();
+  get: (sessionId: string): MessageQuote | null => shown.get(sessionId) ?? null,
+  target(sessionId: string): QuoteTarget | null {
+    const quote = shown.get(sessionId);
+    return quote ? quoteToSend(quote) : null;
   },
-  /** It leaves with a message, and the instance clears its own with it. */
-  take(sessionId: string): MessageQuote | null {
-    const quote = this.get(sessionId);
-    if (quote) {
-      put(sessionId, { quote: null, unsaved: false });
-      changed();
-    }
-    return quote;
+  /** He chose it, or put it away. Whoever calls this keeps the draft too. */
+  set(sessionId: string, quote: MessageQuote | null) {
+    if (quote) known.set(nameOf(quoteToSend(quote)), quote);
+    show(sessionId, quote);
+  },
+  /** The draft as it was read, `quote` as the instance shows the one it holds. */
+  read(sessionId: string, draft: string, quote: MessageQuote | null | undefined) {
+    const { quote: target } = splitDraft(draft);
+    if (!target) return show(sessionId, null);
+    if (quote && nameOf(quoteToSend(quote)) === nameOf(target)) known.set(nameOf(target), quote);
+    show(sessionId, known.get(nameOf(target)) ?? {
+      message_id: target.message_id, number: null, author: 'agent', author_name: null, at: '', state: 'ok',
+      text: target.text ?? '…', selection: target.text, ...(target.text ? { picked: true } : {}),
+    });
   },
   /** Whose quotes these are. Another one after a sign-out. */
-  reader: (): object => nothing,
-  /** The message did not leave. Its quote returns to who sent it, unless he has chosen another one. */
-  giveBack(sessionId: string, quote: MessageQuote, reader: object) {
-    if (reader === nothing && !this.get(sessionId)) this.set(sessionId, quote);
-  },
-  /** What this page holds now, to tell later whether it is still the same. */
-  held: (sessionId: string): Held => find(sessionId) ?? nothing,
-  saved(sessionId: string, held: Held) {
-    if (quotes.get(sessionId) === held) put(sessionId, { ...held, unsaved: false });
-  },
-  /** The instance's draft, read while this page changed nothing. */
-  read(sessionId: string, before: Held, quote: MessageQuote | null) {
-    const held = quotes.get(sessionId) ?? nothing;
-    if (sealed || held !== before || held.unsaved || held.quote === quote) return;
-    // The same message can read differently by now: taken back, or as the instance shows its first line.
-    if (JSON.stringify(held.quote) === JSON.stringify(quote)) return;
-    quotes.set(sessionId, { quote, unsaved: false });
-    changed();
-  },
-  /** The reader signed out. Nothing of his is shown to the next one, also not by an answer still on its way. */
+  reader: (): object => reader,
   discardAll() {
-    sealed = true;
-    quotes.clear();
-    const storage = getSafeLocalStorage();
-    try {
-      for (const key of Array.from({ length: storage?.length ?? 0 }, (_, index) => storage!.key(index))) {
-        if (key?.startsWith(STORED)) storage!.removeItem(key);
-      }
-    } catch {
-      // Nothing can be read there either.
-    }
-    nothing = { quote: null, unsaved: false };
-    changed();
-  },
-  reopen() {
-    sealed = false;
+    reader = {};
+    known.clear();
+    const had = shown.size > 0;
+    shown.clear();
+    if (had) for (const listener of listeners) listener();
   },
 };
-
-/** What the instance is told of a quote. It finds the words itself, and never takes them from here. */
-export const quoteToSend = (quote: MessageQuote) => ({ message_id: quote.message_id, text: quote.selection ?? null });

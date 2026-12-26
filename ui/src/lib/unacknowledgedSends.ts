@@ -4,6 +4,7 @@ import {
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
+import type { MessageQuote } from '../context/ApiContext';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -41,6 +42,7 @@ export type UnacknowledgedSend = {
   principal: string;
   text: string;
   attachments: SessionDraftAttachment[];
+  quote?: MessageQuote;
   sentAt: number;
 };
 
@@ -93,6 +95,7 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       principal: value.principal,
       text: value.text,
       attachments: value.attachments,
+      ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
       sentAt: value.sentAt,
     };
   } catch {
@@ -116,6 +119,7 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
       principal,
       text: send.text,
       attachments: send.attachments,
+      ...(send.quote ? { quote: send.quote } : {}),
       sentAt: Date.now(),
     } satisfies UnacknowledgedSend));
   } catch {
