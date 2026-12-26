@@ -1,6 +1,8 @@
 """One form for a quote, whoever makes it: ``> `` and the words. The partner reads the person's, the page finds the partner's."""
 import asyncio
 import json
+from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -203,18 +205,36 @@ async def test_words_picked_across_cells_or_lines_are_still_his_exact_words(talk
         assert (row["quote"].get("selection"), bool(row["quote"].get("picked"))) == (found, bool(found))
 
 
-@pytest.mark.parametrize("picked", [
-    "- second", "- first - second", "# not a heading", "def __init__(self, *args):", "[a](b)", "__all__", "third - fourth", "after it",
-])
-def test_words_picked_in_code_keep_every_letter(picked):
-    from storage import message_quotes as quotes
+_SHOWN = json.loads((Path(__file__).parents[1] / "ui/src/lib/shownWords.fixture.json").read_text(encoding="utf-8"))
 
-    text = ("Example:\n\n```yaml\n- first\n- second\n# not a heading\n```\n\n1. item\n\n   ~~~python\n   def __init__(self, *args):\n"
-            "       [a](b)\n   ~~~\n- **after** it stands `__all__`\n\n````\n```\nthird\n- fourth")
-    shown = quotes._fold(quotes._display({"content_text": text}, {})[0])
-    start, size = quotes._place(shown, picked)
-    assert shown[start:start + size] == picked
-    assert "- after" not in shown and "**" not in shown and "yaml" not in shown
+
+@pytest.mark.parametrize("case", _SHOWN, ids=[str(at) for at in range(len(_SHOWN))])
+def test_the_words_counted_are_the_words_the_page_shows(case):
+    """``ui/src/lib/shownWords.test.tsx`` draws the same list with the page's own component."""
+    shown = message_quotes._fold(message_quotes._display({"content_text": case["markdown"]}, {})[0])
+    assert shown == case["words"]
+    for picked in case.get("picked", []):
+        start, size = message_quotes._place(shown, picked)
+        assert shown[start:start + size] == picked
+
+
+def test_a_mention_a_picture_and_a_secret_are_no_words_of_the_page():
+    from storage.shown_words import shown_words
+
+    assert shown_words("Ask @<bot:main> in #<sesabc1234567> ![x](/api/media/1)![a chart](https://a.b/c.png) $<API_KEY>").strip() == (
+        "Ask @<bot:main> in #<sesabc1234567> a chart")
+
+
+@pytest.mark.parametrize("mark", ["*a ", "**a ", "~a ", "` ", "[", "> ", "```\n", "<a ", "|a\n", "- "])
+def test_a_text_full_of_marks_costs_no_more_than_another(mark):
+    from storage.shown_words import shown_words
+
+    def cost(times):
+        started = time.process_time()
+        shown_words(mark * times)
+        return time.process_time() - started
+
+    assert cost(8_000) < max(1.0, 40 * cost(1_000))
 
 
 async def test_a_sentence_saved_before_lists_lost_their_marks_is_still_that_sentence(talk, here):  # noqa: F811
