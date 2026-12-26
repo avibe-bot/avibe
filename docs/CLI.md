@@ -1259,6 +1259,8 @@ MSG_END
   with the text from standard input. The number stays and nobody is notified. It
   works until the user writes below that message; messages with a file, a picture
   or a card cannot be changed. A message to a Bot or a Session cannot be changed.
+  The earlier words stay readable behind the mark under the message; to remove
+  them, use `--withdraw`.
 - `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
   one, on the same conditions; elsewhere one the receiver has not received yet,
   whose stored text is erased. Repeated withdrawal reports it as withdrawn
