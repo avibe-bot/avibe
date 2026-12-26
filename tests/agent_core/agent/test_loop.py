@@ -18,6 +18,7 @@ from core.agent_core.agent.events import (
     AgentError,
     AssistantTextDelta,
     AssistantThinkingDelta,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     RunStarted,
@@ -741,6 +742,8 @@ async def test_C4_steer_waits_for_the_batch_and_follow_up_waits_for_natural_end(
         "response",
     ]
     assert [event.message_id for event in events if isinstance(event, SteerApplied)] == ["steer"]
+    # Each request names what it takes out for the first time, not what an earlier one already did.
+    assert [event.message_ids for event in events if isinstance(event, InputsSent)] == [("input",), ("steer",), ("follow",)]
     assert [agent.store.final[row.row_id] for row in rows if row.kind == "response"] == [False, False, True]
 
 
@@ -938,6 +941,7 @@ async def test_C9_events_reference_committed_rows_and_progress_precedes_tool_fin
         events.append(event)
     assert [type(event) for event in events] == [
         RunStarted,
+        InputsSent,
         AssistantThinkingDelta,
         AssistantTextDelta,
         MessageCommitted,

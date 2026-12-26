@@ -298,6 +298,8 @@ export type WorkbenchMessage = {
   id: string;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  seen_at?: string;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;

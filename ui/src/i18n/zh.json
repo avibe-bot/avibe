@@ -7325,6 +7325,7 @@
     "forkedEmptyBody": "已从原会话上下文复刻，当前对话记录从空白开始，原会话上下文已保留，继续对话即可",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
+    "seen": "已看到",
     "scrollToBottom": "回到最新",
     "unreadDivider": "未读",
     "unreadDividerLabel": "未读消息",
