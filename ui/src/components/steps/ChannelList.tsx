@@ -112,6 +112,7 @@ const scopeRowKey = (platformId: string, channelId: string, topicId?: string) =>
 
 export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onBack, isPage, forcedPlatform, wizardPlatforms }) => {
   const { capabilities } = useInstanceAuthorization();
+  const isOwner = capabilities.is_instance_owner === true;
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
@@ -802,7 +803,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     if (routeVersion !== null) routeSaveVersionRef.current[rowKey] = routeVersion;
     setSavingRows((prev) => ({ ...prev, [rowKey]: (prev[rowKey] || 0) + 1 }));
     const requestDefaultBotOnEnable =
-      change.changes.enabled === true && !('routing' in change.changes);
+      isOwner && change.changes.enabled === true && !('routing' in change.changes);
     try {
       const result = await api.patchScopeSettings({
         platform: platformId,

@@ -189,11 +189,12 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
-  const canManageOwner = capabilities.is_instance_owner === true;
-  const canReadBots = capabilities.can_read_instance === true || canManageOwner;
+  const canManage = capabilities.can_manage_instance === true;
+  const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
+  const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
-  const lettersEnabled = letters === true && canManageOwner;
+  const lettersEnabled = letters === true && isOwner;
 
   // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or non-owner.
   const friendsCountState = useFriendsCount();
@@ -689,11 +690,11 @@ export function ContactsPage({
   const partnerRows = useMemo(
     () =>
       buildPartnerListRows(bots, t, now, {
-        includeRole: canManageOwner,
+        includeRole: canManage,
         rosterReadOrder,
         cardsByHandle,
       }),
-    [bots, t, now, canManageOwner, rosterReadOrder, cardsByHandle],
+    [bots, t, now, canManage, rosterReadOrder, cardsByHandle],
   );
 
   const outsideFriends = useMemo(
@@ -843,8 +844,8 @@ export function ContactsPage({
       partner: activePartner,
       cardEntry: activeCardEntry,
       rosterReadOrder,
-      canEditSettings: canManageOwner,
-      canReadRole: canManageOwner,
+      canEditSettings: canManage,
+      canReadRole: canManage,
       canReadWaits,
       canReadRunning,
       t,
@@ -854,7 +855,7 @@ export function ContactsPage({
     activePartner,
     activeCardEntry,
     rosterReadOrder,
-    canManageOwner,
+    canManage,
     canReadWaits,
     canReadRunning,
     t,
@@ -947,7 +948,7 @@ export function ContactsPage({
             onNavigate={handleNavigate}
           />
         );
-      } else if (!canManageOwner && activeCardEntry?.card.addresses?.length) {
+      } else if (!isOwner && activeCardEntry?.card.addresses?.length) {
         // Managers and viewers see and copy open addresses from `card.addresses`, nothing else.
         emailSlot = <PartnerAddressesReadOnly addresses={activeCardEntry.card.addresses} />;
       }

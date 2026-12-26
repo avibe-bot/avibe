@@ -91,7 +91,7 @@ Agent runs:
 
 - `vibe agent run` — run one Agent job now, in a fresh or forked Session. Runs are async by default; pass `--sync` only when the CLI should wait.
 - `vibe send <bot or session id>` — write to a Bot or an existing Session; `vibe inbox` and `vibe outbox` show what waits.
-- `vibe session reset --session-id <id> --yes` — Owner-only recovery of a stuck Bot; never run without explicit user confirmation in this conversation. Stops its active Turn, clears model context, keeps Session ID, message history, Show Page, memory, routing, Tasks and Watches. Returns a JSON receipt; if unconfirmed, inspect the conversation before retrying.
+- `vibe session reset --session-id <id> --yes` — recovery of a stuck Bot, for the owner or a Member; never run without explicit user confirmation in this conversation. Stops its active Turn, clears model context, keeps Session ID, message history, Show Page, memory, routing, Tasks and Watches. Returns a JSON receipt; if unconfirmed, inspect the conversation before retrying.
 - `vibe runs list [--session-id <id> | --global]`, `vibe runs show <id>`, `vibe runs cancel <id>` — inspect and manage concrete Agent Run records
 
 Watches:

@@ -1,7 +1,7 @@
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useBotOrderHold, useBots } from '@/context/BotsContext';
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronDown, FolderOpen, Info, Loader2 } from 'lucide-react';
+import { Check, ChevronDown, FolderOpen, Info, Loader2, Lock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -212,6 +212,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   routeNotice,
 }) => {
   const { capabilities } = useInstanceAuthorization();
+  const isOwner = capabilities.is_instance_owner === true;
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { bots, listed: botsListed, botForHandle, displayName: botDisplayName } = useBots();
   const { t } = useTranslation();
@@ -219,15 +220,21 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   const storedBotHandle = value.routing.bot_handle ?? null;
   const [choosingBot, setChoosingBot] = useState(false);
   const [botMenuOpen, setBotMenuOpen] = useState(false);
+  const lockReasonId = useId();
   const botRadioRef = useRef<HTMLButtonElement | null>(null);
   const agentRadioRef = useRef<HTMLButtonElement | null>(null);
 
   const hasStoredBot = storedBotHandle !== null;
-  const activeChoosingBot = !hasStoredBot && choosingBot;
+  const activeChoosingBot = isOwner && !hasStoredBot && choosingBot;
   // Selecting "伙伴" opens the Bot picker without hiding the Agent fields until
   // a Bot is actually chosen and stored.
   const showBotPicker = hasStoredBot || activeChoosingBot;
-  useBotOrderHold(botMenuOpen);
+  // Non-owners cannot bind, rebind, or unbind a Bot: a Bot-bound room is locked
+  // whole, while an Agent room stays editable with only the Bot side locked.
+  const readOnly = !isOwner && hasStoredBot;
+  const botLocked = !isOwner && !hasStoredBot;
+  const effectiveBotMenuOpen = !readOnly && botMenuOpen;
+  useBotOrderHold(effectiveBotMenuOpen);
 
   const resolvedBot = storedBotHandle ? (botForHandle(storedBotHandle) ?? null) : null;
   const isBotUnavailable = Boolean(storedBotHandle) && (value.bot_available === false || (botsListed && !resolvedBot));
@@ -245,7 +252,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   const defaultVibeAgent = vibeAgents.find((agent) => agent.name === defaultAgentName) || null;
 
   const handleSelectTarget = (target: 'bot' | 'agent') => {
+    if (readOnly) return;
     if (target === 'bot') {
+      if (botLocked) return;
       if (hasStoredBot) {
         setBotMenuOpen(true);
         return;
@@ -267,7 +276,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
       return;
     }
     event.preventDefault();
+    if (readOnly) return;
     const next: 'bot' | 'agent' = current === 'bot' ? 'agent' : 'bot';
+    if (next === 'bot' && botLocked) return;
     (next === 'bot' ? botRadioRef.current : agentRadioRef.current)?.focus();
     handleSelectTarget(next);
   };
@@ -302,7 +313,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
     : undefined;
 
   const showBindTurnedOnNote =
-    bindTurnedOn && hasStoredBot && !isBotUnavailable && canManageAccessMembers && effectiveRequireBind;
+    bindTurnedOn && hasStoredBot && !isBotUnavailable && !readOnly && canManageAccessMembers && effectiveRequireBind;
 
   const showMessageTypesSubline =
     effectiveScopeKind === 'topic'
@@ -328,15 +339,29 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
             {/* 1. Bind target: Bot | Agent */}
             <PanelRow
               label={t('channelList.bindTo')}
-              hint={t('channelList.bindToHint')}
+              hint={
+                readOnly || botLocked ? (
+                  <span id={lockReasonId} className="inline-flex items-center gap-1">
+                    {!botLocked && <Lock size={12} className="shrink-0" />}
+                    {botLocked ? t('channelList.botTargetOwnerOnly') : t('channelList.botLockedOwnerOnly')}
+                  </span>
+                ) : (
+                  t('channelList.bindToHint')
+                )
+              }
             >
               <div
                 role="radiogroup"
                 aria-label={t('channelList.bindTo')}
-                className="inline-flex rounded-lg border border-edge bg-field p-0.5"
+                aria-describedby={readOnly || botLocked ? lockReasonId : undefined}
+                className={clsx(
+                  'inline-flex rounded-lg border border-edge bg-field p-0.5',
+                  readOnly && 'opacity-60',
+                )}
               >
                 {(['bot', 'agent'] as const).map((each) => {
                   const selected = (showBotPicker ? 'bot' : 'agent') === each;
+                  const disabled = readOnly || (each === 'bot' && botLocked);
                   return (
                     <button
                       key={each}
@@ -344,14 +369,18 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      tabIndex={selected ? 0 : -1}
+                      tabIndex={disabled ? -1 : selected ? 0 : -1}
+                      disabled={disabled}
                       onClick={() => handleSelectTarget(each)}
                       onKeyDown={(event) => handleTargetRadioKeyDown(event, each)}
                       className={clsx(
                         'inline-flex items-center gap-1.5 rounded-md px-3.5 py-1 text-scope-body font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         selected ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted hover:text-foreground',
+                        disabled && 'cursor-default hover:text-muted',
+                        each === 'bot' && botLocked && 'opacity-60',
                       )}
                     >
+                      {each === 'bot' && botLocked && <Lock size={11} />}
                       {each === 'bot' ? t('channelList.bindTargetBot') : t('channelList.bindTargetAgent')}
                     </button>
                   );
@@ -368,8 +397,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 infoPopover={!showRequireMention ? botInfoPopover : undefined}
               >
                 <Popover
-                  open={botMenuOpen}
+                  open={effectiveBotMenuOpen}
                   onOpenChange={(next) => {
+                    if (readOnly) return;
                     setBotMenuOpen(next);
                     if (!next && !hasStoredBot) {
                       setChoosingBot(false);
@@ -379,14 +409,17 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                   <PopoverTrigger asChild>
                     <button
                       type="button"
-                      aria-expanded={botMenuOpen}
+                      disabled={readOnly}
+                      aria-expanded={effectiveBotMenuOpen}
                       className={clsx(
                         'flex min-h-[52px] w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                        isBotUnavailable
-                          ? 'border-gold/50 bg-gold-soft/30 hover:border-gold/70'
-                          : botMenuOpen
-                            ? 'border-mint/60 bg-surface'
-                            : 'border-mint/30 bg-surface hover:border-mint/50',
+                        readOnly
+                          ? 'cursor-default border-edge bg-field'
+                          : isBotUnavailable
+                            ? 'border-gold/50 bg-gold-soft/30 hover:border-gold/70'
+                            : effectiveBotMenuOpen
+                              ? 'border-mint/60 bg-surface'
+                              : 'border-mint/30 bg-surface hover:border-mint/50',
                       )}
                     >
                       {storedBotHandle ? (
@@ -422,9 +455,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                       )}
                       {saving ? (
                         <Loader2 size={14} className="shrink-0 animate-spin text-muted" aria-label={t('common.saving')} />
-                      ) : (
+                      ) : !readOnly ? (
                         <ChevronDown size={14} className="shrink-0 text-muted" />
-                      )}
+                      ) : null}
                     </button>
                   </PopoverTrigger>
                   <PopoverContent
@@ -474,7 +507,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 {hasStoredBot && isBotUnavailable && (
                   <p className="mt-2 flex gap-2 text-scope-body leading-relaxed text-gold-ink">
                     <Info size={14} className="mt-0.5 shrink-0" />
-                    <span>{t('channelList.botArchivedNoticeOwner')}</span>
+                    <span>{t(readOnly ? 'channelList.botArchivedNotice' : 'channelList.botArchivedNoticeOwner')}</span>
                   </p>
                 )}
               </PanelRow>
@@ -632,6 +665,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
               >
                 <ToggleSwitch
                   enabled={effectiveRequireMention}
+                  disabled={readOnly}
                   label={t('channelList.requireMention')}
                   onClick={() => onChange({ require_mention: !effectiveRequireMention })}
                 />
@@ -651,7 +685,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 }
               >
                 <ToggleSwitch
-                  disabled={!canManageAccessMembers}
+                  disabled={readOnly || !canManageAccessMembers}
                   enabled={effectiveRequireBind}
                   label={t('channelList.requireBind')}
                   onClick={() => onChange({ require_bind: !effectiveRequireBind })}

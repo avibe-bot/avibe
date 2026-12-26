@@ -51,12 +51,11 @@ export function usePartnerSettingsMeta(handle: string | null): {
   const { capabilities } = useInstanceAuthorization();
   const surfaceActive = useRouteSurfaceActive();
 
-  const isOwner = capabilities.is_instance_owner === true;
   const canOpenFiles = isAppAllowedForCapabilities('files', capabilities);
   const canManagePlatforms = capabilities.can_manage_instance === true;
-  // Server returns `directory` only to the owner and `rooms` only to instance managers
+  // The server gives `directory` and `rooms` to who manages the instance
   // (vibe/ui_bot_card.py). Anyone else sees neither row and fires neither read.
-  const canReadCard = Boolean(handle && (isOwner || canManagePlatforms));
+  const canReadCard = Boolean(handle && canManagePlatforms);
   const hasGetBotCard = typeof api.getBotCard === 'function';
   const hasGetConfig = typeof api.getConfig === 'function';
   const bot = handle ? bots.botForHandle(handle) : undefined;
@@ -171,10 +170,10 @@ export function usePartnerSettingsMeta(handle: string | null): {
     activeCard?.readOrder ?? 0,
   );
 
-  // `directory` is owner-only on the server: hide at once for non-owners (no shimmer or error).
+  // Hidden at once for who only reads (no shimmer or error).
   const memoryFolder = resolvePartnerMemoryFolderModel(t, {
-    directory: isOwner ? activeCard?.directory : null,
-    directoryOmitted: !isOwner || !hasGetBotCard || (activeCard?.directoryOmitted ?? false),
+    directory: canManagePlatforms ? activeCard?.directory : null,
+    directoryOmitted: !canManagePlatforms || !hasGetBotCard || (activeCard?.directoryOmitted ?? false),
     cardLoading,
     canOpenFiles,
   });

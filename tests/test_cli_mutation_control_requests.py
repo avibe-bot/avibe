@@ -108,7 +108,7 @@ def _spoken_setting(args, response, capsys):
     if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
         assert rc == 1 and out == ""
         expected_by_code = {
-            "owner_only": "Refused: only the instance owner can see or change this setting.",
+            "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
             "partner_caller": "Refused: a partner cannot change this setting.",
             "not_found": f'Refused: there is no partner "{handle}".',
             "wrong_backend": (

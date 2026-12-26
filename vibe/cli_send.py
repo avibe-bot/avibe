@@ -629,7 +629,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
 #: Why a message to the user stays as it is, for ``--edit`` and ``--withdraw`` alike.
 _UNCHANGED = {
     "not_partner": "only a Bot can change what it said to the user.",
-    "not_owner": "this Turn runs for somebody else than the owner of this Avibe.",
+    "not_owner": "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.",
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",

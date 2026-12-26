@@ -1512,7 +1512,7 @@ def _control_command(operation: str, args) -> int:
 
 
 _BOT_SPEAKING_REFUSALS = {
-    "owner_only": "Refused: only the instance owner can see or change this setting.",
+    "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
     "not_found": 'Refused: there is no partner "{handle}".',
     "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",

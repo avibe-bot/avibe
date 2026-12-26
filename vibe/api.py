@@ -8080,7 +8080,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
                 default_bot_on_enable=(
-                    payload.get("default_bot_on_enable") is True and user_context is not None and context.can_manage_instance
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
                 ),
                 user_context=user_context,
             )
