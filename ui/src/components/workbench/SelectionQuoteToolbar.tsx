@@ -24,6 +24,7 @@ type SelectionState = {
   copyText: string;
   // The selection widened to the whole bubble(s); null outside any bubble.
   whole: Range | null;
+  from: string | null;
   top: number;
   bottom: number;
   left: number;
@@ -52,8 +53,18 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   height: rect.height,
 });
 
+/** The message whose bubble holds all of the selection. */
+const messageOf = (range: Range): string | null => {
+  const bubble = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest('[data-message-bubble], [data-own-bubble]');
+  const first = bubble(range.startContainer);
+  // A triple click ends at the start of what follows, and has none of it.
+  const last = bubble(range.endContainer) ?? (range.endOffset === 0 ? first : null);
+  const row = first && (first === last || range.endOffset === 0) ? first.closest<HTMLElement>('[data-message-id]') : null;
+  return row?.dataset.messageId ?? null;
+};
+
 // A floating toolbar that appears over a text selection inside the chat
-// transcript. "Quote" appends the (quoted) selection to the current composer
+// transcript. "Quote" quotes the selection in the current composer
 // (only offered when the composer can accept it); "Ask in a new session" forks +
 // prefills the fork's draft (only offered when the session is forkable); "Copy"
 // copies the Markdown the selected part of the bubble was written in; "Select
@@ -66,7 +77,8 @@ export const SelectionQuoteToolbar: React.FC<{
   // Both write actions are optional and hidden rather than offered just to fail.
   // ``onQuote`` is omitted for a read-only (archived) transcript, whose composer
   // is disabled — inserting there would only leave an unsendable draft.
-  onQuote?: (text: string) => void;
+  // ``from`` is the message the words stand in, when they stand in one.
+  onQuote?: (text: string, from: string | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
@@ -131,6 +143,7 @@ export const SelectionQuoteToolbar: React.FC<{
       text,
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
+      from: messageOf(range),
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -232,7 +245,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.text);
+    onQuote?.(sel.text, sel.from);
     dismiss();
   };
   const runAsk = () => {

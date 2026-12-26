@@ -193,3 +193,11 @@ async def test_reading_a_topic_back_shows_the_words_he_quoted(talk, vibe):  # no
     assert his.splitlines()[1:] == ["> Two tests are left", "Which one?"] and f"quotes {said['number']}" in his
     # What the partner answered is named by the number alone: it knows the words.
     assert its.splitlines()[1:] == ["The slow one."] and f"quotes {asked}" in its
+
+
+async def test_words_picked_across_cells_or_lines_are_still_his_exact_words(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, "| Test | State |\n| --- | --- |\n| Login | slow |\n\n- first\n- second")
+    for key, picked, found in (("cells", "Login\tslow", "Login | slow"), ("lines", "firstsecond", "first second"), ("none", "second first", None)):
+        row = _say(owner, here, "This?", key, {"message_id": said["id"], "text": picked})
+        assert (row["quote"].get("selection"), bool(row["quote"].get("picked"))) == (found, bool(found))

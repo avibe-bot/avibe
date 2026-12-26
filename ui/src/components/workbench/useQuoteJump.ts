@@ -1,7 +1,11 @@
 // A tap on a quote goes to the quoted message, and one button brings the reader back to where he was.
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 
+import { lightUp } from '../../lib/lightUp';
 import { isElementPartlyInScrollViewport } from '../../lib/messageRevision';
+
+/** The words light up when the page has come to rest at them. */
+const LIGHT_AFTER_MS = 380;
 
 /** `away`: the jump has landed, and where he came from is out of sight. Only then is there a way back to offer. */
 type Way = { session: string; from: string; to: string; away: boolean };
@@ -16,8 +20,10 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
   const [way, setWay] = useState<Way | null>(null);
   const mine = way?.session === sessionId ? way : null;
   const { from = null, to = null, away = false } = mine ?? {};
-  const open = useCallback((at: string, quoted: string) => {
+  const words = useRef<{ in: string; text: string } | null>(null);
+  const open = useCallback((at: string, quoted: string, text?: string) => {
     setWay({ session: sessionId, from: at, to: quoted, away: false });
+    words.current = text ? { in: quoted, text } : null;
     goTo?.(quoted);
   }, [goTo, sessionId]);
   /** He went somewhere else by another road. */
@@ -33,6 +39,7 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
     return isElementPartlyInScrollViewport(row, scroller);
   }, [from, scrollRef]);
   const travelling = useRef<string | null>(null);
+  const arrived = useRef<string | null>(null);
   useEffect(() => {
     const landed = jumpTarget === null ? travelling.current : null;
     travelling.current = jumpTarget;
@@ -40,6 +47,22 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
     // A short way, with the answer still in sight, needs none back. Nor does a jump that went elsewhere.
     setWay((held) => (held && landed === held.to && !inSight() ? { ...held, away: true } : null));
   }, [jumpTarget, to, away, inSight]);
+  const lighting = useRef<number | null>(null);
+  useEffect(() => {
+    const wanted = words.current;
+    if (jumpTarget !== null || !wanted || wanted.in !== arrived.current) {
+      arrived.current = jumpTarget;
+      return;
+    }
+    arrived.current = null;
+    words.current = null;
+    lighting.current = window.setTimeout(() => {
+      const row = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(wanted.in)}"]`);
+      const bubble = row?.querySelector<HTMLElement>('[data-message-bubble], [data-own-bubble]');
+      if (bubble) lightUp(bubble, wanted.text);
+    }, LIGHT_AFTER_MS);
+  }, [jumpTarget, scrollRef]);
+  useEffect(() => () => window.clearTimeout(lighting.current ?? undefined), []);
   // He scrolled back by himself: the button has nothing left to do.
   useEffect(() => {
     const scroller = scrollRef.current;

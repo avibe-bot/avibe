@@ -28,6 +28,7 @@ import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
+import { MessageActions } from './MessageActions';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
 import { TranscriptSkeleton } from './ChatTranscriptSkeleton';
@@ -235,7 +236,9 @@ interface TranscriptProps {
   onVaultRequestResolved: () => void;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
-  onQuoteSelection: (text: string) => void;
+  onQuoteSelection: (text: string, message?: WorkbenchMessage) => void;
+  /** Answer a whole message. */
+  onQuoteMessage?: (message: WorkbenchMessage) => void;
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -359,6 +362,7 @@ export const Transcript = memo(function Transcript({
   provisionRequestsByMessage,
   onVaultRequestResolved,
   onQuoteSelection,
+  onQuoteMessage,
   onAskInNewSession,
   readOnly,
   showHarnessMessages = true,
@@ -2168,11 +2172,14 @@ export const Transcript = memo(function Transcript({
           containerRef={scrollRef}
           // Both write actions are omitted rather than offered just to fail —
           // see transcriptSelectionActions. Copy (and Select all, inside a bubble) stay.
-          onQuote={selectionActions.quote ? onQuoteSelection : undefined}
+          onQuote={selectionActions.quote ? (text, from) => onQuoteSelection(text, from ? messageById.get(from) : undefined) : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).
           onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
           newTopic={Boolean(conversationBot)}
         />
+      )}
+      {!readOnly && selectionActions.quote && onQuoteMessage && (
+        <MessageActions scrollRef={scrollRef} messageById={messageById} onQuote={onQuoteMessage} />
       )}
       <div
         ref={setScrollNode}
