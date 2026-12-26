@@ -169,6 +169,34 @@ async def test_folder_watch_resumes_same_activation_without_failure(start, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_task_defers_without_alert_while_a_write_flushes(tmp_path):
+    """Do not occupy a shared start lane for the duration of a healthy flush."""
+    import threading
+    from core.folder_health import allow_processing_time, read_folder
+
+    service = fm.FolderMonitor(None)
+    path = str(tmp_path)
+    service.known.add(path)
+    entered, release = threading.Event(), threading.Event()
+
+    def flush():
+        allow_processing_time(30, flushing=True)
+        entered.set()
+        release.wait(8)
+
+    writer = asyncio.create_task(read_folder(path, flush))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.wait_for(service.blocked(path), 4)
+        assert not writer.done() and folder_silence(path) is None
+        assert not service.waiting and not service.silent
+    finally:
+        release.set()
+        await writer
+    assert not await service.blocked(path)
+
+
+@pytest.mark.asyncio
 async def test_deleted_folder_or_inconclusive_probe_does_not_hold_work(start, tmp_path, monkeypatch):
     path = str(tmp_path / 'deleted')
     async with start(path, tmp_path) as service:

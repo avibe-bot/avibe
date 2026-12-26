@@ -357,11 +357,12 @@ class Mutation:
         if self.expired or elapsed >= 3:
             raise FolderTimeout(self.root, started=False, seconds=int(elapsed))
 
-    def sync(self, fd: int) -> None:
-        # Even an already-published Windows rewrite must be flushed. The
-        # folder clock fences an expired worker before either clock restarts.
+    def begin_flush(self) -> None:
+        # Even an already-published Windows rewrite must be flushed.
         allow_processing_time(_FLUSH_SECONDS, flushing=True)
-        os.fsync(fd)
+
+    def end_flush(self) -> None:
+        # Fence an expired worker before either clock restarts.
         folder_step()
         self.began = time.monotonic()
 

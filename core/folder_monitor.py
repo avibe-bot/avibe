@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from core.chat_discovery import get_state_meta, set_state_meta
-from core.folder_health import folder_message, folder_silence, on_folder_change, read_folder, report_folder
+from core.folder_health import FolderFlushing, folder_message, folder_silence, on_folder_change, read_folder, report_folder
 from core.inbox_events import bus
 from core.process_isolation import isolated_subprocess_kwargs
 from storage.db import get_cached_sqlite_engine
@@ -135,8 +135,11 @@ class FolderMonitor:
             self.probe(path)
             return True
         try:
-            info = await read_folder(path, lambda: os.stat(path))
+            info = await read_folder(path, lambda: os.stat(path), fallback_on_flush=True)
             self.devices[path] = str(info.st_dev)
+        except FolderFlushing:
+            # Defer the start, not the shared lane. No outage or alert.
+            return True
         except OSError:
             return await self.interrupted(path)
         return bool(folder_silence(path))

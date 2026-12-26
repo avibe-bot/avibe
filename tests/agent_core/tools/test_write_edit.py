@@ -689,6 +689,57 @@ async def test_a_slow_flush_is_not_a_silent_folder(tmp_path, make_ctx, monkeypat
     assert target.read_bytes() == b'new\n'
 
 
+@pytest.mark.parametrize('case', ['slow', 'expired', 'failed'])
+async def test_rewrite_closes_once_inside_the_last_flush(tmp_path, monkeypatch, case):
+    """The Windows target close itself can take seconds after the last bytes landed."""
+    from core.folder_health import folder_silence
+
+    target = tmp_path.resolve() / 'note'
+    target.write_bytes(b'old')
+    mutation = paths_module.Mutation(str(target.parent))
+    if not WINDOWS:
+        # Exercise the in-place Windows algorithm with a real local fd too.
+        monkeypatch.setattr(write_module.windows_files, 'open_for_rewriting', lambda p: os.open(p, os.O_RDWR))
+    if case == 'expired':
+        monkeypatch.setattr(paths_module, '_FLUSH_SECONDS', .4)
+    close = os.close
+    release, closed = threading.Event(), threading.Event()
+    calls = []
+
+    def delayed(fd):
+        if not mutation.publishing or threading.current_thread().name != 'folder-read':
+            return close(fd)
+        calls.append(fd)
+        if case != 'failed':
+            release.wait(4)
+        close(fd)
+        closed.set()
+        if case == 'failed':
+            raise OSError(errno.EIO, 'close failed')
+
+    def operation():
+        yield
+        write_module._rewrite(str(target), str(target), None, b'new', mutation)
+
+    monkeypatch.setattr(os, 'close', delayed)
+    try:
+        result = mutation.run(str(target), target.name, operation)
+        if case == 'failed':
+            with pytest.raises(OSError, match='close failed'):
+                await result
+        elif case == 'expired':
+            outcome = await result
+            assert outcome.is_error and result_text(outcome).count('It is not known whether') == 1
+            assert not closed.is_set()
+        else:
+            assert await result is None
+            assert closed.is_set() and folder_silence(target.parent) is None
+    finally:
+        release.set()
+        assert await asyncio.to_thread(closed.wait, 2)
+    assert len(calls) == 1 and target.read_bytes() == b'new'
+
+
 @pytest.mark.skipif(not WINDOWS, reason="Windows file sharing")
 async def test_a_reader_holding_the_file_does_not_stop_a_write(tmp_path, make_ctx):
     """A rename onto a file another program has open fails on Windows; a rewrite in place shares it with readers."""

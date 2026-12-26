@@ -2493,8 +2493,15 @@ class VibeyAgent(BaseAgent):
                 request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
                 notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
-            return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
-                                 key if prefix else None, prefix)
+            environment = self._turn_environment(request, None)
+            if saved_only:
+                # Do not resolve cwd or search PATH entries on the busy disk.
+                # Prefer verified tools from our own home for this Turn only.
+                from core.agent_path import prepend_managed_tools_to_path
+                managed = {}
+                if prepend_managed_tools_to_path(managed, base_env={}, working_dir=None):
+                    environment['PATH'] = os.pathsep.join(filter(None, (managed['PATH'], environment.get('PATH'))))
+            return _FolderInputs(sections, None, (), environment, False, key if prefix else None, prefix)
 
         unavailable = cwd
         try:

@@ -246,7 +246,9 @@ def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None,
                     yield
             handle.flush()
             yield
-            mutation.sync(handle.fileno())
+            mutation.begin_flush()
+            os.fsync(handle.fileno())
+            mutation.end_flush()
             if mode is not None and not _WINDOWS:
                 os.fchmod(handle.fileno(), mode)
         current = _check_publishable(path, target, expected)
@@ -287,6 +289,10 @@ def _rewrite(path: str, target: str, expected: Optional[FileIdentity], data: byt
         while view:
             view = view[os.write(fd, view) :]
         os.ftruncate(fd, len(data))
-        mutation.sync(fd)
+        # Windows can wait for writeback on the final close as well.
+        # It shares the sync deadline, never a second allowance.
+        mutation.begin_flush()
+        os.fsync(fd)
     finally:
         os.close(fd)
+    mutation.end_flush()
