@@ -19743,7 +19743,10 @@ def _skills_error_message(exc, context, project_id):
 async def _skills_guarded(call, *, user_context=None, project_id=None):
     from core.folder_health import read_folder
 
-    askill = await read_folder(None, lambda: resolve_cli_path("askill"), opaque_key=(resolve_cli_path, "askill"))
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service

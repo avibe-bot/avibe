@@ -191,12 +191,15 @@ async def projects_update(project_id: str):
         if folder_path is not None:
             folder_path = await _check_project_folder(engine, folder_path, project_id)
 
+        update_kwargs = dict(agent_kwargs)
+        if description is not projects_service._UNSET:
+            update_kwargs["description"] = description
+
         def update():
             with engine.begin() as conn:
                 return projects_service.update_project(
                     conn, project_id, display_name=display_name, folder_path=folder_path,
-                    description=description, authorization_context=getattr(g, 'authorization_context', None),
-                    **agent_kwargs,
+                    authorization_context=getattr(g, "authorization_context", None), **update_kwargs,
                 )
         project = await asyncio.to_thread(update)
     except projects_service.StaleProjectAgentBindingError as err:
@@ -346,7 +349,7 @@ async def project_agents_md_get(project_id: str):
     except ui_server._ProjectNoFolder:
         return _project_no_folder_error()
     folder = Path(project_dir)
-    result = await file_work(lambda: read_agents_md(folder) if folder.is_dir() else None, root=folder)
+    result = await file_work(lambda: read_agents_md(folder) if folder.is_dir() else None, root=folder, quick=True)
     if result is None:
         return jsonify({"error": f"project folder not found: {folder}"}), 400
     return jsonify(result)

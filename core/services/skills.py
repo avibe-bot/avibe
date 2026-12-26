@@ -39,7 +39,7 @@ import threading
 import time
 from typing import Any, Optional, Sequence
 
-from core.folder_health import FolderTimeout, read_folder
+from core.folder_health import FolderTimeout, folder_step, read_folder
 
 logger = logging.getLogger(__name__)
 
@@ -363,11 +363,21 @@ def _skills_list_cache_key_and_fingerprint(
     return cache_key, tuple(fp_parts), sigs
 
 
+async def _list_fingerprint(askill_path, args, cwd):
+    # This optional scan also follows links in unrelated home/config trees.
+    # It must neither mark the Project silent nor prevent an uncached list.
+    scan = _skills_list_cache_key_and_fingerprint
+    try:
+        return await read_folder(None, lambda: scan(askill_path, args, cwd), opaque_key=(scan, cwd or ""))
+    except FolderTimeout:
+        return None
+
+
 async def _project_command(cmd, cwd, timeout, *, writes):
     """The supervisor changes directory in its child, never on the Web loop."""
     from core.command_runner import SupervisedCommandStartupError, run_supervised_command
     from core.process_isolation import DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS
-    from core.watch_worker import decode_watch_worker_spawn_errno
+    from core.watch_worker import WATCH_WORKER_ERROR_PREFIX, decode_watch_worker_spawn_errno
 
     # The supervisor signals the whole tree on timeout. Even the drain after
     # SIGKILL may stick on a volume, so bound our wait for that cleanup too.
@@ -378,8 +388,9 @@ async def _project_command(cmd, cwd, timeout, *, writes):
     try:
         done, _ = await asyncio.wait([task], timeout=timeout + DEFAULT_PROCESS_TERMINATE_TIMEOUT_SECONDS + 2)
         result = task.result() if done else None
-    except SupervisedCommandStartupError as exc:
-        raise LookupError('askill_not_found') from exc
+    except (SupervisedCommandStartupError, FileNotFoundError) as exc:
+        # The supervisor itself failed, not necessarily the askill binary.
+        raise SkillsError("askill_no_output", "askill produced no output") from exc
     finally:
         if not task.done():
             task.cancel()
@@ -388,14 +399,27 @@ async def _project_command(cmd, cwd, timeout, *, writes):
     if result is None or result.timed_out:
         # A command can also be waiting on the network. Require independent
         # evidence against the folder before naming it in the response.
+        def probe():
+            # While this probe is stuck, a repeat must not promise that the
+            # command's last syscall changed nothing.
+            if writes:
+                folder_step(publish=True)
+            return os.path.isdir(cwd)
+
         try:
-            await read_folder(cwd, lambda: os.path.isdir(cwd))
+            await read_folder(cwd, probe)
         except FolderTimeout as exc:
             exc.pending_write |= writes
             raise
         raise SkillsError('askill_timeout', f'askill timed out after {timeout:.0f}s')
-    if not result.stdout and decode_watch_worker_spawn_errno(result.stderr) == errno.ENOENT:
-        raise LookupError('askill_not_found')
+    if not result.stdout and WATCH_WORKER_ERROR_PREFIX in result.stderr:
+        # Never expose the supervisor protocol, including host paths. ENOENT
+        # may be chdir racing a move, not a missing executable.
+        if not await read_folder(cwd, lambda: os.path.isdir(cwd)):
+            raise SkillsError("project_dir_missing", f"project folder not found: {cwd}")
+        if decode_watch_worker_spawn_errno(result.stderr) == errno.ENOENT:
+            raise LookupError("askill_not_found")
+        raise SkillsError("askill_no_output", "askill produced no output")
     return result.stdout.encode(), result.stderr.encode()
 
 
@@ -430,7 +454,7 @@ async def _run_askill(
     epoch_before = -1
     if use_list_cache:
         snapshot_ns = time.time_ns()
-        computed = await read_folder(cwd, lambda: _skills_list_cache_key_and_fingerprint(askill_path, args, cwd))
+        computed = await _list_fingerprint(askill_path, args, cwd)
         if computed is not None:
             cache_key, fp_before, sigs_before = computed
             with _SKILLS_LIST_CACHE_LOCK:
@@ -486,10 +510,7 @@ async def _run_askill(
         and data.get("ok") is True
         and all(_sig_is_cacheable(sig, snapshot_ns) for sig in sigs_before)
     ):
-        try:
-            computed_after = await read_folder(cwd, lambda: _skills_list_cache_key_and_fingerprint(askill_path, args, cwd))
-        except FolderTimeout:
-            return data  # A failed cache fill cannot invalidate the completed list.
+        computed_after = await _list_fingerprint(askill_path, args, cwd)
         if computed_after is not None and computed_after[1] == fp_before:
             entry = _SkillsListCacheEntry(fingerprint=fp_before, payload=copy.deepcopy(data))
             with _SKILLS_LIST_CACHE_LOCK:

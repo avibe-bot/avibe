@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from core import command_runner, file_browser_work, folder_health
+from core import command_runner, file_browser_work, folder_health, watch_worker
 from core.services import skills
 from storage import projects_service
 from storage.importer import ensure_sqlite_state
@@ -38,23 +38,16 @@ def _create(client, directory, headers):
 def test_silent_project_never_admits_a_mutation_or_loses_a_neighbour(tmp_path, monkeypatch):
     client, headers = _client()
     project, other = tmp_path / 'project', tmp_path / 'other'
-    project.mkdir()
-    other.mkdir()
-    first = _create(client, project, headers).get_json()['id']
-    second = _create(client, other, headers).get_json()['id']
+    for directory in (project, other):
+        directory.mkdir()
+    first, second = (_create(client, d, headers).get_json()['id'] for d in (project, other))
     target = project / 'AGENTS.md'
     target.write_text('old')
     monkeypatch.setattr(api, 'resolve_cli_path', lambda name: sys.executable)
-    entered, release = threading.Event(), threading.Event()
-
-    def stuck():
-        entered.set()
-        release.wait(15)
-
+    release = threading.Event()
     try:
         with pytest.raises(folder_health.FolderTimeout):
-            folder_health.read_folder_sync(project, stuck, timeout=.2)
-        assert entered.is_set()
+            folder_health.read_folder_sync(project, lambda: release.wait(15), timeout=.2)
         route = f'/api/projects/{first}/agents-md'
         assert client.get(f'/api/projects/{second}/agents-md').status_code == 200
         _error(client.get(route), 'folder_silent')
@@ -136,12 +129,13 @@ async def test_skill_spawn_does_not_touch_the_project_on_the_loop(tmp_path, monk
 
 
 @pytest.mark.parametrize('action, silent, expected', [
+    ('denied', False, 'askill_no_output'),
     ('update', False, 'askill_timeout'),
     ('update', True, 'outcome_unknown'),
     ('check', True, 'folder_silent'),
     ('remove', True, 'folder_silent_unchanged'),  # list before removal, not the actual remove
 ])
-def test_command_timeout_checks_folder_once_without_replay(tmp_path, monkeypatch, action, silent, expected):
+def test_command_failure_checks_folder_once_without_replay(tmp_path, monkeypatch, action, silent, expected):
     client, headers = _client()
     folder = tmp_path / 'skill-project'
     folder.mkdir()
@@ -151,9 +145,12 @@ def test_command_timeout_checks_folder_once_without_replay(tmp_path, monkeypatch
     release = threading.Event()
     isdir = os.path.isdir
 
-    async def timed_out(*, command, cwd, **_):
+    async def run(*, command, cwd, **_):
         assert cwd == expected_dir
         commands.append(command[1])
+        if action == 'denied':
+            line = watch_worker.encode_watch_worker_error('supervisorFailed', cwd, spawn_errno=13)
+            return command_runner.SupervisedCommandResult(1, '', line, False)
         return command_runner.SupervisedCommandResult(124, '', '', True)
 
     def check(path):
@@ -163,29 +160,33 @@ def test_command_timeout_checks_folder_once_without_replay(tmp_path, monkeypatch
                 release.wait(5)
         return isdir(path)
 
-    async def short_read(root, op):
-        return await folder_health.read_folder(root, op, timeout=.3)
+    async def short_read(root, op, **kwargs):
+        return await folder_health.read_folder(root, op, timeout=.3, **kwargs)
 
     monkeypatch.setattr(skills, 'read_folder', short_read)
     monkeypatch.setattr(api, 'resolve_cli_path', lambda name: sys.executable)
-    monkeypatch.setattr(command_runner, 'run_supervised_command', timed_out)
+    monkeypatch.setattr(command_runner, 'run_supervised_command', run)
     monkeypatch.setattr(os.path, 'isdir', check)
     query = f'?scope=project&project_id={project}'
     try:
-        if action == 'check':
+        if action in ('check', 'denied'):
             result = client.get('/api/skills/check' + query)
         elif action == 'remove':
             result = client.delete('/api/skills/demo' + query, headers=headers)
         else:
             body = {'name': 'demo', 'project_id': project}
             result = client.post('/api/skills/update', json=body, headers=headers)
-        assert commands == ['list' if action == 'remove' else action]
+            if silent:
+                _error(client.post('/api/skills/update', json=body, headers=headers), 'outcome_unknown')
+        assert commands == [{'remove': 'list', 'denied': 'check'}.get(action, action)]
         assert probes == ['folder-read']
         if silent:
             _error(result, expected)
         else:
             assert result.status_code == 200
-            assert result.get_json()['error']['code'] == expected
+            error = result.get_json()['error']
+            assert error['code'] == expected
+            assert expected_dir not in error['message'] and 'AVIBE_WATCH_WORKER_ERROR' not in error['message']
     finally:
         release.set()
 
@@ -218,14 +219,13 @@ def test_expired_save_does_not_replace_claude_late(tmp_path, monkeypatch):
     project = _create(client, tmp_path, headers).get_json()['id']
     claude = tmp_path / 'CLAUDE.md'
     claude.write_text('original')
-    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    entered, release = threading.Event(), threading.Event()
     symlink = os.symlink
 
     def slow(*args, **kwargs):
         symlink(*args, **kwargs)
         entered.set()
-        release.wait(3)
-        done.set()
+        release.wait(8)
 
     monkeypatch.setattr(os, 'symlink', slow)
     monkeypatch.setattr(file_browser_work, '_STEP_SECONDS', .3)
@@ -235,11 +235,10 @@ def test_expired_save_does_not_replace_claude_late(tmp_path, monkeypatch):
         assert entered.is_set()
         _error(res, 'outcome_unknown')
         _error(client.put(url, json={'content': 'again'}, headers=headers), 'outcome_unknown')
-        assert not done.is_set()
+        assert folder_health.folder_silence(tmp_path) is not None
         claude.write_text('later')
     finally:
         release.set()
-    assert done.wait(2)
     _wait_for_release(tmp_path)
     assert client.get(url).get_json()['content'] == 'saved'
     assert not claude.is_symlink() and claude.read_text() == 'later'
