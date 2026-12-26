@@ -323,6 +323,8 @@ test('Mark all read holds writes for Undo, shows a mid-hold reply, restores on U
 
   // Tap Undo: drops held writes, restores server counts (ses_pm: 1, ses_in_pr: 3).
   await undoBtn.click();
+  // Its toast fades out before the next one comes.
+  await expect(page.getByText(zh.workbench.inbox.allMarkedRead)).toHaveCount(0);
   await expect(page.locator('[data-inbox-session-id="ses_pm"]')).toBeVisible();
   await expect(prRow.locator('[data-unread-count]')).toHaveText('3');
   expect(markReadCalls).toEqual([]);
