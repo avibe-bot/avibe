@@ -725,6 +725,11 @@ def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
     w = workspace_push
     push = web_push_notifications.push_folder_alert
     assert not push('folder', lambda: False)
+    # A stale subscription cannot turn the linked phone's success into a retry.
+    with w.engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key='remote:alice', payload={
+            'endpoint': 'https://push.example.test/stale', 'keys': {'auth': 'test', 'p256dh': 'key'},
+        })
     assert push('folder', lambda: True)
     with monkeypatch.context() as muted:
         muted.setattr('core.notification_preferences.category_is_loud', lambda *args: False)

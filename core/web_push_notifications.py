@@ -1687,7 +1687,8 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None)
             time.sleep(max(0.0, deadline - time.monotonic()))
             _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
     if attempt['disposition'] in (WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION, WEB_PUSH_DISPOSITION_MUTED) or (
-        attempt.get('reason') == 'workspace_device_unlinked'
+        attempt['disposition'] == WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
+        and attempt.get('reason') == 'workspace_device_unlinked'
     ):
         return None
     return attempt["disposition"] == WEB_PUSH_DISPOSITION_SENT

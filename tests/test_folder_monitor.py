@@ -218,3 +218,24 @@ async def test_folder_retry_rebuilds_group_and_does_not_repeat_on_return_to_use(
         service.live.add(str(a))
         await service.publish()
         assert str(a) in service.alerted and len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_folder_nested_tool_failure_only_counts_if_project_probe_confirms(start, tmp_path):
+    project = tmp_path / 'root'
+    project.mkdir()
+    nested = project / 'linked' / 'child'
+    async with start(project, tmp_path) as service:
+        await until(lambda: len(service.known) == 2 and not service.probes)
+        service.known.clear()
+        try:
+            report_folder(nested, 'hang')
+            await until(lambda: str(project) in service.known and not service.probes)
+            assert not service.snapshot and not service.silent and str(tmp_path) not in service.known
+            project.rmdir()
+            service.devices[str(project)] = '-1'
+            report_folder(nested, 'eintr')
+            await until(lambda: service.snapshot)
+            assert [r['folder'] for r in service.snapshot] == [str(project)]
+        finally:
+            report_folder(nested, None)

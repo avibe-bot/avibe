@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 from core.chat_discovery import get_state_meta, set_state_meta
 from core.folder_health import folder_message, folder_silence, on_folder_change, read_folder, report_folder
@@ -99,6 +100,13 @@ class FolderMonitor:
 
     def changed(self, path, state):
         if state:
+            if path not in self.live:
+                # A tool names its own directory, not necessarily the project. Only
+                # the enclosing root's own probe may speak for the whole project.
+                for parent in Path(path).parents:
+                    if str(parent) in self.live:
+                        self.probe(str(parent))
+                        return
             if path not in self.live or (path not in self.silent and path not in self.probes):
                 self.refresh = True
             self.silent[path] = state
@@ -123,7 +131,8 @@ class FolderMonitor:
         if not path:
             return False
         path = os.path.abspath(os.path.expanduser(path))
-        if folder_silence(path):
+        if state := folder_silence(path):
+            self.silent[path] = state
             self.waiting.add(path)
             if path not in self.live:
                 self.live.add(path)
