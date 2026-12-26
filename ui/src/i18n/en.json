@@ -7334,6 +7334,7 @@
     "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
+    "seen": "Seen",
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
     "unreadDividerLabel": "Unread messages",

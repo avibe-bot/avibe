@@ -51,6 +51,7 @@ from core.agent_core.agent.events import (
     AgentEvent,
     CompactionFailed,
     CompactionFinished,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     ToolFinished,
@@ -104,6 +105,7 @@ from core.hosted_activity import HostedActivity, hosted_line, native_activities,
 from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
+from core.seen import inputs_went_out
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
 from core.reply_enhancer import process_reply, strip_cut_controls, strip_silent_blocks
@@ -263,6 +265,8 @@ class _Run:
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
     accepted_input_ids: set[str] = field(default_factory=set)
+    #: The inputs the last request took out (``InputsSent``): a retry sends the same ones again.
+    sent_inputs: tuple[str, ...] = ()
     steer_admission: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Automatic continuations in this failure episode. Success resets both fields;
     # the initial call is not counted. One proxy reserve may spend the final slot
@@ -1638,6 +1642,10 @@ class VibeyAgent(BaseAgent):
                 run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
+        elif isinstance(event, InputsSent):
+            if event.message_ids != run.sent_inputs:
+                run.sent_inputs = event.message_ids
+                await inputs_went_out(self._engine, event.message_ids)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
             run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)

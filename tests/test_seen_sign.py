@@ -1,0 +1,134 @@
+"""Seen: the sign on the last message of a chat that went out to the model, and on nothing else."""
+
+import asyncio
+
+import pytest
+
+from core import seen
+from core.agent_core.ai.provider import Done
+from core.agent_core.messages import ToolCallBlock, text
+from storage import message_deliveries as store, messages_service, seen_messages
+from storage.db import get_cached_sqlite_engine
+from tests.agent_core.fakes import FakeTool, ToolResult, assistant
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_stop_keeps_unread import _settle, _steer
+from tests.test_vibey_agent import _Harness, _turn, engine, published, session  # noqa: F401
+from tests.two_rooms import begin, hear, open_topic, wait_here
+
+ANA = "ses_main"
+
+
+def _signed(engine, chat):  # noqa: F811
+    with engine.connect() as conn:
+        page = messages_service.list_session_messages(conn, session_id=chat, limit=50)["messages"]
+    return [row["text"] for row in page if row.get("seen_at")]
+
+
+async def _until(check):
+    async with asyncio.timeout(5):
+        while not check():
+            await asyncio.sleep(0.005)
+
+
+async def test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_none_before(engine, session, tmp_path, published):  # noqa: F811
+    """MESSAGE-DELIVERY-347: The Delivery of a steer is accepted at once. Its words go out with the next request, and only then is it seen."""
+    in_tool, go_on, answer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def tool(_arguments, _ctx):
+        in_tool.set()
+        await go_on.wait()
+        return ToolResult((text("done"),))
+
+    async def silent_at_first(_request, _cancel):
+        await answer.wait()
+        yield Done(assistant("answer"))
+
+    h = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("", calls=(ToolCallBlock(id="call_1", name="echo", arguments={}),)))], silent_at_first,
+    ], tools=[FakeTool("echo", execute=tool)])
+    request = h.request("Work")
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(in_tool.wait(), 5)
+    await _until(lambda: _signed(engine, session) == ["Work"])
+    await _steer(h, session, request, "While you are at it")
+    assert _signed(engine, session) == ["Work"]
+    go_on.set()
+    # The model has not said anything yet, and will not before it is told to.
+    await _until(lambda: _signed(engine, session) == ["While you are at it"])
+    assert [row["text"] for name, row in published if name == "message.updated" and row.get("seen_at")] == [
+        "Work", "While you are at it"]
+    answer.set()
+    await asyncio.wait_for(running, 5)
+
+
+async def test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote(engine, session, tmp_path, published):  # noqa: F811
+    entered = asyncio.Event()
+
+    async def first(_request, _cancel):
+        entered.set()
+        await asyncio.Future()
+        yield
+
+    h = _Harness(engine, tmp_path, "avibe", [first, [Done(assistant("answer"))]])
+    request = h.request("Work")
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(entered.wait(), 5)
+    await _steer(h, session, request, "And this")
+    assert await h.agent.handle_stop(request)
+    await asyncio.wait_for(running, 5)
+    assert _settle(engine, _turn(request.context), h.controller.terminal_evidence[0])
+    assert _signed(engine, session) == ["Work"]
+    with engine.connect() as conn:
+        [copy] = [row["id"] for row in store.list_queued(conn, session)]
+    await h.agent.handle_message(h.request("And this", queued_id=copy))
+    assert _signed(engine, session) == ["And this"]
+
+
+@pytest.fixture
+def chats(partner, management_http):  # noqa: F811
+    return get_cached_sqlite_engine(), open_topic(ANA)
+
+
+async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        rows = [wait_here(conn, chat, words) for chat, words in (
+            (ANA, "main one"), (topic, "topic one"), (topic, "topic two"))]
+    turn = await begin(engine, rows[0])
+    for row in rows[1:]:
+        await hear(engine, turn, row)
+    ids = [row["id"] for row in rows]
+
+    await seen.inputs_went_out(engine, ids[:2])
+    assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic one"])
+    await seen.inputs_went_out(engine, ids[2:])
+    assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic two"])
+    # An older one that goes out once more (a retry after a restart) does not take the sign back.
+    await seen.inputs_went_out(engine, ids[1:2])
+    assert _signed(engine, topic) == ["topic two"]
+
+
+def test_reading_and_moving_the_pointer_use_keys(chats):
+    """Both are on the path of every message: bounded by the work in hand, never by the history."""
+    engine, _topic = chats  # noqa: F811
+    statements = []
+    from sqlalchemy import event
+
+    def note(_conn, _cursor, statement, parameters, _context, _many):
+        statements.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        with engine.begin() as conn:
+            seen_messages.said(conn, ["msg_a", "msg_b~carry"])
+            seen_messages.went_out(conn, ANA, "msg_a", "2026-01-01T00:00:00Z")
+            seen_messages.went_out(conn, ANA, "msg_b", "2026-01-01T00:00:00Z")
+            seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    reads = [each for each in statements if each[0].lstrip().upper().startswith("SELECT")]
+    assert len(reads) >= 4
+    with engine.connect() as conn:
+        for statement, parameters in reads:
+            plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
+            assert "SEARCH" in plan and "SCAN" not in plan, (statement, plan)

@@ -2933,8 +2933,9 @@ export const ChatPage: React.FC = () => {
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
         setMessages((current) => applyMessageUpdateById(current, msg));
-        // A read that began before the row was taken away may still land with it.
-        if (msg.removed) void cb.reconcile({ force: true });
+        // A read that began before the row was taken away may still land with it. And a sign on a message this
+        // page does not hold yet (the answer to its send is on the way) is read with it.
+        if (msg.removed || (msg.seen_at && !held)) void cb.reconcile({ force: true });
       },
       // NB: match against sessionIdRef.current (the CURRENT route), NOT a
       // captured ``sessionId`` — this subscription stays alive across direct
