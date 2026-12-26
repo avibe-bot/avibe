@@ -72,7 +72,8 @@ export async function loadRestoredLatestWindow(
 ): Promise<WindowSliceSnapshot | null> {
   const res = await fetcher.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
   const tailMessages = res.messages.filter(isTranscriptMessage);
-  if (tailMessages.length === 0) return null;
+  // Nothing but what this chat leaves out is a window too: an empty one.
+  if (tailMessages.length === 0 && !res.details_hidden) return null;
 
   let nextMessages = tailMessages;
   let nextBeforeId = res.next_before_id ?? null;

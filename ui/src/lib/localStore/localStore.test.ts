@@ -822,11 +822,17 @@ describe('revision fence in local store', () => {
     expect(await painted()).toEqual(numbers(51, 100));
     expect((await readLocalStoreChat('ses_a'))?.next_before_id).toBe('msg_051');
     expect(await readLocalStoreOlder('ses_a', reports[0])).toEqual({ messages: [], moreStored: false, startReached: false });
-    // An answer from before it was turned changes nothing any more.
+    // An answer from before it was turned changes nothing any more, a bootstrap as little as a page.
     await page(late, said, true);
     expect(await painted()).toEqual(numbers(51, 100));
+    await recordLocalStorePage(late, { kind: 'tail' }, { messages: said, next_before_id: null, details_hidden: true }, session(), chrome(true));
+    expect(await painted()).toEqual(numbers(51, 100));
 
-    await page(beginLocalStoreRead('ses_a', start + 3), said, true);
+    await page(beginLocalStoreRead('ses_a', start + 5), said, true);
+    expect(await painted()).toEqual(numbers(1, 40));
+    // Nor does one that is older than the last answer of the same kind.
+    await page(beginLocalStoreRead('ses_a', start + 9), said, true);
+    await page(beginLocalStoreRead('ses_a', start + 7), reports, false, 'msg_051');
     expect(await painted()).toEqual(numbers(1, 40));
   });
 });

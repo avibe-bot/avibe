@@ -548,6 +548,30 @@ describe('a topic with a partner', () => {
     await waitFor(() => expect(asked).toHaveLength(1));
     await asked[0].answer({ messages: [failed], details_hidden: true, last_detail_at: '2026-12-25T02:00:00Z' });
     expect(retry().disabled).toBe(true);
+    // An answer that went out before it does not bring it back.
+    act(() => mocks.events!.onConnected());
+    await waitFor(() => expect(asked).toHaveLength(2));
+    await asked[1].answer({ messages: [failed], details_hidden: true, last_detail_at: '2026-12-25T00:30:00Z' });
+    expect(retry().disabled).toBe(true);
+  });
+
+  it('reads again a chat that holds nothing but reports, each time "Hide details" is turned', async () => {
+    const report = message('r1', 'ses_cso', { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const asked = history();
+    const view = mount({ id: 'ses_cso', visibility: 'foreground' }, [report], 'idle', [], {}, { details_hidden: false });
+    await waitFor(() => expect(shown()).toEqual(['r1']));
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    await asked[0].answer({ messages: [], details_hidden: true });
+    expect(shown()).toEqual([]);
+    // One that comes now is not held, so turning it back has to read it.
+    const later = { ...report, id: 'r2', created_at: '2026-12-25T02:00:00Z' };
+    act(() => mocks.events!.onMessageNew!(later));
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(asked).toHaveLength(2);
+    await asked[1].answer({ messages: [report, later], details_hidden: false });
+    expect(document.querySelector('[data-harness-members~="r2"], [data-message-id="r2"]')).toBeTruthy();
   });
 
   it('reads again where he is when "Hide details" is turned while he reads further up', async () => {

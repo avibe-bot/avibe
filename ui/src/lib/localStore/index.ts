@@ -100,6 +100,8 @@ type StoredSession = {
    *  chrome, so one that answered first does not void a bootstrap's. */
   chrome?: LocalStoreChatChrome;
   chromeObservedAt?: number;
+  /** When the newest answer that says ``chrome.details_hidden`` went out: every page of history says it, not the bootstrap alone. */
+  detailsObservedAt?: number;
 };
 type StoredMessage = {
   id: string;
@@ -650,14 +652,20 @@ export async function recordLocalStorePage(
     if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
     // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
     // drawn, and what the older one covered was counted the other way.
-    const turned = held?.chrome !== undefined && answer.details_hidden !== undefined
-      && Boolean(held.chrome.details_hidden) !== answer.details_hidden;
-    if (turned && (held.chromeObservedAt ?? Number.NEGATIVE_INFINITY) > observedAt) return;
-    if (turned && !session) {
-      sessions.put({
-        ...held, chrome: { ...held.chrome!, details_hidden: answer.details_hidden }, chromeObservedAt: observedAt,
-      } satisfies StoredSession);
+    const heldHidden = held?.chrome && Boolean(held.chrome.details_hidden);
+    const heldAt = held?.detailsObservedAt ?? held?.chromeObservedAt ?? Number.NEGATIVE_INFINITY;
+    const late = heldHidden !== undefined && heldAt > observedAt;
+    const turned = heldHidden !== undefined && answer.details_hidden !== undefined && heldHidden !== answer.details_hidden;
+    if (answer.details_hidden !== undefined) {
+      const kept = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (kept?.chrome) {
+        sessions.put({
+          ...kept, chrome: { ...kept.chrome, details_hidden: late ? heldHidden : answer.details_hidden },
+          detailsObservedAt: late ? heldAt : observedAt,
+        } satisfies StoredSession);
+      }
     }
+    if (turned && late) return;
     if (!reach) return;
     const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
     const uniqueStored = new Map<string, WorkbenchMessage>();

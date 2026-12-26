@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import type { useBots } from '../../context/BotsContext';
 import { isDetailMessage } from '../../lib/chatMessageTypes';
+import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
 
 /** What a page of history says of the rows it leaves out. */
 export type Counted = { details_hidden?: boolean; last_detail_at?: string | null };
@@ -20,8 +21,9 @@ export function useConversationBot(
   }, []);
   /** One that comes live, or came while the stream was away, is not held either: only when it came. */
   const noteDetail = useCallback((message: { session_id: string | null; created_at: string; delivered_at?: string | null }) => {
-    setCounted((prev) => (prev?.sessionId === message.session_id
-      ? { ...prev, lastDetailAt: message.delivered_at || message.created_at } : prev));
+    const at = message.delivered_at || message.created_at;
+    setCounted((prev) => (prev?.sessionId === message.session_id && !(prev.lastDetailAt && timestampOrderTimeMs(prev.lastDetailAt) >= timestampOrderTimeMs(at))
+      ? { ...prev, lastDetailAt: at } : prev));
   }, []);
   const bot = partner ? botForHandle(partner) : mainChat ? botForSession(sessionId) : undefined;
   return {
