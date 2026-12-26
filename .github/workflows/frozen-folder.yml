@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 706c32ee3d56189cbbc232213e58ec45760e6168
+          ref: 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2
           path: frozen-product
           persist-credentials: false
       - name: Prepare synthetic offline test

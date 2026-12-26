@@ -295,6 +295,8 @@ class Probe:
 
     async def sessions(self, folder, count):
         project = await self.request('/api/projects', {'folder_path': str(folder)})
+        if folder == self.mount.root:
+            self.frozen_project = project['id']
         result = []
         for i in range(count):
             row = await self.request('/api/sessions', {
@@ -408,6 +410,23 @@ class Probe:
         require(saved.status_code == 200 and saved.json()['ok'] and target.read_text() == 'saved')
         require(listed < 1000 and written < 1000 and self.mount.stopped())
 
+    async def project_endpoints(self):
+        stage('project_endpoints')
+        require(self.mount.stopped())
+        project = self.frozen_project
+        start = monotonic()
+        listed = await self.client.get('/api/skills', params={'scope': 'project', 'project_id': project})
+        list_ms = ms(start)
+        start = monotonic()
+        saved = await self.client.put(f'/api/projects/{project}/agents-md', json={'content': 'must not replace sentinel'})
+        save_ms = ms(start)
+        for name, response, elapsed in [('skills', listed, list_ms), ('instructions', saved, save_ms)]:
+            code = response.json().get('error', {}).get('code') if response.status_code == 423 else None
+            report('project_endpoint', operation=name, status=response.status_code, code=code, ms=elapsed)
+            require(response.status_code == 423 and elapsed <= 3500)
+            require(code == ('folder_silent' if name == 'skills' else 'folder_silent_unchanged'))
+        require(self.mount.stopped())
+
     async def picture_and_thaw(self, sid):
         stage('link_frozen')
         await self.idle(sid)
@@ -502,6 +521,7 @@ class Probe:
         if not red:
             require(keys <= self.model.notes)
             await self.tools(projects, True)
+            await self.project_endpoints()
             await self.picture_and_thaw(projects[6])
         stage('folder_recovery')
         await self.idle(projects[0])
@@ -511,6 +531,7 @@ class Probe:
         if not red:
             require('reopened' in self.model.instructions and 'reopened' in self.model.skill)
             self.verify_untouched(self.mount.root.parent / 'backing')
+            require((self.mount.root.parent / 'backing/AGENTS.md').read_text() == 'local sentinel\n')
             await self.tools(projects, False)
             # Establish a fresh pending kernel request; don't test exit against a thawed mount.
             stage('refreeze')
