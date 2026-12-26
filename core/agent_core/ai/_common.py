@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, unquote, unquote_to_bytes, urlencode, urlspl
 
 import httpx
 
+from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 from core.agent_core.ai.errors import (
     ProviderStalled,
     _is_sensitive_key,
@@ -2103,9 +2104,9 @@ async def drive_sse_stream(
                         )
                     else:
                         # Only the local engine can attest to a full wait without even a ping.
-                        hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
-                        cut = (hop and not assembler.streamed
-                               and (PIN_SOURCE_HEADER not in headers or hop['source_id'] == headers[PIN_SOURCE_HEADER])
+                        hop = hops[-1] if bound_pin_handback and hops and not assembler.streamed else None
+                        portable = PIN_SOURCE_HEADER not in headers and headers.get(THREAD_RECOVERY_HEADER) == 'portable'
+                        cut = (hop and (portable or (len(hops) == 1 and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)))
                                and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:

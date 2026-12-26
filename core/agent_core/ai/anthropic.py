@@ -1107,9 +1107,6 @@ class AnthropicAdapter(ProviderAdapter):
                                 if event.tool is not None:
                                     plain_replay = failed
                                 break
-                            if speculative and replacement and alternative:
-                                failed = plain_replay = "pin_unavailable"
-                                break
                             unavailable = event
                             break
                         if event is PAUSE_TURN:
@@ -1122,7 +1119,7 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
-                            if not silence_replay and event.refusal is not None and event.refusal.kind == "image":
+                            if not portable_replay and event.refusal is not None and event.refusal.kind == "image":
                                 # A plain replay would send the same refused picture. Let the loop change it.
                                 yield event
                                 return
@@ -1318,7 +1315,7 @@ class AnthropicAdapter(ProviderAdapter):
                     uses.clear()
                     next_index = 0
                     response_counts.clear()
-                    if not alternative or plain_replay not in (FIRST_BYTE_CUT.reason, "pin_unavailable"):
+                    if not alternative or plain_replay != FIRST_BYTE_CUT.reason:
                         continue
                     # Re-render the whole history and tool declarations; never just remove the pin.
                     portable_replay = True

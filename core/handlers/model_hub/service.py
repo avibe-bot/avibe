@@ -9297,7 +9297,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
-            and not getattr(request, "plain_thread_recovery", False)
             and _fast_tier_refused(outcome)
             and _asks_fast_tier(fast_catalog, source, model_id, request)
         ):
@@ -9777,8 +9776,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 decision = ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
             if getattr(request, "plain_thread_recovery", False):
                 outcome = replace(outcome, upstream_detail=None)
-                if decision.action in {"refresh", "fallback"}:
-                    # The caller has already spent its one recovery send.
+                walks = getattr(getattr(request, "vibey_stream", None), "last_source", None) and outcome.kind is not RawOutcomeKind.TIMEOUT
+                if decision.action in {"refresh", "fallback"} and not walks:
+                    # The caller has already spent its one recovery send. An unpinned one goes on past a Source that
+                    # refuses at once, which costs no wait; the silent one stands last.
                     decision = replace(decision, action="surface", error_code="stream_interrupted")
             learned = await self._learn_capability_evidence(source, target_model, request, outcome)
             if cancelled is not None:
