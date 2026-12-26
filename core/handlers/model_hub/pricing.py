@@ -33,7 +33,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Final, Mapping, Optional
+from typing import Any, Callable, Final, Iterable, Mapping, Optional
 
 from vibe.backend_model_catalog import catalog_model_id
 
@@ -292,6 +292,26 @@ def _first_party(model_id: str, vendor_map: Mapping[str, Any]) -> Optional[str]:
     return max(matches, key=lambda item: len(item["prefix"]))["vendor_id"]
 
 
+def _listed_unplaced(vendor_map: Mapping[str, Any]) -> dict[str, frozenset[str]]:
+    """The names on this person's subscriptions that the vendor map cannot place, and whose subscriptions list each."""
+
+    from config.v2_config import V2Config
+
+    from .relay_families import listed_by_subscriptions
+
+    try:
+        listed_by = listed_by_subscriptions(V2Config.load(persist_migrations=False).model_hub.sources)
+    except Exception as exc:  # noqa: BLE001 - an optional valuation never fails a read
+        logger.info("Model Hub pricing has no subscription listings: %s", type(exc).__name__)
+        return {}
+    listed: dict[str, frozenset[str]] = {}
+    for model_id, vendors in listed_by.items():
+        key = normalize_model_id(model_id)
+        if _first_party(key, vendor_map) is None:
+            listed[key] = listed.get(key, frozenset()) | vendors
+    return listed
+
+
 def _first_party_costs(
     catalog: Mapping[str, Any], vendor_map: Mapping[str, Any],
 ) -> dict[str, dict[str, tuple[object, object]]]:
@@ -384,6 +404,7 @@ class PriceTable:
         overrides: Mapping[str, Any],
         price_table_date: Optional[str],
         pending: bool = False,
+        listed: Mapping[str, Iterable[str]] = MappingProxyType({}),
         _parsed_prices: Optional[Mapping[str, Mapping[str, Optional[ModelPrice]]]] = None,
     ):
         self.price_table_date = price_table_date
@@ -403,6 +424,11 @@ class PriceTable:
             })
         self._vendor_map = (
             vendor_map if isinstance(vendor_map, MappingProxyType) else _freeze_vendor_map(vendor_map)
+        )
+        # Who made a model the map cannot place: the one vendor that lists it on its own subscription and prices it.
+        priced = {key: [vendor for vendor in vendors if key in self._prices.get(vendor, {})] for key, vendors in listed.items()}
+        self._makers: Mapping[str, str] = MappingProxyType(
+            {key: vendors[0] for key, vendors in priced.items() if len(vendors) == 1}
         )
         model_overrides: dict[str, tuple[Optional[str], Optional[ModelPrice]]] = {}
         models = overrides.get("models")
@@ -473,7 +499,7 @@ class PriceTable:
                 return self._resolve(alias, hops=hops + 1)
             if price is not None:
                 return key, price
-        vendor = _first_party(key, self._vendor_map)
+        vendor = _first_party(key, self._vendor_map) or self._makers.get(key)
         prices = self._prices.get(vendor, {}) if vendor else {}
         price = prices.get(key)
         if price is not None:
@@ -812,7 +838,8 @@ def _load_cached_price_table(state_dir: Path, models_dev_catalog: Any) -> Option
         else (len(overrides_raw), hashlib.sha256(overrides_raw).digest())
     )
     price_table_date = _local_day(fetched_at)
-    table_key = (catalog_key, str(override_path), overrides_sig, price_table_date)
+    listed = _listed_unplaced(vendor_map)
+    table_key = (catalog_key, str(override_path), overrides_sig, price_table_date, frozenset(listed.items()))
     if overrides_readable:
         with _PRICE_CACHE_LOCK:
             cached_table = _PRICE_TABLE_CACHE.get(table_key)
@@ -830,6 +857,7 @@ def _load_cached_price_table(state_dir: Path, models_dev_catalog: Any) -> Option
         overrides=overrides,
         price_table_date=price_table_date,
         pending=False,
+        listed=listed,
         _parsed_prices=parsed_prices,
     )
     if overrides_valid:
@@ -874,12 +902,14 @@ def load_price_table(
         vendor_map = vendor_map_loader()
     except Exception:  # noqa: BLE001
         vendor_map = {}
+    vendor_map = vendor_map if isinstance(vendor_map, Mapping) else {}
     return PriceTable(
         catalog=catalog if isinstance(catalog, Mapping) else {},
-        vendor_map=vendor_map if isinstance(vendor_map, Mapping) else {},
+        vendor_map=vendor_map,
         overrides=_read_overrides(state_dir / PRICE_OVERRIDE_FILENAME),
         price_table_date=_local_day(fetched_at) if catalog else None,
         pending=fetching is True and not catalog,
+        listed=_listed_unplaced(vendor_map),
     )
 
 

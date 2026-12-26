@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -39,7 +40,9 @@ from core.handlers.model_hub.adapter import (
     SourceObservation,
 )
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
+from core.handlers.model_hub.fast_mode import FastModeCatalog
 from core.handlers.model_hub.member_declarations import listed_context
+from core.handlers.model_hub.pricing import load_price_table
 from core.handlers.model_hub.service import ModelHubError
 from core.native_inventory_refresh import NativeInventoryRefresh, ask_source_cli
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
@@ -50,9 +53,9 @@ from tests.test_message_handler_typing import _StubController
 from tests.test_model_hub_api import FakeAdapter as OAuthAdapter
 from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _source
 from tests.test_session_model_cli import _row, _run, _seed, _setup
-from vibe import api, cli
+from vibe import api, cli, models_dev_catalog
 from vibe.cli_agent import _agent_models_current, _new_session_model_overrides
-from vibe.models_dev_catalog import models_dev_metadata_matches
+from vibe.models_dev_catalog import load_model_vendor_map, models_dev_metadata_matches
 
 VENDORS = {"claude": "anthropic", "codex": "openai"}
 # A new version of a known family, and a family no table, prefix or pattern of ours can place.
@@ -788,3 +791,41 @@ def test_a_level_nobody_states_is_the_persons_to_choose(tmp_path, monkeypatch, c
             inherited_reasoning_effort="high", inherited_model=own, hub_agent_reader=service.get_agent_sources)
         assert writes.get("reasoning_effort", "high") == (None if states_none else left)
     assert kept == [None if states_none else "high", None]
+
+
+@pytest.mark.parametrize("backend", VENDORS)
+def test_a_new_family_has_its_vendors_price_and_fast_mode(tmp_path, monkeypatch, backend):
+    """The same two witnesses as for its menu: a vendor's own subscription lists it, and its own entry prices it."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    vendor, field = VENDORS[backend], {"claude": {"speed": "fast"}, "codex": {"service_tier": "priority"}}[backend]
+    own = _source("src_vendor0001", ("zephyr-1", "resold-1"), kind="subscription", vendor=vendor)
+    key = _source("src_apikey0001", ("zephyr-1", "gust-1"), vendor=vendor)
+
+    def entry(price):
+        return {"cost": {"input": price, "output": price}, "experimental": {"modes": {"fast": {"provider": {"body": field}}}}}
+
+    catalog = {vendor: {"models": {"zephyr-1": entry(3), "gust-1": entry(5)}},
+               "a-reseller": {"models": {name: entry(9) for name in ("zephyr-1", "gust-1", "resold-1")}}}
+    cache = models_dev_catalog._cache_path()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"url": models_dev_catalog._models_dev_url(), "catalog": catalog, "fetched_at": time.time()}))
+
+    def price(name):
+        found = load_price_table(tmp_path).price(name)
+        return found.input if found else None
+
+    config = V2Config.default()
+    config.save()
+    assert price("zephyr-1") is None  # Nobody's subscription lists it.
+    config.model_hub.sources = [own, key]
+    config.save()
+    # The table is kept between reads, and a new listing renews it.
+    assert load_price_table(tmp_path) is load_price_table(tmp_path)
+    assert {name: price(name) for name in ("zephyr-1", "zephyr-1-high", "gust-1", "resold-1")} == {
+        "zephyr-1": 3, "zephyr-1-high": 3, "gust-1": None, "resold-1": None}
+
+    fast = FastModeCatalog.from_models_dev(catalog, load_model_vendor_map())
+    assert {(source.kind, name): fast.body_for(source, name, source.protocol)
+            for source in (own, key) for name in ("zephyr-1", "resold-1")} == {
+        ("subscription", "zephyr-1"): field, ("subscription", "resold-1"): None,
+        ("api_key", "zephyr-1"): None, ("api_key", "resold-1"): None}

@@ -266,7 +266,7 @@ from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_per
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .member_declarations import annotate_source, display_candidates, member_metadata, record_context, record_listing, route_metadata
-from .relay_families import offered_models, relay_families
+from .relay_families import listed_by_subscriptions, offered_models, relay_families
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -482,24 +482,6 @@ def _described_as_fit_for_agent_turns(match: Mapping[str, Any]) -> bool:
         and "text" in (match.get("input_modalities") or ())
         and "text" in (match.get("output_modalities") or ())
     )
-
-
-def _listed_by_subscriptions(sources: Iterable[ModelHubSourceConfig]) -> dict[str, set[str]]:
-    """The models.dev providers of the vendors whose own subscription lists a model.
-
-    A key's vendor may resell it, and what is stored for a native Source includes our own guesses.
-    """
-
-    from vibe.model_hub_runtime.api_key_vendors import official_models_dev_provider
-
-    listed: dict[str, set[str]] = {}
-    for source in sources:
-        if source.kind == "subscription" and source.supply_channel == "hub":
-            provider = official_models_dev_provider(source.vendor, None) or source.vendor
-            for model in source.models:
-                if model.provenance == "discovered" and not model.retired:
-                    listed.setdefault(model.id, set()).add(provider)
-    return listed
 
 
 def _first_party_agent_model(match: Mapping[str, Any]) -> bool:
@@ -6051,7 +6033,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # whatever order a provider's listing happens to use (often alphabetical,
         # which puts the oldest models on top).
         provider_ids = self._flagship_first(provider_ids)
-        described = self._models_dev_descriptions(provider_ids, _listed_by_subscriptions(config.sources))
+        described = self._models_dev_descriptions(provider_ids, listed_by_subscriptions(config.sources))
         for model_id in provider_ids:
             candidate = self._provider_candidate(
                 config,
@@ -6268,7 +6250,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if not carried:
             return
         described = self._models_dev_descriptions(
-            carried, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
+            carried, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in carried:
             candidate = self._provider_candidate(
                 config,
@@ -6335,7 +6317,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if served is not None and served not in model_ids:
                 model_ids.append(served)
         described = self._models_dev_descriptions(
-            model_ids, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
+            model_ids, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         rows = []
         for model_id in model_ids:
             match = described.get(model_id)
@@ -6377,7 +6359,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # starts on what the wizard recommends rather than on a listing's first row.
         listed = self._flagship_first(listed)
         described = self._models_dev_descriptions(
-            listed, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
+            listed, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in listed:
             match = described.get(model_id)
             if match is None or not _described_as_fit_for_agent_turns(match):
@@ -6510,7 +6492,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return []
         # The copy is parsed off the loop and outside the lock; the rows are
         # read again under it.
-        listed_by = _listed_by_subscriptions(config.sources)
+        listed_by = listed_by_subscriptions(config.sources)
         described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         if not described:
             return []
@@ -6520,7 +6502,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
-            now_listed_by = _listed_by_subscriptions(config.sources)
+            now_listed_by = listed_by_subscriptions(config.sources)
             for backend, model in self._rows_lacking_models_dev_limits(config):
                 match = described.get(model.id)
                 # Who lists it may have said who made it: if that changed meanwhile, the next pass asks again.
@@ -6569,7 +6551,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         wanted = {mid for _, mid in self._unadded_subscription_models(config)}
         if not wanted:
             return []
-        listed_by = _listed_by_subscriptions(config.sources)
+        listed_by = listed_by_subscriptions(config.sources)
         descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
         if not matches:
@@ -6580,7 +6562,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
-            now_listed_by = _listed_by_subscriptions(config.sources)
+            now_listed_by = listed_by_subscriptions(config.sources)
             for backend, mid in self._unadded_subscription_models(config):
                 match = matches.get(mid)
                 if (

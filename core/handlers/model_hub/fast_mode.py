@@ -93,8 +93,9 @@ class FastModeCatalog:
     def body_for(self, source: Any, model_id: str, request_protocol: Optional[str]) -> Optional[Mapping[str, str]]:
         """The body fields that ask for this exact attempt's fast tier, or None where none applies.
 
-        The model's first-party vendor decides the field, and the Source must speak
-        that vendor's protocol, unchanged from the request's. Where the Source
+        The model's first-party vendor decides the field: for a family the vendor map
+        does not know, the one whose own subscription serves the model and whose own
+        entry has it. The Source must speak that vendor's protocol, unchanged from the request's. Where the Source
         points (official endpoint or relay) does not matter here: the response
         says whether the tier was served.
         """
@@ -107,8 +108,8 @@ class FastModeCatalog:
         if request_protocol != protocol:
             return None
         for candidate in dict.fromkeys((model_id, catalog_model_id(model_id))):
-            vendor = self.first_party(candidate)
-            if vendor is None or protocol not in _VENDOR_PROTOCOLS[vendor]:
+            vendor = self.first_party(candidate) or (source.vendor if source.kind == "subscription" else None)
+            if protocol not in _VENDOR_PROTOCOLS.get(vendor, ()):
                 continue
             body = (self.bodies.get(vendor) or {}).get(candidate)
             if body is not None:
