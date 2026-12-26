@@ -650,6 +650,6 @@ scenarios:
       - tests/test_seen_sign.py::test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
-      - ui/src/components/workbench/SeenSign.test.tsx
+      - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
 next_priority:
   - MESSAGE-DELIVERY-342

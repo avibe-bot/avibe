@@ -122,7 +122,7 @@ describe('the sign on the last message that went out to the model', () => {
     expect(page.travelling()).toBe(1);
   });
 
-  it('comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it', () => {
+  it('MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it', () => {
     const page = open([his('one', 1, 2), his('two', 3), its('answer to one', 5)]);
     expect(page.signed()).toEqual([]);
     page.show([his('one', 1, 2), his('two', 3, 6), its('answer to one', 5)]);
