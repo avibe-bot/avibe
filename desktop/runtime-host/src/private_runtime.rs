@@ -6,7 +6,7 @@
 //! versioned user-data directory. The application bundle is never mutated, and an update
 //! can install a successor without replacing files used by a running daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,6 +27,19 @@ const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: u64 = 200_000;
 const TREE_HASH_DOMAIN: &[u8] = b"avibe-runtime-tree-v1\0";
 const REPAIR_SLOT_SUFFIX: &str = "-repair";
+#[cfg(any(windows, test))]
+const PRUNE_DISCARD_PREFIX: &str = ".discard-prune-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PruneOutcome {
+    NoCandidates,
+    Deferred(&'static str),
+    Completed {
+        removed: usize,
+        kept_live: usize,
+        deferred_busy: usize,
+    },
+}
 /// The directory inside the install root that holds every Runtime tree, and
 /// the staging and discarded copies on their way in and out.
 ///
@@ -302,18 +315,29 @@ impl PrivateRuntimeBundle {
     /// Releases before [`TREES_DIR_NAME`] installed trees directly in the
     /// install root. Those are superseded by the same rule: whatever is not a
     /// slot of the served id goes.
+    #[cfg(test)]
     pub fn prune_superseded(&self, active_root: &Path) -> Result<(), PrivateRuntimeError> {
-        self.prune_superseded_preserving(active_root, None)
+        self.prune_superseded_checked(active_root, None, |_| Ok(HashSet::new()))
+            .map(|_| ())
     }
 
-    /// Like [`Self::prune_superseded`], while also preserving `extra_keep_root`
-    /// (for example the Runtime tree named by an existing `current-runtime.json`
-    /// when publishing an updated pointer fails, per N5).
-    pub fn prune_superseded_preserving(
+    /// Removes private Runtime trees that are no longer used by the active
+    /// desktop-managed daemon, preserving `extra_keep_root` (per N5) and any
+    /// candidate tree still referenced by a living process reported by
+    /// `live_check`.
+    ///
+    /// When `live_check` returns `Err(reason)` (helper unavailable, timed out,
+    /// or process list unreadable/incomplete), every candidate tree is kept and
+    /// reconsidered at the next ordinary pruning.
+    pub(crate) fn prune_superseded_checked<F>(
         &self,
         active_root: &Path,
         extra_keep_root: Option<&Path>,
-    ) -> Result<(), PrivateRuntimeError> {
+        live_check: F,
+    ) -> Result<PruneOutcome, PrivateRuntimeError>
+    where
+        F: FnOnce(&[PathBuf]) -> Result<HashSet<PathBuf>, &'static str>,
+    {
         let outside_root = || {
             PrivateRuntimeError::Install(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -334,35 +358,61 @@ impl PrivateRuntimeBundle {
         let lock = install_root_lock(&self.install_root);
         let _guard = match lock.try_lock() {
             Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::WouldBlock) => return Ok(PruneOutcome::NoCandidates),
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
 
         // The trees root is reached through the install root, and a link there
         // would point the deletions below at whatever it names.
         if !real_directory(&self.install_root)? {
-            return Ok(());
+            return Ok(PruneOutcome::NoCandidates);
         }
         let extra_keep_canonical = extra_keep_root.and_then(|p| fs::canonicalize(p).ok());
-        prune_trees(
+        let mut candidates = Vec::new();
+        collect_prune_candidates(
             &self.trees_root,
             active_version,
             digest_prefix,
             None,
             extra_keep_root,
             extra_keep_canonical.as_deref(),
+            &mut candidates,
         )?;
         if self.trees_root != self.install_root {
-            prune_trees(
+            collect_prune_candidates(
                 &self.install_root,
                 active_version,
                 digest_prefix,
                 Some(&self.trees_root),
                 extra_keep_root,
                 extra_keep_canonical.as_deref(),
+                &mut candidates,
             )?;
         }
-        Ok(())
+        if candidates.is_empty() {
+            return Ok(PruneOutcome::NoCandidates);
+        }
+        let live = match live_check(&candidates) {
+            Ok(live) => live,
+            Err(reason) => return Ok(PruneOutcome::Deferred(reason)),
+        };
+        let (mut removed, mut kept_live, mut deferred_busy) = (0, 0, 0);
+        for candidate in candidates {
+            if live.contains(&candidate) {
+                kept_live += 1;
+                continue;
+            }
+            if remove_pruned_candidate(&candidate)? {
+                removed += 1;
+            } else {
+                deferred_busy += 1;
+            }
+        }
+        Ok(PruneOutcome::Completed {
+            removed,
+            kept_live,
+            deferred_busy,
+        })
     }
 
     /// Removes every app-private Runtime install while leaving Avibe user state
@@ -657,13 +707,14 @@ fn path_contains_keep(path: &Path, extra_keep: Option<&Path>, extra_keep_canonic
     false
 }
 
-fn prune_trees(
+fn collect_prune_candidates(
     root: &Path,
     active_version: &OsStr,
     digest_prefix: &str,
     keep: Option<&Path>,
     extra_keep: Option<&Path>,
     extra_keep_canonical: Option<&Path>,
+    out: &mut Vec<PathBuf>,
 ) -> Result<(), PrivateRuntimeError> {
     if !real_directory(root)? {
         return Ok(());
@@ -703,14 +754,66 @@ fn prune_trees(
                 if !served_slots.contains(&candidate)
                     && !path_contains_keep(&candidate, extra_keep, extra_keep_canonical)
                 {
-                    remove_install_path(&candidate)?;
+                    out.push(candidate);
                 }
             }
         } else {
-            remove_install_path(&path)?;
+            out.push(path);
         }
     }
     Ok(())
+}
+
+/// Removes one superseded candidate, returning `Ok(true)` if removed and
+/// `Ok(false)` if locked/busy so sibling idle trees still get pruned.
+///
+/// On Windows, a real directory is renamed to a sibling `.discard-prune-*`
+/// name before `remove_dir_all` so a race against an open file handle fails
+/// atomically (leaving no half-deleted tree), and any interrupted discard is
+/// recognised and finished on the next ordinary pruning without ever being
+/// mistaken for a valid Runtime slot.
+fn remove_pruned_candidate(path: &Path) -> Result<bool, PrivateRuntimeError> {
+    #[cfg(windows)]
+    {
+        let is_locked = |err: &io::Error| {
+            err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+        };
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let is_dir = meta.file_type().is_dir() && !is_windows_reparse_point(&meta);
+            let already_discarded = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(PRUNE_DISCARD_PREFIX));
+            if is_dir && !already_discarded {
+                if let Some(parent) = path.parent() {
+                    let seq = INSTALL_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+                    let discarded = parent.join(format!("{PRUNE_DISCARD_PREFIX}{}-{seq}", std::process::id()));
+                    match fs::rename(path, &discarded) {
+                        Ok(()) => {
+                            return match remove_path_no_follow(&discarded) {
+                                Ok(()) => Ok(true),
+                                Err(err) if is_locked(&err) => Ok(false),
+                                Err(err) => Err(PrivateRuntimeError::Install(err)),
+                            };
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+                        Err(err) if is_locked(&err) => return Ok(false),
+                        Err(err) => return Err(PrivateRuntimeError::Install(err)),
+                    }
+                }
+            }
+        }
+        return match remove_path_no_follow(path) {
+            Ok(()) => Ok(true),
+            Err(err) if is_locked(&err) => Ok(false),
+            Err(err) => Err(PrivateRuntimeError::Install(err)),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        remove_install_path(path)?;
+        Ok(true)
+    }
 }
 
 /// Removes a file, directory, symlink, or Windows NTFS junction without
@@ -2215,5 +2318,139 @@ pub(crate) mod tests {
         bytes[0] ^= 0xff;
         fs::write(&archive_path, bytes).unwrap();
         assert!(!verify_bundle_runtime_id(&bundle_dir, &manifest.archive_sha256));
+    }
+
+    #[test]
+    fn prune_superseded_checked_keeps_live_and_deferred_trees_and_finishes_discard_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_bundle(temp.path(), None);
+        let bundle = PrivateRuntimeBundle::new(temp.path().join("bundle"), temp.path().join("installs"));
+        let active = bundle.prepare().expect("active install");
+        let trees_root = bundle.trees_root().to_path_buf();
+
+        let live_old = trees_root.join("3.2.15rc22");
+        let idle_old = trees_root.join("3.2.15rc16");
+        let leftover_discard = trees_root.join(format!("{PRUNE_DISCARD_PREFIX}999-1"));
+        fs::create_dir_all(live_old.join("aaaa")).unwrap();
+        fs::create_dir_all(idle_old.join("bbbb")).unwrap();
+        fs::create_dir_all(&leftover_discard).unwrap();
+        let live_marker = live_old.join("aaaa").join("vibe_log_sink.py");
+        fs::write(&live_marker, b"live").unwrap();
+        fs::write(idle_old.join("bbbb").join("unused.py"), b"idle").unwrap();
+        fs::write(leftover_discard.join("partial.py"), b"discard").unwrap();
+
+        // 1. Unreadable/failing process scan keeps every tree untouched.
+        let deferred = bundle
+            .prune_superseded_checked(&active.root, None, |_| Err("scan_failed"))
+            .expect("deferral is not an error");
+        assert_eq!(deferred, PruneOutcome::Deferred("scan_failed"));
+        assert!(live_marker.is_file());
+        assert!(idle_old.exists());
+        assert!(leftover_discard.exists());
+
+        // 2. Live helper in live_old keeps live_old while idle_old and leftover_discard go.
+        let kept = bundle
+            .prune_superseded_checked(&active.root, None, |candidates| {
+                assert!(
+                    !candidates.contains(&active.root),
+                    "active slot must never be a candidate"
+                );
+                Ok(HashSet::from([live_old.clone()]))
+            })
+            .expect("prune with live tree");
+        assert_eq!(
+            kept,
+            PruneOutcome::Completed {
+                removed: 2,
+                kept_live: 1,
+                deferred_busy: 0,
+            }
+        );
+        assert!(live_marker.is_file(), "live tree stays intact");
+        assert!(!idle_old.exists(), "idle tree is removed");
+        assert!(!leftover_discard.exists(), "leftover discard dir is finished");
+
+        // 3. Once the live helper exits, the next prune removes live_old too.
+        let done = bundle
+            .prune_superseded_checked(&active.root, None, |_| Ok(HashSet::new()))
+            .expect("prune after exit");
+        assert_eq!(
+            done,
+            PruneOutcome::Completed {
+                removed: 1,
+                kept_live: 0,
+                deferred_busy: 0,
+            }
+        );
+        assert!(!live_old.exists());
+        assert!(active.root.is_dir());
+
+        // 4. With no superseded candidates left, live_check is never called.
+        let empty = bundle
+            .prune_superseded_checked(&active.root, None, |_| {
+                panic!("live_check must not run when there are no candidates")
+            })
+            .expect("empty prune");
+        assert_eq!(empty, PruneOutcome::NoCandidates);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locked_tree_stays_whole_and_does_not_stop_other_idle_trees() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_bundle(temp.path(), None);
+        let bundle = PrivateRuntimeBundle::new(temp.path().join("bundle"), temp.path().join("installs"));
+        let active = bundle.prepare().expect("active install");
+        let trees_root = bundle.trees_root().to_path_buf();
+
+        let locked_old = trees_root.join("3.2.15rc22");
+        let idle_old = trees_root.join("3.2.15rc16");
+        fs::create_dir_all(locked_old.join("aaaa")).unwrap();
+        fs::create_dir_all(idle_old.join("bbbb")).unwrap();
+        let unlocked_sibling = locked_old.join("aaaa").join("stdlib.py");
+        let locked_exe = locked_old.join("aaaa").join("python.exe");
+        fs::write(&unlocked_sibling, b"# must not be half-deleted").unwrap();
+        fs::write(&locked_exe, b"exe").unwrap();
+        fs::write(idle_old.join("bbbb").join("unused.py"), b"idle").unwrap();
+
+        // Hold an open handle with no delete share (simulating a post-scan race on a running exe).
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only
+            .open(&locked_exe)
+            .expect("lock exe");
+
+        let outcome = bundle
+            .prune_superseded_checked(&active.root, None, |_| Ok(HashSet::new()))
+            .expect("locked tree must not fail the pass");
+        assert_eq!(
+            outcome,
+            PruneOutcome::Completed {
+                removed: 1,
+                kept_live: 0,
+                deferred_busy: 1,
+            }
+        );
+        assert!(
+            unlocked_sibling.is_file() && locked_exe.is_file(),
+            "rename-before-delete must leave locked tree 100% intact (no half-deleted tree)"
+        );
+        assert!(!idle_old.exists(), "one locked tree must not stop other idle trees");
+
+        drop(handle);
+        let after = bundle
+            .prune_superseded_checked(&active.root, None, |_| Ok(HashSet::new()))
+            .expect("prune after lock release");
+        assert_eq!(
+            after,
+            PruneOutcome::Completed {
+                removed: 1,
+                kept_live: 0,
+                deferred_busy: 0,
+            }
+        );
+        assert!(!locked_old.exists(), "unlocked tree goes on the next ordinary pruning");
     }
 }

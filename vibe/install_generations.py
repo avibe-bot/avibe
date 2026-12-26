@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 import logging
 import ntpath
@@ -277,7 +278,12 @@ def _runtime_paths() -> set[Path]:
 
 def _path_key(value: str) -> str:
     if sys.platform == "win32":
-        return value.replace("\\", "/").casefold()
+        normalized = value.replace("\\", "/")
+        if normalized.startswith("//?/UNC/") or normalized.startswith("//?/unc/"):
+            normalized = "//" + normalized[8:]
+        elif normalized.startswith("//?/"):
+            normalized = normalized[4:]
+        return normalized.casefold()
     if sys.platform == "darwin":
         return unicodedata.normalize("NFC", value).casefold()
     return value
@@ -365,33 +371,24 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
     return cwd or "", exe or "", argv, files or []
 
 
-def _live_generations(
-    root: Path, candidates: set[Path], cancel_event: threading.Event | None = None,
-) -> set[Path]:
+def _live_paths(
+    by_path: dict[str, set],
+    all_candidates: set,
+    cancel_event: threading.Event | None = None,
+) -> set:
     """Snapshot references, not names or ancestry: detached helpers outlive parents.
 
     Match logical as well as physical installation paths. Never resolve arbitrary
     argv against the filesystem (network paths, uv links to a shared Python),
     log process data, or carry a partial negative result into retirement.
     """
-    from vibe import upgrade
-
     deadline = time.monotonic() + _PROCESS_SCAN_SECONDS
-    roots = {root, upgrade.atomic_uv_install_root().expanduser().absolute()}
-    # Config may already have resolved a symlinked custom or migrated home.
-    for home in (os.environ.get(paths.AVIBE_HOME_ENV), Path.home() / paths.LEGACY_HOME_DIRNAME):
-        if home:
-            roots.add(Path(home).expanduser().absolute() / "runtime" / "install-generations")
-    by_path: dict[str, set[Path]] = {}
-    for generation in candidates:
-        for base in roots:
-            by_path.setdefault(_path_key(str(base / generation.name)), set()).add(generation)
     # Match a whole component (generation names may contain spaces), including
     # paths embedded in --option=, quoted commands and -c arguments.
     # A delimiter can itself be part of another generation's name.
     keys = sorted(by_path, key=len, reverse=True)
     pattern = re.compile(r"(?:" + "|".join(map(re.escape, keys)) + r''')(?=\Z|[/\s"'=:;,)])''')
-    kept: set[Path] = set()
+    kept: set = set()
 
     def inspect(value: str) -> None:
         for match in pattern.finditer(_path_key(value)):
@@ -415,7 +412,7 @@ def _live_generations(
     anchors = official | connectors
     for pid in (*anchors, *(pids - anchors)):
         if cancel_event is not None and cancel_event.is_set():
-            return candidates  # Never authorize deletion from a partial scan.
+            return all_candidates  # Never authorize deletion from a partial scan.
         if time.monotonic() >= deadline:
             raise TimeoutError("process scan budget exhausted")
         try:
@@ -450,6 +447,50 @@ def _live_generations(
     if time.monotonic() >= deadline:
         raise TimeoutError("process scan budget exhausted")
     return kept
+
+
+def _live_generations(
+    root: Path, candidates: set[Path], cancel_event: threading.Event | None = None,
+) -> set[Path]:
+    from vibe import upgrade
+
+    roots = {root, upgrade.atomic_uv_install_root().expanduser().absolute()}
+    # Config may already have resolved a symlinked custom or migrated home.
+    for home in (os.environ.get(paths.AVIBE_HOME_ENV), Path.home() / paths.LEGACY_HOME_DIRNAME):
+        if home:
+            roots.add(Path(home).expanduser().absolute() / "runtime" / "install-generations")
+    by_path: dict[str, set[Path]] = {}
+    for generation in candidates:
+        for base in roots:
+            by_path.setdefault(_path_key(str(base / generation.name)).rstrip("/"), set()).add(generation)
+    return _live_paths(by_path, candidates, cancel_event)
+
+
+def live_runtime_trees(candidates: Iterable[str | Path]) -> list[str]:
+    """Return candidate Desktop runtime trees still referenced by a living process.
+
+    Reuses the CLI's `#5874` process-scan rule verbatim (exe, cwd, argv
+    including relative args resolved against cwd, and Unix open_files). Raises
+    on any incomplete, unreadable, or timed-out scan so callers fail closed.
+    """
+    raw_candidates = [str(candidate) for candidate in candidates if str(candidate)]
+    if not raw_candidates:
+        return []
+    by_path: dict[str, set[str]] = {}
+    for raw in raw_candidates:
+        variants = {raw}
+        try:
+            variants.add(str(Path(raw).resolve()))
+        except OSError:
+            pass
+        for variant in variants:
+            key = _path_key(variant).rstrip("/")
+            if key:
+                by_path.setdefault(key, set()).add(raw)
+    if not by_path:
+        return []
+    kept = _live_paths(by_path, set(raw_candidates))
+    return [raw for raw in raw_candidates if raw in kept]
 
 
 def _restart_is_unsettled() -> bool:

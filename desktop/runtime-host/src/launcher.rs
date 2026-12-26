@@ -25,7 +25,7 @@ use serde::Deserialize;
 use crate::bootstrap_log::BootstrapLog;
 use crate::login_path::{login_shell_path, LoginPath};
 use crate::origin::LoopbackOrigin;
-use crate::private_runtime::{InstalledPrivateRuntime, PrivateRuntimeBundle, PrivateRuntimeError};
+use crate::private_runtime::{InstalledPrivateRuntime, PrivateRuntimeBundle, PrivateRuntimeError, PruneOutcome};
 use crate::receipt::{ReceiptEvent, StartupReceiptStream};
 use crate::status::BootstrapNoticeCode;
 /// Environment variable that points the shell at a specific `vibe` executable.
@@ -925,33 +925,9 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     }
 
     fn prune_superseded(&self) {
-        let Some((bundle, active_root)) = &self.cleanup else {
-            return;
-        };
-        // Always advance `current-runtime.json` to the proved active slot
-        // BEFORE deleting superseded Runtime trees.
-        if self.publish_current_runtime_pointer() {
-            let _ = bundle.prune_superseded(active_root);
-            return;
-        }
-        // Pointer publish failed (e.g. future schema_version 2 after downgrade,
-        // disk full, or unreadable pointer). Prune everything EXCEPT the active
-        // tree and any tree the existing pointer names; skip pruning entirely
-        // only when an existing pointer cannot be read (N5).
-        let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
-            return;
-        };
-        match std::fs::symlink_metadata(&pointer_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = bundle.prune_superseded(active_root);
-                return;
-            }
-            Err(_) => return,
-            Ok(_) => {}
-        }
-        if let Some(pointed_root) = crate::trampoline::read_pointer_runtime_root_any_schema(&pointer_path) {
-            let _ = bundle.prune_superseded_preserving(active_root, Some(&pointed_root));
-        }
+        self.prune_superseded_with_check(|active_root, candidates| {
+            run_live_runtime_tree_check(&self.command, active_root, candidates, LIVE_RUNTIME_TREES_TIMEOUT)
+        });
     }
 
     fn database_revision_check(&self, avibe_home: &Path) -> crate::migration::DatabaseRevisionCheck {
@@ -959,6 +935,50 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
             return crate::migration::DatabaseRevisionCheck::Compatible;
         }
         run_readonly_database_revision_check(&self.command, avibe_home)
+    }
+}
+
+impl ResolvedVibeExecutable {
+    fn prune_superseded_with_check<F>(&self, live_check: F)
+    where
+        F: FnOnce(&Path, &[PathBuf]) -> Result<std::collections::HashSet<PathBuf>, &'static str>,
+    {
+        let Some((bundle, active_root)) = &self.cleanup else {
+            return;
+        };
+        let extra_keep = if self.publish_current_runtime_pointer() {
+            None
+        } else {
+            // Pointer publish failed (e.g. future schema_version 2 after downgrade,
+            // disk full, or unreadable pointer). Prune everything EXCEPT the active
+            // tree and any tree the existing pointer names; skip pruning entirely
+            // only when an existing pointer cannot be read (N5).
+            let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
+                return;
+            };
+            match std::fs::symlink_metadata(&pointer_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return,
+                Ok(_) => match crate::trampoline::read_pointer_runtime_root_any_schema(&pointer_path) {
+                    Some(pointed_root) => Some(pointed_root),
+                    None => return,
+                },
+            }
+        };
+        match bundle.prune_superseded_checked(active_root, extra_keep.as_deref(), |candidates| {
+            live_check(active_root, candidates)
+        }) {
+            Ok(PruneOutcome::Deferred(reason)) => {
+                self.log.record(
+                    "runtime.prune",
+                    &[("outcome", "deferred".to_owned()), ("reason", reason.to_owned())],
+                );
+            }
+            Ok(PruneOutcome::Completed { .. }) | Ok(PruneOutcome::NoCandidates) => {}
+            Err(_) => {
+                self.log.record("runtime.prune", &[("outcome", "failed".to_owned())]);
+            }
+        }
     }
 }
 
@@ -1229,6 +1249,152 @@ pub fn stop_runtime_with_bundle(
     };
     let (args, log) = (stop_arguments(target_id), BootstrapLog::disabled());
     run_lifecycle_verb(&cmd, &args, None, true, &log, "runtime.rollback_stop")
+}
+
+const LIVE_RUNTIME_TREES_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_secs(15)
+} else {
+    Duration::from_secs(10)
+};
+
+const MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+const LIVE_RUNTIME_TREES_SCRIPT: &str = concat!(
+    "import json, sys\n",
+    "from vibe.install_generations import live_runtime_trees\n",
+    "candidates = json.load(sys.stdin)\n",
+    "if not isinstance(candidates, list) or not all(isinstance(p, str) for p in candidates):\n",
+    "    sys.exit(2)\n",
+    "json.dump(live_runtime_trees(candidates), sys.stdout)\n",
+);
+
+fn executable_inside_root(executable: &Path, root: &Path) -> bool {
+    if executable.starts_with(root) {
+        return true;
+    }
+    match (std::fs::canonicalize(executable), std::fs::canonicalize(root)) {
+        (Ok(exe), Ok(canon_root)) => exe.starts_with(&canon_root),
+        _ => false,
+    }
+}
+
+/// Runs `vibe.install_generations.live_runtime_trees` with the ACTIVE bundle's
+/// Python interpreter (never a candidate tree's) and returns the subset of
+/// `candidates` referenced by any living process. Any error, timeout, missing
+/// helper, or malformed output fails closed (`Err(reason)`).
+fn run_live_runtime_tree_check(
+    runtime: &RuntimeCommand,
+    active_root: &Path,
+    candidates: &[PathBuf],
+    timeout: Duration,
+) -> Result<std::collections::HashSet<PathBuf>, &'static str> {
+    use std::io::Write;
+
+    if !executable_inside_root(&runtime.executable, active_root)
+        || candidates
+            .iter()
+            .any(|candidate| executable_inside_root(&runtime.executable, candidate))
+    {
+        return Err("inactive_helper");
+    }
+    let candidate_strings: Vec<String> = candidates
+        .iter()
+        .map(|p| p.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("non_utf8_candidate")?;
+    let by_str: std::collections::HashMap<&str, &PathBuf> = candidate_strings
+        .iter()
+        .map(String::as_str)
+        .zip(candidates.iter())
+        .collect();
+    let payload = serde_json::to_vec(&candidate_strings).map_err(|_| "encode_failed")?;
+
+    let mut command = Command::new(&runtime.executable);
+    let mut iter = runtime.prefix_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-m" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    runtime.apply_environment(&mut command, env::vars_os());
+    command
+        .current_dir(active_root)
+        .args(["-c", LIVE_RUNTIME_TREES_SCRIPT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut child = command.spawn().map_err(|_| "spawn_failed")?;
+    let stdout = child.stdout.take().ok_or("stdout_unavailable")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let res = stdout
+            .take(MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES + 1)
+            .read_to_end(&mut out)
+            .map(|_| out);
+        let _ = tx.send(res);
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(&payload) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("stdin_failed");
+            }
+        }
+    }
+    let out = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(bytes)) if bytes.len() <= MAX_LIVE_RUNTIME_TREES_OUTPUT_BYTES as usize => bytes,
+        Ok(Ok(_)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("invalid_output");
+        }
+        Ok(Err(_)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("read_failed");
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timeout");
+        }
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timeout");
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("wait_failed");
+            }
+        }
+    };
+    if !status.success() {
+        return Err("scan_failed");
+    }
+    let returned: Vec<String> = serde_json::from_slice(&out).map_err(|_| "invalid_output")?;
+    let mut kept = std::collections::HashSet::with_capacity(returned.len());
+    for entry in returned {
+        let path = by_str.get(entry.as_str()).ok_or("invalid_output")?;
+        kept.insert((*path).clone());
+    }
+    Ok(kept)
 }
 
 fn run_readonly_database_revision_check(
@@ -4802,7 +4968,7 @@ mod tests {
         std::fs::write(&pointer_path, payload.to_string()).unwrap();
         let resolved = make_resolved(PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone()));
         assert!(!resolved.publish_current_runtime_pointer());
-        resolved.prune_superseded();
+        resolved.prune_superseded_with_check(|_, _| Ok(std::collections::HashSet::new()));
         assert!(pointed_tree.exists(), "tree named by existing pointer must be kept");
         assert!(new_tree.exists(), "active tree must be kept");
         assert!(!stale_tree.exists(), "unrelated stale tree must still be pruned");
@@ -4812,11 +4978,124 @@ mod tests {
         std::fs::create_dir_all(&stale_tree2).unwrap();
         std::fs::remove_file(&pointer_path).unwrap();
         std::fs::create_dir_all(&pointer_path).unwrap();
-        resolved.prune_superseded();
+        resolved.prune_superseded_with_check(|_, _| Ok(std::collections::HashSet::new()));
         assert!(
             stale_tree2.exists() && pointed_tree.exists(),
             "unreadable pointer must skip pruning entirely"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_superseded_uses_active_bundle_helper_and_logs_one_line_on_deferral() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir("prune-live-helper");
+        let app_dir = root.join("bot.avibe.desktop");
+        let install_root = app_dir.join("runtime");
+        let log_dir = root.join("logs");
+        let log_file = log_dir.join(crate::bootstrap_log::BOOTSTRAP_LOG_NAME);
+        let log = BootstrapLog::at(log_file.clone());
+        let bundle = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+        let trees_root = bundle.trees_root().to_path_buf();
+
+        let active_root = trees_root.join("3.2.16").join("aaaaaaaaaaaaaaaa");
+        let live_old = trees_root.join("3.2.15rc22");
+        let idle_old = trees_root.join("3.2.15rc16");
+        std::fs::create_dir_all(active_root.join("python/bin")).unwrap();
+        std::fs::create_dir_all(live_old.join("bbbbbbbbbbbbbbbb")).unwrap();
+        std::fs::create_dir_all(idle_old.join("cccccccccccccccc")).unwrap();
+
+        let active_helper = active_root.join("python/bin/python3");
+        let write_helper = |body: &str| {
+            std::fs::write(&active_helper, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&active_helper).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&active_helper, perms).unwrap();
+        };
+        let make_resolved = |executable: PathBuf| ResolvedVibeExecutable {
+            command: RuntimeCommand::installed(executable),
+            expected_runtime_id: Some("a".repeat(64)),
+            cleanup: Some((
+                PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone()),
+                active_root.clone(),
+            )),
+            pointer: None,
+            log: log.clone(),
+            login_path: OnceLock::new(),
+            wants_runtime_replaced: AtomicBool::new(false),
+        };
+
+        // 1. Helper outside active_root (inside a candidate tree) is refused before spawning.
+        let candidate_exe = live_old.join("bbbbbbbbbbbbbbbb").join("python3");
+        std::fs::write(&candidate_exe, "#!/bin/sh\necho '[]'\n").unwrap();
+        let mut perms = std::fs::metadata(&candidate_exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&candidate_exe, perms).unwrap();
+        make_resolved(candidate_exe).prune_superseded();
+        assert!(
+            live_old.exists() && idle_old.exists(),
+            "candidate helper must never be run"
+        );
+
+        // 2. Older bundle without the helper / unreadable process list (non-zero exit) keeps all trees and logs one line.
+        write_helper("exit 1");
+        make_resolved(active_helper.clone()).prune_superseded();
+        assert!(
+            live_old.exists() && idle_old.exists(),
+            "failing helper must keep every tree"
+        );
+
+        // 3. Malformed / unexpected JSON path keeps all trees and logs one line.
+        write_helper("printf '[\"/unrelated/tree\"]'");
+        make_resolved(active_helper.clone()).prune_superseded();
+        assert!(
+            live_old.exists() && idle_old.exists(),
+            "invalid helper output must keep every tree"
+        );
+
+        // 4. Timeout keeps all trees and kills/reaps the helper.
+        write_helper("sleep 5");
+        let err = run_live_runtime_tree_check(
+            &RuntimeCommand::installed(active_helper.clone()),
+            &active_root,
+            &[live_old.clone(), idle_old.clone()],
+            Duration::from_millis(120),
+        );
+        assert_eq!(err, Err("timeout"));
+        assert!(live_old.exists() && idle_old.exists());
+
+        // 5. Active helper reports live_old as busy -> live_old stays, idle_old goes.
+        let live_json = serde_json::to_string(&vec![live_old.to_string_lossy().into_owned()]).unwrap();
+        write_helper(&format!("cat >/dev/null\nprintf '%s' '{live_json}'"));
+        make_resolved(active_helper.clone()).prune_superseded();
+        assert!(live_old.exists(), "live tree reported by active helper must stay");
+        assert!(!idle_old.exists(), "idle tree must be removed");
+
+        // 6. After old process exits, active helper returns [] -> live_old goes on next prune.
+        write_helper("cat >/dev/null\nprintf '[]'");
+        make_resolved(active_helper).prune_superseded();
+        assert!(
+            !live_old.exists(),
+            "old tree must go once helper reports no live process"
+        );
+
+        let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let prune_lines: Vec<&str> = logged.lines().filter(|l| l.contains("runtime.prune")).collect();
+        assert_eq!(prune_lines.len(), 3, "one log line per deferral: {prune_lines:?}");
+        assert!(
+            prune_lines[0].contains("reason=\"inactive_helper\""),
+            "{}",
+            prune_lines[0]
+        );
+        assert!(prune_lines[1].contains("reason=\"scan_failed\""), "{}", prune_lines[1]);
+        assert!(
+            prune_lines[2].contains("reason=\"invalid_output\""),
+            "{}",
+            prune_lines[2]
+        );
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

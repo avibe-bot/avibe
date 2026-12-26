@@ -1977,3 +1977,83 @@ def test_windows_collection_defers_when_watched_cmdline_or_non_system_exe_denied
     assert retention.collect_install_generations(launcher) == []
     assert old.parent.parent.is_dir()
     assert current.parent.parent.is_dir()
+
+
+def test_live_runtime_trees_keeps_detached_log_sink_and_retires_after_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    trees = tmp_path / "runtime" / "trees.noindex"
+    rc22 = trees / "3.2.15rc22"
+    rc18 = trees / "3.2.15rc18"
+    rc16 = trees / "3.2.15rc16"
+    for tree in (rc22 / "aaaa", rc18 / "bbbb", rc16 / "cccc"):
+        tree.mkdir(parents=True)
+    log_sink_log = tmp_path / "cloudflared_stdout.log"
+    job_script = rc18 / "bbbb" / "job_wrapper.py"
+    job_script.write_text("# marker\n", encoding="utf-8")
+
+    # 1. Detached `vibe.log_sink` fed by an open pipe with cwd inside rc22 (mimics cloudflared).
+    sink = subprocess.Popen(
+        [sys.executable, "-m", "vibe.log_sink", str(log_sink_log)],
+        cwd=str(rc22 / "aaaa"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # 2. A background process with cwd outside rc18 whose argument points into rc18.
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()", str(job_script)],
+        cwd=str(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Hermetic scope: inspect real psutil.Process objects for this test's
+        # own processes so unrelated live host processes cannot interfere.
+        scoped_pids = lambda: [os.getpid(), sink.pid, worker.pid]
+        monkeypatch.setattr(retention.psutil, "pids", scoped_pids)
+        candidates = [str(rc22), str(rc18), str(rc16)]
+        assert retention.live_runtime_trees(candidates) == [str(rc22), str(rc18)]
+
+        # End the detached log_sink (pipe closes, as when cloudflared exits) -> rc22 becomes idle.
+        assert sink.stdin is not None
+        sink.stdin.close()
+        sink.wait(timeout=10)
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), worker.pid])
+        assert retention.live_runtime_trees(candidates) == [str(rc18)]
+
+        # End the argv-only worker -> every candidate tree becomes idle.
+        assert worker.stdin is not None
+        worker.stdin.close()
+        worker.wait(timeout=10)
+        monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid()])
+        assert retention.live_runtime_trees(candidates) == []
+    finally:
+        for proc in (sink, worker):
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+def test_live_runtime_trees_fails_closed_on_unreadable_or_incomplete_process_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    old = tmp_path / "trees.noindex" / "3.2.15rc22"
+    old.mkdir(parents=True)
+
+    monkeypatch.setattr(retention.psutil, "pids", lambda: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        retention.live_runtime_trees([old])
+
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [])
+    with pytest.raises(RuntimeError, match="incomplete process list"):
+        retention.live_runtime_trees([old])
+
+
+def test_path_key_strips_windows_extended_prefix(monkeypatch):
+    monkeypatch.setattr(retention.sys, "platform", "win32")
+    assert retention._path_key(r"\\?\C:\Users\Alex\AppData\Local\Avibe\trees.noindex\3.2.15rc22") == (
+        "c:/users/alex/appdata/local/avibe/trees.noindex/3.2.15rc22"
+    )
+    assert retention._path_key(r"\\?\UNC\server\share\Avibe") == "//server/share/avibe"
