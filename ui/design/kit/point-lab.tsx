@@ -527,7 +527,9 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
 /** The eyes leave the pill and become the answer's face. They travel inside the transcript, so that they
  *  go with it when it scrolls to show the answer. */
 function fly(from: HTMLElement, face: HTMLElement, mode: LabState['eyes']) {
-  const home = face.closest<HTMLElement>('[data-message-id]')?.parentElement;
+  // The nearest part of the transcript that holds both messages.
+  let home = face.closest<HTMLElement>('[data-message-id]')?.parentElement ?? null;
+  while (home && !home.contains(from)) home = home.parentElement;
   if (!home) return;
   home.style.position = 'relative';
   const start = placeIn(from, home);
