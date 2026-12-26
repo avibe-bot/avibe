@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkbenchSession } from '../../context/ApiContext';
 import type { UnsavedChangesActionAuthorization } from '../../lib/unsavedChangesRegistry';
 import type { ArchiveSessionDialogProps } from './ArchiveSessionDialog';
-import { setArchiveRestoreUiEnabledForTests } from './sessionArchived';
 import { useSessionActions, type SessionActionsHandle, type SessionActionsOptions } from './useSessionActions';
 
 // The hook only needs four contexts and `t`. Mocking them (rather than mounting the
@@ -284,20 +283,11 @@ describe('a read-only session', () => {
     expect(mount(options()).canArchive).toBe(true);
   });
 
-  it('passes restorable=false while ARCHIVE_RESTORE_UI_ENABLED is false, and gates background vs foreground when enabled', () => {
-    const fgHeld = mount(options({ session: session({ id: 'sesfg000001', visibility: 'foreground', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-    expect((fgHeld.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(false);
-
-    setArchiveRestoreUiEnabledForTests(true);
-    try {
-      const bg = mount(options({ session: session({ id: 'sesbg000001', visibility: 'background', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-      expect((bg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(false);
-
-      const fg = mount(options({ session: session({ id: 'sesfg000001', visibility: 'foreground', scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }));
-      expect((fg.archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable).toBe(true);
-    } finally {
-      setArchiveRestoreUiEnabledForTests(null);
-    }
+  it('says whether the chat can come back: one in the foreground can, a background one cannot', () => {
+    const restorable = (visibility: 'foreground' | 'background') => (mount(options({ session: session({
+      id: 'sesfg000001', visibility, scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }))
+      .archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable;
+    expect([restorable('foreground'), restorable('background')]).toEqual([true, false]);
   });
 });
 

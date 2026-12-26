@@ -220,14 +220,12 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if not main:
         if binding.status != 'active':
             from storage.topic_list import put_away_for
-            from storage.workbench_sessions_service import set_partner_topic_archived
+            from storage.workbench_sessions_service import reopen_topic
             from vibe.authorization import default_authorization_context
 
             reader = default_authorization_context()
-            facts = (put_away_for(conn, reader, [sid]) or [{'address': address}])[0]
-            if not reopen or not facts.get('restorable'):
-                raise RoomRefused('room_archived', **facts)
-            back = set_partner_topic_archived(conn, sid, False, authorization_context=reader)
+            if not reopen or not (back := reopen_topic(conn, sid, reader)):
+                raise RoomRefused('room_archived', **(put_away_for(conn, reader, [sid]) or [{'address': address}])[0])
             conn.info[SPOKEN].append({'reopened': {'session_id': sid, 'event': 'restored', **{
                 key: back[key] for key in ('scope_id', 'project_id', 'visibility')}}})
         if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):

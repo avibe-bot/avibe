@@ -56,6 +56,8 @@ export interface ComposeProps {
   readOnlyReason: SessionReadOnlyReason | null;
   /** A Bot's conversation, or a topic with it: the Bot's name, for the "working" placeholder. */
   botName?: string | null;
+  /** An ended topic: writing in it brings it back, and the empty box says so. */
+  ended?: boolean;
   /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
    *  conversation, so the composer promises no queue. */
   sendsNow?: boolean;
@@ -63,7 +65,7 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -105,19 +107,21 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
               t('chat.compose.placeholderSystem')
             : readOnlyReason === 'archived'
               ? t('chat.compose.placeholderArchived')
-              : botName
+              : ended
+                ? t('topics.endedPlaceholder')
+                : botName
                 ? t('bots.conversation.placeholder', { name: botName })
                 : undefined
         }
         // A Bot takes the user's message into the Turn it is on (docs/plans/bots.md
         // D4), so its conversation names who is working and promises no queue. Any
         // Session says the same, without a name, while the steer setting is on.
-        busyPlaceholder={botName
+        busyPlaceholder={ended ? t('topics.endedPlaceholder') : botName
           ? t('bots.conversation.working', { name: botName })
           : sendsNow ? t('chat.compose.placeholderBusySteer') : undefined}
         busySendsNow={botName != null || sendsNow === true}
         // Where a hold would record, the Bot's line also names the gesture.
-        holdPlaceholder={botName ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
+        holdPlaceholder={botName && !ended ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
         voiceTarget={voiceTarget}
         autoFocus={!readOnly}
       />
@@ -424,7 +428,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         ...stopActions,
       ]
     : [];
-  const headerSessionActions = [...findActions, ...writableHeaderActions];
+  // Ending a topic is what its menu is opened for most, so it stands first.
+  const headerSessionActions = [...findActions, ...writableHeaderActions]
+    .sort((a, b) => Number(b.group === 'end') - Number(a.group === 'end'));
   const hasSessionActions = headerSessionActions.length > 0;
   // Compact also serves narrow desktop windows, which keep their session menu.
   const mobileDevice = isNativeShell() || isIosDevice()
@@ -484,7 +490,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             title={session.title}
             caption={topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
-            readOnly={readOnly || botConversation}
+            readOnly={readOnly || sessionReadOnly || botConversation}
           />
         )}
         {/* Desktop: the session menu belongs to the session's name, so it sits
@@ -514,7 +520,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             row has no backend at all (``agent_backend`` is empty by design), so the
             agent name — which would fall back to the default agent's, naming a route
             this session will never run — is omitted there rather than invented. */}
-        {!showPageMode && readOnly && (!isBotTarget || readOnlyReason !== null) && (
+        {!showPageMode && (readOnly || sessionReadOnly) && (!isBotTarget || readOnlyReason !== null) && (
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
             {readOnlyReason !== 'system' && !isBotTarget && !topicPartner && (
               <span className="truncate text-[12px] font-medium text-muted">
@@ -523,7 +529,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             )}
             {readOnlyReason && (
               <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-bold">
-                {readOnlyReason === 'system' ? t('common.systemSession') : t('common.archived')}
+                {readOnlyReason === 'system' ? t('common.systemSession') : t(session.visibility === 'topic' ? 'archived.title' : 'common.archived')}
               </Badge>
             )}
           </div>

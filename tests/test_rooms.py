@@ -166,10 +166,31 @@ async def test_what_waits_in_a_topic_when_it_ends_is_still_heard(talk):  # noqa:
     here = create(owner, 'main')
     asked = send(owner, here, 'One thing more', 'one')
     assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
-    assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code == 409
     assert waiting(owner, here) == [asked['id']]
     assert await begin(engine, wakes[0])
     assert shown(owner, here) == [('user', 'One thing more')] and waiting(owner, here) == []
+
+
+def test_who_writes_in_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path):  # noqa: F811
+    """MESSAGE-DELIVERY-345: Its box is open: his next words need no step before them. An archived Project keeps it shut."""
+    from storage import projects_service
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': project['id']}).get_json()['id']
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    owner('PUT', f'/api/sessions/{here}/draft', payload={'text': 'Not sent yet'})
+    assert owner('GET', f'/api/sessions/{here}/draft').get_json()['text'] == 'Not sent yet'
+    told = []
+    monkeypatch.setattr('vibe.sse_broker.broker.publish', lambda kind, data: told.append((kind, data.get('event'))))
+    said = send(owner, here, 'One thing more', 'one')
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active' and waiting(owner, here) == [said['id']]
+    assert ('session.activity', 'restored') in told
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project['id'])
+    assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code in (404, 409)
 
 
 def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published):  # noqa: F811

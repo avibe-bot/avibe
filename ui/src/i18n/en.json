@@ -7105,7 +7105,6 @@
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed.",
       "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
@@ -10627,6 +10626,7 @@
     "title": "Topics",
     "unreadCount": "{{count}} unread",
     "ended": "Topic ended",
+    "endedPlaceholder": "Write here and the topic comes back",
     "menu": {
       "end": "End topic",
       "move": "Move to…",

@@ -1,4 +1,3 @@
-import { isArchiveRestoreUiEnabled } from '../../components/workbench/sessionArchived';
 import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
@@ -50,14 +49,10 @@ export function createSessionDraftsController(transport: ApiTransport) {
   let recheckSealedReader = () => {};
 
   const clearSessionDraftCaches = (sessionId: string) => {
-    if (isArchiveRestoreUiEnabled()) {
-      // Archive is reversible: keep any unsent draft text locally in this
-      // browser so it stands in the input after Bring back, while still
-      // clearing staged attachments and unacknowledged sends reclaimed by archive.
-      sessionDraftPersistence.preserveForArchive(sessionId);
-    } else {
-      sessionDraftPersistence.clearSession(sessionId);
-    }
+    // Archive is reversible: keep any unsent draft text locally in this
+    // browser so it stands in the input after Bring back, while still
+    // clearing staged attachments and unacknowledged sends reclaimed by archive.
+    sessionDraftPersistence.preserveForArchive(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };

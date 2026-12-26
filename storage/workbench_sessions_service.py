@@ -534,7 +534,10 @@ def get_session(
         row = dict(row)
         reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))
     include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
-    return _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
+    payload = _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
+    if payload["status"] == "archived" and is_partner_topic(session_id):  # Whether the next words there bring it back.
+        payload["restorable"] = not payload["project_id"] or project_access_service.is_active_project(conn, payload["project_id"])
+    return payload
 
 
 def get_active_session(
@@ -867,6 +870,16 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
     conn.execute(update(agent_sessions).where(c.id == sid, c.visibility == "topic").values(values))
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
+
+
+def reopen_topic(conn: Connection, sid: str, authorization_context) -> dict | None:
+    """Whoever speaks in an ended topic brings it back. None: this is none, or its Project is archived."""
+    if not is_partner_topic(sid):
+        return None
+    try:
+        return set_partner_topic_archived(conn, sid, False, authorization_context=authorization_context)
+    except (LookupError, RestoreError):
+        return None
 
 
 def create_session(

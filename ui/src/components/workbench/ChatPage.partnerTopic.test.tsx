@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
   canManageBots: true,
+  sessionActions: [] as object[],
   botsListed: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
   vaultRequests: {} as Record<string, unknown[]>,
@@ -141,7 +142,7 @@ vi.mock('../../lib/usePendingVaultRequests', () => ({
 // The session actions menu lists what the page says is writable.
 vi.mock('./useSessionActions', () => ({
   useSessionActions: () => ({
-    actions: [],
+    actions: mocks.sessionActions,
     archiveDialog: null,
     requestArchive: () => {},
     canArchive: false,
@@ -343,6 +344,17 @@ describe('a topic with a partner', () => {
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
     // The menu closes: there was no question to answer.
     expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('is ended from the first entry of its menu', async () => {
+    const entry = { icon: () => null, onSelect: vi.fn() };
+    mocks.sessionActions = [{ ...entry, id: 'end', group: 'end', label: 'topics.menu.end' }, { ...entry, id: 'pin', group: 'organize', label: 'pin' }];
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    mocks.sessionActions = [];
+    const [first] = screen.getByText('chat.find.menuAction').closest('[role="group"]')!.querySelectorAll('button');
+    expect(first.textContent).toContain('topics.menu.end');
   });
 
   it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {

@@ -88,7 +88,7 @@ import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
-import { isArchiveRestoreUiEnabled, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
+import { isEndedTopic, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
@@ -430,8 +430,8 @@ export const ChatPage: React.FC = () => {
   // session archived.
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
-  const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
-  const writable = canChat && !readOnly;
+  const endedTopic = isEndedTopic(session);
+  const writable = canChat && (!readOnly || endedTopic);
   // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
   // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
   // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
@@ -1671,7 +1671,7 @@ export const ChatPage: React.FC = () => {
         // rename or a re-route.
         setError(
           isSessionArchivedError(err)
-            ? t(isArchiveRestoreUiEnabled() ? 'chat.archived.editBlockedReversible' : 'chat.archived.editBlocked')
+            ? t('chat.archived.editBlockedReversible')
             : (errorMessage(err) ?? String(err)),
         );
         return false;
@@ -1793,12 +1793,9 @@ export const ChatPage: React.FC = () => {
           draftTimerRef.current = null;
         }
         draftPendingRef.current = null;
-        if (isArchiveRestoreUiEnabled() && pendingText) {
+        if (pendingText) {
           api.cacheSessionDraft(archivedSessionId, pendingText);
         }
-      }
-      if (!isArchiveRestoreUiEnabled()) {
-        setInitialDraft(null);
       }
       showPageRequestRef.current += 1;
       setShowPageBusy(false);
@@ -3051,17 +3048,6 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master: leave the
-            // chat when archived elsewhere so the reader is not stranded in a
-            // read-only chat without Bring back.
-            cb.cancelPendingDraftSave(data.session_id);
-            showPageRequestRef.current += 1;
-            setShowPageBusy(false);
-            writeChatViewMode(data.session_id, 'chat');
-            cb.goBack();
-            return;
-          }
           // Stay on the chat when it is archived so the reader can keep reading
           // or bring it back; preserve any unsent draft locally in this browser
           // and stop the debounced PUT /draft (on an archived chat the server
@@ -3433,18 +3419,6 @@ export const ChatPage: React.FC = () => {
         if (isSessionArchivedConflict(response.status, body)) {
           cancelPendingDraftSave(sessionId);
           const isVoice = metadata?.input === 'voice';
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master's terminal
-            // 409 handling (clear draft caches, return undefined so Composer does
-            // not repopulate the disabled box), with the single exception of a
-            // spoken message so the voice take is kept instead of silently lost.
-            api.convergeSessionArchived(sessionId);
-            if (sessionId === sessionIdRef.current) {
-              setWorking(false);
-              setError(t('chat.archived.sendBlocked'));
-            }
-            return isVoice ? false : undefined;
-          }
           // Archive is reversible: keep the user's unsent text in this browser's
           // local draft cache so it stands in the input after Bring back, without
           // overwriting a follow-up draft typed while the send was out (keep A
@@ -5417,13 +5391,13 @@ export const ChatPage: React.FC = () => {
             composer when the bootstrap lands, and the bootstrap's draft reaches it
             only while the reader has not touched it (see Composer ``initialDraft``). */}
         <AttachmentDownloadAnchor>
-        {readOnlyReason === 'archived' && archiveRestoreUiEnabled ? (
+        {readOnlyReason === 'archived' && !endedTopic ? (
           <ArchivedChatBar
             topic={partnerTopic}
-            canRestore={archivedRestore.canRestore}
+            canRestore={archivedRestore.canRestore && !partnerTopic}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}
-            projectArchived={archivedRestore.projectArchived}
+            projectArchived={archivedRestore.projectArchived || partnerTopic}
             projectName={archivedRestore.projectName}
             refused={archivedRestore.refused}
             notFound={archivedRestore.notFound}
@@ -5442,7 +5416,8 @@ export const ChatPage: React.FC = () => {
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}
           onSearchSessions={searchSessions}
-          readOnlyReason={readOnlyReason}
+          readOnlyReason={endedTopic ? null : readOnlyReason}
+          ended={endedTopic}
           botName={heardByName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}

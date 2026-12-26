@@ -185,7 +185,6 @@
       "cannotRestore": "这个对话不能找回。",
       "notFound": "这个对话已经不在了。",
       "sendBlocked": "该话题已归档，无法发送消息。",
-      "editBlocked": "该话题已归档，无法再修改。",
       "editBlockedReversible": "该话题已归档，归档期间无法修改。"
     },
     "selection": {
