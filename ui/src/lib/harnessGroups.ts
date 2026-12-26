@@ -14,7 +14,11 @@ import { chatRowKind } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
 
 type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>
-  & Partial<Pick<WorkbenchMessage, 'author_name'>>;
+  & Partial<Pick<WorkbenchMessage, 'author_name' | 'text'>>;
+
+/** A mark on a Show Page whose words this reader does not get (``project_triggers``): there is nothing to draw. */
+const isWithheldMark = ({ type, text, content }: Message): boolean =>
+  type === 'annotation' && !text && Object.keys(content ?? {}).length === 0;
 
 export type TranscriptItem<M extends Message = WorkbenchMessage> =
   | { kind: 'message'; message: M; index: number }
@@ -47,6 +51,7 @@ export function groupHarnessRuns<M extends Message>(
     run = [];
   };
   messages.forEach((message, index) => {
+    if (isWithheldMark(message)) return;
     const harness = chatRowKind(message).kind === 'harness';
     if (harness && hideHarness) return;
     const opening = index === 0 && !hasOlder;
