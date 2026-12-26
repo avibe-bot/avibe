@@ -159,16 +159,17 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
         start(engine, [wakes[1]])
 
 
-def test_archiving_a_topic_takes_back_only_what_waits_there(talk):  # noqa: F811
-    engine, owner, _ = talk
-    a, b = create(owner, 'main'), create(owner, 'main')
-    send(owner, a, 'About A', 'one')
-    kept = [send(owner, sid, f'About {sid}', sid)['id'] for sid in (b, PERSON)]
-    assert owner('DELETE', f'/api/sessions/{a}').status_code == 200
-    assert owner('POST', f'/api/sessions/{a}/messages', payload={'text': 'no'}).status_code == 409
-    assert owner('POST', f'/api/sessions/{a}/restore').status_code == 200
-    assert waiting(owner, a) == []
-    assert waiting(owner, b) + waiting(owner, PERSON) == kept
+@pytest.mark.asyncio
+async def test_what_waits_in_a_topic_when_it_ends_is_still_heard(talk):  # noqa: F811
+    """MESSAGE-DELIVERY-345: He ends the topic. That he asked something there before is no less asked."""
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    asked = send(owner, here, 'One thing more', 'one')
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code == 409
+    assert waiting(owner, here) == [asked['id']]
+    assert await begin(engine, wakes[0])
+    assert shown(owner, here) == [('user', 'One thing more')] and waiting(owner, here) == []
 
 
 def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published):  # noqa: F811

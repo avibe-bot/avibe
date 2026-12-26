@@ -782,7 +782,7 @@ def search_messages(
     actually renders, so a clicked result is always jumpable). Archived SESSIONS
     are excluded unless ``include_archived=True`` opts them in (archive is
     terminal, so those transcripts are read-only — the flag only makes them
-    findable). Messages under an archived PROJECT are excluded
+    findable); a topic that was ended is always found. Messages under an archived PROJECT are excluded
     UNCONDITIONALLY, independent of ``include_archived``:
     ``projects_service.archive_project``
     disables a project by setting ``scope_settings.enabled = 0`` (its sessions
@@ -829,8 +829,8 @@ def search_messages(
         visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
     ]
-    if not include_archived:
-        access.append(agent_sessions.c.status != "archived")
+    if not include_archived:  # An ended topic stays history that everybody who reads it finds.
+        access.append((agent_sessions.c.status != "archived") | (agent_sessions.c.visibility == "topic"))
     if readable_sessions is not None:
         access.append(readable_sessions)
     if hidden:

@@ -16,7 +16,7 @@ from core.caller_context import CallerContext
 from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
 from core.speech_route import ENV, shell_call
-from storage import topic_list_setting
+from storage import messages_service, topic_list_setting
 from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 from tests.test_partner_speech import _call
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
@@ -161,8 +161,8 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         fact, by = rf'{speaking} was archived by {who} {when}', rf'archived by {who.replace("main", "you")} {when}'
         assert re.match(rf'{speaking} "Voice cards": you, \d\d:\d\d; {by}$', (await vibe('topic', '--archived')), re.M)
         assert re.match(rf'{speaking} "Voice cards"; {by}$', await vibe('topic', 'read', speaking), re.M)
-        assert re.fullmatch(rf'Not sent: {fact}\. `vibe topic restore {speaking}` brings it back\.',
-                            await vibe('send', speaking, words='late'))
+        assert re.fullmatch(rf'Not sent: {who.replace("main", "you")} ended this topic at \d\d:\d\d\. If they still need these words, send them '
+                            r'again with --reopen: the topic comes back to them, unread\.', await vibe('send', speaking, words='late'))
         assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                             await vibe('topic', 'title', speaking, 'x'))
         for verb, begins in (('--edit', 'Not changed'), ('--withdraw', 'Not withdrawn')):
@@ -183,8 +183,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert re.search(rf'^{theirs} .*; archived by research {when}$', await vibe('topic', '--bot', 'research', '--archived'), re.M)
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_remove(metadata_json,'$.archived') WHERE id=?", (speaking,))
-    assert await vibe('send', speaking, words='late') == (
-        f'Not sent: {speaking} is archived. `vibe topic restore {speaking}` brings it back.')
+    assert (await vibe('send', speaking, words='late')).startswith('Not sent: this topic was ended. If they still need these words, ')
     assert await vibe('topic', 'restore', speaking) == f'Restored {speaking} "Voice cards".'
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
@@ -206,7 +205,9 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
         projects_service.archive_project(conn, project['id'])
     fact = rf'{speaking} was archived by the user on \S+ \S+'
     assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: they can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
-    for argv, begins in ((('send', speaking), 'Not sent'), (('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
+    for flag in ((), ('--reopen',)):
+        assert re.fullmatch(r'Not sent: the user ended this topic at \d\d:\d\d, and its Project is archived\.', await vibe('send', speaking, *flag, words='x'))
+    for argv, begins in ((('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
@@ -294,7 +295,6 @@ async def test_a_stopped_turn_opens_nothing(talk, vibe, speaking):  # noqa: F811
 
 @pytest.mark.asyncio
 async def test_the_quiet_line_tells_nobody_else_which_topic_it_is(talk, vibe, speaking, published):  # noqa: F811
-    from storage import messages_service
     from vibe import ui_server
     from vibe.authorization import AuthorizationContext, instance_owner_context
 
@@ -373,7 +373,29 @@ async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, 
             handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
     if why != 'no answer':
-        assert await vibe('send', speaking, words='late') == f'Not sent: {speaking} is archived.'
+        for flag in ((), ('--reopen',)):
+            assert await vibe('send', speaking, *flag, words='late') == 'Not sent: this topic was ended.'
+
+
+@pytest.mark.asyncio
+async def test_words_that_are_still_needed_bring_an_ended_topic_back(talk, vibe, speaking, published):  # noqa: F811
+    """MESSAGE-DELIVERY-345: With them it stands in the list again, unread, and its Show Page was never away."""
+    engine, owner, _ = talk
+    assert owner('POST', f'/api/show-pages/{speaking}/ensure', payload={}).status_code == 200
+    assert owner('POST', f'/api/sessions/{speaking}/mark-read').status_code == 200
+    assert await vibe('send', speaking, '--reopen', words='open anyway') != ''  # An open one takes the words as always.
+    assert owner('POST', f'/api/sessions/{speaking}/mark-read').status_code == 200
+    assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
+    assert not owner('GET', f'/api/show-pages/{speaking}').get_json().get('offline_at')
+    published.clear()
+    assert (await vibe('send', speaking, words='The answer')).startswith('Not sent: the user ended this topic at ')
+    assert published == [] and owner('GET', f'/api/sessions/{speaking}').get_json()['status'] == 'archived'
+    assert re.fullmatch(rf'Sent as {speaking}/\d+\.', await vibe('send', speaking, '--reopen', words='The answer'))
+    assert owner('GET', f'/api/sessions/{speaking}').get_json()['status'] == 'active'
+    with engine.connect() as conn:
+        assert messages_service.unread_counts_by_session(conn, platform='avibe', topics=True, session_ids=[speaking]) == {speaking: 1}
+    assert [data['event'] for kind, data in published if kind == 'session.activity'][:2] == ['restored', 'agent_activity']
+    assert await vibe('send', 'main', '--reopen', words='x') == 'Not sent: --reopen is for a topic of yours that was ended.'
 
 
 @pytest.mark.asyncio

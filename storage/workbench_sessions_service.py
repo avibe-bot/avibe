@@ -844,7 +844,10 @@ def _take_show_page_offline(conn: Connection, session_id: str) -> None:
 
 
 def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, authorization_context, by_partner=False) -> dict:
-    """``by_partner``: its partner puts it away, not the user. A partner that names it later is told which."""
+    """Its place in the list, and no more: its Show Page stays, and what its partner has not read yet is still answered.
+
+    ``by_partner``: its partner puts it away, not the user. A partner that names it later is told which.
+    """
     reserve_write_lock(conn)
     if not is_partner_topic(sid) or not project_access_service.can_read_partner_topic(conn, authorization_context):
         raise LookupError("not_found")
@@ -862,13 +865,6 @@ def set_partner_topic_archived(conn: Connection, sid: str, archived: bool, *, au
     else:
         values["metadata_json"] = func.json_remove(c.metadata_json, "$.archived")
     conn.execute(update(agent_sessions).where(c.id == sid, c.visibility == "topic").values(values))
-    if archived:
-        from storage import message_deliveries
-        from storage.rooms import person_of
-
-        _take_show_page_offline(conn, sid)
-        if person := person_of(conn, sid):
-            message_deliveries.retire_for_archive(conn, person, room_id=sid)
     session = get_session(conn, sid, authorization_context=authorization_context)
     return session if archived else dict(session, restored=True)
 
