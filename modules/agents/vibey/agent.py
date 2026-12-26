@@ -3096,13 +3096,14 @@ class VibeyAgent(BaseAgent):
 
     @staticmethod
     def _sender(conn, delivery) -> tuple[bool, bool]:
-        # Bot IM is a person's message carried by a Harness delivery, even in a topic.
         payload = delivery_store.execution_delivery_payload(conn, delivery)
         provenance = delivery_store.scheduled_delivery_provenance(payload)
         if provenance and provenance['platform_specific'].get('im_origin'):
             return not topic_of(delivery), True
-        with suppress(Exception):  # Missing optional Run evidence must not reject an input.
-            return False, delivery_store.person_input(conn, delivery, snapshot=payload)
+        with suppress(Exception):  # Missing optional origin evidence must not reject an input.
+            from core.show_session_events import SHOW_TRIGGER_KIND
+            page = payload['source'] == payload['author'] == 'harness' and payload['author_name'] in SHOW_TRIGGER_KIND.values()
+            return False, page or delivery_store.person_input(conn, delivery, snapshot=payload)
         return False, False
 
     def _waiting_person_at(self, turn_id: str) -> float | None:

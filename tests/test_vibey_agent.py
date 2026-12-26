@@ -6951,6 +6951,29 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     assert rows[1].message.stop_reason == "error"
 
 
+@pytest.mark.parametrize('sender, kind', [('show_annotation', 'annotation'), ('show_intent', 'harness')])
+async def test_a_show_page_steer_counts_as_a_waiting_person(engine, session, tmp_path, published, sender, kind):
+    """A person's Web comment or button travels as Harness, both live and after materialization."""
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+
+    h = _Harness(engine, tmp_path, 'avibe', [])
+    turn = _turn(h.request('run it').context)
+    with engine.begin() as conn:
+        row = admit_input(conn, InputEnvelope(
+            session_id=SESSION, scope_id=_SCOPES['avibe'], sender=InputSender('harness', 'event', sender), kind=kind,
+            provenance=InputProvenance(source='show_annotation', origin='harness', native_message_id='show:event'),
+            dispatch_text='please check', text='please check',
+        ), delivery_id='dlv_show').delivery
+        assert row['priority'] == 'p1'
+        assert message_deliveries.open_steer_attempt(
+            conn, row['id'], expected_version=row['version'], turn_id=turn, attempt_id='att_show',
+            expected_native_turn_id='native',
+        )
+    assert h.agent._attempt_leader('att_show', turn) == ('dlv_show', False, True)
+    h.accept_steer(row['id'], 'att_show', turn)
+    assert h.agent._waiting_person_at(turn) is not None
+
+
 async def _admit_during_command(harness, request, *, author='user', metadata=None):
     turn_id = _turn(request.context)
     native = harness.controller.started[0]
