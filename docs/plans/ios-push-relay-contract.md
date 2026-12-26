@@ -879,6 +879,9 @@ The instance MUST:
 | Maximum APNs payload | 4036 |
 | Margin below APNs 4096-byte limit | 60 |
 
+The quiet form for `Urgency: very-low` (section 5.6) is 13 bytes longer: 4049 at
+most, with a margin of 47.
+
 The theoretical maximum under this exact envelope is 2844 plaintext bytes and
 4095 APNs bytes. The 2800-byte invariant keeps a 60-byte implementation margin.
 The relay rejects an encrypted body over 2903 bytes or final APNs JSON over
