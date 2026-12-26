@@ -5,6 +5,9 @@ import type { MessageQuote } from '../context/ApiContext';
 type Held = { quote: MessageQuote | null; unsaved: boolean };
 
 const quotes = new Map<string, Held>();
+/** What a chat without a quote holds. Another one after a sign-out, so that a read begun before it lands on nothing. */
+let nothing: Held = { quote: null, unsaved: false };
+let sealed = false;
 const listeners = new Set<() => void>();
 const changed = () => listeners.forEach((listener) => listener());
 
@@ -16,6 +19,7 @@ export const sessionDraftQuotes = {
   get: (sessionId: string): MessageQuote | null => quotes.get(sessionId)?.quote ?? null,
   /** He chose it, or put it away. The next save of the draft tells the instance. */
   set(sessionId: string, quote: MessageQuote | null) {
+    if (sealed) return;
     quotes.set(sessionId, { quote, unsaved: true });
     changed();
   },
@@ -29,21 +33,27 @@ export const sessionDraftQuotes = {
     return quote;
   },
   /** What this page holds now, to tell later whether it is still the same. */
-  held: (sessionId: string): Held | undefined => quotes.get(sessionId),
+  held: (sessionId: string): Held => quotes.get(sessionId) ?? nothing,
   saved(sessionId: string, held: Held) {
     if (quotes.get(sessionId) === held) quotes.set(sessionId, { ...held, unsaved: false });
   },
   /** The instance's draft, read while this page changed nothing. */
-  read(sessionId: string, before: Held | undefined, quote: MessageQuote | null) {
-    const held = quotes.get(sessionId);
-    if (held !== before || held?.unsaved || (held?.quote ?? null) === quote) return;
-    if (held?.quote && quote && JSON.stringify(quoteToSend(held.quote)) === JSON.stringify(quoteToSend(quote))) return;
+  read(sessionId: string, before: Held, quote: MessageQuote | null) {
+    const held = quotes.get(sessionId) ?? nothing;
+    if (sealed || held !== before || held.unsaved || held.quote === quote) return;
+    if (held.quote && quote && JSON.stringify(quoteToSend(held.quote)) === JSON.stringify(quoteToSend(quote))) return;
     quotes.set(sessionId, { quote, unsaved: false });
     changed();
   },
+  /** The reader signed out. Nothing of his is shown to the next one, also not by an answer still on its way. */
   discardAll() {
+    sealed = true;
     quotes.clear();
+    nothing = { quote: null, unsaved: false };
     changed();
+  },
+  reopen() {
+    sealed = false;
   },
 };
 

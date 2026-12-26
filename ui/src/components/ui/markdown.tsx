@@ -779,7 +779,10 @@ function MarkdownBlockquoteNode({ node, children }: { node?: unknown; children?:
       data-message-quote=""
       role="button"
       tabIndex={0}
-      onClick={open}
+      onClick={(event) => {
+        // A link or a mention in it keeps its own tap.
+        if (event.target instanceof Element && event.target.closest('a, button, [role="button"]') === event.currentTarget) open();
+      }}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
         event.preventDefault();

@@ -15,6 +15,7 @@ import type { ComposerProps } from './Composer';
 const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   composer: null as ComposerProps | null,
+  boxText: 'typed so far',
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
   capabilities: {
     can_chat: true,
@@ -109,7 +110,7 @@ vi.mock('./Composer', async () => {
         restoreUnsent: () => true,
         canRestoreUnsent: () => true,
         withdrawUnsent: () => true,
-        readText: () => 'typed so far',
+        readText: () => mocks.boxText,
         focusInput: () => undefined,
       }));
       return <div data-testid="composer">{props.above}</div>;
@@ -187,7 +188,9 @@ beforeEach(async () => {
   setLocalSnapshotPrincipal('remote:user-a');
   mocks.apiFetch.mockReset();
   mocks.composer = null;
+  mocks.boxText = 'typed so far';
   sessionDraftQuotes.discardAll();
+  sessionDraftQuotes.reopen();
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
     value: 'visible',
@@ -616,5 +619,38 @@ describe('the message he quotes', () => {
     expect(above()).toBeNull();
     await settle(700);
     expect(puts.map(({ text, quote }) => ({ text, quote }))).toEqual([{ text: 'typed so far', quote: null }]);
+  });
+
+  it('is saved when he chose it while the message before was still on its way, though the box is empty', async () => {
+    vi.useFakeTimers();
+    const reply = deferred<Response>();
+    const { puts } = serve({ send: () => reply.promise as unknown as Response });
+    await mountChat();
+    let sending!: Promise<unknown>;
+    act(() => {
+      mocks.composer!.onDraftChange?.('');
+      sending = Promise.resolve(mocks.composer!.onSend('First'));
+    });
+    await settle(50);
+    mocks.boxText = '';
+    choose();
+    await act(async () => {
+      reply.resolve(Response.json({ ...REPORT, id: 'mine', author: 'user', type: 'user', text: 'First', draft_advanced: true, draft: { text: '', updated_at: 'rev-clear' } }, { status: 202 }));
+      await sending;
+    });
+    await settle(1_000);
+    expect(above()).toBe('All seven are in.');
+    expect(puts.at(-1)?.quote).toEqual({ message_id: 'report', text: null });
+  });
+
+  it('of one reader is not given to the next by an answer that was still on its way', () => {
+    const quote = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok' as const, text: 'His words' };
+    const before = sessionDraftQuotes.held(SESSION);
+    sessionDraftQuotes.discardAll();
+    sessionDraftQuotes.reopen();
+    sessionDraftQuotes.read(SESSION, before, quote);
+    expect(sessionDraftQuotes.get(SESSION)).toBeNull();
+    sessionDraftQuotes.read(SESSION, sessionDraftQuotes.held(SESSION), quote);
+    expect(sessionDraftQuotes.get(SESSION)?.text).toBe('His words');
   });
 });

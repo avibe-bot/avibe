@@ -88,7 +88,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     let timedOut = false;
     // Told only when he changed it: a save of the text alone leaves the instance's quote as it is.
     const held = sessionDraftQuotes.held(sessionId);
-    const quote = held?.unsaved ? held : null;
+    const quote = held.unsaved ? held : null;
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -148,15 +148,20 @@ export function createSessionDraftsController(transport: ApiTransport) {
     }
   };
 
+  /** Write what this page still owes. A quote alone too: the texts are the same then, and look saved. */
+  const writeOwedDraft = (sessionId: string, server: SessionDraftServerState): Promise<SessionDraftSaveResult> => {
+    const write = (draft: SessionDraftWrite) => writeSessionDraft(sessionId, draft);
+    return sessionDraftQuotes.held(sessionId).unsaved
+      ? sessionDraftPersistence.save(sessionId, sessionDraftPersistence.peek(sessionId) ?? server.text, write)
+      : sessionDraftPersistence.retry(sessionId, write);
+  };
+
   const rebaseAndRetrySessionDraft = async (
     sessionId: string,
     server: SessionDraftServerState,
   ): Promise<void> => {
     sessionDraftPersistence.rebase(sessionId, server);
-    await sessionDraftPersistence.retry(
-      sessionId,
-      (draft) => writeSessionDraft(sessionId, draft),
-    );
+    await writeOwedDraft(sessionId, server);
   };
 
   const syncSessionDrafts = () => {
@@ -192,6 +197,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
           if (session.remote && session.authenticated && session.authorization_state === 'current') {
             sealedByOtherTab = false;
             sessionDraftPersistence.reopen();
+            sessionDraftQuotes.reopen();
             sessionDraftAttachmentsCache.reopen();
           }
         })
@@ -203,6 +209,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
       sessionDraftPersistence.reopen();
+      sessionDraftQuotes.reopen();
       sessionDraftAttachmentsCache.reopen();
     });
     const onStorage = (event: StorageEvent) => {
@@ -229,6 +236,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     clearSessionDraftCaches,
     readSessionDraftServer,
     writeSessionDraft,
+    writeOwedDraft,
     rebaseAndRetrySessionDraft,
     syncSessionDrafts,
     recheckSealedReader: () => recheckSealedReader(),
