@@ -59,6 +59,7 @@ from core.tool_activity import (
     project_response_summary,
 )
 from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
+from storage.agent_session_rows import is_bot_session_id
 from storage.db import try_read_index
 from storage.models import agent_events, messages, session_turns
 from storage.rooms import TOPIC_INPUT, shown_id
@@ -1454,14 +1455,23 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
     that produced ≥1 activity row, without the (potentially large) row text."""
     from storage.project_access_service import partner_topic_owner
 
-    items = _timeline(conn, session_id, include_text=False, topics=partner_topic_owner(authorization_context))
+    topics = partner_topic_owner(authorization_context)
+    items = _timeline(conn, session_id, include_text=False, topics=topics)
     groups = _build_groups(items, include_rows=False)
+    loose = [group for group in groups if group["anchor_message_id"] is None]
+    if topics and loose and is_bot_session_id(session_id):
+        # What topics began can fill the window alone. It follows the last words said here, however long ago.
+        shown = next((item["id"] for item in items if item.get("is_transcript")), None)
+        last = [] if shown else messages_service.list_session_messages(
+            conn, session_id=session_id, limit=1, tail=True, types=messages_service.TRANSCRIPT_TYPES,
+            authorization_context=authorization_context)["messages"]
+        for group in loose:
+            group.update(anchor_message_id=shown or (last[0]["id"] if last else None), anchor_position="before" if shown else "after")
     return {"groups": groups}
 
 
 def private_steps(conn, session_id, context, turn_ids):
     """A marked partner's tool text belongs to the room owner, live and on expand."""
-    from storage.agent_session_rows import is_bot_session_id
     from storage.project_access_service import partner_topic_owner
 
     if not is_bot_session_id(session_id) or partner_topic_owner(context):

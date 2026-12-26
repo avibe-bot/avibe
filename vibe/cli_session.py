@@ -560,7 +560,7 @@ def _session_turn_running(conn, session_id: str, payload: dict) -> bool:
         return True
     open_turn = conn.execute(
         select(session_turns.c.id)
-        .where(session_turns.c.session_id == str(session_id))
+        .where(session_turns.c.session_id == (payload.get("person_id") or str(session_id)))  # In a topic, its partner's.
         .where(session_turns.c.state != "terminal")
         .limit(1)
     ).first()
@@ -934,8 +934,7 @@ def _session_update(args, invocation: _ServiceInvocation):
                 updates.update(writes)
                 route_fields = {
                     "applies_from": _route_applies_from(backend),
-                    "turn_running": _session_turn_running(
-                        conn, previous_session.get("person_id") or session_id, previous_session),
+                    "turn_running": _session_turn_running(conn, session_id, previous_session),
                 }
                 if notes:
                     route_fields["notes"] = notes

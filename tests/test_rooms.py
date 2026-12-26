@@ -16,7 +16,7 @@ from tests.test_partner_topic_talk import accept, create, end, main_delivery, se
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
-from vibe import internal_client
+from vibe import cli, internal_client
 
 PERSON = 'ses_main'
 
@@ -77,7 +77,7 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
 
 
 @pytest.mark.asyncio
-async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # noqa: F811
+async def test_one_turn_takes_words_from_two_topics(talk, management_http, capsys):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from core.session_turns import _collect_delivery_segment
 
@@ -90,6 +90,8 @@ async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # n
     assert _collect_delivery_segment(payloads) == payloads[:1]  # One Message stands in one room.
 
     tid = await begin(engine, wakes[0])
+    assert cli.cmd_session_models(cli.build_parser().parse_args(['session', 'models', '--session-id', b])) == 0
+    assert json.loads(capsys.readouterr().out)['current']['turn_running'] is True  # A change of its model reaches this Turn.
     first, _ = await step(engine, tid, 'look')
     await hear(engine, tid, wakes[1])
     second, _ = await step(engine, tid, 'say', address=b, words='For B')
@@ -564,6 +566,34 @@ def test_a_turn_from_before_topics_came_on_does_not_take_a_topics_words(talk):  
     assert end(engine, tid)
     send(owner, create(owner, 'main'), 'Later', 'three')
     assert wakes[-1]['priority'] == 'p1'
+
+
+@pytest.mark.asyncio
+async def test_steps_that_topics_began_follow_the_last_words_of_the_main_chat(talk, monkeypatch):  # noqa: F811
+    """However many they are: they can fill the window the page is given, without one word that was said there."""
+    from storage import agent_activity_service
+
+    engine, owner, wakes = talk
+    said = send(owner, PERSON, 'Said here', 'one')
+    tid = await begin(engine, wakes[0], 'turn_main')
+    assert end(engine, tid)
+    for n in range(2):
+        send(owner, create(owner, 'main'), 'Said there', f'topic {n}')
+        tid = await begin(engine, wakes[-1], f'turn_{n}')
+        for _ in range(3):
+            await step(engine, tid, 'look')
+        assert end(engine, tid)
+
+    def places():
+        return [(group['anchor_message_id'], group['anchor_position'], group['steps']) for group in page(owner, PERSON, 'activity')['groups']]
+
+    assert places() == [(said['id'], 'after', 3)] * 2
+    monkeypatch.setattr(agent_activity_service, 'MESSAGE_SCAN_LIMIT', 5)
+    assert places() == [(said['id'], 'after', 1), (said['id'], 'after', 3)]
+    # Of a Turn cut by the window, what was said next is what is known.
+    later = send(owner, PERSON, 'Said later', 'two')
+    await begin(engine, wakes[-1], 'turn_later')
+    assert places() == [(later['id'], 'before', 3)]
 
 
 def test_model_and_state_are_the_partners_in_every_room(talk, monkeypatch):  # noqa: F811

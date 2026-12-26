@@ -246,7 +246,7 @@ const Address = () => {
   return <output data-testid="address">{pathname + search}</output>;
 };
 
-const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = []) => {
+const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}) => {
   const row = {
     title: 'Audit', status: 'active', project_id: null, agent_name: null, agent_backend: null, pinned: false, metadata: {}, ...session,
   } as WorkbenchSession;
@@ -255,7 +255,7 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     capabilities: { can_chat: true },
     agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
     default_agent_name: 'vibey',
-    config: { ui: {} },
+    config: { ui },
     messages,
     next_after_id: null,
     next_before_id: null,
@@ -426,6 +426,15 @@ describe('a topic with a partner', () => {
     openMenu();
     expect(screen.queryByText('bots.conversation.hideDetails') !== null).toBe(told);
     expect(screen.getByText('chat.stopNow')).toBeTruthy();
+  });
+
+  it('shows the steps in its main chat also before a word was said there', async () => {
+    mocks.api.getSessionActivity.mockResolvedValue({ groups: [{
+      id: 'topic:g1', anchor_message_id: null, anchor_position: 'after', open: false, status: 'done', steps: 3, duration_ms: 2000,
+    }] });
+    const { container } = mount({ id: 'ses_cso', visibility: 'foreground' }, [], 'idle', [], { show_agent_activity: true });
+    await waitFor(() => expect(container.textContent).toContain('chat.agentActivity.steps'));
+    expect(screen.queryByText('bots.conversation.emptyTitle')).toBeNull();
   });
 
   it('leads by the face of the partner to its main chat, while there is such a partner', async () => {

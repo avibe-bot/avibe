@@ -3077,7 +3077,7 @@ class ConsolidatedMessageDispatcher:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
     def _topic_private(self, context, output):
-        """Whether this Turn has heard only topics, so that nothing of it belongs in the main chat."""
+        """Whether this Turn has heard only topics, so that nothing it says belongs in the main chat."""
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
