@@ -16,7 +16,7 @@ from storage.context_recall import Reader, Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
-from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
+from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view, tool_results_view
 from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
@@ -143,6 +143,7 @@ RECALL_VIEWS = {
 }
 RECALL_VIEWS.update(CACHE_VIEWS)
 RECALL_VIEWS["tool_calls"] = TOOL_CALLS_VIEW
+RECALL_VIEWS["tool_results"] = tool_results_view()
 RECALL_VIEWS["skill_events"] = SKILL_EVENTS_VIEW
 
 EXCERPT_DEFAULT_WIDTH = 300
@@ -197,7 +198,7 @@ _FUNCTION_HINTS = {
     "excerpt": "Call excerpt(text, 'term') or excerpt(text, 'term', width).",
     "regexp": "REGEXP takes a Python regular expression; add (?i) to ignore case.",
     "skill_catalog_content": "Query skill_events for hydrated Skill observations; a missing or damaged snapshot requires forward repair.",
-    "tool_result_payload": "Query tool_calls for hydrated tool results; a missing or damaged payload blob requires forward repair.",
+    "tool_result_payload": "A stored tool result is missing or damaged. Narrow the tool_results query, for example by session_id or id, to read the others.",
     "cache_observation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
     "cache_valuation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
 }
@@ -291,6 +292,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         if conversation and not partner_topic_owner(context):
             reader = Reader(resolved_db_path, context)
         recall = Recall(conn, conversation=conversation, reader=reader)
+        blobs_available = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
+        ).fetchone()
         for name, select in RECALL_VIEWS.items():
             if name == 'transcript' and not conn.execute(
                 "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'"
@@ -302,10 +306,10 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():
                 select = events_view(catalogs_available=False)
-            elif name == "tool_calls" and not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
-            ).fetchone():
+            elif not blobs_available and name == "tool_calls":
                 select = tool_calls_view(blobs_available=False)
+            elif not blobs_available and name == "tool_results":
+                select = tool_results_view(blobs_available=False)
             recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
 

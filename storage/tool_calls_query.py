@@ -17,12 +17,32 @@ from core.tool_activity import (
     project_response,
 )
 from storage.agent_transcript import RESPONSE_TYPES
+from storage.models import agent_events
 from storage.payload_blobs import hydrate_tool_result_from_blob
 
 
 # Both bounds seek the session/context-sequence index. A result belongs to the
 # response interval, never merely to a provider id reused by a later response.
 _RESPONSE_TYPES_SQL = ", ".join(f"'{kind}'" for kind in RESPONSE_TYPES)
+_BLOB_JOIN = (
+    " LEFT JOIN payload_blobs b ON b.sha256 = "
+    "CASE WHEN json_valid(e.content_json) THEN json_extract(e.content_json, '$.content_blob_ref') END"
+)
+
+
+def tool_results_view(*, blobs_available: bool = True) -> str:
+    """Keep the event columns, with the original body, for every admitted context result."""
+    blob_args = "b.codec, b.raw_bytes, b.data" if blobs_available else "NULL, NULL, NULL"
+    columns = ", ".join(
+        f"tool_result_payload(e.content_json, {blob_args}) AS content_json"
+        if column.name == "content_json" else f"e.{column.name}"
+        for column in agent_events.columns
+    )
+    # Unqualified agent_events binds to the guarded TEMP view after a return.
+    return (
+        f"SELECT {columns} FROM agent_events e{_BLOB_JOIN if blobs_available else ''} "
+        "WHERE e.event_type = 'tool_result' AND e.visibility = 'context'"
+    )
 
 
 def _result_input(*, blobs_available: bool = True) -> str:
@@ -31,12 +51,7 @@ def _result_input(*, blobs_available: bool = True) -> str:
         if blobs_available
         else ", NULL AS blob_codec, NULL AS blob_raw_bytes, NULL AS blob_data"
     )
-    blob_join = (
-        " LEFT JOIN payload_blobs b ON b.sha256 = "
-        "CASE WHEN json_valid(e.content_json) THEN json_extract(e.content_json, '$.content_blob_ref') END"
-        if blobs_available
-        else ""
-    )
+    blob_join = _BLOB_JOIN if blobs_available else ""
     return f"""
     SELECT json_group_array(json_object(
         'id', r.id, 'context_seq', r.context_seq,

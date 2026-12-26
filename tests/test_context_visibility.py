@@ -114,6 +114,50 @@ async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engi
     assert sorted(r['input'] for r in sql(engine, 'SELECT * FROM turns')) == ['abandoned input', 'kept input']
 
 
+async def test_tool_results_hydrate_only_visible_context_events(engine, session, transcript):
+    from core.agent_core.messages import ToolCallBlock, ToolResultMessage, UserMessage, text
+    from tests.test_payload_blobs import _compact_event_row
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    owner = instance_owner_context()
+    member = AuthorizationContext(is_remote=True, instance_role="member")
+    viewer = AuthorizationContext(is_remote=True, instance_role="viewer")
+    query = "SELECT id, content_json FROM tool_results ORDER BY context_seq"
+
+    async def add_pair(label):
+        await transcript.consume_input(session, _input(engine, session, label), UserMessage((text(label),)))
+        calls = [ToolCallBlock(f"{label}-{n}", "read", {}) for n in range(2)]
+        await transcript.append_response(session, assistant("", calls=tuple(calls)), final=False)
+        expected = []
+        for call in calls:
+            message = ToolResultMessage(call.id, "read", (text(f"{call.id} 工具\n" * 300),))
+            row = await transcript.append_tool_result(session, message, details={"opaque": label})
+            with engine.begin() as conn:
+                raw = conn.exec_driver_sql("SELECT content_json FROM agent_events WHERE id=?", (row.row_id,)).scalar_one()
+                expected.append({"id": row.row_id, "content_json": raw})
+                if call == calls[0]:
+                    _compact_event_row(conn, row.row_id)
+        await transcript.append_response(session, assistant("done"), final=True)
+        return expected
+
+    point = _save(engine, session)
+    before = await add_pair("abandoned")
+    assert sql(engine, query, owner) == before
+    for non_owner in (member, viewer):
+        with pytest.raises(ReadOnlyQueryError):
+            sql(engine, query, non_owner)
+    context_return.switch(engine, session, point, save_present=False)
+    after = await add_pair("retained")
+    assert sql(engine, query, owner) == after
+    for non_owner in (member, viewer):
+        with pytest.raises(ReadOnlyQueryError):
+            sql(engine, query, non_owner)
+    for statement in ("SELECT * FROM payload_blobs", "SELECT * FROM main.agent_events",
+                      "WITH tool_results AS (SELECT * FROM payload_blobs) SELECT * FROM tool_results"):
+        with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized"):
+            sql(engine, statement, owner)
+
+
 async def test_kept_internal_turn_is_an_anchor_not_a_chat_bubble(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('kept answer'))], [Done(assistant('lost answer'))]])
 

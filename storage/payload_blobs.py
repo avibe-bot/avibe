@@ -13,9 +13,9 @@ on ``tool_result`` continues to hit the inline skeleton with zero query changes:
 * ``$.details.recovered`` (when boolean/int)
 * ``$.details.watch_id`` (when scalar non-null)
 
-Each blob stores the canonical UTF-8 JSON of the full original ``content_json``
-object compressed with ``zlib``. Readers verify codec, bounded decompressed
-size (zip-bomb guard), ``raw_bytes``, and ``sha256`` before returning the exact
+Each blob stores the original UTF-8 bytes of ``content_json``, without even
+changing key order or escaping, compressed with ``zlib``. Readers verify codec,
+bounded decompressed size (zip-bomb guard), ``raw_bytes``, and ``sha256`` before returning the exact
 hydrated JSON string, failing closed with ``PayloadBlobError`` on any missing
 or damaged blob.
 """
@@ -27,7 +27,7 @@ import json
 import re
 import sqlite3
 import zlib
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -39,6 +39,8 @@ BLOB_REF_KEY = "content_blob_ref"
 _BLOB_REF_NEEDLE = f'"{BLOB_REF_KEY}"'
 SUPPORTED_CODEC = "zlib"
 ZLIB_LEVEL = 6
+# Leave room for the blob record, codec, timestamp and SHA-256 primary-key index.
+MIN_SAVINGS_BYTES = 256
 MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB zip-bomb guard
 _BLOB_FETCH_BATCH_SIZE = 500
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -87,6 +89,24 @@ def _extract_blob_ref(content_json: str) -> str | None:
     return ref
 
 
+def _inflate_blob(sha256: str, raw_bytes: int, blob_bytes: bytes) -> bytes:
+    """Accept exactly one complete stream of the expected (already capped) size."""
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(blob_bytes, raw_bytes + 1)
+    except zlib.error as exc:
+        raise PayloadBlobError(f"corrupt zlib data in payload blob {sha256}: {exc}") from exc
+    if len(raw) > raw_bytes or decompressor.unconsumed_tail:
+        raise PayloadBlobError(f"payload blob {sha256} exceeds declared raw_bytes ({raw_bytes} bytes)")
+    if not decompressor.eof or decompressor.unused_data:
+        raise PayloadBlobError(f"incomplete or trailing zlib data in payload blob {sha256}")
+    if len(raw) != raw_bytes:
+        raise PayloadBlobError(
+            f"payload blob {sha256} raw_bytes mismatch: expected {raw_bytes}, got {len(raw)}"
+        )
+    return raw
+
+
 def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
     """Verify codec, bounded zlib decompression, byte length, SHA-256, and JSON object shape."""
     if codec != SUPPORTED_CODEC:
@@ -102,28 +122,7 @@ def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
     else:
         raise PayloadBlobError(f"invalid payload blob data type: {type(data).__name__}")
 
-    decompressor = zlib.decompressobj()
-    try:
-        chunk = decompressor.decompress(blob_bytes, raw_bytes + 1)
-        if len(chunk) > raw_bytes or decompressor.unconsumed_tail:
-            raise PayloadBlobError(
-                f"payload blob {sha256} exceeds declared raw_bytes ({raw_bytes} bytes)"
-            )
-        tail = decompressor.flush()
-    except zlib.error as exc:
-        raise PayloadBlobError(f"corrupt zlib data in payload blob {sha256}: {exc}") from exc
-
-    raw = chunk + tail
-    if len(raw) > MAX_DECOMPRESSED_BYTES:
-        raise PayloadBlobError(
-            f"payload blob {sha256} exceeds max decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
-        )
-    if not decompressor.eof or decompressor.unused_data:
-        raise PayloadBlobError(f"incomplete or trailing zlib data in payload blob {sha256}")
-    if len(raw) != raw_bytes:
-        raise PayloadBlobError(
-            f"payload blob {sha256} raw_bytes mismatch: expected {raw_bytes}, got {len(raw)}"
-        )
+    raw = _inflate_blob(sha256, raw_bytes, blob_bytes)
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise PayloadBlobError(f"payload blob {sha256} SHA-256 mismatch")
 
@@ -211,37 +210,28 @@ def _build_tool_result_skeleton(obj: Mapping[str, Any], digest: str) -> dict[str
     return skeleton
 
 
-def compact_tool_result(
-    conn: Connection | sqlite3.Connection,
-    content_json: str,
-    *,
-    created_at: str,
-) -> tuple[str, str, int] | None:
-    """Intern a ``tool_result`` payload into ``payload_blobs`` when storage strictly shrinks.
+class PreparedToolResult(NamedTuple):
+    skeleton: str
+    digest: str
+    raw: bytes
+    compressed: bytes
 
-    Returns ``(skeleton_json, sha256, saved_bytes)`` where ``saved_bytes`` is
-    ``len(content_json.encode('utf-8')) - (len(skeleton_json.encode('utf-8')) + len(compressed))``,
-    or ``None`` if the payload is already compacted, unsupported, oversized, or does not shrink.
-    """
+
+def prepare_tool_result(content_json: str, *, interrupted: Callable[[], bool] | None = None) -> PreparedToolResult | None:
+    """Do all parsing, hashing and compression before acquiring SQLite's writer."""
     if not isinstance(content_json, str) or not content_json:
         return None
-    if not isinstance(created_at, str) or not created_at:
-        raise ValueError("created_at must be a non-empty string")
     try:
+        raw_data = content_json.encode("utf-8")
+        if len(raw_data) > MAX_DECOMPRESSED_BYTES:
+            return None
         parsed = json.loads(content_json, parse_constant=_reject_json_constant)
-    except ValueError:
-        return None
-    if not isinstance(parsed, dict) or BLOB_REF_KEY in parsed:
-        return None
-
-    try:
-        canonical = _canonical_json(parsed)
-        raw_data = canonical.encode("utf-8")
-        orig_bytes = len(content_json.encode("utf-8"))
-    except (TypeError, ValueError):
-        return None
-    raw_bytes = len(raw_data)
-    if raw_bytes > MAX_DECOMPRESSED_BYTES:
+        if not isinstance(parsed, dict) or BLOB_REF_KEY in parsed:
+            return None
+        # Validate finite numbers and lone surrogates, but don't store the
+        # reserialization: even the spelling of the original JSON must survive.
+        _canonical_json(parsed).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
         return None
 
     digest = hashlib.sha256(raw_data).hexdigest()
@@ -254,10 +244,46 @@ def compact_tool_result(
         skeleton_bytes = len(skeleton_json.encode("utf-8"))
     except (TypeError, ValueError):
         return None
-    compressed = zlib.compress(raw_data, level=ZLIB_LEVEL)
-    stored_bytes = skeleton_bytes + len(compressed)
-    if stored_bytes >= orig_bytes:
+    # A single result can be much larger than an ordinary batch. Don't
+    # make shutdown wait through a whole multi-MiB deflate operation.
+    chunk_size = 128 * 1024
+    if interrupted is not None and len(raw_data) > chunk_size:
+        encoder = zlib.compressobj(ZLIB_LEVEL)
+        chunks = []
+        for offset in range(0, len(raw_data), chunk_size):
+            if interrupted():
+                return None
+            chunks.append(encoder.compress(raw_data[offset:offset + chunk_size]))
+        compressed = b"".join([*chunks, encoder.flush()])
+    else:
+        compressed = zlib.compress(raw_data, level=ZLIB_LEVEL)
+    # Verify the exact stream we'll insert (or compare on conflict), outside
+    # the writer. A valid stream of the right length need not be the original.
+    try:
+        if _inflate_blob(digest, len(raw_data), compressed) != raw_data:
+            return None
+    except PayloadBlobError:
         return None
+    if len(raw_data) - (skeleton_bytes + len(compressed)) < MIN_SAVINGS_BYTES:
+        return None
+    return PreparedToolResult(skeleton_json, digest, raw_data, compressed)
+
+
+def compact_tool_result(
+    conn: Connection | sqlite3.Connection,
+    content_json: str | PreparedToolResult,
+    *,
+    created_at: str,
+) -> tuple[str, str, int] | None:
+    """Intern a shrinking result. Return (skeleton_json, sha256, saved_bytes)."""
+    if not isinstance(created_at, str) or not created_at:
+        raise ValueError("created_at must be a non-empty string")
+    prepared = content_json if isinstance(content_json, PreparedToolResult) else prepare_tool_result(content_json)
+    if prepared is None:
+        return None
+    skeleton_json, digest, raw_data, compressed = prepared
+    raw_bytes = len(raw_data)
+    stored_bytes = len(skeleton_json.encode("utf-8")) + len(compressed)
 
     if isinstance(conn, sqlite3.Connection):
         cursor = conn.execute(
@@ -284,11 +310,14 @@ def compact_tool_result(
         existing = _fetch_blobs(conn, [digest]).get(digest)
         if existing is None:
             raise PayloadBlobError(f"missing payload blob {digest} after conflict")
-        stored_json = _decode_blob(digest, existing[0], existing[1], existing[2])
-        if stored_json.encode("utf-8") != raw_data:
-            raise PayloadBlobError(f"payload blob {digest} content conflict")
+        # A byte-identical stream prepared here is already verified. Don't
+        # inflate and parse it again under the writer on every duplicate.
+        if type(existing[1]) is not int or existing != (SUPPORTED_CODEC, raw_bytes, compressed):
+            stored_json = _decode_blob(digest, *existing)
+            if stored_json.encode("utf-8") != raw_data:
+                raise PayloadBlobError(f"payload blob {digest} content conflict")
 
-    return skeleton_json, digest, orig_bytes - stored_bytes
+    return skeleton_json, digest, raw_bytes - stored_bytes
 
 
 def hydrate_tool_result_from_blob(

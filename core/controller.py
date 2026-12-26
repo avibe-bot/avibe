@@ -3320,6 +3320,32 @@ class Controller:
                 type(original).__name__, code if type(code) is int else None,
             )
         now = time.monotonic()
+        # No import, scan or extra checkout on the first (startup) pass.
+        if not hasattr(self, "_next_tool_result_check"):
+            self._next_tool_result_check = now + 60
+        elif now >= self._next_tool_result_check and cancel_event is not None and not cancel_event.is_set():
+            delay = 6 * 3600
+            try:
+                from storage import tool_result_compaction
+
+                def active_session_ids() -> set[str]:
+                    sessions = self.session_turns.snapshot_active_session_ids()
+                    sessions.update(self._collect_in_flight_vibey_sessions())
+                    return sessions
+
+                delay = tool_result_compaction.run_pass(
+                    get_cached_sqlite_engine(), cancel_event=cancel_event,
+                    active_session_ids=active_session_ids, shutdown_requested=lambda: self.shutdown_requested,
+                )
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning(
+                    "Tool result compaction deferred (%s, sqlite_code=%s)",
+                    type(original).__name__, code if type(code) is int else None,
+                )
+            self._tool_result_retry_delay = delay
+            self._next_tool_result_check = time.monotonic() + delay
         if now < getattr(self, "_next_trace_retention_check", 0):
             return {"status": "not_due"}
         self._next_trace_retention_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
@@ -3394,7 +3420,8 @@ class Controller:
                 except Exception:
                     logger.error("Agent trace-event retention failed", exc_info=True)
                 search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
-                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60),
+                            getattr(self, "_tool_result_retry_delay", 60))
                 if wake is None:
                     await asyncio.sleep(delay)
                     continue
@@ -3459,7 +3486,8 @@ class Controller:
         runtimes = getattr(vibey, "_runtimes", None)
         if not isinstance(runtimes, Mapping):
             return frozenset()
-        return frozenset(str(session_id) for session_id in runtimes)
+        # The maintenance worker also snapshots this loop-owned registry.
+        return frozenset(str(session_id) for session_id in list(runtimes))
 
     async def _maybe_prune_agent_core_disk(self) -> None:
         if getattr(self, "_shutdown_requested", False):

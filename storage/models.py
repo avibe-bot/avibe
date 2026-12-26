@@ -1117,7 +1117,7 @@ agent_events = Table(
 )
 
 # Content-addressed compressed payload side-table for cold agent_events payloads.
-# Reader-first additive table: writers stay inline until cold compaction activates.
+# Appends stay inline. Background maintenance interns eligible context tool results.
 payload_blobs = Table(
     "payload_blobs",
     metadata,

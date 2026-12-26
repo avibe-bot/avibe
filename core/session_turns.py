@@ -972,10 +972,12 @@ class SessionTurnManager:
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
-        self._dispatching_steers: set[str] = set()
+        # Keep exact attempt ownership for recovery, plus the Session for
+        # off-loop maintenance while an adapter dispatch is outstanding.
+        self._dispatching_steers: dict[str, str] = {}
         self._dispatching_interrupts: dict[str, object] = {}
         self._control_writers: dict[tuple[str, str], asyncio.Task] = {}
-        self._dispatching_starts: set[str] = set()
+        self._dispatching_starts: dict[str, str] = {}
         self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
         self._pending_native_starts: dict[str, _PendingNativeStart] = {}
@@ -1649,6 +1651,18 @@ class SessionTurnManager:
             return None
         with self._sqlite_engine().connect() as conn:
             return delivery_store.turn_last_reply(conn, turn_id)
+
+    def snapshot_active_session_ids(self) -> set[str]:
+        """Local Turn owners only; maintenance checks durable owners in its own snapshot."""
+        # Copy each registry before iteration: the controller loop owns them,
+        # and can hand off an admission while the maintenance thread runs.
+        sessions = set(self._inflight_admissions)
+        sessions.update(self._dispatching_starts.copy().values())
+        sessions.update(self._dispatching_steers.copy().values())
+        sessions.update(self.in_flight.copy())
+        for owners in (self._pending_native_starts, self._inflight_terminals, self._pending_terminals):
+            sessions.update(owner.session_id for owner in owners.copy().values() if owner.session_id)
+        return sessions
 
     def busy_session_ids(self) -> set[str]:
         """Sessions whose gate is occupied by a live turn RIGHT NOW.
@@ -4248,14 +4262,14 @@ class SessionTurnManager:
         # Off-loop claims are covered by _inflight_admissions until this
         # handoff (no intervening yield). Pending steers claim on this loop.
         # The adapter alone cannot see preparation or receipt persistence.
-        self._dispatching_steers.add(attempt_id)
+        self._dispatching_steers[attempt_id] = str(deliveries[0]["session_id"])
         try:
             return await self._send_steer_batch(
                 backend, deliveries, logical_turn_id=logical_turn_id, native_turn_id=native_turn_id,
                 attempt_id=attempt_id, context=context,
             )
         finally:
-            self._dispatching_steers.discard(attempt_id)
+            self._dispatching_steers.pop(attempt_id, None)
 
     async def _send_steer_batch(
         self,
@@ -7213,11 +7227,11 @@ class SessionTurnManager:
         # Shared Bot validation and launch can yield before in_flight exists.
         if attempt_id in self._dispatching_starts:
             return False
-        self._dispatching_starts.add(attempt_id)
+        self._dispatching_starts[attempt_id] = str(turn["session_id"])
         try:
             return await self._launch_persisted_turn(turn, deliveries, context)
         finally:
-            self._dispatching_starts.discard(attempt_id)
+            self._dispatching_starts.pop(attempt_id, None)
 
     async def _launch_persisted_turn(
         self, turn: dict[str, Any], deliveries: list[dict[str, Any]], context: Optional["MessageContext"],
