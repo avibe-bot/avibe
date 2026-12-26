@@ -341,8 +341,9 @@ class VibeyAgent(BaseAgent):
         from vibe import __version__
 
         self._version = __version__
+        self._transcript = SQLiteTranscriptStore(self._engine, render=self._committed_display)
         self.store = AdapterTranscriptStore(
-            SQLiteTranscriptStore(self._engine, render=self._committed_display),
+            self._transcript,
             self._engine,
             environment=self._environment,
             on_response=self._on_response,
@@ -1449,6 +1450,7 @@ class VibeyAgent(BaseAgent):
                 host=self.context_host,
                 scratch_dir=str(self._state_dir / "scratch" / session_id),
                 checkpoint_dir=str(self._state_dir / "checkpoints" / session_id),
+                checkpoint_store=None if (self._state_dir.parent / "disable-checkpoint-work").exists() else self._transcript,
             ),
         )
         # Job-backed tools receive the loop's tracking wrapper, so Stop kills foreground commands.

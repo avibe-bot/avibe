@@ -3056,6 +3056,10 @@ def _delete_agent_session_rows(
             ).first())
         # Message or Delivery history forces archival, so a hard-deleted
         # Session cannot own snapshots or splits. Remove only the pointer.
+        # Superseding this Session retires private work even when its visible history is archived.
+        from storage import agent_transcript
+
+        agent_transcript.discard_checkpoint_work(conn, session_id)
         message_revisions.clear_head(conn, session_id)
         if has_retained_history:
             row = conn.execute(

@@ -391,6 +391,12 @@ class ImageSizeHost(Protocol):
         ...
 
 
+class CheckpointStore(Protocol):
+    async def checkpoint_work(self, session_id: str) -> str | None: ...
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None: ...
+
+
 @dataclass(frozen=True)
 class ContextConfig:
     """Turns C-9 on for an ``Agent``; without it, no context management runs."""
@@ -405,6 +411,7 @@ class ContextConfig:
     #: original results until normal compaction unless an adapter explicitly enables this experiment.
     clear_tool_results: bool = False
     clock: Callable[[], float] = field(default=time.time, repr=False)
+    checkpoint_store: CheckpointStore | None = None
 
 
 # --- token estimate (context.md section 2) -----------------------------------------

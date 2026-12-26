@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
+from core.agent_core.agent.checkpoint_work import Freeze, Step
 from core.agent_core.agent.events import (
     AgentError,
     AgentEvent,
@@ -473,6 +474,7 @@ class Agent:
         self._rows: list[ContextEntry] = []
         #: The last row of the last request the model began to answer. Later inputs it has not read.
         self.read_through: int | None = None
+        self._check_for_work = False
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -901,6 +903,7 @@ class Agent:
                     self._last_model_at.clear()
                 self._carry_projection = runtime.carry_projection
                 self._checkpoint_lengths = runtime.checkpoint_lengths
+                self._check_for_work = bool(self.context and self.context.checkpoint_store)
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)
                 if self.context is not None:
@@ -2273,8 +2276,12 @@ class Agent:
         Whether the run still takes checkpoints is read from its live bound at every decision, never kept: a
         checkpoint attempt in this pass can use it up.
         """
+        pending = None
+        if self._check_for_work:
+            self._check_for_work = False
+            pending = await self._pending_checkpoint(request, selected, view, plan)
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
-        if transition is None:
+        if transition is None and pending is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
         # the live effect path. Dry preparation stops at the decision above.
@@ -2297,6 +2304,23 @@ class Agent:
                 request, view, plan, ladder, minimal_checked=True, image_sizes=image_sizes,
             )
         refused, ladder.refused = ladder.refused, False
+        if pending is not None:
+            # As for a fresh checkpoint, an overflowing normal request still gets the smaller
+            # retry. A resumed rolling attempt already occupies a place on that ladder.
+            ladder.compacted = True
+            normal = pending.detail.mode == "normal"
+            if not normal:
+                ladder.rolls = MAX_ROLLS if pending.skip_units else 1
+            outcome = await self._checkpoint(system, selected, pending, emit, plan=plan, image_sizes=image_sizes)
+            if outcome.ok:
+                return True
+            ladder.summary_failed = not (normal and outcome.overflow)
+            if ladder.summary_failed and plan.can_fit and not refused:
+                return False
+            return await self._shrink(
+                system, selected, request, view, plan, emit, ladder, refused=refused,
+                retry_cut=pending.freeze.cut if not ladder.summary_failed else None, image_sizes=image_sizes,
+            )
         if transition == "clear_tool_results":
             await self._commit_context([("context_edit", clear_edit(target)) for target in clearable_results(view)])
             return True
@@ -2614,6 +2638,10 @@ class Agent:
         await emit(CompactionStarted, reason=reason)
         result = await self.side_turn(turn, selected, system=system)
         if result.outcome == "failed":
+            # A terminal rejection isn't a Stop. Never replay a spent repair (or bypass
+            # the length cooldown). A cancelled run or failed commit raises instead.
+            if turn.freeze:
+                await self._discard_checkpoint()
             self._unproductive += 1
             await emit(CompactionFailed, reason=reason, error=result.error)
             return _Outcome(False, result.overflow)
@@ -2672,11 +2700,64 @@ class Agent:
                 break
             if view.checkpoint is not None or unit.lead.kind == "input" or room >= reserve:
                 start = i
-        return replace(turn, skip_units=start) if start < cut else None
+        if start >= cut:
+            return None
+        return replace(turn, skip_units=start, freeze=replace(turn.freeze, skip=start) if turn.freeze else None)
+
+    def _return_boundary(self) -> str | None:
+        return next((row.row_id for row in reversed(self._rows) if row.kind == "context_return"), None)
+
+    async def _discard_checkpoint(self) -> None:
+        try:
+            await self._scope.call(
+                lambda: self.context.checkpoint_store.save_checkpoint_work(self.session_id, None), interruptible=False,
+            )
+        except (_Aborted, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            logger.warning("Cannot retire checkpoint: %s", type(exc).__name__)
+
+    async def _pending_checkpoint(
+        self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget,
+    ) -> SideTurn | None:
+        """Check once per run under its single writer, before starting any new checkpoint.
+
+        Check the saved *projection* against the live prefix, not a projection ending
+        at the old sequence: an edit or late result may have landed since then.
+        """
+        store = self.context.checkpoint_store
+        try:
+            data = await self._scope.call(lambda: store.checkpoint_work(self.session_id))
+            if data is None:
+                return None
+            try:
+                step = await self._scope.call(lambda: asyncio.to_thread(Step.decode, data, self.session_id))
+            except (KeyError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+                logger.warning("Invalid checkpoint work: %s", type(exc).__name__)
+                await self._discard_checkpoint()
+                return None
+            base = step.base
+            if (not self._stopped and (not self._cooling or step.complete)
+                    and base.route == self._length_key(request, selected, view, plan)
+                    and base.boundary == self._return_boundary() and base.count <= len(view.units)
+                    and base.point <= view.context_seq and base.cut >= view.pinned
+                    and view.units[base.count - 1].seq <= base.point):
+                await self._prefetch_typed(view)
+                turn = self._checkpoint_turn(request, selected, view, plan, base.cut, mode=base.mode,
+                                             reason=base.reason, skip_units=base.skip, resume=step)
+                stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, turn.prompt))
+                if not turn.refused and stamp == step.fingerprint:
+                    return turn
+            await self._discard_checkpoint()
+        except (_Aborted, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            logger.warning("Cannot resume checkpoint: %s", type(exc).__name__)
+        return None
 
     def _checkpoint_turn(
         self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget, cut: int,
-        *, mode: str, reason: str, skip_units: int = 0,
+        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None,
     ) -> SideTurn:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
@@ -2690,8 +2771,9 @@ class Agent:
         start = prior or MIND_TEMPLATE
         window = plan.window
         refused = None
+        pins = self._turn_inputs | set(resume.base.pins) if resume else self._turn_inputs
         try:
-            memo = self._memo_list(view, cut)
+            memo = self._memo_list(view, cut, pins)
         except (_Aborted, asyncio.CancelledError):
             raise
         except Exception as failure:
@@ -2755,6 +2837,7 @@ class Agent:
                 checkpoint=checkpoint,
                 summarizer=summarizer,
                 usage=reply.usage,
+                turn_inputs=pins,
                 hosted=hosted,
                 mind=mind,
                 mind_shown=shown,
@@ -2764,9 +2847,18 @@ class Agent:
             (row,) = await self._commit_context([("compaction", payload)])
             return Folded(row)
 
+        key = self._length_key(request, selected, view, plan)
+        freeze = None
+        if self.context.checkpoint_store:
+            freeze = resume.base if resume else Freeze(
+                self.session_id, key, view.context_seq, len(view.units), cut, skip_units,
+                tuple(sorted(pins)), mode, reason, self._return_boundary(),
+            )
         return SideTurn(
             purpose="checkpoint",
-            length_key=self._length_key(request, selected, view, plan),
+            length_key=key,
+            freeze=freeze,
+            resume=resume,
             detail=CheckpointDetail(reason=reason, mode=mode),
             units=None if mode == "normal" or skip_units else cut,
             skip_units=skip_units,
@@ -2819,7 +2911,7 @@ class Agent:
             value = found.get(row_id)
             self._typed[row_id] = value if isinstance(value, str) else None
 
-    def _memo_list(self, view: ContextView, cut: int) -> MemoList:
+    def _memo_list(self, view: ContextView, cut: int, pins: set[int] | None = None) -> MemoList:
         """memo.md for a checkpoint at ``cut`` (C-9 section 7): what the previous checkpoint's memo carries, checked,
         then every input a person typed that this cut takes out of the context and no memo offered before,
         unchecked. The in-flight Turn's inputs the cut keeps are not offered: they stay as they were. A
@@ -2829,7 +2921,8 @@ class Agent:
         carried = tuple(MemoItem(**item) for item in previous.get("memo", ()))
         boundary, released, summarized = self._memo_bounds(view)
         through = summarized_to_seq(view, cut)
-        kept = {unit.seq for unit in view.units[:cut] if unit.lead.kind == "input" and unit.seq in self._turn_inputs}
+        pins = self._turn_inputs if pins is None else pins
+        kept = {unit.seq for unit in view.units[:cut] if unit.lead.kind == "input" and unit.seq in pins}
         known = {item.seq for item in carried}
         offered = [
             entry
@@ -2975,6 +3068,9 @@ class Agent:
         is active, the Session's one writer; a side turn while idle is reserved.
         """
         view = _borrowed_context_view(self._rows)
+        saved = turn.resume
+        if saved:
+            view = replace(view, units=view.units[:saved.base.count], context_seq=saved.base.point)
         anchor = borrowed_last_anchor(self._rows, view)
         point = {"as_of": view.context_seq, "units": turn.units}
         policy = turn.policy
@@ -3023,16 +3119,66 @@ class Agent:
             # Off the event loop, joined like any scratch call: the root closes only after it is done.
             return await self._scope.call(lambda: to_thread_joined(gate.read, list(turn.files)), interruptible=False)
 
+        # Prior calls have already been metered, including orphaned receipts after a Stop.
+        # Restore the private request suffix, not the previous run's attempt ledger.
+        stamp = saved.fingerprint if saved else None
+        if saved:
+            so_far.extend(saved.messages)
+            rounds, repaired, closed = saved.rounds, saved.repair, saved.closed
+            gate.open = not closed
+            gate.written.update(saved.files or {})
+            if repaired is not None:
+                finished["repair"] = repaired
+
+        def total_usage() -> Usage | None:
+            return add_usage(saved.usage if saved else None, self._turn_usage(start))
+
+        async def save_step(*, checked: Files = None, complete: bool = False) -> None:
+            if not turn.freeze:
+                return
+
+            def encode():
+                nonlocal stamp
+                if not stamp:
+                    stamp = turn.freeze.fingerprint(view, turn.prompt)
+                names = gate.written | set(turn.files) if seeded else gate.written
+                scratch = gate.read(sorted(names)) if names else None
+                if scratch and checked:
+                    scratch.update(checked)  # publish precisely the mind and memo the validator read
+                if scratch and None in scratch.values():
+                    raise ValueError("incomplete checkpoint scratch")
+                return Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete).encode()
+
+            try:
+                data = await self._scope.call(lambda: to_thread_joined(encode), interruptible=False)
+                await self._scope.call(
+                    lambda: self.context.checkpoint_store.save_checkpoint_work(self.session_id, data), interruptible=False,
+                )
+                if gate.written:
+                    await self._scope.call(lambda: to_thread_joined(gate.publish_step), interruptible=False)
+            except (_Aborted, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                # Persistence is optional. A failed save cannot lose the synchronous checkpoint.
+                logger.warning("Cannot save checkpoint step: %s", type(exc).__name__)
+
         checkpoint = message_threads.CheckpointThread()
         try:
             try:
-                if turn.files and turn.refused is None:
+                seeds = saved.files if saved else turn.files
+                if seeds and turn.refused is None and not (saved and saved.complete):
                     # The purpose's files, written before the first call; read back whenever a reply is checked
                     # (C-9 section 6). Their writes are fsynced: never on the event loop.
                     seeded = await self._scope.call(
-                        lambda: to_thread_joined(gate.seed, turn.files), interruptible=False
+                        lambda: to_thread_joined(gate.seed, seeds), interruptible=False
                     )
-                while turn.refused is None:
+                if turn.freeze:
+                    gate.stage_writes()
+                if saved and saved.complete:
+                    reply = SideReply(so_far[-1], rounds, saved.usage, saved.files, closed)
+                elif saved and seeds and not seeded:
+                    error = "Checkpoint scratch could not be restored."
+                while turn.refused is None and reply is None and error is None:
                     try:
                         async with self._model(
                             system, _silent, selection, compose=compose, purpose="side_turn",
@@ -3062,7 +3208,8 @@ class Agent:
                         final = repaired is not None or turn.repair is None
                         problem = turn.check(message, left, final) if turn.check is not None else None
                         if problem is None:
-                            reply = SideReply(message, rounds, self._turn_usage(start), left, closed)
+                            reply = SideReply(message, rounds, total_usage(), left, closed)
+                            await save_step(checked=left, complete=True)
                             break
                         if repaired is not None or turn.repair is None:
                             # Its text stays in the audit only; the caller's context is untouched.
@@ -3074,6 +3221,7 @@ class Agent:
                         follow_up = turn.repair(problem)
                         so_far.append(follow_up)
                         produced.append(follow_up)
+                        await save_step(checked=left)
                         continue
                     if message.stop_reason != "tool_use" or not message.tool_calls:
                         # Only a stop with no call is a reply, and only a tool-use stop carries calls. The provider's
@@ -3117,8 +3265,12 @@ class Agent:
                         so_far.append(result)
                         produced.append(result)
                         grown += message_tokens(result, extra=sent.extra)
+                    await save_step()
             finally:
-                gate.close()  # the scratch root's descriptor lives for this turn only
+                if turn.freeze:
+                    await to_thread_joined(gate.close)  # may have staged files to remove after an abort
+                else:
+                    gate.close()
             if turn.refused is not None:
                 error = turn.refused
             folded = None
@@ -3281,6 +3433,7 @@ class Agent:
             result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
         else:
             # A side turn's call has no committed response, so no instance: it starts no job (F4).
+            gate.read_own_write(call)
             result = await self._execute(tool, call, None, _silent)
         # Every other result that enters the turn is bounded to the room the window leaves (C-9 section 6).
         message = ToolResultMessage(call.id, call.name, result.content, result.is_error, hosted=result.hosted)
@@ -3340,6 +3493,7 @@ class Agent:
         mind: str = "",
         mind_shown: Optional[str] = None,
         memo: Sequence[MemoItem] = (),
+        turn_inputs: set[int] | None = None,
         skills: Sequence[CarriedSkill] = (),
     ) -> tuple[dict[str, Any], ContextView]:
         """The checkpoint row for ``cut`` (section 7), uncommitted, and the context it would leave.
@@ -3362,7 +3516,7 @@ class Agent:
             summarizer=summarizer,
             usage=usage,
             checkpoint_omitted=checkpoint_omitted,
-            turn_inputs=self._turn_inputs,
+            turn_inputs=self._turn_inputs if turn_inputs is None else turn_inputs,
             mind=mind,
             mind_shown=mind_shown,
             memo=memo,
