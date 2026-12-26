@@ -144,6 +144,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
         _change(conn, mid, text='')
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == 'previous' and card['message_id'] == first
+        assert card['summary'] == {'text': 'previous'}
         assert card['last_activity_at'] == before['last_activity_at'] and card['preview_at'] != before['preview_at']
         assert card['unread_count'] == before['unread_count'] - 1
         for i in range(20):
@@ -154,6 +155,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
                 assert messages.get_inbox_session(conn, SID)['preview_text'] == 'previous'
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == '' and card['preview_at'] is None and 'message_id' not in card
+        assert card['summary'] is None
         assert messages.get_message(conn, mid)['withdrawn']
 
 

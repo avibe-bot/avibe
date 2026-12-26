@@ -163,61 +163,24 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _first_lines(row) -> list[tuple[str, str]]:
-    """The words of the last answer up to the first line that says something beside a name."""
-    from core.mention_resolution import omit_mention_markers
-
-    if row["answer_id"] is None:
-        return []
-    body = messages_service._parse_json_dict(row["content_json"])
-    text = row["content_text"] or body.get("text")
-    lines: list[tuple[str, str]] = []
-    if isinstance(text, str):
-        raw = messages_service._strip_find_result_footer(text, body)
-        raw = messages_service._FIND_SECRET_REQ_RE.sub("", raw)
-        for line in raw.splitlines():
-            if messages_service._FIND_MD_FENCE_RE.match(line) or messages_service._FIND_MD_REF_DEF_RE.match(line):
-                continue
-            picture = topic_summary.match_picture_line(line)
-            if picture is not None:
-                lines.append(("image", topic_summary.strip_markdown_line(picture)))
-                break
-            cleaned = topic_summary.strip_markdown_line(line)
-            if not cleaned:
-                continue
-            lines.append(("text", cleaned))
-            if topic_summary.has_word_char(omit_mention_markers(cleaned)):
-                break
-    return lines
-
-
 def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
-    """Partners, Agents, Sessions and topics by their present name, looked up once for all rows and as this reader may
-    know them. Persisted labels may since have become private: a name he may not know is left out, never a raw mark."""
-    from core.mention_resolution import (
-        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
     from storage.revision_display import may_answer
 
-    lines = {row["id"]: _first_lines(row) for row in rows}
-    found = [extract_mention_candidates(text, include_bare_sessions=True) for of_row in lines.values() for _, text in of_row]
-    sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
-    known = resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names, authorization_context=context)
+    answers = {}
+    for row in rows:
+        if row["answer_id"] is None:
+            continue
+        body = messages_service._parse_json_dict(row["content_json"])
+        text = row["content_text"] or body.get("text")
+        if isinstance(text, str):
+            answers[row["id"]] = topic_summary.first_lines(messages_service._strip_find_result_footer(text, body))
+    known = topic_summary.resolve_names(conn, answers.values(), context)
     sentences = {}
     for row in rows:
-        summary = None
-        for kind, raw in lines[row["id"]]:
-            resolved = omit_mention_markers(render_mentions_as_text(raw, known))
-            if kind == "image":
-                summary = topic_summary.summarize_image(resolved)
-                break
-            if topic_summary.has_word_char(resolved):
-                summary = topic_summary.summarize_plain_line(resolved)
-                break
-        if summary is None:
+        value = topic_summary.for_reader(answers.get(row["id"], []), known)
+        if value is None:
             continue
-        value = {"text": summary.text, "message_id": row["answer_id"], "at": row["answer_at"]}
-        if summary.kind == "image":
-            value["kind"] = "image"
+        value.update(message_id=row["answer_id"], at=row["answer_at"])
         sentences[row["id"]] = value
         revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
         if may_answer(context, row["id"]) and type(revision) is int and revision > 0:

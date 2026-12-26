@@ -16932,17 +16932,17 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             separators=(",", ":"),
         )
     if event_type == "inbox.session.updated":
-        from core.mention_resolution import (
-            extract_mention_candidates,
-            render_plain_mentions_in_conn,
-        )
+        from contextlib import nullcontext
+        from core.mention_resolution import enrich_inbox_previews_in_conn
 
         try:
             envelope = json.loads(payload)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
-        if isinstance(data, dict) and 'revision' in data:
+        if not isinstance(data, dict):
+            return payload
+        if 'revision' in data:
             from storage import revision_display, messages_service
             with _projects_engine().connect() as conn:
                 data = messages_service.get_inbox_session(conn, data['session_id'])
@@ -16952,32 +16952,20 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
                     for key in (*revision_display.FIELDS, 'message_id'):
                         data.pop(key, None)
             envelope['data'] = data
-            payload = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
-        preview = data.get("preview_text") if isinstance(data, dict) else None
-        if not isinstance(preview, str) or not any(
-            extract_mention_candidates(
-                preview, include_bare_sessions=True, unwrap_mention_code_spans=True
-            )
-        ):
-            return payload
-        try:
-            with _projects_engine().connect() as conn:
-                rendered = render_plain_mentions_in_conn(
-                    conn,
-                    preview,
-                    authorization_context=context,
-                    unwrap_mention_code_spans=True,
-                )
-        except Exception:
-            logger.debug("workbench event: inbox preview mention render failed", exc_info=True)
-            return payload
-        if rendered == preview:
-            return payload
-        return json.dumps(
-            {**envelope, "data": {**data, "preview_text": rendered}},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        data.pop("summary", None)
+        preview = data.get("preview_text")
+        if "preview_text" in data:
+            # A marker inside an image alt or code span may become the first line
+            # after stripping Markdown. Never send a previous reader's summary.
+            data["summary"] = None
+            try:
+                lookup = context is not None and isinstance(preview, str) and ("@" in preview or "#" in preview)
+                with (_projects_engine().connect() if lookup else nullcontext()) as conn:
+                    enrich_inbox_previews_in_conn(conn, [data], authorization_context=context)
+            except Exception:
+                logger.debug("workbench event: inbox preview mention render failed", exc_info=True)
+        data.pop("_summary_end", None)
+        return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
     if event_type in INSTANCE_SCOPED_REFETCH_EVENTS and not _has_runtime_management_access(context):
         # Below runtime management the frame is a bare signal: consumers refetch
         # and ignore the body, while publishers attach identifiers (session ids,

@@ -225,6 +225,30 @@ def test_list_inbox_sessions_defers_display_subqueries_past_limit(
         engine.dispose()
 
 
+def test_inbox_summary_uses_one_name_lookup_for_the_page(isolated_state):
+    from vibe.authorization import instance_owner_context
+
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            scope = _seed_scope(conn, 'demo', 'Demo')
+            for idx in range(8):
+                sid = f'sesdemo{idx}'
+                _seed_session(conn, sid, scope_id=scope, title=f'Room {idx}')
+                _insert_message(conn, msg_id=f'answer{idx}', session_id=sid, scope_id=scope, author='agent',
+                                msg_type='result', text=f'![#<{sid}>](url)', created_at=f'2026-06-01T00:00:0{idx}Z')
+        for size in (1, 4):
+            page, plans = _capture_plans(engine, lambda conn: messages_service.list_inbox_sessions(
+                conn, limit=size, unread_by_session={}, authorization_context=instance_owner_context()))
+            assert [row['summary'] for row in page['sessions']] == [
+                {'text': f'Room {7 - idx}', 'kind': 'image'} for idx in range(size)]
+            assert len(plans) == 2  # One feed, one batch of names (even inside Markdown labels).
+            assert 'messages' not in plans[1][0]
+            assert sum('ix_messages_inbox_agent_reply' in step for step in plans[0][1]) == 2
+    finally:
+        engine.dispose()
+
+
 def test_inbox_batches_topic_identity_and_keeps_saved_handle_without_a_partner(isolated_state):
     engine = create_sqlite_engine()
     try:
