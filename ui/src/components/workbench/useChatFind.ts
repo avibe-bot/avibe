@@ -20,12 +20,12 @@ import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
 import { inForegroundSurface, isFindInChatKeydown } from './chatShortcuts';
 
-interface WindowSliceSnapshot {
+export interface WindowSliceSnapshot {
   messages: WorkbenchMessage[];
   nextBeforeId: string | null;
   historicalWindow: boolean;
-  /** How the server counted this window (``details_hidden``). */
-  detailsHidden?: boolean;
+  /** How the server counted this window. */
+  counted?: { details_hidden?: boolean; last_detail_at?: string | null };
 }
 
 export interface PreserveLatestWindowOptions {
@@ -55,6 +55,7 @@ interface SessionMessagesPageFetcher {
   ) => Promise<{
     messages: WorkbenchMessage[];
     details_hidden?: boolean;
+    last_detail_at?: string | null;
     next_after_id: string | null;
     next_before_id?: string | null;
   }>;
@@ -114,7 +115,7 @@ export async function loadRestoredLatestWindow(
     messages: nextMessages,
     nextBeforeId,
     historicalWindow: nextHistorical,
-    detailsHidden: res.details_hidden,
+    counted: res,
   };
 }
 
@@ -787,6 +788,7 @@ export function useChatFind({
             messages: windowMessages,
             nextBeforeId: res.next_before_id ?? null,
             historicalWindow: Boolean(res.next_after_id),
+            counted: res,
           });
           setScrollNonce((n) => n + 1);
         }

@@ -1106,6 +1106,19 @@ def shown_types(details_hidden: bool) -> tuple[str, ...]:
     return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden else TRANSCRIPT_TYPES
 
 
+def left_out(conn: Connection, session_id: str, message_type: str, context) -> bool:
+    return message_type in DETAIL_TYPES and details_hidden(conn, session_id, context)
+
+
+def counted(conn: Connection, session_id: str, details_hidden: bool, context) -> dict[str, Any]:
+    """What a page says of the rows it leaves out: that it does, and when the last of them came. Nothing older can be
+    retried."""
+    last = list_session_messages(
+        conn, session_id=session_id, limit=1, tail=True, types=DETAIL_TYPES, authorization_context=context,
+    )["messages"] if details_hidden else []
+    return {"details_hidden": details_hidden, "last_detail_at": last[0]["delivered_at"] or last[0]["created_at"] if last else None}
+
+
 def _is_searchable_transcript_row(
     row: Mapping[str, Any],
     metadata: Mapping[str, Any],

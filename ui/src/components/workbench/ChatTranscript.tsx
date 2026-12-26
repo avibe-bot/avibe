@@ -22,6 +22,7 @@ import { groupHarnessRuns, stableHarnessGroupKeys } from '../../lib/harnessGroup
 import { NoticeFoldBar } from './NoticeFoldBar';
 import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../../lib/noticeGroups';
 import { prefersReducedMotion } from '../../lib/motion';
+import { timestampOrderTimeMs, transcriptOrderTimeMs } from '../../lib/transcriptOrder';
 import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
@@ -205,6 +206,10 @@ interface TranscriptProps {
    *  ``whenSettled`` first, so they land, with the write that holds the reader's
    *  place, while the transcript is at rest. */
   onLoadOlder: (whenSettled: () => Promise<void>) => void | Promise<boolean>;
+  /** A screen that is not full does not load on by itself yet: another window is on its way. */
+  fillHeld?: boolean;
+  /** When the last row this chat leaves out came. */
+  lastDetailAt?: string | null;
   needsLatestReload: boolean;
   onReloadLatest: () => Promise<boolean>;
   onJumpToLatest?: () => void;
@@ -334,6 +339,8 @@ export const Transcript = memo(function Transcript({
   loadingOlder,
   historyGap,
   onLoadOlder,
+  fillHeld = false,
+  lastDetailAt = null,
   needsLatestReload,
   onReloadLatest,
   onJumpToLatest,
@@ -427,6 +434,7 @@ export const Transcript = memo(function Transcript({
         ? index : last, -1),
     [messages],
   );
+  const lastDetailTime = timestampOrderTimeMs(lastDetailAt ?? '');
   const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
   const replyBot = conversationBot;
   const replyBotName = replyBot ? botDisplayName(replyBot) : null;
@@ -480,7 +488,7 @@ export const Transcript = memo(function Transcript({
   const unreadChipEvaluatedForRef = useRef<string | null>(null);
   // Whether the transcript is actually scrollable. Measured by the same
   // ResizeObserver that owns the anchor restore, so it needs no observer of its
-  // own and is fresh in the commit that changes either side of the comparison. Null: not measured yet.
+  // own and is fresh in the commit that changes either side of the comparison. Null: not on screen.
   const [historyOverflows, setHistoryOverflows] = useState<boolean | null>(null);
   // Surfaces a failed older-page fetch. Without it the spinner simply vanishes,
   // which is indistinguishable from reaching the start of history — and a failure
@@ -997,7 +1005,7 @@ export const Transcript = memo(function Transcript({
           }
           retryDisabled={
             isNotifyMessageType(message.type)
-            && (working || index < latestRetryBoundary || isRetryDoneFailureNotice(message))
+            && (working || index < latestRetryBoundary || transcriptOrderTimeMs(message) < lastDetailTime || isRetryDoneFailureNotice(message))
           }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
@@ -1439,7 +1447,7 @@ export const Transcript = memo(function Transcript({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || el.clientHeight === 0 || historyOverflows || el.scrollHeight > el.clientHeight + 1) return;
-    if (skeleton || !hasOlder || loadingOlder || loadInFlightRef.current || olderLoadFailed || jumpTarget) return;
+    if (skeleton || fillHeld || !hasOlder || loadingOlder || loadInFlightRef.current || olderLoadFailed || jumpTarget) return;
     if (messages.length + OLDER_PAGE_SIZE > MAX_RETAINED_MESSAGES) return;
     const requestingSession = session.id;
     loadInFlightRef.current = true;
@@ -1448,7 +1456,7 @@ export const Transcript = memo(function Transcript({
       loadInFlightRef.current = false;
       if (ok === false) setOlderLoadFailed(true);
     });
-  }, [hasOlder, historyOverflows, jumpTarget, loadingOlder, messages, olderLoadFailed, session.id, skeleton, whenSettled]);
+  }, [fillHeld, hasOlder, historyOverflows, jumpTarget, loadingOlder, messages, olderLoadFailed, session.id, skeleton, whenSettled]);
 
   // Beyond that, only upward input asks for another page. Settling a request or changing
   // layout is not a new request, even if the viewport remains near the top.
@@ -2064,7 +2072,7 @@ export const Transcript = memo(function Transcript({
       // content grows as pages load, and the viewport shrinks under a composer that
       // has expanded, an on-screen keyboard, or a resized window. Recomputed ahead
       // of the anchor branches below so no early return can leave it stale.
-      setHistoryOverflows(el.scrollHeight > el.clientHeight + 1);
+      setHistoryOverflows(el.clientHeight === 0 ? null : el.scrollHeight > el.clientHeight + 1);
       noteOpenResize(el);
       noteGeometry(el);
       restoreScrollPosition();

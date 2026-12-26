@@ -813,6 +813,26 @@ describe('transcript older-page loading', () => {
     expect(props.onLoadOlder).not.toHaveBeenCalled();
   });
 
+  it('begins to load on once its place on the screen is there, and once nothing holds it back', async () => {
+    // Behind the Show Page a chat has no height, and a link still to be answered brings another window.
+    const { geometry, props, rerender } = renderTranscript({ messages: messages(301, 2), fillHeld: true });
+    Object.assign(geometry, { clientHeight: 0, extraAbove: -1000 }); // Nothing to scroll either.
+    await act(async () => TestResizeObserver.resize());
+    await act(async () => rerender({ fillHeld: false }));
+    expect(props.onLoadOlder).not.toHaveBeenCalled();
+    Object.assign(geometry, { clientHeight: 800, extraAbove: 0 });
+    await act(async () => TestResizeObserver.resize());
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits while a link is still to be answered', async () => {
+    const { props, rerender } = renderTranscript({ messages: messages(301, 2), fillHeld: true });
+    await act(async () => TestResizeObserver.resize());
+    expect(props.onLoadOlder).not.toHaveBeenCalled();
+    await act(async () => rerender({ fillHeld: false }));
+    expect(props.onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
   it('does not repeat by itself a page that failed', async () => {
     const { props } = renderTranscript({ messages: messages(301, 2), onLoadOlder: vi.fn().mockResolvedValue(false) });
     await act(async () => TestResizeObserver.resize());

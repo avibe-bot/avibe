@@ -8,6 +8,7 @@ import pytest
 
 from storage import messages_service
 from tests.test_partner_topic_talk import create, talk  # noqa: F401
+from tests.test_room_cards import ask, cards  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 
 PERSON = 'ses_main'
@@ -83,3 +84,25 @@ def test_a_topic_is_counted_the_same_also_when_its_partner_is_gone(talk):  # noq
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=json_set(metadata_json,'$.partner_agent_id','gone') WHERE id=?", (topic,))
     page = owner('GET', f'/api/sessions/{topic}/bootstrap').get_json()
     assert texts(page) == words(0, 2) and page['details_hidden']
+
+
+def test_what_he_does_not_see_still_counts_for_what_it_began(busy, ask, monkeypatch):  # noqa: F811
+    """A form asked for after a report has no message to hang on, and what failed before a report cannot be tried again."""
+    engine, owner = busy
+    with engine.connect() as conn:
+        [word, report] = [conn.exec_driver_sql('SELECT id FROM messages WHERE content_text=?', (text,)).scalar_one()
+                          for text in ('word 98', 'report 299')]
+    for name, message in (('WORD_KEY', word), ('REPORT_KEY', report)):
+        monkeypatch.setenv('AVIBE_CALLER_MESSAGE_ID', message)
+        assert ask(name) == 0
+
+    def elsewhere():
+        return {name for name, row in cards(owner, PERSON).items() if row.get('from_elsewhere')}
+
+    def last():
+        return [owner('GET', PATH + path).get_json()['last_detail_at'] for path in ('/bootstrap', '/messages?tail=1&limit=50')]
+
+    assert elsewhere() == {'REPORT_KEY'}
+    assert last() == ['2026-12-26T04:59:00Z'] * 2
+    assert owner('PATCH', '/api/bots/main', payload={'hide_details': False}).status_code == 200
+    assert elsewhere() == set() and last() == [None] * 2

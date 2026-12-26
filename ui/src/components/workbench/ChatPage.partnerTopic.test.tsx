@@ -247,7 +247,7 @@ const Address = () => {
   return <><output data-testid="address">{pathname + search}</output><Link to="/elsewhere">on</Link></>;
 };
 
-const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}, page: object = {}) => {
+const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle', jobs: object[] = [], ui: object = {}, page: object = {}, search = '') => {
   const row = {
     title: 'Audit', status: 'active', project_id: null, agent_name: null, agent_backend: null, pinned: false, metadata: {}, ...session,
   } as WorkbenchSession;
@@ -267,7 +267,7 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
   const tree = () => (
-    <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
+    <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
       <Routes>
         <Route path="/chat/:sessionId" element={<ChatPage />} />
         <Route path="*" element={<Address />} />
@@ -310,6 +310,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   mocks.bot = null;
   mocks.canManageBots = true;
@@ -489,6 +490,82 @@ describe('a topic with a partner', () => {
     expect(drawn()).toBeNull();
     expect(mocks.api.listSessionMessages).toHaveBeenCalledTimes(2);
     expect(screen.getByText('I looked.')).toBeTruthy();
+  });
+
+  /** The requests for a part of the history, answered one by one. */
+  const history = () => {
+    const asked: { params: { aroundId?: string; beforeId?: string; tail?: boolean }; answer: (page: object) => Promise<void> }[] = [];
+    mocks.api.listSessionMessages.mockImplementation((_id: string, params: object) => new Promise((resolve) => {
+      asked.push({ params, answer: (page) => act(async () => resolve({ next_after_id: null, next_before_id: null, ...page })) });
+    }));
+    return asked;
+  };
+  const shown = () => [...document.querySelectorAll<HTMLElement>('[data-message-id]')].map((row) => row.dataset.messageId);
+
+  it('does not mix the page before the last one into the window of a link', async () => {
+    const said = (id: string) => message(id, 'ses_cso', { text: id });
+    const asked = history();
+    for (const side of ['clientHeight', 'scrollHeight'] as const) vi.spyOn(HTMLElement.prototype, side, 'get').mockReturnValue(800);
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [said('m9')], 'idle', [], {}, { next_before_id: 'm9' }, '?msg=m2');
+    await screen.findByText('m9');
+    await waitFor(() => expect(asked).toHaveLength(1));
+    expect(asked[0].params.aroundId).toBe('m2'); // The screen is not full, but the link comes first.
+    fireEvent.wheel(screen.getByTestId('chat-transcript'), { deltaY: -100 }); // He scrolls up meanwhile.
+    await waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked[1].params.beforeId).toBe('m9');
+
+    await asked[0].answer({ messages: [said('m1'), said('m2'), said('m3')], next_after_id: 'm3' });
+    await asked[1].answer({ messages: [said('m8')], next_before_id: 'm8' });
+    await act(() => new Promise((done) => { setTimeout(done, 600); })); // Rows go in above him only once the chat is at rest.
+    expect(shown()).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('takes the Retry of a failure away when a report comes that it does not draw', async () => {
+    const failed = message('n1', 'ses_cso', { type: 'notify', text: 'It failed.', metadata: { event: 'backend_failure', failure_id: 'f1', turn_id: 't1' } });
+    mocks.bot = { ...cso, hide_details: true };
+    mount({ id: 'ses_cso', visibility: 'foreground' }, [failed], 'idle', [], {}, { details_hidden: true, last_detail_at: null });
+    const retry = () => screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+    await waitFor(() => expect(retry().disabled).toBe(false));
+    act(() => mocks.events!.onMessageNew!(message('r1', 'ses_cso', {
+      author: 'harness', source: 'harness', type: 'harness', created_at: '2026-12-25T02:00:00Z', delivered_at: '2026-12-25T02:00:00Z',
+    })));
+    expect(retry().disabled).toBe(true);
+    expect(shown()).toEqual(['n1']);
+  });
+
+  it('reads again where he is when "Hide details" is turned while he reads further up', async () => {
+    const said = (id: string) => message(id, 'ses_cso', { text: id });
+    const report = message('r1', 'ses_cso', { author: 'harness', source: 'harness', type: 'harness', text: 'Watch finished.' });
+    const asked = history();
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(4000);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const bottom = this.dataset.messageId === 'm1' ? -10 : 100;
+      return { top: 0, bottom: this.dataset.messageId ? bottom : 800, height: 100 } as DOMRect;
+    });
+    mocks.bot = { ...cso, hide_details: true };
+    const view = mount(
+      { id: 'ses_cso', visibility: 'foreground' }, [said('m1'), said('m2'), said('m3')], 'idle', [], {}, { details_hidden: true },
+    );
+    await screen.findByText('m3');
+    const scroller = screen.getByTestId('chat-transcript');
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+
+    mocks.bot = { ...cso, hide_details: false };
+    await act(async () => view.again());
+    expect(asked.map((one) => one.params)).toEqual([{ aroundId: 'm2', cache: false }]);
+    await asked[0].answer({ messages: [said('m1'), report, said('m2')], details_hidden: false, next_after_id: 'm2' });
+    expect(shown()).toEqual(['m1', 'r1', 'm2']);
+
+    // Now it is an older window. He stands at the report, which goes: the next one that stays is where he is.
+    mocks.bot = { ...cso, hide_details: true };
+    await act(async () => view.again());
+    expect(asked[1].params).toEqual({ aroundId: 'm2', cache: false });
+    await asked[1].answer({ messages: [said('m1'), said('m2')], details_hidden: true, next_after_id: 'm2' });
+    expect(shown()).toEqual(['m1', 'm2']);
+    expect(asked).toHaveLength(2);
   });
 
   it('shows the steps in its main chat also before a word was said there', async () => {
