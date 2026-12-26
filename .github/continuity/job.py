@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent
 assert sys.platform == 'linux' and os.getuid() == ROOT.stat().st_uid != 0
 assert (ROOT / 'isolated').is_file() and not (ROOT / 'isolated').is_symlink()
 key, = sys.argv[1:]
-delay = {'J1': 100, 'K1': 150}[key]
+delay = {'J1': 100, 'K1': 150, 'L1': 60, 'D1': 60}[key]
 
 
 def record(stage, **data):

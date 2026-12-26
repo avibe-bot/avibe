@@ -33,11 +33,11 @@ def wait(fn, what, seconds=60, interval=.15):
     raise TimeoutError(what)
 
 
-def http(path, body=None):
+def http(path, body=None, method=None):
     headers = {'Origin': UI, 'Content-Type': 'application/json'}
     if body is not None:
         headers['X-Vibe-CSRF-Token'] = http('/api/csrf-token')['csrf_token']
-    req = urllib.request.Request(UI + path, None if body is None else json.dumps(body).encode(), headers)
+    req = urllib.request.Request(UI + path, None if body is None else json.dumps(body).encode(), headers, method=method)
     try:
         with WEB.open(req, timeout=10) as response:
             result = json.load(response)
@@ -67,7 +67,7 @@ def rows(sql):
 def delivery_rows():
     data = rows('''select d.id,d.state,d.session_id,d.turn_id,t.state as phase,t.terminal_outcome as outcome
                    from message_deliveries d left join session_turns t on t.id=d.turn_id
-                   where d.session_id in ('ses_juniper','ses_kestrel','ses_elm')''')
+                   where d.session_id in ('ses_juniper','ses_kestrel','ses_elm','ses_linden','ses_cedar','ses_pine','ses_spruce')''')
     return {k: r for k, did in IDS.items() for r in data if r['session_id'] == room(k) and r['id'] in (did, 'topic:' + did)}
 
 
@@ -199,8 +199,8 @@ def text(m):
 
 
 def expected(k):
-    if k == 'K2':
-        return 'receipt K2'
+    if k in ('K2', 'L2', 'S3'):
+        return 'receipt ' + k
     if b := job(k, 'finish'):
         return f"receipt {k} {b['word'][-10:]}"
 
@@ -215,7 +215,7 @@ def audit(k, pages, after, death):
     assert r['state'] == 'accepted' and r['turn_id'] == TURNS[k] and r['phase'] == 'terminal' and r['outcome'] == 'completed'
     first = one([w['at'] for w in wire.WIRE for letter in w['new'] if letter == k])
     assert max(w['copies'][k] for w in wire.WIRE) == 1
-    assert (first > death) == (k == 'K2')
+    assert (first > death) == (k in ('K2', 'L1', 'L2', 'D1'))
     one([w for w in wire.WIRE if w['action'] == k])
     sid, mid = one([(sid, m['id']) for sid, messages in pages.items() for m in messages if text(m).startswith('receipt ' + k)])
     assert sid == room(k) and one([text(m) for m in pages[sid] if m['id'] == mid]) == expected(k)
@@ -226,6 +226,8 @@ def audit(k, pages, after, death):
     assert speech['outcome'] == 'completed'
     print(k, 'one new input, one page answer, original and speech completed', TURNS[k], speech['id'],
           'new input s', round(first-SENT[k], 3))
+    if k == 'K2':
+        assert speech['id'] == TURNS['K1']
     return speech['id']
 
 
@@ -233,7 +235,8 @@ def score(k, answer_turn, death):
     a, b = job(k, 'start'), job(k, 'finish')
     assert (a['pid'], a['birth']) == PROCS[k] == (b['pid'], b['birth'])
     elapsed = b['at'] - a['at']
-    assert elapsed >= a['delay'] and a['at'] < death < b['at']
+    assert elapsed >= a['delay'] and death < b['at']
+    assert (a['at'] < death) == (k in ('J1', 'K1'))
     assert (ROOT / f'{k}-lines').read_text().splitlines() == [f"{s} {a['pid']}" for s in ('start', 'finish')]
     launch = one([w for w in wire.WIRE if w['action'] == 'launch-' + k])
     calls = {cid for w in wire.WIRE for cid, cmd in w['commands'].items() if cmd.endswith(f'/job.py {k}')}
@@ -253,9 +256,10 @@ def score(k, answer_turn, death):
         and (instr(content_json,'{token}') or instr(content_text,'{token}'))
         union all select type as kind,json_extract(metadata_json,'$.turn_id') from messages where instr(content_text,'{token}')"""))
     if watch:
+        assert k != 'D1'
         assert not via and output['kind'] != 'tool_result' and answer_turn != TURNS[k]
     else:
-        assert k != 'K1' and via == call and output['kind'] == 'tool_result' and output['turn_id'] == answer_turn == TURNS[k]
+        assert k not in ('K1', 'L1') and via == call and output['kind'] == 'tool_result' and output['turn_id'] == answer_turn == TURNS[k]
     print(k, 'start/finish once', PROCS[k], 'elapsed s', round(elapsed, 3), 'one tool answer s',
           round(resumed['at']-a['at'], 3), 'output once via', watch or 'call', 'output s', round(at-a['at'], 3))
 
@@ -264,6 +268,7 @@ def judge(death):
     seen = {}
     deadline = now() + 215
     while now() < deadline and len(seen) != 3:
+        assert not wire.REFUSED.is_set(), 'send refused'
         for k in IDS.keys() - seen.keys():
             if (word := expected(k)) and any(text(m) == word for m in page(k)):
                 seen[k] = now()
@@ -305,11 +310,26 @@ def main():
     with (ROOT / 'start.out').open('wb') as out:
         subprocess.run([CLI, 'start', '--no-open-browser'], stdout=out, stderr=subprocess.STDOUT, check=True, timeout=90)
     old = wait(lambda: ready(27), 'rc27 serving')
-    keys = ('E1',) if sys.argv[1] == 'control' else ('J1', 'K1')
-    for k in keys:
+    wire.TOPICS = sys.argv[1] != 'commands-off'
+    topic = '/api/settings/experimental/topic-list'
+    http(topic, dict(enabled=wire.TOPICS), 'PUT')
+    assert http(topic)['enabled'] is wire.TOPICS
+    print('topics', wire.TOPICS)
+    keys = ('J1', 'K1') if sys.argv[1].startswith('commands') else ('E1',)
+    for k in ('F1', *keys):
         bot = wire.BOT[k]
         created = http('/api/bots', dict(display_name=bot.title(), handle=bot, model=model_route.MODEL, role='Looks after the stock.'))
         assert created['bot']['session_id'] == room(k)
+    say('F1')
+    def baseline_reply():
+        assert not wire.REFUSED.is_set(), 'send refused'
+        return [m for m in page('F1') if text(m) == 'receipt F1']
+    one(wait(baseline_reply, 'baseline reply missing', 20))
+    wait(lambda: rows("select id from session_turns where session_id='ses_fir' and terminal_outcome='completed'"), 'baseline end', 20)
+    one(baseline_reply())
+    assert sum(w['action'] == 'F1' for w in wire.WIRE) == 1
+    print('baseline once on page s', round(now()-SENT['F1'], 3))
+    IDS.pop('F1')
     baseline = sleepers()
     for k in keys:
         say(k)
@@ -328,6 +348,7 @@ def main():
         wait(accepted, 'K2 admission', 15)
         assert TURNS['K1'] == TURNS['K2'] and unread()
     death = upgrade(old)
+    assert http(topic)['enabled'] is wire.TOPICS
     if 'K1' in keys:
         judge(death)
     else:
