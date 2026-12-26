@@ -53,7 +53,7 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
 ):
     bot_id = "ses_main"
     if not has_example:
-        monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_: None)
+        monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_, **__: None)
     from storage import session_digest
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
@@ -100,14 +100,14 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert len(first.messages) == 1 and isinstance(first.messages[0], UserMessage)
     reset_time = format_harness_time(datetime.fromisoformat(reset_at).astimezone())
     example = (
-        ' For example:\nvibe data query --sql "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages'
-        f" WHERE session_id='{bot_id}' AND type='user' AND context_seq <= {reset_view.reset.context_seq}"
-        ' ORDER BY context_seq LIMIT 50" --format text'
+        ' For example:\nvibe data query --sql "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript'
+        f" WHERE session_id='{bot_id}' AND kind IN ('user','result') AND at <= '{reset_at}'"
+        ' ORDER BY at DESC LIMIT 50" --limit 50 --format text'
     ) if has_example else ""
     notice = (
         f"[Harness: conversation reset by the user at {reset_time}. Nothing said before this point is in your "
         "context. Your memory directory still holds what you wrote down. The earlier messages of this conversation "
-        f"are stored in Avibe's messages table, session_id = '{bot_id}'; read them with `vibe data query`.{example}\n"
+        f"are stored in Avibe's transcript view, session_id = '{bot_id}'; read them with `vibe data query`.{example}\n"
         "Read what you need for the message below, and no more than that.]"
     )
     assert first.messages[0].content[0].text.startswith(f"{notice}\n")

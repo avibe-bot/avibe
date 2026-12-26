@@ -7,14 +7,16 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import quote
 
 from config import paths
 from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
 from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
+from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
 from storage.models import MESSAGE_TURN_ID_SQL
+from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
 from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
 from storage.query_policy import SCHEMA_PRAGMAS
@@ -91,7 +93,115 @@ _COLUMNS_HINT = "Read a table's columns with PRAGMA table_info(<table>)."
 # such as ``WHERE session_id = ?`` and ``WHERE agent_name = ?`` push down to
 # ``agent_sessions`` before touching ``messages``.
 _GAP = "char(10) || char(10)"
+
+# Keep a single row when multiple letters became one prompt. The forward
+# seek picks the first numbered delivery. The reverse equality lets a
+# number predicate start at the ledger PK and seek one visible Message.
+# Unary + keeps SQLite from seeking all deliveries of a long Session.
+_NUMBER_JOIN = """LEFT JOIN main.agent_messages n ON n.number = CASE WHEN m.type='harness' THEN (
+        SELECT a.number FROM message_deliveries d
+        CROSS JOIN agent_runs r ON r.delivery_id=d.id
+        CROSS JOIN main.agent_messages a ON a.run_id=r.id
+        WHERE d.message_id=m.id AND +d.session_id=m.session_id AND a.receiver_session_id=m.session_id
+        ORDER BY d.turn_position,a.number LIMIT 1
+    ) ELSE (SELECT a.number FROM main.agent_messages a
+            WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
+    AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
+        JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))"""
+_TOPIC_ID = re.compile(r"'(top[a-z0-9]{10})'")
+#: ``topic`` compared with something, not only read.
+_TOPIC_TESTED = re.compile(
+    r"""\btopic["`\]]?\s*(?:[=<>!]|\b(?:is|in|like|glob|not|between|regexp)\b)|=\s*(?:\w+\s*\.\s*)?["`\[]?topic\b""", re.IGNORECASE)
+#: A Session's id in the statement itself, and whose: ``t.session_id = 'top...'`` or ``session_id IN (...)``.
+_ASKED_SESSIONS = re.compile(
+    r"""(?:\b(\w+)\s*\.\s*)?["`\[]?\bsession_id["`\]]?\s*(?:==?|\bis\b|\bin\b)\s*(\([^()]*\)|'[^']*')""", re.IGNORECASE)
+
+
+def _asked_ids(statement: str) -> list[str]:
+    """The Sessions and topics ``transcript`` itself is asked for, by a plain lookup: it is read once, and no ``OR`` lets
+    other words in beside that condition. ``sessions`` and ``digests`` have a ``session_id`` too; where no name says
+    whose it is, the statement must read nothing else. An id not seen here costs a ``note``, one seen wrongly gives
+    words twice."""
+    bare = re.sub(r"'[^']*'", "''", statement).lower()
+    if len(re.findall(r"\btranscript\b(?!\s*\.)", bare)) != 1 or re.search(r"\bor\b", bare):
+        return []
+    names = {}
+    for table, alias in _TABLE_REFERENCE.findall(statement):
+        names[table.lower()] = names[alias.lower() or table.lower()] = table.lower()
+    alone = set(names.values()) == {"transcript"}
+    return [sid for owner, ids in _ASKED_SESSIONS.findall(statement)
+            if (names.get(owner.lower()) == "transcript" if owner else alone)
+            for sid in re.findall(r"'([A-Za-z0-9_-]+)'", ids)]
+
+
+def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = ()) -> str:
+    """Everything said, each word once. The one place that knows how a partner's words are kept.
+
+    What is said in a topic stands in the topic; the partner remembers its user's words in a copy of its own. Here all of it is
+    the partner's: ``session_id`` is who heard and said it, ``topic`` where, by the address its messages have. The
+    copy is left out. A topic ``asked`` for by its own id, as the ``sessions`` view lists it, has its words under that id
+    too, for this statement and where its partner's id is not asked for as well. ``returned``: a partner back at a save point forgot what came after it, also
+    what its topics still show.
+    """
+    turn = MESSAGE_TURN_ID_SQL
+    ids = ", ".join(f"'{sid}'" for sid in dict.fromkeys(asked))
+    by_topic = (f" UNION SELECT topic, topic FROM ({TOPICS_SQL}) WHERE topic IN ({ids}) AND person NOT IN ({ids})"
+                if _TOPIC_ID.search(ids) else "")
+    remembered = f"FROM messages h WHERE {REMEMBERED_SQL}"
+    forgotten = f"""AND (r.topic = r.person OR NOT returned(r.person) OR CASE m.author
+            WHEN 'agent' THEN EXISTS (SELECT 1 FROM session_turns t WHERE t.id = {turn})
+            WHEN 'system' THEN TRUE ELSE EXISTS (SELECT 1 {remembered}) END)""" if returned else ""
+
+    def words(who, topic, context_seq, source, which):
+        # Equal types in every arm, or SQLite reads them one after the other instead of merging them by time. A cast
+        # of ``m.session_id`` would cost its index.
+        return f"""
+            SELECT {who} AS session_id, coalesce(m.delivered_at,m.created_at) AS at,
+                   CAST({topic} AS TEXT) AS topic, m.author AS role, m.type AS kind, m.content_text AS text,
+                   {turn} AS turn_id, m.id AS message_id, {"n.number" if numbered else "CAST(NULL AS INTEGER)"} AS number,
+                   CAST({context_seq} AS INTEGER) AS context_seq
+            FROM {source} {_NUMBER_JOIN if numbered else ""}
+            WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != '' AND {which}"""
+
+    # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
+    step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
+    # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
+    main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
+    return " UNION ALL ".join((
+        words("m.session_id", "NULL", "m.context_seq", "messages m",
+              f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
+        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", "messages m",
+              f"{main_chat} AND NOT {IS_COPY_SQL}"),
+        words("r.person", "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
+              f"({TOPICS_SQL}{by_topic}) r CROSS JOIN messages m ON m.session_id = r.topic", f"TRUE {forgotten}"),
+    ))
+
+
+def _where_words_stand(conn: sqlite3.Connection, statement: str) -> str | None:
+    """Said beside the rows of a query that looks for a partner's words where only a part of them, or none, can be."""
+    tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
+    by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement)) if "transcript" in tables else set()
+    # Asked beside its partner, a topic's words come under the partner's id alone.
+    found = by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
+    listed = (tables & {"sessions", "digests"} or by_id) and not found
+    by_topic = _TOPIC_TESTED.search(re.sub(r"'[^']*'", "''", statement))
+    try:
+        if "messages" in tables:
+            for person in dict.fromkeys(re.findall(r"'(ses_[A-Za-z0-9_-]+)'", statement)):
+                if conn.execute(f"SELECT 1 FROM ({TOPICS_SQL}) WHERE person = ? LIMIT 1", (person,)).fetchone():
+                    return (f"messages keeps what {person} says in a topic under the topic's id. "
+                            f"transcript(at, topic, role, text) has all of it under session_id = '{person}'.")
+        if (listed and tables & {"transcript", "turns"} and not by_topic
+                and conn.execute("SELECT 1 FROM agent_sessions WHERE visibility = 'topic' LIMIT 1").fetchone()):
+            return ("sessions and digests list a topic by its own id. Its words stand in transcript under its partner's "
+                    "session_id: join a topic on transcript.topic. Turns are the partner's too.")
+    except sqlite3.DatabaseError:
+        pass  # Beside the point where the tables of a partner are not there.
+    return None
+
+
 RECALL_VIEWS = {
+    "transcript": transcript_view(),
     "sessions": (
         "SELECT s.id AS session_id, s.title, s.agent_name, s.agent_backend AS backend, s.model, "
         "s.status, s.workdir, s.created_at, s.last_active_at, "
@@ -100,25 +210,6 @@ RECALL_VIEWS = {
         "AS parent_session_id "
         "FROM agent_sessions s"
     ),
-    # Keep a single row when multiple letters became one prompt. The forward
-    # seek picks the first numbered delivery. The reverse equality lets a
-    # number predicate start at the ledger PK and seek one visible Message.
-    # Unary + keeps SQLite from seeking all deliveries of a long Session.
-    "transcript": f"""
-        SELECT m.session_id, coalesce(m.delivered_at,m.created_at) AS at, m.author AS role, m.type AS kind,
-               m.content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, m.id AS message_id, n.number
-        FROM messages m LEFT JOIN main.agent_messages n ON n.number = CASE WHEN m.type='harness' THEN (
-            SELECT a.number FROM message_deliveries d
-            CROSS JOIN agent_runs r ON r.delivery_id=d.id
-            CROSS JOIN main.agent_messages a ON a.run_id=r.id
-            WHERE d.message_id=m.id AND +d.session_id=m.session_id AND a.receiver_session_id=m.session_id
-            ORDER BY d.turn_position,a.number LIMIT 1
-        ) ELSE (SELECT a.number FROM main.agent_messages a
-                WHERE a.room_message_id=m.id AND a.receiver_session_id=m.session_id) END
-        AND m.id=coalesce(n.room_message_id, (SELECT d.message_id FROM agent_runs r
-            JOIN message_deliveries d ON d.id=r.delivery_id WHERE r.id=n.run_id))
-        WHERE m.type != 'topic_removed' AND m.content_text IS NOT NULL AND m.content_text != ''
-    """,
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "
         "t.terminal_outcome AS outcome, t.dispatch_text AS input, "
@@ -217,6 +308,7 @@ class QueryResult:
     columns: list[str]
     rows: list[dict[str, Any]]
     pagination: PageResult[dict[str, Any]]
+    note: str | None = None
 
 
 def run_read_only_query(
@@ -292,12 +384,13 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         conn.execute('BEGIN')
         recall = Recall(conn, conversation=conversation)
         for name, select in RECALL_VIEWS.items():
-            if name == 'transcript' and not conn.execute(
-                "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'"
-            ).fetchone():
-                select = (f'SELECT session_id, coalesce(delivered_at,created_at) AS at, author AS role, type AS kind, '
-                          f'content_text AS text, {MESSAGE_TURN_ID_SQL} AS turn_id, id AS message_id, NULL AS number '
-                          "FROM messages WHERE type != 'topic_removed' AND content_text IS NOT NULL AND content_text != ''")
+            if name == "transcript":
+                select = transcript_view(
+                    numbered=bool(conn.execute(
+                        "SELECT 1 FROM pragma_table_info('agent_messages') WHERE name='room_message_id'").fetchone()),
+                    returned=recall.mask is not None,
+                    asked=_asked_ids(statement),
+                )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():
@@ -308,6 +401,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 select = tool_calls_view(blobs_available=False)
             recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
+        note = _where_words_stand(conn, statement)
 
         def authorize(action, arg1, arg2, db_name, source):
             if action == sqlite3.SQLITE_READ and recall.lookup(arg1, db_name, source):
@@ -339,7 +433,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             raw_rows = cursor.fetchmany(page_request.limit + 1)
         rows = [dict(row) for row in raw_rows]
         page = page_result_from_limit_plus_one(rows, page_request)
-        return QueryResult(columns=columns, rows=page.items, pagination=page)
+        return QueryResult(columns=columns, rows=page.items, pagination=page, note=note)
     except sqlite3.DatabaseError as exc:
         message = str(exc)
         code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
