@@ -662,4 +662,30 @@ describe('the message he quotes', () => {
     sessionDraftQuotes.giveBack(SESSION, quote, his);
     expect(sessionDraftQuotes.get(SESSION)).toBeNull();
   });
+
+  it.each([['chosen', true], ['put away', false]])('is still %s after the page closed before the instance was told', async (_, chosen) => {
+    vi.useFakeTimers();
+    const kept = { message_id: 'report', number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: 'things are open', selection: 'things are open' };
+    const over = chosen ? {} : { draft: { text: 'typed so far', updated_at: 'rev-0', quote: kept } };
+    serve(over);
+    await mountChat();
+    const stored = () => Object.keys(window.localStorage).filter((key) => key.includes('draft-quote'));
+    if (chosen) choose();
+    else fireEvent.click(screen.getByRole('button', { name: 'chat.quote.drop' }));
+    const [key] = stored();
+    const left = window.localStorage.getItem(key)!;
+    cleanup();
+    await settle(10);
+    // Another page, which knows only what the device and the instance have.
+    sessionDraftQuotes.discardAll();
+    sessionDraftQuotes.reopen();
+    expect(stored()).toEqual([]); // A sign-out leaves nothing behind.
+    window.localStorage.setItem(key, left);
+    const { puts } = serve(over);
+    await mountChat();
+    await settle(1_000);
+    expect(above()).toBe(chosen ? 'All seven are in.' : null);
+    expect(puts.at(-1)?.quote).toEqual(chosen ? { message_id: 'report', text: null } : null);
+    expect(stored()).toEqual([]);
+  });
 });
