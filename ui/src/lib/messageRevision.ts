@@ -118,19 +118,39 @@ export function shouldAcceptIncomingRevision(
   return incomingRev >= heldRev;
 }
 
+/** Words that were taken back go from every message that quotes them, also where their own row is not loaded. */
+function withoutWithdrawnQuotes(current: WorkbenchMessage[], source: WorkbenchMessage): WorkbenchMessage[] {
+  if (source.withdrawn !== true && !source.removed) return current;
+  const quotes = (row: WorkbenchMessage) => row.quote?.message_id === source.id && row.quote.state === 'ok';
+  if (!current.some(quotes)) return current;
+  return current.map((row) => (
+    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, kind: undefined, name: undefined } } : row
+  ));
+}
+
+/** A read knows better what a held quote may still show. What was taken back stays so: the read may have begun before. */
+const quoteFromRead = (held: WorkbenchMessage, read: WorkbenchMessage): boolean =>
+  read.quote !== undefined
+  && held.quote?.state !== 'withdrawn'
+  && JSON.stringify(read.quote) !== JSON.stringify(held.quote);
+
 /**
  * Replace an existing message in `current` by id if it passes the revision fence.
- * Returns the SAME array reference when the id is not present or the update is fenced out.
+ * Returns the SAME array reference when nothing in it changes or the update is fenced out.
  */
 export function applyMessageUpdateById(
   current: WorkbenchMessage[],
   incoming: WorkbenchMessage,
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
+  if (index >= 0 && !incoming.removed && !shouldAcceptIncomingRevision(current[index], incoming)) return current;
+  return replaceById(withoutWithdrawnQuotes(current, incoming), index, incoming);
+}
+
+function replaceById(current: WorkbenchMessage[], index: number, incoming: WorkbenchMessage): WorkbenchMessage[] {
   if (index < 0) return current;
   // A line about the partner that is no longer true.
   if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
-  if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
   const next = current.slice();
   next[index] = incoming;
   return next;
@@ -171,6 +191,7 @@ export function patchReadProvenance(
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
     (existing.seen_at == null && incoming.seen_at != null) ||
+    quoteFromRead(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -192,6 +213,7 @@ export function patchReadProvenance(
         ? { author_id: incoming.author_id }
         : {}),
       ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
+      ...(quoteFromRead(existing, incoming) ? { quote: incoming.quote } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }

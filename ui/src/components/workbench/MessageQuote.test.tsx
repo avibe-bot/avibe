@@ -10,7 +10,9 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
+import { applyMessageUpdateById } from '../../lib/messageRevision';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
+import { mergeById } from '../../lib/transcriptOrder';
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
 vi.mock('../../context/BotsContext', () => ({
@@ -118,5 +120,26 @@ describe('what a message answers', () => {
     expect(quote.textContent).toBe('已撤回');
     fireEvent.click(quote);
     expect(goTo).not.toHaveBeenCalled();
+  });
+
+  it('hides words that are taken back while the page is open, whether their own row is loaded or not', () => {
+    const taken = row('one', 1, { withdrawn: true, text: '' });
+    const answer = its('late', 3, 'one');
+    for (const rows of [[his('one', 1), his('two', 2), answer], [his('two', 2), answer]]) {
+      const quote = applyMessageUpdateById(rows, taken).find((each) => each.id === 'late')?.quote;
+      expect(quote).toMatchObject({ message_id: 'one', state: 'withdrawn' });
+      expect(quote?.text).toBeUndefined();
+    }
+    // An older frame of the same message, landing late, takes nothing back.
+    const current = [row('one', 1, { revision: 3 }), his('two', 2), answer];
+    expect(applyMessageUpdateById(current, { ...taken, revision: 2 })).toBe(current);
+  });
+
+  it('learns it from the next read when the page missed the event, and does not unlearn it from an older one', () => {
+    const answer = its('late', 3, 'one');
+    const gone = its('late', 3, 'one', { state: 'withdrawn', text: undefined });
+    const after = mergeById([answer], [gone]);
+    expect(after[0].quote?.state).toBe('withdrawn');
+    expect(mergeById(after, [answer])[0].quote?.state).toBe('withdrawn');
   });
 });
