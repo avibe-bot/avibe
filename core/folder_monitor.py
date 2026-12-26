@@ -163,7 +163,7 @@ class FolderMonitor:
     async def _probe(self, path):
         async with self.slots:
             if path in self.children and self.children[path].returncode is None:
-                return
+                return True  # This very probe already timed out and is still stuck.
             previous = folder_silence(path)
             try:
                 child = self.children[path] = await asyncio.create_subprocess_exec(
@@ -198,6 +198,7 @@ class FolderMonitor:
                     self.alerted.pop(path, None)
                 report_folder(path, reason)
                 self.wake.set()
+                return bool(reason)
 
     async def run(self):
         try:
@@ -252,8 +253,8 @@ class FolderMonitor:
             return
         if time.time() >= max(r['since'] for r in due) + 10:
             # A drive may have returned during the grace period without another reader.
-            await asyncio.gather(*(asyncio.shield(self.probe(r['folder'])) for r in due))
-            if all(self.current(r) for r in due):
+            confirmed = await asyncio.gather(*(asyncio.shield(self.probe(r['folder'])) for r in due))
+            if all(confirmed) and all(self.current(r) for r in due):
                 self.sending = True
                 threading.Thread(target=self.notify, args=(due,), daemon=True).start()
 

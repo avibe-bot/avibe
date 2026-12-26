@@ -239,3 +239,37 @@ async def test_folder_nested_tool_failure_only_counts_if_project_probe_confirms(
             assert [r['folder'] for r in service.snapshot] == [str(project)]
         finally:
             report_folder(nested, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', ['denied', 'launch_failed'])
+async def test_folder_report_alone_cannot_authorize_a_push(start, tmp_path, monkeypatch, result):
+    attempts = []
+    monkeypatch.setattr('core.web_push_notifications.push_folder_alert', lambda *args: attempts.append(args))
+    async with start(tmp_path) as service:
+        await until(lambda: str(tmp_path) in service.known and not service.probes)
+        if result == 'denied':
+            monkeypatch.setattr(fm, '_CHILD', 'import os\ndef deny(path): raise PermissionError()\nos.scandir = deny\n' + fm._CHILD)
+        else:
+            async def failed(*args, **kwargs):
+                raise OSError('unavailable')
+            monkeypatch.setattr(fm.asyncio, 'create_subprocess_exec', failed)
+        # A tool took too long. Even past the grace period the monitor must
+        # independently establish that the root itself fails to answer.
+        observed = []
+        sub = fm.bus.subscribe_callback(lambda kind, data: observed.append(data['silent_folders'])
+                                        if kind == 'folders.changed' else None)
+        try:
+            report_folder(tmp_path, 'hang')
+            monkeypatch.setattr(fm, 'time', SimpleNamespace(time=lambda: 10**11))
+            await until(lambda: observed)
+            await until(lambda: not service.probes)
+            if result == 'denied':
+                await until(lambda: not service.snapshot and not folder_silence(tmp_path))
+                assert observed[0] and not observed[-1]
+            else:
+                await service.publish()
+            await asyncio.sleep(.05)
+            assert not attempts and not service.alerted
+        finally:
+            fm.bus.unsubscribe(sub)
