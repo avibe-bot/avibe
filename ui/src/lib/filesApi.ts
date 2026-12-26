@@ -48,11 +48,19 @@ export type FsMeta = {
 
 export type Favorite = { key: string; path: string };
 
+export const SILENT_FOLDER_ERROR_CODES: ReadonlySet<string> = new Set([
+  'folder_silent',
+  'folder_silent_unchanged',
+  'outcome_unknown',
+]);
+
 export class FilesApiError extends Error {
   code: string;
-  constructor(code: string, message: string) {
+  onMacos: boolean;
+  constructor(code: string, message: string, onMacos = false) {
     super(message);
     this.code = code;
+    this.onMacos = onMacos;
     this.name = 'FilesApiError';
   }
 }
@@ -64,10 +72,17 @@ export function fileBrowserErrorMessage(error: unknown, t: TFunction, fallback: 
     // message when no localized string exists.
     const key = `apps.fileBrowser.errors.${error.code}`;
     const translated = t(key, { defaultValue: key, returnObjects: true });
-    return typeof translated === 'string' && translated !== key ? translated : error.message;
+    const base = typeof translated === 'string' && translated !== key ? translated : error.message;
+    if (!error.onMacos) return base;
+    const hintKey = 'apps.fileBrowser.errors.on_macos_hint';
+    const hint = t(hintKey, { defaultValue: hintKey, returnObjects: true });
+    if (typeof hint !== 'string' || hint === hintKey) return base;
+    return `${base}${/[。！？]$/.test(base) ? '' : ' '}${hint}`;
   }
   return error instanceof Error ? error.message : fallback;
 }
+
+type RawErrorField = string | { code?: string; message?: string; on_macos?: boolean };
 
 async function parse<T>(res: Response): Promise<T> {
   // Read the body as text first so a non-JSON response (an upstream HTML/error page, a truncated
@@ -83,8 +98,10 @@ async function parse<T>(res: Response): Promise<T> {
     }
   }
   if (!res.ok || (data as { ok?: boolean } | undefined)?.ok === false) {
-    const err = (data as { error?: { code?: string; message?: string } } | undefined)?.error || {};
-    throw new FilesApiError(err.code || String(res.status), err.message || 'Request failed');
+    const rawErr = (data as { error?: RawErrorField } | undefined)?.error;
+    const err = typeof rawErr === 'object' && rawErr !== null ? rawErr : {};
+    const msg = typeof rawErr === 'string' ? rawErr : err.message;
+    throw new FilesApiError(err.code || String(res.status), msg || 'Request failed', err.on_macos === true);
   }
   if (data === undefined) {
     // 2xx but the body was empty or not valid JSON (truncated / upstream error page). Surface it as
@@ -421,7 +438,7 @@ export async function resolveDirectoryPath(path: string): Promise<string> {
     body: JSON.stringify({ path }),
   });
   const raw = await res.text();
-  let data: { ok?: boolean; path?: string; error?: string } | undefined;
+  let data: { ok?: boolean; path?: string; error?: RawErrorField } | undefined;
   if (raw) {
     try {
       data = JSON.parse(raw) as typeof data;
@@ -430,7 +447,15 @@ export async function resolveDirectoryPath(path: string): Promise<string> {
     }
   }
   if (!res.ok || !data?.ok || !data.path) {
-    throw new FilesApiError('invalid_path', data?.error || 'The configured directory could not be resolved.');
+    const rawErr = data?.error;
+    if (typeof rawErr === 'object' && rawErr !== null) {
+      throw new FilesApiError(
+        rawErr.code || String(res.status),
+        rawErr.message || 'The configured directory could not be resolved.',
+        rawErr.on_macos === true,
+      );
+    }
+    throw new FilesApiError('invalid_path', rawErr || 'The configured directory could not be resolved.');
   }
   return data.path;
 }

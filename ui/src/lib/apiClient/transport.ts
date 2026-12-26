@@ -5,6 +5,7 @@ import {
   selectApiErrorFields,
 } from '../../context/apiErrorParse';
 import { apiFetch } from '../apiFetch';
+import { FilesApiError, SILENT_FOLDER_ERROR_CODES, fileBrowserErrorMessage } from '../filesApi';
 import { invalidateInFlightGets } from '../inFlightGets';
 import {
   beginLocalStoreRead,
@@ -202,9 +203,18 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
           // Localize by code, falling back to the server-provided message so we never render a
           // key like ``errors.[object Object]``.
           errorCode = parsed.code;
-          errorMessage = parsed.code
-            ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
-            : parsed.fallback;
+          if (parsed.code && SILENT_FOLDER_ERROR_CODES.has(parsed.code)) {
+            const onMacos = Boolean((data as { error?: { on_macos?: unknown } } | undefined)?.error?.on_macos === true);
+            errorMessage = fileBrowserErrorMessage(
+              new FilesApiError(parsed.code, parsed.fallback, onMacos),
+              tRef.current,
+              parsed.fallback,
+            );
+          } else {
+            errorMessage = parsed.code
+              ? tRef.current(`errors.${parsed.code}`, { defaultValue: parsed.fallback })
+              : parsed.fallback;
+          }
         }
       }
     } catch {

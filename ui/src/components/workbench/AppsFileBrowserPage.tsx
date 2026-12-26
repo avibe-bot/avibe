@@ -560,7 +560,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
           failures.push({ item, error });
         }
       }
-      refreshAll();
+      if (failures.length < entry.items.length) refreshAll();
       if (failures.length === 0) {
         setError(null);
         setUndoEntry((cur) => (cur === entry ? null : cur));
@@ -578,9 +578,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
                 .join(' · '),
         );
         // Restored tokens are consumed. Keep only retryable failures; exists/expired can never
-        // succeed later and must not leave a dead Undo button behind.
+        // succeed later and outcome_unknown may still go through, so don't invite a blind retry.
         const retryable = failures
-          .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired')))
+          .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired' || error.code === 'outcome_unknown')))
           .map(({ item }) => item);
         setUndoEntry((cur) => {
           if (cur !== entry) return cur;
@@ -601,7 +601,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         failures.push({ item, error });
       }
     }
-    refreshAll();
+    if (failures.length < entry.items.length) refreshAll();
     if (failures.length === 0) {
       setError(null);
       setUndoEntry((cur) => (cur === entry ? null : cur));
@@ -619,7 +619,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
               .join(' · '),
       );
       const retryable = failures
-        .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired')))
+        .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired' || error.code === 'outcome_unknown')))
         .map(({ item }) => item);
       setUndoEntry((cur) => {
         if (cur !== entry) return cur;
