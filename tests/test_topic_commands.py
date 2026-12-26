@@ -347,7 +347,7 @@ async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monk
             monkeypatch.setenv(key, value)
         for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'archive', speaking]):
             said = await vibe(*argv, words='x')
-            assert said.endswith('and this Turn runs for somebody else.') == (role == 'viewer'), (role, argv, said)
+            assert said.endswith('and this Turn runs for somebody who is neither.') == (role == 'viewer'), (role, argv, said)
 
 
 @pytest.mark.asyncio

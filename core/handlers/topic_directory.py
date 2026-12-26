@@ -1,6 +1,6 @@
 """``vibe topic``: a partner's rooms as a directory. It writes and changes in its own, and reads those of the owner's other partners.
 
-Everything here is the owner's. A Turn that runs for somebody else is refused at the door, whichever partner it runs in.
+Everything here is for who manages the instance. A Turn that runs for somebody else is refused at the door, whichever partner it runs in.
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ class _Caller:
 def topic_operation(operation: str, args: Namespace, invocation):
     authority = default_authorization_context()
     if not access.manages(authority):
-        return {'ok': False, 'code': 'not_owner'}
+        return {'ok': False, 'code': 'not_manager'}
     context = caller_context_from_env(invocation.caller_env)
     sid = context.session_id if context else None
     engine = invocation.stores.session_engine
