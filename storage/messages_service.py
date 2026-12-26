@@ -41,7 +41,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers
+from storage import assistant_history, context_visibility, message_quotes, message_revisions, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -1760,6 +1760,50 @@ def activity_tail(conn, session_id, types, limit, authorization_context, mask, t
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 
+def _history_membership(mask, *, context=False):
+    return (_in_chat(messages), *context_visibility.visible(mask, messages, context=context))
+
+
+@context_visibility.masked
+def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
+    """Read only the history behind a visible rewrite, never the partner's edit authority."""
+    row = conn.execute(select(messages).where(
+        messages.c.session_id == session_id, messages.c.id == message_id,
+        messages.c.type.in_(TRANSCRIPT_TYPES), *_history_membership(_mask),
+    )).mappings().first()
+    if row is None:
+        return None
+    projection = revision_display.Projection(conn, authorization_context)
+    current = _row_to_payload(row, conn=conn, revisions=projection)
+    number = current.get('revision', 0)
+    if number <= 1 or current.get('withdrawn') or current.get('revision_restored'):
+        return None
+
+    limit = 50
+    saved = []
+    with message_revisions.optional(conn):
+        saved = conn.exec_driver_sql('''SELECT revision, at, display_json FROM message_revisions
+            WHERE message_id=? AND author_session_id=? AND revision<=?
+            ORDER BY revision DESC LIMIT ?''', (message_id, session_id, number, limit + 1)).all()
+    if len(saved) < 2 or saved[0].revision != number:
+        return None
+
+    versions = []
+    for revision, at, display in reversed(saved[:limit]):
+        # Use the live transcript body for the last entry, not a potentially stale receipt.
+        item = current if revision == number else _row_to_payload(
+            dict(id=message_id, session_id=session_id, type='result', content_json=display), revisions=projection,
+        )
+        if item.get('revision') != revision:
+            return None
+        content = {k: item['content'][k] for k in ('quick_replies', 'references', 'citations') if k in item['content']}
+        versions.append(dict(revision=revision, at=at, text=item['text'], content=content, withdrawn=item['withdrawn']))
+    result = dict(message_id=message_id, versions=versions)
+    if len(saved) > limit:
+        result['truncated'] = True
+    return result
+
+
 @context_visibility.masked
 def list_session_messages(
     conn: Connection,
@@ -1815,7 +1859,7 @@ def list_session_messages(
     allowed = list(types) if types is not None else None
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
-    membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
+    membership = _history_membership(_mask, context=context)
     anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)

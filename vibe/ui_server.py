@@ -3517,12 +3517,12 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
     return None
 
 
-_BOT_CONVERSATION_READS = frozenset({"", "/bootstrap", "/messages", "/messages/find", "/activity", "/turn-state"})
+_BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
 _BOT_CONVERSATION_CHAT = re.compile(r"/queue/[^/]+(?:/send-now)?")
 
 
 def _bot_conversation_capability(method: str, suffix: str) -> str | None:
-    if (method in {"GET", "HEAD"} and suffix in _BOT_CONVERSATION_READS) or (method, suffix) == ("POST", "/mark-read"):
+    if (method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)) or (method, suffix) == ("POST", "/mark-read"):
         return "read"
     if (method, suffix) in {("POST", "/messages"), ("POST", "/attachments"), ("GET", "/queue"),
                              ("GET", "/draft"), ("PUT", "/draft")}:
@@ -3551,10 +3551,9 @@ def enforce_project_role_capabilities():
                     return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
         if not project_access_service.partner_topic_owner(context):
-            suffix = request.path.split('/', 4)[4:]
-            if resource[0] == 'session' and request.method in {'GET', 'HEAD'} and (not suffix or suffix[0] in {
-                'bootstrap', 'messages', 'messages/find', 'activity', 'turn-state',
-            }):
+            suffix = request.path.split('/', 4)
+            if (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
+                    and _BOT_CONVERSATION_READS.fullmatch('/' + suffix[4] if len(suffix) == 5 else '')):
                 return None
             return jsonify({'code': 'not_found'}), 404
         # The owner has in a topic what the partner's main chat has. Only a copy of the partner is not offered.
@@ -14428,6 +14427,29 @@ def sessions_messages_list(session_id: str):
                 _active_unmaterialized_input(conn, session_id, authorization_context),
             )
     return jsonify(result)
+
+
+@app.get('/api/sessions/{session_id}/messages/{message_id}/versions', include_in_schema=False)
+async def session_message_versions(session_id: str, message_id: str, starlette_request: FastAPIRequest):
+    from core.services import sessions
+    from storage import messages_service
+
+    def handler():
+        context = g.authorization_context
+        with _projects_engine().connect() as conn:
+            # Session access, the visible row and its history must agree even during a withdrawal.
+            conn.exec_driver_sql('BEGIN')
+            try:
+                sessions.get_session(conn, session_id, authorization_context=context, bot_conversation=True)
+            except LookupError:
+                result = None
+            else:
+                result = messages_service.message_versions(conn, session_id, message_id, authorization_context=context)
+        if result is None:
+            return jsonify({'ok': False, 'error': 'not_found'}), 404
+        return jsonify(result)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.route("/api/sessions/<session_id>/messages/find", methods=["GET"])
