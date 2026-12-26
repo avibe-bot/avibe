@@ -156,8 +156,6 @@ def test_save_preserves_reverse_links_and_repairs_the_old_loop(tmp_path, toggle,
 @pytest.mark.skipif(os.name == 'nt', reason='creating a link may need elevation')
 @pytest.mark.parametrize('change', ['different-bytes', 'same-bytes-through-claude'])
 def test_migration_rechecks_the_independent_copy_at_publication(tmp_path, monkeypatch, change):
-    from core.agent_core.tools.write import FileChanged
-
     agents, claude = tmp_path / 'AGENTS.md', tmp_path / 'CLAUDE.md'
     claude.write_text('saved')
     link = os.symlink
@@ -171,8 +169,8 @@ def test_migration_rechecks_the_independent_copy_at_publication(tmp_path, monkey
             link('CLAUDE.md', agents)
 
     monkeypatch.setattr(os, 'symlink', retarget)
-    with pytest.raises(FileChanged):
-        save_agents_md(tmp_path, 'saved', True)
+    result = save_agents_md(tmp_path, 'saved', True)
+    assert result['symlink_error'] and not result['migrated']
     assert not claude.is_symlink() and claude.read_text() == 'saved'
     assert agents.read_text() == ('other' if change == 'different-bytes' else 'saved')
     assert not list(tmp_path.glob('.*.tmp'))

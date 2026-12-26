@@ -22,13 +22,14 @@ resolution and the symlink reconciliation stays unit-testable in isolation.
 from __future__ import annotations
 
 from contextlib import closing
+import errno
 import os
 from pathlib import Path
 import secrets
 
 from config.atomic_io import write_atomic
 from core.agent_core.tools.paths import Mutation
-from core.agent_core.tools.write import FileChanged, write_bytes
+from core.agent_core.tools.write import write_bytes
 from core.file_browser_work import step
 from core.live_database_files import is_link_resolution_loop
 
@@ -116,7 +117,7 @@ def save_agents_md(project_dir: Path, content: str, symlink: bool) -> dict:
                 os.symlink(AGENTS_FILENAME, tmp)  # relative target, sibling file
                 try:
                     if agents.read_bytes() != data or (claude.exists() and agents.samefile(claude)):
-                        raise FileChanged()
+                        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
                     step(publish=True)
                     os.replace(tmp, claude)
                 finally:
