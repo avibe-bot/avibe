@@ -1,6 +1,7 @@
 """File browser requests. Keep ownership with the worker until the last syscall returns."""
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -28,7 +29,7 @@ class _Request:
         self.write = write
         self.lock = threading.Lock()
         self.started = self.expired = False
-        self.items = {}
+        self.batch = None
 
     def expire(self, *, pending_write=False):
         with self.lock:
@@ -36,17 +37,29 @@ class _Request:
             code = 'folder_silent'
             if self.write:
                 code = 'outcome_unknown' if self.started or pending_write else 'folder_silent_unchanged'
-            return BrowserTimeout(code, {k: list(v) for k, v in self.items.items()})
+            return BrowserTimeout(code, {})
 
 
 _current: ContextVar[_Request | None] = ContextVar('file_request', default=None)
 
 
-def batch_items(**items) -> None:
-    """Only append completed items. The timeout response takes its own snapshot."""
-    if request := _current.get():
-        with request.lock:
-            request.items = items
+@contextmanager
+def batch_update(batch):
+    """Serialize only in-memory batch bookkeeping with the timeout decision.
+
+    No disk, hashing or snapshot storage here. Once expired the caller owns
+    the progress record, even if the current rename returns much later.
+    """
+    request = _current.get()
+    if request is None:
+        yield
+        return
+    with request.lock:
+        if not request.expired:
+            request.batch = batch
+            yield
+            return
+    raise request.expire()
 
 
 def step(*, publish=False) -> None:
@@ -125,8 +138,13 @@ async def file_work(fn, *args, write=False, directory=False, quick=False, root=N
             _current.reset(token)
 
     try:
-        return await read_folder(root, run, timeout=_STEP_SECONDS, pool=_JOBS,
-                                 quick=quick, cooperative=directory or not quick, abandon=abandon,
-                                 destination=destination)
-    except FolderTimeout as exc:
-        raise request.expire(pending_write=exc.pending_write) from exc
+        try:
+            return await read_folder(root, run, timeout=_STEP_SECONDS, pool=_JOBS,
+                                     quick=quick, cooperative=directory or not quick, abandon=abandon,
+                                     destination=destination)
+        except FolderTimeout as exc:
+            raise request.expire(pending_write=exc.pending_write) from exc
+    except BrowserTimeout as exc:
+        if request.batch is not None:
+            exc.partial = await asyncio.to_thread(request.batch.finish)
+        raise

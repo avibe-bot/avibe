@@ -486,6 +486,11 @@ async def files_search_replace(starlette_request: FastAPIRequest):
                     expected_mtimes=payload.get("expected_mtimes"),
                 )
             )
+        except BrowserTimeout as exc:
+            # Admission can be refused before Replace has a progress record.
+            if not exc.partial:
+                exc.partial = {"changed": [], "skipped": [], "files_changed": 0, "total_replacements": 0}
+            return _file_browser_error_response(exc)
         except Exception as exc:
             return _file_browser_error_response(exc)
 

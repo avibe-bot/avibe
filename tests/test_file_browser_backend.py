@@ -2367,6 +2367,101 @@ def test_replace_timeout_preserves_known_items_without_replaying_or_continuing(t
     assert [p.read_text() for p in files] == ['after', 'after', 'before']
 
 
+@pytest.mark.parametrize('undo, stalled', [(False, 0), (False, 1), (True, 1)])
+def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypatch, undo, stalled):
+    """One late rename must never enter the returned token, even once it has landed."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    files = [tmp_path / name for name in ('first', 'second', 'third')]
+    for i, path in enumerate(files):
+        path.write_text('before ' * (i + 1))
+    payload = dict(root=str(tmp_path), paths=list(map(str, files)), query='before', replacement='after')
+    if undo:
+        original = fs.replace(str(tmp_path), 'before', 'after', paths=payload['paths'])['undo_token']
+        payload = {'token': original}
+    route = '/api/files/search/undo' if undo else '/api/files/search/replace'
+    release, landed = threading.Event(), threading.Event()
+    rename = os.replace
+
+    def park(src, dst, *args, **kwargs):
+        if Path(dst) != files[stalled]:
+            return rename(src, dst, *args, **kwargs)
+        release.wait(5)
+        rename(src, dst, *args, **kwargs)
+        landed.set()
+
+    monkeypatch.setattr(os, 'replace', park)
+    try:
+        response = client.post(route, json=payload, headers=headers)
+        assert response.status_code == 423
+        body = response.get_json()
+        assert body['error']['code'] == 'outcome_unknown' and body['skipped'] == []
+        assert body['files_changed'] == int(stalled != 0)
+        assert body['total_replacements'] == (3 if undo else stalled)
+        if undo:
+            assert body['restored'] == [str(files[0])]
+        else:
+            assert [item['path'] for item in body['changed']] == list(map(str, files[:stalled]))
+    finally:
+        release.set()
+        assert landed.wait(3)
+        if undo:
+            # Undo owns the opaque (non-path) reservation until cleanup finishes.
+            from core import folder_health
+            until = time.monotonic() + 3
+            while None in folder_health._reading:
+                assert time.monotonic() < until
+                time.sleep(.01)
+        else:
+            _await_disk(tmp_path)
+    if not stalled:
+        assert not body.get('undo_token')
+        return
+    token = body['undo_token']
+    if undo:
+        assert token != original
+        with pytest.raises(FileBrowserError, match='Nothing to undo'):
+            fs.undo_replace(original)
+    restored = client.post('/api/files/search/undo', json={'token': token}, headers=headers)
+    assert restored.get_json() == {'restored': [str(files[2 if undo else 0])], 'skipped': []}
+    assert client.post('/api/files/search/undo', json={'token': token}, headers=headers).status_code == 404
+    assert files[1].read_text() == ('before ' if undo else 'after ') * 2
+    assert files[0].read_text() == 'before ' and files[2].read_text() == 'before ' * 3
+
+
+def test_delete_undo_late_parent_error_does_not_purge_the_token(tmp_path, monkeypatch):
+    """A delayed parent lookup can return an error after we answered; the staged bytes must remain."""
+    from core import file_browser_work as work
+
+    path = tmp_path / 'saved'
+    path.write_text('original')
+    token = fs.delete_path(str(path))['undo_token']
+    client = app.test_client()
+    headers = csrf_headers(client)
+    release = threading.Event()
+    verify = fs._open_verified_delete_undo_parent
+
+    def delayed(entry):
+        release.wait(5)
+        raise FileBrowserError('expired', 'late missing parent', 410)
+
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    monkeypatch.setattr(fs, '_open_verified_delete_undo_parent', delayed)
+    try:
+        response = client.post('/api/files/delete/undo', json={'token': token}, headers=headers)
+        assert response.status_code == 423
+        assert response.get_json()['error']['code'] == 'folder_silent_unchanged'
+    finally:
+        release.set()
+        with fs._DELETE_UNDO_LOCK:
+            monkeypatch.setattr(fs, '_open_verified_delete_undo_parent', verify)
+    assert fs.undo_delete_path(token)['restored_path'] == str(path)
+    assert path.read_text() == 'original'
+
+
 def test_copy_lends_its_slot_between_chunks_to_turn_start_and_metadata(tmp_path, monkeypatch):
     """Ten seconds of healthy progress must not look like three seconds of silence."""
     import asyncio

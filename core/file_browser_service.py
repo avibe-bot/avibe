@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from core.file_browser_work import BrowserTimeout, batch_items, browser_lock, finishing, finishing_cleanup, step
+from core.file_browser_work import BrowserTimeout, batch_update, browser_lock, finishing, finishing_cleanup, step
 from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
@@ -2354,6 +2354,9 @@ def _purge_delete_undo_store_locked(
         return []
     for child in children:
         entry = _delete_undo_entry_from_dir(child)
+        # A lookup that outlived this request is not authority to purge
+        # what it could not read. Timer-driven expiry is unaffected.
+        step()
         if entry is None or current_time - entry.deleted_at > ttl:
             if _delete_undo_remove_path(child):
                 _fsync_dir(root)
@@ -2681,12 +2684,14 @@ def undo_delete_path(token: str) -> dict[str, Any]:
         stage_dir = root / token
         entry = _delete_undo_entry_from_dir(stage_dir)
         if entry is None or now - entry.deleted_at > _delete_undo_ttl_seconds():
+            step()
             _delete_undo_remove_path(stage_dir)
             raise FileBrowserError("expired", "Undo token expired or unavailable", 410)
         try:
             parent_fd = _open_verified_delete_undo_parent(entry)
         except FileBrowserError as exc:
             if exc.code == "expired":
+                step()
                 _delete_undo_remove_path(stage_dir)
                 _fsync_dir(root)
             raise
@@ -3144,6 +3149,40 @@ def _store_undo(token: str, files: dict[str, Any]) -> None:
         _UNDO_STORE[token] = {"created": now, "files": files, "bytes": size}
 
 
+class _ReplaceBatch:
+    """Undo owns the completed prefix of Replace or the untouched suffix of Undo."""
+
+    def __init__(self, *, undo=False):
+        self.undo = undo
+        self.files = {}
+        self.changed = []
+        self.restored = []
+        self.skipped = []
+        self._finished = None
+        self._lock = threading.Lock()
+
+    def finish(self):
+        # A timeout can race normal completion. Mint just one token and
+        # never let a late worker extend it or reinsert a consumed token.
+        with self._lock:
+            if self._finished is None:
+                files = self.files.copy()
+                token = None
+                if files:
+                    token = uuid.uuid4().hex
+                    _store_undo(token, files)
+                self._finished = {
+                    **({"restored": self.restored.copy()} if self.undo else {"changed": self.changed.copy()}),
+                    "skipped": self.skipped.copy(),
+                    "files_changed": len(files) if self.undo else len(self.changed),
+                    "total_replacements": sum(item["replacements"] for item in (
+                        files.values() if self.undo else self.changed
+                    )),
+                    "undo_token": token,
+                }
+            return self._finished
+
+
 def replace(
     raw_root: str,
     query: str,
@@ -3160,13 +3199,14 @@ def replace(
 ) -> dict[str, Any]:
     if not isinstance(replacement, str):
         raise FileBrowserError("invalid_content", "Replacement must be text", 400)
+    batch = _ReplaceBatch()
+    with batch_update(batch):
+        skipped = batch.skipped
     root = _require_directory(raw_root)
     matcher = _compile_search_matcher(query, regex=regex, case_sensitive=case_sensitive, whole_word=whole_word)
 
-    pre_skipped: list[dict[str, Any]] = []
     # `paths is not None` (not truthiness) marks explicit mode: an empty list means "replace none of
     # the shown files" (a no-op), never "walk and rewrite the whole root".
-    batch_items(skipped=pre_skipped)
     if paths is not None:
         candidates: list[tuple[Path, str]] = []
         for raw in paths:
@@ -3176,13 +3216,15 @@ def replace(
             except FileBrowserError as exc:
                 # A displayed file deleted/renamed/replaced since the search must be reported as
                 # skipped, not abort the whole batch (the other shown files should still apply).
-                pre_skipped.append({"path": raw, "rel": raw, "reason": exc.code})
+                with batch_update(batch):
+                    skipped.append({"path": raw, "rel": raw, "reason": exc.code})
                 continue
             # Search skips symlinks; an explicit path that is now a symlink (e.g. swapped in for a
             # shown file after the search) must not be followed, or replace could write through it to
             # a target outside the root.
             if _expanded_absolute_path(raw).is_symlink():
-                pre_skipped.append({"path": raw, "rel": raw, "reason": "symlink"})
+                with batch_update(batch):
+                    skipped.append({"path": raw, "rel": raw, "reason": "symlink"})
                 continue
             if resolved != root and root not in resolved.parents:
                 raise FileBrowserError("invalid_path", "Path is outside the search root", 400)
@@ -3197,11 +3239,7 @@ def replace(
     # an ASCII match) is reported as skipped rather than silently dropped. In walk mode a None just
     # means "not a candidate", so stay quiet.
     explicit = paths is not None
-    changed: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = list(pre_skipped)
-    batch_items(changed=changed, skipped=skipped)
-    snapshots: dict[str, Any] = {}
-    total = 0
+    changed = batch.changed
     truncated = False
     for fpath, rel in candidates:
         step()
@@ -3218,19 +3256,22 @@ def replace(
             before_mtime = _mtime_seconds(fpath.stat())
         except OSError:
             if explicit:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "missing"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "missing"})
             continue
         # Reject a file that changed between the search the user previewed and this replace, so the
         # batch never rewrites matches they never saw (expected_mtimes carries the search-time mtime).
         if explicit and expected_mtimes is not None:
             expected = expected_mtimes.get(str(fpath))
             if expected is not None and abs(before_mtime - float(expected)) > 1e-6:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "modified"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "modified"})
                 continue
         text, _ = _read_file_text(fpath, lossy=False)
         if text is None:
             if explicit:
-                skipped.append({"path": str(fpath), "rel": rel, "reason": "unreadable"})
+                with batch_update(batch):
+                    skipped.append({"path": str(fpath), "rel": rel, "reason": "unreadable"})
             continue
         new_text, count = _apply_replacement(text, matcher, replacement, regex=regex)
         if count == 0 or new_text == text:
@@ -3241,41 +3282,36 @@ def replace(
             # One file failing (read-only, vanished, concurrent edit) must NOT abort the whole batch
             # and strip undo from the files already replaced. Record it and keep going; the token
             # below still covers every file that did change.
-            skipped.append({"path": str(fpath), "rel": rel, "reason": exc.code})
+            with batch_update(batch):
+                skipped.append({"path": str(fpath), "rel": rel, "reason": exc.code})
             continue
-        snapshots[str(fpath)] = {
+        snap = {
             "original": text,
             "after_sha": hashlib.sha256(new_text.encode("utf-8")).hexdigest(),
+            "replacements": count,
         }
-        changed.append({"path": str(fpath), "rel": rel, "replacements": count})
-        total += count
+        with batch_update(batch):
+            batch.files[str(fpath)] = snap
+            changed.append({"path": str(fpath), "rel": rel, "replacements": count})
 
-    token: str | None = None
-    if snapshots:
-        token = uuid.uuid4().hex
-        _store_undo(token, snapshots)
-    return {
-        "changed": changed,
-        "skipped": skipped,
-        "total_replacements": total,
-        "files_changed": len(changed),
-        "truncated": truncated,
-        "undo_token": token,
-    }
+    return {**batch.finish(), "truncated": truncated}
 
 
 def undo_replace(token: str) -> dict[str, Any]:
+    batch = _ReplaceBatch(undo=True)
+    restored, skipped = batch.restored, batch.skipped
     with _UNDO_LOCK:
         step(publish=True)
-        entry = _UNDO_STORE.pop(token, None)
-    if not entry or time.monotonic() - entry["created"] > _UNDO_TTL_SECONDS:
-        raise FileBrowserError("undo_unavailable", "Nothing to undo — it expired or was already undone", 404)
+        with batch_update(batch):
+            entry = _UNDO_STORE.pop(token, None)
+            if not entry or time.monotonic() - entry["created"] > _UNDO_TTL_SECONDS:
+                raise FileBrowserError("undo_unavailable", "Nothing to undo — it expired or was already undone", 404)
+            batch.files = entry["files"].copy()
 
-    restored: list[str] = []
-    skipped: list[dict[str, str]] = []
-    batch_items(restored=restored, skipped=skipped)
     for path, snap in entry["files"].items():
         step()
+        with batch_update(batch):
+            del batch.files[path]
         target = Path(path)
         # Read the mtime from the SAME window as the bytes we verify, and hand it to write_file as
         # expected_mtime. Otherwise a re-stat after hashing opens a race where an edit landing
@@ -3285,20 +3321,25 @@ def undo_replace(token: str) -> dict[str, Any]:
             require_non_database_file(target)
             current = target.read_bytes()
         except FileNotFoundError:
-            skipped.append({"path": path, "reason": "missing"})
+            with batch_update(batch):
+                skipped.append({"path": path, "reason": "missing"})
             continue
         except OSError:
-            skipped.append({"path": path, "reason": "unreadable"})
+            with batch_update(batch):
+                skipped.append({"path": path, "reason": "unreadable"})
             continue
         # Only revert files still holding exactly what the replace wrote — never
         # clobber edits the user (or anything else) made after the replace.
         if hashlib.sha256(current).hexdigest() != snap["after_sha"]:
-            skipped.append({"path": path, "reason": "modified"})
+            with batch_update(batch):
+                skipped.append({"path": path, "reason": "modified"})
             continue
         try:
             write_file(path, snap["original"], expected_mtime=before_mtime)
         except FileBrowserError:
-            skipped.append({"path": path, "reason": "write_failed"})
+            with batch_update(batch):
+                skipped.append({"path": path, "reason": "write_failed"})
             continue
-        restored.append(path)
+        with batch_update(batch):
+            restored.append(path)
     return {"restored": restored, "skipped": skipped}
