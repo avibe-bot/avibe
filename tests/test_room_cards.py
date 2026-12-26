@@ -424,6 +424,49 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
     assert shown(owner, PERSON) == shown(owner, here) == [('annotation', 'Why this part?'), ('annotation', 'Because')]
 
 
+def test_a_note_on_the_page_of_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path):  # noqa: F811
+    from core.show_session_events import ShowSessionEventError, ShowSessionEventStore
+    from storage import projects_service
+    from tests.test_rooms import shown, waiting
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': project['id']}).get_json()['id']
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    told = []
+    monkeypatch.setattr('vibe.sse_broker.broker.publish', lambda kind, data: told.append((kind, data.get('event'))))
+
+    monkeypatch.setattr('vibe.ui_server._show_event_write_authorized', lambda sid: True)  # The page's own token.
+
+    def note(key, dispatch):
+        return owner('POST', f'/show/{here}/__show/events', payload={'id': key, 'type': 'human.annotation.created', 'annotation': {
+            'intent': 'comment', 'comment': key, 'dispatch': dispatch, 'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}})
+
+    def status():
+        return owner('GET', f'/api/sessions/{here}').get_json()['status']
+    for key, dispatch in (('show_evt_asked', True), ('show_evt_noted', False)):
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200 and status() == 'archived'
+        told.clear()
+        answer = note(key, dispatch)
+        assert answer.status_code in (200, 201, 202) and 'restored' not in answer.text
+        assert status() == 'active' and ('session.activity', 'restored') in told
+        assert len(waiting(owner, here)) == 0 or dispatch
+    assert [row['room_id'] for row in wakes] == [here] and shown(owner, here)[-1] == ('annotation', 'show_evt_noted')
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert note('show_evt_noted', False).status_code in (200, 201) and status() == 'archived'  # The page asks again: no new word.
+    store = ShowSessionEventStore()
+    try:
+        with pytest.raises(ShowSessionEventError, match='This topic was ended'):  # The partner has `vibe send --reopen`.
+            store.append(here, {'type': 'assistant.mark.created', 'mark': {'body': 'Look', 'anchor': {'kind': 'page'}}})
+    finally:
+        store.close()
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project['id'])
+    assert note('show_evt_late', True).status_code >= 400 and len(wakes) == 1
+
+
 @pytest.mark.parametrize('role', ['owner', 'member'])
 def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, monkeypatch, capsys, role):  # noqa: F811
     from core.show_pages import ShowPageError, ShowPageStore

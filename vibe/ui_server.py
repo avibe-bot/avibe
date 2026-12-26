@@ -18646,6 +18646,8 @@ async def _show_event_response_from_payload(
     event_payload, error_response = await asyncio.to_thread(append_event)
     if error_response is not None:
         return error_response
+    if restored := event_payload.pop("restored", None):
+        _publish_restored(restored)
     _publish_show_session_event(event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
@@ -18711,6 +18713,8 @@ def record_local_show_event(
         event_payload = store.append(session_id, payload, reserve_dispatch=True)
     finally:
         store.close()
+    if restored := event_payload.pop("restored", None):
+        _publish_restored(restored)
     _publish_show_session_event(event_payload)
     if show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after the manager accepts or queues the
