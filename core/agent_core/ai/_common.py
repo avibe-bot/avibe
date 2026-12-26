@@ -1962,7 +1962,7 @@ async def drive_sse_stream(
     on_encoded: Callable[[bytes], None] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     stream_requests: list[dict[str, Any]] | None = None,
-    on_http_error: Callable[[int, str], None] | None = None,
+    on_http_error: Callable[[int, str, Mapping[str, str]], None] | None = None,
     bound_pin_handback: bool = False,
     capture_artifact: bool = True,
     private_failure: Callable[[], bool] | None = None,
@@ -2104,11 +2104,12 @@ async def drive_sse_stream(
                     else:
                         # Only the local engine can attest to a full wait without even a ping.
                         hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
-                        cut = (hop and not assembler.streamed and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)
+                        cut = (hop and not assembler.streamed
+                               and (PIN_SOURCE_HEADER not in headers or hop['source_id'] == headers[PIN_SOURCE_HEADER])
                                and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
-                            on_http_error(response.status_code, body)
+                            on_http_error(response.status_code, body, response.headers)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
                         elif cut:

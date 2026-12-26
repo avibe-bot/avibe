@@ -9017,6 +9017,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         if resolution.channel == "direct":
             raise ModelHubError("mapping_target_unavailable", status=409)
+        # Apply the same stable ordering at selection and at locked admission, never to the saved chain.
+        if last := getattr(getattr(request, "vibey_stream", None), "last_source", None):
+            ordered = sorted(resolution.candidate_hops, key=lambda hop: hop.source_id == last)
+            resolution = replace(resolution, candidate_hops=tuple(ordered))
         return resolution
 
     async def _invoke_admitted(
@@ -9293,6 +9297,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
+            and not getattr(request, "plain_thread_recovery", False)
             and _fast_tier_refused(outcome)
             and _asks_fast_tier(fast_catalog, source, model_id, request)
         ):
@@ -9969,7 +9974,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if decision.action == "fallback" and pinned_hop is not None:
                 if thread_attempt:
                     self.recovery.release(source.id, target_model, settlement_generation)
-                    raise _pin_unavailable()
+                    error = _pin_unavailable()
+                    if not hosted.in_flight and outcome.kind in (RawOutcomeKind.NETWORK_ERROR, RawOutcomeKind.TIMEOUT):
+                        # A hint, not an admission. After a long wait the launch chain may be stale.
+                        async with self._mutation_lock:
+                            current = self._invocation_resolution(self.store.load(), backend, model_id, supply_channel, request=request)
+                        error.data["alternative"] = any(
+                            h.source_id != source.id and not self._effort_refused(h.source, h.model_id, request)
+                            for h in current.candidate_hops
+                        )
+                    raise error
                 # A failure normal routing would fail over from. The Source's
                 # health is settled as usual; the request goes back to Vibey,
                 # which re-renders it in portable form and sends it unpinned.
@@ -10145,8 +10159,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         that replay shares this pending request rather than opening a new window.
         """
 
-        if self.recovery.window_seconds == 0:
-            # Explicit opt-out for single-walk probes and characterization tests.
+        if self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False):
+            # Single walk for probes and the caller's one final recovery send.
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
