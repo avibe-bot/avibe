@@ -253,6 +253,14 @@ test.describe('single tap on Send while soft keyboard is open sends immediately'
         return box !== null && box.y + box.height <= IPHONE_SHRUNK.height + 1;
       }).toBe(true);
 
+      // ...and to stand still: its last pixel of settling is not a shift by the press.
+      let top = NaN;
+      await expect.poll(async () => {
+        const before = top;
+        top = (await page.locator(sendSelector).boundingBox())?.y ?? NaN;
+        return top === before;
+      }).toBe(true);
+
       const { beforeHeadingTop, beforeBtnTop, midTapState } = await performMousePressHoldRelease(page, sendSelector);
 
       // Wait for the POST and settle briefly so duplicate sends also fail.
