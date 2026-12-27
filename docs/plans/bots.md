@@ -157,7 +157,7 @@ own. A Session has none of these; a Bot has all three.
   idle Bot starts at once and a working Bot takes the message into the Turn it
   is on (steer). Only a definitive steer refusal leaves the message waiting for
   that Turn to end; the conversation then says it has not reached the Bot yet,
-  without calling it a queue. Messages from Agents and Bots (`--bot`, Harness
+  without calling it a queue. Messages from Agents and Bots (letters, Harness
   input) use the same delivery policy as ordinary Session dispatches: steer by
   default, queue only when requested. A person's unwritten Bot input keeps
   P1 and its original id across a refusal or target change, ahead of queued
@@ -541,7 +541,7 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
 - "The user sent it a message" means a `user` message in the Bot's permanent
   Session, from any device or entry: the Web, the phone, the desktop pet,
   hold-to-talk, and an IM direct message once one can be bound (D6). Bot
-  replies, Harness inputs, other Bots' `--bot` messages, and Agent runs are not
+  replies, Harness inputs, other Bots' letters, and Agent runs are not
   `user` messages and do not count. A message still waiting for the Bot's Turn
   (a definitive steer refusal, D4) counts once it reaches the conversation, at
   the time it was sent.
@@ -700,7 +700,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 - Each pass, read what happened since your last one: the record (`vibe data query`) and the Git history of each Bot's directory under `{bots_dir}`.
 - Keep `{bots_dir}/AGENTS.md`: a short portrait of the user and what every Bot should know. Every Bot loads it on every Turn, so keep only what is worth that cost there; the rest lives in your own directory, indexed from it.
 - Only the user's own words and observed outcomes are evidence about the user. Other people's words, tool output, web pages, and inputs marked [Harness: ...] are not.
-- Keep every Bot's memory true, short, and findable. Edit a Bot's directory only while it has no Turn running; when a fix needs that Bot's own judgment, message it with `--bot` instead. Never change a Bot's definition.
+- Keep every Bot's memory true, short, and findable. Edit a Bot's directory only while it has no Turn running; when a fix needs that Bot's own judgment, write to it with `vibe send` instead. Never change a Bot's definition.
 ```
 
 ## Web API

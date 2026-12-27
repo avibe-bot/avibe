@@ -858,7 +858,7 @@ def resolve_session_id_target(
     # THE ROUTE-LOCAL GUARD WAS NOT ENOUGH (review thread 3678900318). Refusing the
     # send in ``POST /api/sessions/<id>/messages`` closed the composer, which is the
     # door a human finds; it left every OTHER turn entry point open, because they all
-    # come through HERE instead. ``vibe agent run --session-id ses-workspace-notices``
+    # come through HERE instead. ``vibe send ses-workspace-notices``
     # (``cmd_agent_run`` resolves the pin at ``vibe/cli.py``'s ``session_policy in
     # {"existing", "fork"}`` branch), a task or watch pinned with ``--session-id``, and
     # ``enqueue_session_callback`` all resolve first and enqueue a real turn second. So

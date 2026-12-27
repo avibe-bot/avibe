@@ -31,7 +31,7 @@ export type AgentReference = {
 
 export type SessionReference = {
   kind: 'session';
-  /** Stable `vibe agent run --session-id <id>` handle; carried in the marker. */
+  /** The stable id `vibe send <id>` takes; carried in the marker. */
   session_id: string;
   /** Current title (or send-time snapshot for legacy rows) — the chip label. */
   title?: string | null;
@@ -42,7 +42,7 @@ export type SessionReference = {
 
 export type BotReference = {
   kind: 'bot';
-  /** The frozen handle — the marker and `vibe agent run --bot <handle>` target. */
+  /** The frozen handle: the marker, and what `vibe send <handle>` takes. */
   handle: string;
   /** Snapshot of the display name at send time — the chip's fallback label. */
   display_name?: string | null;
