@@ -6503,11 +6503,10 @@ extension NavigationPolicyTests {
                     return LocalHTTPResponse(
                         status: 404,
                         headers: [
-                            ("Content-Type", "application/json"),
                             ("X-Content-Type-Options", "nosniff"),
                             ("Cache-Control", "no-store"),
                         ],
-                        body: Data(#"{"error":"not_found"}"#.utf8)
+                        body: Data()
                     )
                 }
                 return .html(
@@ -6669,11 +6668,10 @@ extension NavigationPolicyTests {
             LocalHTTPResponse(
                 status: 404,
                 headers: [
-                    ("Content-Type", "application/json"),
                     ("X-Content-Type-Options", "nosniff"),
                     ("Cache-Control", "no-store"),
                 ],
-                body: Data(#"{"error":"not_found"}"#.utf8)
+                body: Data()
             )
         }
         let baseURL = try await server.start()
