@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.13
+version: 0.3.14
 ---
 
 # Use Avibe Harness
@@ -16,10 +16,10 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
-| Watch | Managed waiter that fires when an external condition becomes true |
-| Run | One execution record: status, result, or error |
+| Watch | Waiter that fires when an external condition becomes true |
+| Run | One execution: status, result, or error |
 
-Tasks and Watches create future triggers, and every trigger creates a Run.
+Each trigger creates a Run. People see all three in the app under Timers & waits (定时和等待).
 
 ### Choosing the shape
 | Need | Use |
@@ -43,7 +43,7 @@ Title every new Session; `delegate-work` picks Agent, model, effort. Put text un
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
 
-`--no-reply` on `vibe send` tags `[No reply needed. ...]`: opens no receipt, closes a reverse pair, keeps delivery.
+`--no-reply` on `vibe send` tags `no reply needed`: opens no receipt, closes a reverse pair, keeps delivery.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

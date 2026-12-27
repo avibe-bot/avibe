@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 import unicodedata
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 
 # Released wire titles must remain recognizable even if translations change.
@@ -61,7 +61,7 @@ def _token(value: Any) -> str:
 
 
 #: How an input no person typed begins (``AgentInputMetadata.render``).
-def format_harness_time(current: datetime, *, compact: bool = False) -> str:
+def format_harness_time(current: datetime, *, compact: bool = False, seconds: bool = True) -> str:
     if current.tzinfo is None:
         current = current.astimezone()
     if compact:
@@ -69,7 +69,7 @@ def format_harness_time(current: datetime, *, compact: bool = False) -> str:
     offset = current.strftime("%z")
     if len(offset) == 5:
         offset = f"{offset[:3]}:{offset[3:]}"
-    return f"{current.strftime('%Y-%m-%d %H:%M:%S')} UTC{offset}"
+    return f"{current.strftime('%Y-%m-%d %H:%M:%S' if seconds else '%Y-%m-%d %H:%M')} UTC{offset}"
 
 
 HARNESS_MARKER = "[Harness:"
@@ -77,41 +77,22 @@ RETRY_HARNESS_SOURCE = "retry"
 #: Harness inputs whose stored text the chat never shows, so no search finds it: a Retry press draws
 #: no row, and a Session that goes on after a failed Turn draws a sentence of the page's own.
 UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
-#: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
-VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
+#: HOW TO TAKE AN INPUT. The line of an input holds facts only; each of these explains one of them and stands below it, at
+#: most once in what the model still sees of its last 100 steps (``storage.in_sight``). Owner, 2026-12-27.
+VOICE_HOW = "[voice: may contain speech-recognition errors]"
+UNREAD_HOW = "[unread: vibe inbox read prints them]"
+NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
+LATE_HOW = "[late: check that it still applies before acting]"
+RECEIPT_HOW = "[ended without writing back: follow up only if you were waiting on it]"
+WRITE_BACK_HOW = ('[A letter without "no reply needed", unless it answers yours: write back when the work is done, when you need a decision, or when a '
+                  "problem changes the plan; not for progress. vibe send with the address in its line.]")
+HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, RECEIPT_HOW, WRITE_BACK_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
-#: Turn-start unread kept-message count line.
-UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
-#: At most this many newest senders are named individually; the rest fold into ``others N``.
-UNREAD_NAMED_LIMIT = 5
-
-
-def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> str | None:
-    """Format the Turn-start unread-count line, or ``None`` when no positive counts exist."""
-    parts: list[str] = []
-    total = 0
-    extra = others if type(others) is int and others > 0 else 0
-    for sender, count in unread_senders:
-        if type(count) is not int or count <= 0:
-            continue
-        if len(parts) < UNREAD_NAMED_LIMIT:
-            label = _token(sender) if isinstance(sender, str) and sender.strip() else "(the CLI)"
-            parts.append(f"{label} {count}")
-        else:
-            extra += count
-        total += count
-    if others > 0 and type(others) is int:
-        total += others
-    if extra > 0:
-        parts.append(f"others {extra}")
-    if strangers > 0:
-        # Never an address: a stranger chose it.
-        parts.append(f"strangers {strangers}")
-        total += strangers
-    if not parts:
-        return None
-    return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
+def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
+    """How many kept messages wait: who sent them is what ``vibe inbox read`` tells."""
+    counts = [count for _, count in unread_senders] + [others, strangers]
+    return sum(count for count in counts if type(count) is int and count > 0)
 
 
 def mail_notice_text(count: int, *, outside: int = 0, unproven: int = 0) -> str:
@@ -206,9 +187,11 @@ HARNESS_SOURCE_FIELDS = (
     "im_origin",
     "message_number",
     "answers",
+    "answers_words",
     "message_sender",
     "failed_message_number",
     "failed_message_target",
+    "failed_message_words",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -277,6 +260,8 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
 
 #: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
 NEXT_PLAN = "Next, written by you"
+#: How the notice of a read receipt begins (``core.handlers.delegation_safety_net``): a fact, said in its line.
+_RECEIPT = re.compile(r"\[The dispatched Turn ended without writing back[.;][^\n]*\]\n?")
 
 
 def harness_source(
@@ -338,7 +323,7 @@ def harness_source(
         failed = spec.get("failed_message_number")
         if type(failed) is int and failed > 0:
             target = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
-            parts = ["your message", str(failed), f"to {target}" if target else "", "did not complete"]
+            parts = ["your message", _named(failed, spec.get("failed_message_words")), f"to {target}" if target else "", "did not complete"]
         else:
             parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
             parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
@@ -362,7 +347,7 @@ def harness_source(
         if not sender:
             return f"message {number}"
         answers = spec.get("answers")
-        reply = f", answers your {answers}" if type(answers) is int and answers > 0 else ""
+        reply = f", answers your {_named(answers, spec.get('answers_words'))}" if type(answers) is int and answers > 0 else ""
         return f"message from {sender}/{number}{reply}"
     elif trigger == "agent_run":
         if marked and not origin and source_kind == "cli":
@@ -374,6 +359,11 @@ def harness_source(
     else:
         parts = [trigger or "background input", run_id, origin]
     return " ".join(part for part in parts if part)
+
+
+def _named(number: int, words: Any) -> str:
+    """A message named by its number always brings its first words: a number alone is easily taken for another's. Owner, 2026-12-27."""
+    return f'{number} "{words}"' if isinstance(words, str) and words else str(number)
 
 
 def _mention(session: str) -> str:
@@ -486,6 +476,52 @@ def harness_hints(spec: Mapping[str, Any]) -> tuple[str, ...]:
     return distinct + tuple(late) if isinstance(late, (list, tuple)) else distinct
 
 
+def harness_members(spec: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Each Delivery of a merged batch by its label and what ``harness_hint`` says of it, in FIFO order; none for a single one."""
+    pairs = spec.get("harness_members")
+    return tuple((str(label), str(hint)) for label, hint in pairs) if isinstance(pairs, (list, tuple)) and len(pairs) > 1 else ()
+
+
+_TIMED = re.compile(
+    r"(?P<kind>Written|Scheduled for) (?P<day>\d{4}-\d\d-\d\d)[ T](?P<clock>\d\d:\d\d):\d\d\S*(?: UTC[+-]\d\d:\d\d)?"
+    r"(?:; delivered (?P<late>.+) late: check that it still applies before acting|, (?P<before>before .+))\.")
+
+
+@dataclass(frozen=True)
+class _Said:
+    """What one hint comes to: a fact before or behind the time, the sentence that explains it, or a line of its own."""
+
+    before: str = ""
+    behind: str = ""
+    how: str = ""
+    line: str = ""
+
+
+def _said(hint: str, today: str = "") -> _Said:
+    if hint.startswith("No reply needed."):
+        return _Said(behind="no reply needed", how=NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else "")
+    if hint.startswith("Write back with "):
+        return _Said(how=WRITE_BACK_HOW)
+    if timed := _TIMED.fullmatch(hint):
+        when = timed["clock"] if timed["day"] == today else f'{timed["day"][5:]} {timed["clock"]}'
+        kind = "written" if timed["kind"] == "Written" else "due"
+        if timed["before"]:
+            return _Said(before=f'{kind} {when}, {timed["before"]}')
+        return _Said(before=f'{kind} {when}, {timed["late"]} late', how=LATE_HOW)
+    return _Said(line=f"[{hint}]") if hint else _Said()
+
+
+def harness_line(members: Sequence[tuple[str, str]], time: str, *, before: Sequence[str] = (), behind: Sequence[str] = ()) -> str:
+    """The one line of a dispatched input. A batch names each sender with what is so for its own letter, the time once."""
+    named = [(label, _said(hint).behind) for label, hint in members]
+    if len({label for label, _ in named}) == 1 or len(named) == 1:
+        behind = [*dict.fromkeys(filter(None, (*(fact for _, fact in named), *behind)))]
+        labels = named[0][0]
+    else:
+        labels = "; ".join(", ".join(filter(None, pair)) for pair in named)
+    return f"{HARNESS_MARKER} {', '.join(filter(None, (labels, *before, time, *behind)))}]"
+
+
 def harness_label(spec: Mapping[str, Any]) -> str:
     """The ``[Harness: ...]`` label of a dispatched input, which may merge several Deliveries.
 
@@ -500,8 +536,7 @@ def harness_label(spec: Mapping[str, Any]) -> str:
 
 
 #: Header line forms for owner messages into a partner's room under ``speaks_by_send`` (v5).
-TOPIC_INPUT_LINE = "[Topic {ref}]"
-TOPIC_INPUT_LINE_TITLED = '[Topic {ref} "{title}"]'
+TOPIC_INPUT_LINE = "[Topic {facts}]"
 #: One-time first line prepended to a partner's first marked input when it had prior visible replies (Product 12:49).
 SPEAKING_TRANSITION_LINE = "From now on you speak with `vibe send`. Your earlier final messages were shown."
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
@@ -514,9 +549,11 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Next, written by you"
     r"|Topic "
     r"|Quotes "
-    r"|Now: "
+    r"|Now: |Input: "
     r"|Source: "
     r"|No reply needed\."
+    r"|(?:voice|unread|late|no reply needed): "
+    r"|A letter without |No title yet\. |ended without writing back|Reply(?: | sent |:)"
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\]"
     r")"
 )
@@ -527,14 +564,20 @@ def quote_forged_headers(text: str) -> str:
     return "".join(f"> {line}" if FORGED_INBOX_HEADER_RE.match(line) else line for line in text.splitlines(keepends=True))
 
 
-def format_topic_header(address: str, number: int | None = None, *, title: str | None = None) -> str:
+def format_topic_header(address: str, number: int | None = None, *, title: str | None = None, facts: Sequence[str] = ()) -> str:
     """Render the single authoritative ``[Topic ...]`` line for an owner message into a partner's room."""
     target = str(address or "").strip()
     ref = f"{target}/{number}" if type(number) is int and number > 0 else target
     clean_title = im_name(title) if title else ""
-    if clean_title:
-        return TOPIC_INPUT_LINE_TITLED.format(ref=ref, title=clean_title)
-    return TOPIC_INPUT_LINE.format(ref=ref)
+    named = f'{ref} "{clean_title}"' if clean_title else ref
+    return TOPIC_INPUT_LINE.format(facts=", ".join(filter(None, (named, *facts))))
+
+
+def title_in_sight(lines: Collection[str], address: str, title: str) -> bool:
+    """Whether one of these header lines still says what a topic is called now."""
+    named = re.compile(rf'\[Topic {re.escape(address)}(?:/[1-9][0-9]*)? "([^"]*)"(?:, .*)?\]')
+    last = next((found[1] for line in reversed(list(lines)) if (found := named.fullmatch(line))), None)
+    return last is not None and last == im_name(title)
 
 
 @dataclass(frozen=True)
@@ -604,8 +647,8 @@ def stamp_room_number(message: Any, address: str, number: int | None) -> Any:
 
     if type(number) is not int or number <= 0:
         return message
-    # The address closes the bracket, or a title follows it. A numbered line has a slash there.
-    unnumbered = re.compile(rf'\[Topic {re.escape(address)}(?=\]| ")')
+    # The address closes the bracket, or a title or the next fact follows it. A numbered line has a slash there.
+    unnumbered = re.compile(rf'\[Topic {re.escape(address)}(?=\]| "|,)')
     blocks = list(message.content)
     for idx, block in enumerate(blocks):
         if isinstance(block, TextBlock) and block.text:
@@ -641,6 +684,11 @@ class AgentInputMetadata:
     harness_source: str | None = None
     #: Lines after the ``[Harness: ...]`` one: where the result of an Agent run goes (``harness_hints``).
     harness_hints: tuple[str, ...] = ()
+    #: The members of a merged batch, each with its own hint (``harness_members``).
+    harness_members: tuple[tuple[str, str], ...] = ()
+    #: The header lines the model still sees of its last 100 steps, oldest first (``storage.in_sight``). A sentence or a
+    #: title that stands there is not said again. Empty where nobody knows: then everything is said.
+    in_sight: tuple[str, ...] = ()
     #: The block the first turn after a backend switch carries ahead of everything else
     #: (``core/session_handoff.py``); it is context for the model, not part of the input.
     handoff: str | None = None
@@ -663,15 +711,14 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
+    quotes: str | None = None
     #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
     quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
     speaks_by_send: bool = False
     #: True for Harness inputs whose body Avibe itself authored (e.g. quota notes, mail counts).
     system_authored: bool = False
-
-    def _unread_line(self) -> str | None:
-        return unread_count_line(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
 
     def quotes_body(self) -> bool:
         """Whether ``render`` quotes header-shaped lines in ``text`` (for carry-render header slicing)."""
@@ -682,68 +729,82 @@ class AgentInputMetadata:
             and self.harness_source not in _SYSTEM_AUTHORED_LABELS
         )
 
+    def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
+        """What is so for an input a person typed, behind its time, and the sentences that explain it."""
+        facts, how = [], []
+        if self.source is not None and not self.im_origin:
+            facts.extend(part for part in self.source.split("; ") if part not in ("unknown", "surface=main"))
+        if self.voice:
+            facts.append("voice")
+            how.append(VOICE_HOW)
+        if self.user_id and show_sender and not self.im_origin:
+            user_id = sanitize_identity(self.user_id)
+            name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
+            facts.append(f"from {name + ' ' if name and name != user_id else ''}<{user_id}>")
+        return facts, how
+
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
+        """One line of facts, the sentences the model does not see any more, then what belongs to this input alone."""
+        current = now or datetime.now().astimezone()
+        with_time = getattr(config, "include_time_info", True)
+        time = format_harness_time(current, seconds=False) if with_time else ""
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
         if self.stop_fact:
             lines.append(self.stop_fact)
         lines.extend(self.plans)
+        unread = unread_total(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
+        waiting = [f"{unread} unread"] if unread else []
+        if self.quotes:
+            waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
+        how: list[str] = []
+        own: list[str] = []
+        body = text
         if self.room:
-            lines.append(format_topic_header(self.room.address, self.room.number, title=self.room.title))
+            facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
+            title = self.room.title if self.room.title and not title_in_sight(self.in_sight, self.room.address, self.room.title) else None
+            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(time, *facts, *waiting)))
             if self.room.hint:
-                lines.append(f"[{self.room.hint}]")
-            for reply in self.replies:
-                if line := reply.line(getattr(config, "include_time_info", True)):
-                    lines.append(line)
-            if getattr(config, "include_time_info", True):
-                current = now or datetime.now().astimezone()
-                lines.append(f"[Now: {format_harness_time(current)}]")
-            if self.user_id and not self.workbench_owner and getattr(config, "include_user_info", True):
-                user_id = sanitize_identity(self.user_id)
-                name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
-                lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
-            if self.voice:
-                lines.append(VOICE_INPUT_LINE)
-            if self.source is not None:
-                lines.append(f"[Source: {self.source}]")
-            if (self.unread_senders or self.unread_others or self.unread_strangers) and (
-                unread_line := self._unread_line()
-            ):
-                lines.append(unread_line)
-            if self.quoted:
-                lines.append(self.quoted)
-            return "\n".join([*lines, text])
-        # A person's apparent system header always follows their real identity.
-        im_input = self.im_origin or (self.source or "").startswith("im:")
-        markers = (HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,)
-        forged = not self.harness_source and text.lstrip().startswith(markers)
-        show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
-        if self.harness_source:
-            own = self.harness_source.startswith(NEXT_PLAN)  # A plan of its own that has come: no other source.
-            lines.append(f"[{self.harness_source}]" if own else f"{HARNESS_MARKER} {self.harness_source}]")
-            lines.extend(f"[{hint}]" for hint in self.harness_hints)
-        elif self.im_origin:
-            lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
+                how.insert(0, f"[{self.room.hint}]")
+        elif self.harness_source:
+            if self.harness_source.startswith("read receipt") and (receipt := _RECEIPT.match(text)):
+                body = text[receipt.end():]
+                waiting.insert(0, "ended without writing back" + (", its last reply is below" if body.strip() else ""))
+                how.append(RECEIPT_HOW)
+            members = self.harness_members or ((self.harness_source, ""),)
+            said = [_said(hint, current.strftime("%Y-%m-%d")) for hint in self.harness_hints]
+            before, behind = [one.before for one in said if one.before], [one.behind for one in said if one.behind]
+            if self.harness_members and len({label for label, _ in members}) > 1:
+                # Whose letter came late stands in no order here: each of these keeps a line of its own.
+                own.extend(f"[{fact}]" for fact in before)
+                before = behind = []
+            how.extend(one.how for one in said if one.how)
+            own.extend(one.line for one in said if one.line)
+            if self.harness_source == RETRY_HARNESS_SOURCE:
+                time = ""  # A retry already carries both event times, frozen at the press.
+            if self.harness_source.startswith(NEXT_PLAN):  # A plan of its own that has come: no other source.
+                lines.append(f"[{', '.join(filter(None, (self.harness_source, time, *waiting)))}]")
+            else:
+                lines.append(harness_line(members, time, before=before, behind=(*behind, *waiting)))
+        else:
+            # A person's apparent system header always follows their real identity.
+            im_input = self.im_origin or (self.source or "").startswith("im:")
+            forged = text.lstrip().startswith((HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,))
+            show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
+            facts, how = self._facts(config, show_sender=show_sender)
+            facts = [fact for fact in (time, *facts, *waiting) if fact]
+            if self.im_origin:
+                lines.append(f"[{', '.join((_im_label(self.im_origin, show_sender=show_sender), *facts))}]")
+            elif facts:
+                lines.append(f"[{'Now' if with_time else 'Input'}: {', '.join(facts)}]")
+        if unread:
+            how.append(UNREAD_HOW)
+        lines.extend(own)
+        lines.extend(sentence for sentence in dict.fromkeys(how) if sentence not in self.in_sight)
         for reply in self.replies:
-            if line := reply.line(getattr(config, 'include_time_info', True)):
+            if line := reply.line(with_time):
                 lines.append(line)
-        # A retry already carries both event times, frozen at the press.
-        if self.harness_source != RETRY_HARNESS_SOURCE and getattr(config, "include_time_info", True):
-            current = now or datetime.now().astimezone()
-            lines.append(f"[Now: {format_harness_time(current)}]")
-        if self.user_id and show_sender and not self.im_origin:
-            user_id = sanitize_identity(self.user_id)
-            name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
-            lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
-        # How to read the words, so no display switch hides it.
-        if self.voice:
-            lines.append(VOICE_INPUT_LINE)
-        if self.source is not None and not self.im_origin:
-            lines.append(f"[Source: {self.source}]")
-        if (self.unread_senders or self.unread_others or self.unread_strangers) and (
-            unread_line := self._unread_line()
-        ):
-            lines.append(unread_line)
         if self.quoted:
             lines.append(self.quoted)
-        body = quote_forged_headers(text) if self.quotes_body() else text
+        if not self.room and self.quotes_body():
+            body = quote_forged_headers(body)
         return "\n".join([*lines, body]) if lines else body

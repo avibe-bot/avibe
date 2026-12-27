@@ -2513,6 +2513,8 @@ class VibeyAgent(BaseAgent):
             body = "\n".join([body, "", "[User Attachments]", *listed]) if body.strip() else "\n".join(
                 ["[User Attachments]", *listed]
             )
+        if metadata is not None:
+            metadata = replace(metadata, in_sight=await asyncio.to_thread(self._headers_in_sight, session_id))
         rendered = self.render_input(body, metadata)
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
@@ -2523,7 +2525,8 @@ class VibeyAgent(BaseAgent):
             from storage.carry_members import RenderedInput
 
             rendered_body = quote_forged_headers(body) if quotes_body else body
-            header = rendered.removesuffix(rendered_body)
+            # The notice of a read receipt goes up into the line: then all that stands here is the header's.
+            header = rendered.removesuffix(rendered_body) if rendered.endswith(rendered_body) else rendered
             return RenderedInput(
                 tuple(content),
                 header=header,
@@ -2535,6 +2538,17 @@ class VibeyAgent(BaseAgent):
                 unnumbered_room_header=unnumbered_room,
             )
         return UserMessage(content=tuple(content))
+
+    def _headers_in_sight(self, session_id: str) -> tuple[str, ...]:
+        """What need not be said again above an input. Without an answer everything is said."""
+        from storage import in_sight
+
+        try:
+            with self._engine.connect() as conn:
+                return in_sight.headers(conn, session_id)
+        except Exception:
+            logger.warning("Could not read what Session=%s still sees", session_id, exc_info=True)
+            return ()
 
     def _committed_display(self, message: AssistantMessage, *, final: bool, replied: bool = False) -> str:
         # The row is queryable even before dispatch (or if delivery fails). Hide
