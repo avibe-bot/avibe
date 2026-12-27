@@ -774,6 +774,19 @@ function measure(form: string, mark: WordMark, before: ReturnType<typeof placesO
   moved.push({ form, words: mark.words, grew: after.height - before.height, jumped, shifted, by, of: before.at.length });
 }
 
+/** Where the box some words stand in is cut, from the bubble's left edge: nothing of his mark is drawn beyond it. */
+function cutOf(bubble: HTMLElement, node: Node, origin: number) {
+  let left = -Infinity;
+  let right = Infinity;
+  for (let el = node.parentElement; el && el !== bubble; el = el.parentElement) {
+    if (getComputedStyle(el).overflowX === 'visible') continue;
+    const from = el.getBoundingClientRect().left + el.clientLeft - origin;
+    left = Math.max(left, from);
+    right = Math.min(right, from + el.clientWidth);
+  }
+  return { left, right };
+}
+
 function openWords(id: string, key: string, el: HTMLElement, bubble: HTMLElement) {
   const mark = (lab.get().marks[id] ?? []).find((each) => keyOf(each) === key);
   if (!mark) return;
@@ -904,6 +917,7 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
       el = document.createElement('button');
       (el as HTMLButtonElement).type = 'button';
       el.dataset.wordsChip = key;
+      el.className = `${CHIP} rounded-full`;
       el.style.transformOrigin = parts.end ? 'right center' : 'left center';
       const self = el;
       el.addEventListener('click', (event) => {
@@ -928,12 +942,21 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
     const reach = place === 'single' || place === 'last' ? (parts.end ? 'after:-left-6 after:-right-1' : 'after:-left-1 after:-right-6') : 'after:inset-x-0';
     el.className = `${CHIP} ${place === 'single' ? 'rounded-full' : CHIP_IN_PILL[parts.end ? 'end' : 'start'][place]} ${reach}`;
     el.style.top = `${middle - 10}px`;
-    el.style[parts.end ? 'right' : 'left'] = `calc(100% - 9.5px + ${beside * 20}px)`;
+    el.style[parts.end ? 'right' : 'left'] = `calc(100% - 9.5px + ${beside * 19}px)`;
+    // Toward its neighbour a part is cut at its own edge; elsewhere its shadow and the room around it for a finger stay.
+    const inner = place === 'single' || place === 'first' ? '-8px' : '0';
+    const outer = place === 'single' || place === 'last' ? '-24px' : '0';
+    el.style.clipPath = place === 'single' ? '' : `inset(-12px ${parts.end ? inner : outer} -12px ${parts.end ? outer : inner})`;
   }
 
-  // The line under the words.
+  // The line under the words. It stops where their box is cut: a table wider than its bubble scrolls in its own box.
+  const origin = bubble.getBoundingClientRect().left + bubble.clientLeft;
+  const shown = live.map((each, index) => {
+    const cut = cutOf(bubble, letters[each.start + each.length - 1].node, origin);
+    return lines[index].map((line) => ({ ...line, left: Math.max(line.left, cut.left), right: Math.min(line.right, cut.right) })).filter((line) => line.right - line.left > 1);
+  });
   let holder = bubble.querySelector<HTMLElement>(':scope > [data-words-lines]');
-  const drawn = JSON.stringify(lines.map((each) => each.map((line) => [Math.round(line.left), Math.round(line.right), Math.round(line.bottom)])));
+  const drawn = JSON.stringify(shown.map((each) => each.map((line) => [Math.round(line.left), Math.round(line.right), Math.round(line.bottom)])));
   if (live.length === 0) holder?.remove();
   else if (!holder || holder.dataset.wordsLines !== drawn) {
     if (!holder) {
@@ -943,7 +966,7 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
     }
     holder.dataset.wordsLines = drawn;
     holder.replaceChildren(
-      ...lines.flatMap((each, index) =>
+      ...shown.flatMap((each, index) =>
         each.map((line, row) => {
           const under = document.createElement('span');
           under.className = 'absolute rounded-full bg-mint/60';
@@ -1330,6 +1353,11 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       barAt(hit.id, hit.parts);
     };
     root.addEventListener('click', tap);
+    // A table scrolled sideways inside a bubble with his marks: the lines follow its words.
+    const inside = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('[data-message-bubble]')?.querySelector(':scope > [data-words-lines]')) sync();
+    };
+    root.addEventListener('scroll', inside, true);
     const stopHover = hoverButtons(root);
     window.addEventListener('resize', sync);
     return () => {
@@ -1341,6 +1369,7 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       stopUi();
       stopHover();
       root.removeEventListener('click', tap);
+      root.removeEventListener('scroll', inside, true);
       window.removeEventListener('resize', sync);
     };
   }, [partner]);
