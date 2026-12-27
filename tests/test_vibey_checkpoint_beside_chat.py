@@ -16,9 +16,10 @@ from core.agent_core.agent.checkpoint_work import Step
 from core.agent_core.ai.provider import Done
 from tests.agent_core.agent.test_compaction import checkpoint_message, is_checkpoint
 from tests.agent_core.fakes import FakeModelRouter, ScriptedProvider, assistant
-from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401
+from tests.test_vibey_agent import SESSION, _Harness, engine, session  # noqa: F401
 from tests.test_vibey_agent_context import _texts, _turn, tokens
 from tests.test_vibey_checkpoint_steps import Barrier, mind_edit, setup_checkpoint
+from tests.two_rooms import hearer, in_every_room, open_conversation, open_topic, wait_here
 
 
 class ObservedLane(CheckpointLane):
@@ -46,8 +47,23 @@ class Beside:
         yield FakeModelRouter(self.provider, (selection,))
 
 
+@pytest.fixture
+def conversation(request, session):
+    if request.param == "chat":
+        return session, session
+    start = open_conversation(request.param)
+    person = hearer(start)
+    other = open_topic(person) if start == person else person
+    assert start != other and hearer(other) == person
+    return start, other
+
+
+@in_every_room
 @pytest.mark.parametrize("hard", [False, True])
-async def test_answer_while_checkpoint_is_held_and_publish_only_at_next_boundary(engine, session, tmp_path, hard):
+async def test_answer_while_checkpoint_is_held_and_publish_only_at_next_boundary(engine, conversation, tmp_path, hard):
+    """A topic change must not strand, duplicate or move a partner's private work."""
+    start, follow = conversation
+    person = hearer(start)
     barrier = Barrier()
 
     async def chat(request, cancel):
@@ -55,39 +71,61 @@ async def test_answer_while_checkpoint_is_held_and_publish_only_at_next_boundary
             await barrier.hold()  # a synchronous regression waits on the same barrier
         yield Done(assistant("first answer"))
 
-    harness = setup_checkpoint(engine, tmp_path, chat, [Done(assistant("second answer"))], [Done(assistant("third"))])
+    scripts = [[Done(assistant("noted"))], chat, [Done(assistant("second answer"))], [Done(assistant("third"))]]
+    harness = _Harness(engine, tmp_path, "avibe", scripts, session_id=person)
+    harness.controller.hub_limits = {"context_window": 64_000, "max_output_tokens": 4_096}
     beside = Beside(harness, barrier.stream)
-    await _turn(harness, tokens(23_700))
-    first = asyncio.create_task(_turn(harness, tokens(26_500)))
+
+    async def say(room, body):
+        with engine.begin() as conn:
+            delivery = wait_here(conn, room, body)
+            assert delivery["session_id"] == person
+            assert delivery["room_id"] == (None if room == person else room)
+        await harness.agent.handle_message(harness.request(body, queued_id=delivery["id"]))
+
+    async def answers():
+        # With topics, a partner speaks by Send. Its model finals belong to memory,
+        # not the results shown in any room. Keep checking visible results in chat.
+        if start == follow:
+            return _texts(harness, "result")
+        assert not _texts(harness, "result")
+        return [r.message.content[0].text for r in await harness.context_rows() if r.kind == "response"]
+
+    await say(start, tokens(23_700))
+    first = asyncio.create_task(say(start, tokens(26_500)))
     try:
         await asyncio.wait_for(barrier.entered.wait(), 5)
         await asyncio.wait_for(asyncio.shield(first), 1)
-        assert _texts(harness, "result") == ["noted", "first answer"]
+        assert await answers() == ["noted", "first answer"]
         assert not any(is_checkpoint(req) for req in harness.provider.requests)
         late = "after freeze" + (tokens(13_000) if hard else "")
-        second = asyncio.create_task(_turn(harness, late))
+        second = asyncio.create_task(say(follow, late))
         if hard:
             await asyncio.wait_for(beside.lane.waiting.wait(), 5)
             assert not second.done()
         else:
             await asyncio.wait_for(second, 5)
-            assert _texts(harness, "result")[-1] == "second answer"
+            assert (await answers())[-1] == "second answer"
         assert len(beside.provider.requests) == 1
         assert not any(row.kind == "compaction" for row in await harness.context_rows())
     finally:
         barrier.release.set()
         await asyncio.wait_for(first, 5)
     await asyncio.wait_for(second, 5)
-    await asyncio.wait_for(beside.lane.join(SESSION), 5)
+    await asyncio.wait_for(beside.lane.join(person), 5)
     journal = harness.agent._transcript
     if not hard:
-        assert Step.decode(await journal.checkpoint_work(SESSION), SESSION).complete
+        assert Step.decode(await journal.checkpoint_work(person), person).complete
         assert not any(row.kind == "compaction" for row in await harness.context_rows())
-        await _turn(harness, "last question")
+        await say(follow, "last question")
     chat_request = harness.provider.requests[-1]
     assert checkpoint_message(chat_request)
     assert [row.kind for row in await harness.context_rows()].count("compaction") == 1
-    assert await journal.checkpoint_work(SESSION) is None
+    assert await journal.checkpoint_work(person) is None
+    if start != follow:
+        topic = follow if start == person else start
+        assert await journal.checkpoint_work(topic) is None
+        assert not await harness.agent.store.load(topic)
     assert len(beside.provider.requests) == 1
     assert "after freeze" not in str(beside.provider.requests[0].messages)
     body = str(chat_request.messages)
