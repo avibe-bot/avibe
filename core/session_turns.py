@@ -4017,6 +4017,7 @@ class SessionTurnManager:
             revision_replies.member_keys(deliveries))
         context.platform_specific.pop('owner_reply_facts', None)
         context.platform_specific.pop('quoted_words', None)
+        context.platform_specific.pop('quotes', None)
         if first.get('source') == 'user' and first.get('platform') == 'avibe' and message_quotes.KEY in (first.get('content') or {}):
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['quoted_words'] = message_quotes.heard(

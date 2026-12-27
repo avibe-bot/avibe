@@ -187,9 +187,11 @@ HARNESS_SOURCE_FIELDS = (
     "im_origin",
     "message_number",
     "answers",
+    "answers_words",
     "message_sender",
     "failed_message_number",
     "failed_message_target",
+    "failed_message_words",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -321,7 +323,7 @@ def harness_source(
         failed = spec.get("failed_message_number")
         if type(failed) is int and failed > 0:
             target = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
-            parts = ["your message", str(failed), f"to {target}" if target else "", "did not complete"]
+            parts = ["your message", _named(failed, spec.get("failed_message_words")), f"to {target}" if target else "", "did not complete"]
         else:
             parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
             parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
@@ -345,7 +347,7 @@ def harness_source(
         if not sender:
             return f"message {number}"
         answers = spec.get("answers")
-        reply = f", answers your {answers}" if type(answers) is int and answers > 0 else ""
+        reply = f", answers your {_named(answers, spec.get('answers_words'))}" if type(answers) is int and answers > 0 else ""
         return f"message from {sender}/{number}{reply}"
     elif trigger == "agent_run":
         if marked and not origin and source_kind == "cli":
@@ -357,6 +359,11 @@ def harness_source(
     else:
         parts = [trigger or "background input", run_id, origin]
     return " ".join(part for part in parts if part)
+
+
+def _named(number: int, words: Any) -> str:
+    """A message named by its number always brings its first words: a number alone is easily taken for another's. Owner, 2026-12-27."""
+    return f'{number} "{words}"' if isinstance(words, str) and words else str(number)
 
 
 def _mention(session: str) -> str:
@@ -706,6 +713,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
+    quotes: str | None = None
     #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
     quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
@@ -747,6 +756,8 @@ class AgentInputMetadata:
         lines.extend(self.plans)
         unread = unread_total(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
         waiting = [f"{unread} unread"] if unread else []
+        if self.quotes:
+            waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         how: list[str] = []
         own: list[str] = []
         body = text
