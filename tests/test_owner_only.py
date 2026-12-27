@@ -5,21 +5,21 @@ either somebody who manages the instance may do it, or it is a new matter for th
 """
 import re
 
+from tests.test_member_management_parity import management_http  # noqa: F401
 from vibe import ui_server
-from vibe.authorization import _OWNER_ONLY_HTTP, OWNER_ONLY, http_authorization_policy
+from vibe.authorization import (
+    _OWNER_ONLY_HTTP,
+    OWNER_ONLY,
+    AuthorizationContext,
+    InstanceAuthorizationError,
+    http_authorization_policy,
+    invocation_authority,
+)
 from vibe.cli import _CLI_COMMAND_FLOORS
 
-#: Not opened yet, though no matter of the Owner's. It only gets shorter.
+#: Only step 2 (letters) remains out of master until Product says so.
 WAITING = {
     r"\w+ /api/mail/.+": (("mail", "log"), ("mail", "purge"), ("who", "add"), ("who", "remove")),
-    r"\w+ /api/sessions/[^/]+/(restore-points|context-rewrite)(/.+)?": (),
-    r"\w+ /api/settings/experimental/.+": (),
-    r"\w+ /api/mcp(/.+)?": (("mcp",), ("mcp-add",), ("mcp-discover",)),
-    r"POST /api/(slack|discord|lark|telegram)/(auth_test|temp_ws/\w+)|POST /api/wechat/.+|GET /api/platforms/connected-accounts": (),
-    r"\w+ /api/(agent-onboarding|settings/assistants/.+|dependencies/model-hub-engine/.+)": (
-        ("debug", "request", "preview"), ("model-requests", "list"), ("model-requests", "show"), ("model-requests", "export")),
-    r"POST /api/remote-access/direct/.+": tuple(
-        ("remote", "direct", *step) for step in (("on",), ("off",), ("relay", "public-trial"), ("install",))),
 }
 
 
@@ -46,3 +46,106 @@ def test_a_command_asks_for_the_owner_only_for_what_is_his():
     asked = {command for command, floor in _CLI_COMMAND_FLOORS.items() if floor == "owner"}
     his = {command for _, commands in OWNER_ONLY.values() for command in commands}
     assert his <= asked and asked - his == {command for commands in WAITING.values() for command in commands}
+
+
+def test_step3_doors_admit_member_refuse_viewer_and_stranger(management_http):  # noqa: F811
+    """Every Step 3 surface admits a Member past the role check, refuses a Viewer (403) and a stranger (401)."""
+    member = management_http("member")
+    viewer = management_http("viewer")
+    stranger = management_http(None, authenticated=False)
+
+    opened = (
+        ("GET", "/api/settings/experimental/restore-points", None),
+        ("PUT", "/api/settings/experimental/restore-points", {"enabled": True}),
+        ("GET", "/api/settings/experimental/context-rewrite", None),
+        ("PUT", "/api/settings/experimental/context-rewrite", {"enabled": True}),
+        ("GET", "/api/settings/experimental/session-whiteboard", None),
+        ("GET", "/api/settings/experimental/topic-list", None),
+        ("PUT", "/api/settings/experimental/topic-list", {"enabled": True}),
+        ("GET", "/api/settings/experimental/source-filter", None),
+        ("GET", "/api/settings/experimental/source-filter/sessions", None),
+        ("GET", "/api/settings/experimental/source-filter/log", None),
+        ("GET", "/api/devices/connection", None),
+        ("GET", "/api/sessions/ses_main/restore-points", None),
+        ("POST", "/api/sessions/ses_main/context-rewrite/list", {}),
+    )
+    for method, path, payload in opened:
+        assert stranger(method, path, payload=payload).status_code == 401, (method, path)
+        assert viewer(method, path, payload=payload).status_code == 403, (method, path)
+        res = member(method, path, payload=payload)
+        assert res.status_code != 403, (method, path, res.status_code, res.get_json())
+
+    # Bootstrap exposes restore_points and context_rewrite to Member, never to Viewer.
+    assert member("GET", "/api/sessions/main").status_code == 200
+    assert member("GET", "/api/sessions/ses_main/bootstrap").get_json()["restore_points"] is not None
+    assert member("GET", "/api/sessions/ses_main/bootstrap").get_json()["context_rewrite"] is not None
+    assert viewer("GET", "/api/sessions/ses_main/bootstrap").get_json().get("restore_points") is None
+    assert viewer("GET", "/api/sessions/ses_main/bootstrap").get_json().get("context_rewrite") is None
+
+
+def test_step3_exceptions_remain_refused_for_member(management_http):  # noqa: F811
+    """Voicebox, WeChat QR auto-bind, Agent ACL onboarding and local pairing locks stay Owner-only."""
+    member = management_http("member")
+    viewer = management_http("viewer")
+    owner_only = (
+        ("GET", "/api/settings/experimental/voicebox", None),
+        ("PUT", "/api/settings/experimental/voicebox/enabled", {"enabled": True}),
+        ("POST", "/api/wechat/qr_login/start", {}),
+        ("POST", "/api/wechat/qr_login/poll", {"session_key": "k"}),
+        ("GET", "/api/agent-onboarding", None),
+        ("POST", "/api/agent-onboarding", {}),
+        ("POST", "/api/remote-access/direct/suspend", {}),
+        ("POST", "/api/remote-access/direct/release", {"token": "0" * 32}),
+    )
+    for method, path, payload in owner_only:
+        assert member(method, path, payload=payload).status_code == 403, (method, path)
+        assert viewer(method, path, payload=payload).status_code == 403, (method, path)
+
+
+def test_step3_ipc_and_cli_doors_admit_member_refuse_viewer(management_http):  # noqa: F811
+    from config.v2_config import V2Config
+    from core.handlers.request_preview import preview_caller, require_preview_owner
+    from vibe import mcp_cli
+
+    assert management_http("member")("GET", "/api/session").status_code == 200
+    cloud = V2Config.load().remote_access.vibe_cloud
+    member_ctx = AuthorizationContext(
+        instance_role="member", subject="sub-m", email="m@example.test",
+        instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
+        instance_access_source="organization_group",
+        organization_id="org-1", organization_member_id="membership-member", organization_role="member",
+        is_remote=True,
+    )
+    viewer_ctx = AuthorizationContext(
+        instance_role="viewer", subject="sub-v", email="v@example.test",
+        instance_id=cloud.instance_id, instance_kind=cloud.instance_kind,
+        instance_access_source="organization_group",
+        organization_id="org-1", organization_member_id="membership-viewer", organization_role="member",
+        is_remote=True,
+    )
+
+    caller = preview_caller(member_ctx)
+    assert require_preview_owner(caller).can_manage_instance
+    for check in (
+        lambda: preview_caller(viewer_ctx),
+        lambda: require_preview_owner(None),
+        lambda: require_preview_owner({}),
+    ):
+        try:
+            check()
+        except InstanceAuthorizationError:
+            pass
+        else:
+            raise AssertionError("expected refusal")
+    with invocation_authority(viewer_ctx):
+        try:
+            preview_caller(None)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            raise AssertionError("expected ambient viewer refusal")
+
+    with invocation_authority(member_ctx):
+        assert mcp_cli._admit("member") is None
+    with invocation_authority(viewer_ctx):
+        assert mcp_cli._admit("member") == 1

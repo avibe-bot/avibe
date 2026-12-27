@@ -1,4 +1,4 @@
-"""Owner-only, private-IPC Session request reconstruction. Never a dispatch entry point."""
+"""Manager-gated, private-IPC Session request reconstruction. Never a dispatch entry point."""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +31,7 @@ from vibe.authorization import (
 
 def preview_caller(context: AuthorizationContext | None = None) -> dict[str, Any]:
     """Carry the invocation's explicit Web or ambient CLI authority, never the target Session's."""
-    return ipc_caller(context, 'owner')
+    return ipc_caller(context, 'member')
 
 
 def ipc_caller(context: AuthorizationContext | None, minimum: str) -> dict[str, Any]:
@@ -43,7 +43,7 @@ def ipc_caller(context: AuthorizationContext | None, minimum: str) -> dict[str, 
 
 
 def require_preview_owner(caller: object) -> AuthorizationContext:
-    return require_ipc_role(caller, 'owner')
+    return require_ipc_role(caller, 'member')
 
 
 def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
@@ -177,7 +177,7 @@ def export_preview(preview: RequestPreview, *, requested_context_seq: int | None
 
 async def preview_session_request(controller: Any, context: Any, *, context_seq: int | None) -> Mapping[str, Any]:
     """The private controller boundary; caller authority must already be installed for this operation."""
-    require_instance_role(None, "owner")
+    require_instance_role(None, "member")
     request = await asyncio.to_thread(build_preview_request, controller, context)
     backend = getattr(getattr(controller, "agent_service", None), "agents", {}).get("vibey")
     if backend is None:

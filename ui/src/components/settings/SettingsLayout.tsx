@@ -127,8 +127,8 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
       { path: '/settings/dependencies', labelKey: 'settings.sections.dependencies', icon: Package, ownerOnly: true },
       { path: '/settings/diagnostics', labelKey: 'settings.sections.diagnostics', icon: Stethoscope, ownerOnly: true },
       { path: '/settings/access', labelKey: 'settings.sections.access', icon: ShieldCheck },
-      // Every item in Experimental is Owner-only on the server.
-      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, instanceOwnerOnly: true },
+      // Experimental settings are Member-managed (Voicebox stays Owner-only inside the page).
+      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, ownerOnly: true },
     ],
   },
 ];

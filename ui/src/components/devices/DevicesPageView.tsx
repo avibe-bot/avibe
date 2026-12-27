@@ -340,18 +340,17 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate ? on && (
+      {operate && on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
-      ) : (
-        <button
-          type="button"
-          onClick={actions.onOpenConnection}
-          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <span>{t('devices.reach.connection')}</span>
-          <ChevronRight className="size-4" />
-        </button>
       )}
+      <button
+        type="button"
+        onClick={actions.onOpenConnection}
+        className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span>{t('devices.reach.connection')}</span>
+        <ChevronRight className="size-4" />
+      </button>
     </SettingsPanel>
   );
 }

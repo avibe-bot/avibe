@@ -1237,27 +1237,27 @@ const settingsRoute = () => (
     <Route path="access" element={<PermissionsPage />} />
     <Route
       path="experimental"
-      element={<InstanceOwnerGate><SettingsExperimentalPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsExperimentalPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter"
-      element={<InstanceOwnerGate><SettingsSourceFilterPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log/:entryId"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context"
-      element={<InstanceOwnerGate><ContextRewriteSessionPickerPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewriteSessionPickerPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context/:sessionId"
-      element={<InstanceOwnerGate><ContextRewritePage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewritePage /></InstanceManageGate>}
     />
     <Route
       path="experimental/voicebox"
@@ -1265,7 +1265,7 @@ const settingsRoute = () => (
     />
     <Route
       path="experimental/topics"
-      element={<InstanceOwnerGate><SettingsTopicListPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
     />
   </Route>
 );
