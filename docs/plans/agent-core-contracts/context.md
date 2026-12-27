@@ -355,7 +355,7 @@ applies them:
 - **One repair.** A final response the validator rejects gets exactly one corrective follow-up in the same side turn
   (C-10 §7 step 4): the user message in §11 naming every problem found, joined by "; " (no block, a block that is not
   closed, tags that do not form exactly one block, an empty block, a checkpoint under the floor; a mind that lost its
-  structure or a live Mission entry, or exceeds a section's limit by more than 10% (§10); a memo changed beyond its
+  structure or a live Mission entry, or is still too long under the route's rules (§10); a memo changed beyond its
   checkboxes or past its budget). Its request takes
   the turn's pipeline, budget, policy, and admission like every other request of the turn, and its final response is
   validated again, now only for its block: a second reply without a valid block fails the turn, and files still
@@ -424,7 +424,12 @@ is written, so projection stays a pure function of the rows:
   | `# 3. Key decisions` | | 1,500 tokens |
   | `# 4. Lessons` | | 1,500 tokens |
 
-  These limits, the memo's below, and twice the mind's sum (§10) hold whole on a route of 192,000 tokens and up;
+  These are writing targets, not partitions on a full-size route. At 192,000 tokens and up, a mind of up to 7,000
+  tokens (the file's UTF-8 bytes divided by four, rounded up) stays whole, even when one section exceeds its target.
+  The next request still gives the original targets, 6,000 in all, and the actual section sizes. The revert guard
+  stays at 12,000. Smaller windows keep the separate scaled limits and the previous repair rule (§10).
+
+  These targets, the memo's limit below, and twice the mind's sum (§10) hold whole on a route of 192,000 tokens and up;
   below it each is scaled with the window, `limit * W // 192,000` (at least 1), `W` the route the checkpoint is
   planned on, the way the shown files grow with it: on a 32,000-token route the mind's sections are 166, 333, 250
   and 250 and the memo 500, on an 8,000-token route 41, 83, 62, 62 and 125. Their full 9,000 tokens would take most
@@ -679,7 +684,7 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   | What the file shows | After the one repair |
   | --- | --- |
   | `mind.md` lost its structure: a heading line of the template missing, repeated, or out of order; a live Mission entry gone (below); not a readable file | the latest checkpoint's mind is kept as it was |
-  | a mind section past its limit (§7) | the whole mind is kept in the row, and `summary` shows each such section cut to its limit: every heading line; in Goals, finished entries (`- [x]`, each with the indented lines under it and the blank lines between them) left out from the top, under Mission and then Workstreams, only until the section with that line under it is within its limit; then, unless what is left is within the limit but for that line (text within its limit is never cut to make room for the harness's own line), the head of what is under each heading while the section has room; and once, ending the section, `[Part of this section is left out: finished entries first, then its end. The whole of it is in <path>.]`. When a head cut is still needed and the heading lines and that one line already take the limit (a small route's, §7), they are all the section shows. The path is a read-only copy of the whole mind (`checkpoint_dir`, named by the SHA-256 of its text, published whole before the row commits: a private temporary file, synced, then renamed onto the name, so a failed write leaves nothing there); without `checkpoint_dir` the line is `[Part of this section is left out: finished entries first, then its end.]`. The next checkpoint request gives the whole mind (§11) |
+  | a mind still too long after sharing on a full-size route, or a section past its limit on a smaller one (§7) | the whole mind is kept in the row, and `summary` shows each such section cut to its limit: every heading line; in Goals, finished entries (`- [x]`, each with the indented lines under it and the blank lines between them) left out from the top, under Mission and then Workstreams, only until the section with that line under it is within its limit; then, unless what is left is within the limit but for that line (text within its limit is never cut to make room for the harness's own line), the head of what is under each heading while the section has room; and once, ending the section, `[Part of this section is left out: finished entries first, then its end. The whole of it is in <path>.]`. When a head cut is still needed and the heading lines and that one line already take the limit (a small route's, §7), they are all the section shows. The path is a read-only copy of the whole mind (`checkpoint_dir`, named by the SHA-256 of its text, published whole before the row commits: a private temporary file, synced, then renamed onto the name, so a failed write leaves nothing there); without `checkpoint_dir` the line is `[Part of this section is left out: finished entries first, then its end.]`. The next checkpoint request gives the whole mind (§11) |
   | the mind past twice its limits' sum (12,000 tokens; scaled below a 192,000-token route, §7), however its sections stand: piled up, not condensed | the latest checkpoint's mind is kept as it was |
   | the template untouched | no mind is kept (no repair is asked) |
   | `memo.md` changed beyond its checkboxes: a line not one of the two the harness wrote for its candidate, a line added or missing, or not a readable file | every candidate is kept: more of the user's words, never fewer |
@@ -707,8 +712,11 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   396 consolidations of the pre-merge replay (§11) pass it, 44 of them folds. Before `checkpoint-v5.2` the Mission's entries could never become fewer, so finished ones
   could not be folded and only piled up (§11).
 
-  A section's size triggers a repair only when it exceeds its route's limit by more than 10%, subject to the Goals
-  waiver below. The summary still uses the original limits, and the next request reports the full excess (§11).
+  On a full-size route, only live text still exceeding 7,000 tokens or a draft past the revert guard needs a length
+  repair. To fit, leave out the fewest finished Goals entries from the top (Mission, then Workstreams), never an
+  entry with an indented open task. The marker does not count against live text. Keep the whole draft for the next
+  request and in the copy if cut. If even this fails after one repair, fall back to the section cuts in the table.
+  A smaller route uses the section test: more than 10% over, subject to the Goals waiver below.
   A length repair names each section past its limit with its size, its limit, how much to take out (the excess and a
   twentieth of the limit more: a model that takes out just the excess, by its own count, lands a few tokens past the
   limit again), and its own way to condense
