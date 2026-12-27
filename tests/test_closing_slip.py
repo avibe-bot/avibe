@@ -216,3 +216,18 @@ async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_pa
     await harness.agent.handle_message(harness.request('What is it?', **ASKED))
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
+
+
+async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    from modules.agents.vibey.agent import VibeyAgent
+
+    monkeypatch.setattr(VibeyAgent, '_keep_plans', lambda self, run, plans: ['Your plan "a" was not kept: its time has passed.'])
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"a": {"at": "1", "message": "x"}}}'))], [Done(assistant(''))]], session_id=SID)
+    first = harness.request('Go on', **FROM_A_TASK)
+    await harness.agent.handle_message(first)
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, 'turn_next') == ['Your plan "a" was not kept: its time has passed.']
+        assert closing_slip.untold(conn, SID, _turn(first.context)) == []
+    await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, 'turn_after_that') == []
