@@ -96,7 +96,6 @@ from storage.background import (
     run_update_event_transaction,
 )
 from storage.session_reclaim import reconcile_explicit_overrides
-from storage.session_delegations import has_dispatch_pair
 from storage.models import (
     DELIVERY_SESSION_ORDER_PREDICATE,
     agent_runs,
@@ -4119,20 +4118,7 @@ class SessionTurnManager:
                 )
             )
             for spec in harness_sources:
-                hint_spec = spec
-                if (
-                    "suppress_report_hint" not in spec
-                    and str(spec.get("source_kind") or "").strip() == "agent"
-                ):
-                    hint_spec = {
-                        **spec,
-                        "suppress_report_hint": has_dispatch_pair(
-                            conn,
-                            sender_session_id=receiver_session_id,
-                            recipient_session_id=str(spec.get("source_actor") or "").strip(),
-                        ),
-                    }
-                harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
+                harness_hints.append(harness_hint(spec, receiver=receiver_session_id))
             late, whose = {}, {}
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_facts, whose_note

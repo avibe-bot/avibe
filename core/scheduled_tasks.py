@@ -130,7 +130,6 @@ from storage.background import (
 from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, TOPIC_INPUT, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
-from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 
@@ -5274,16 +5273,6 @@ class ScheduledTaskService:
         )
         if isinstance(parent_resource_context, Mapping):
             callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = dict(parent_resource_context)
-        if status == "canceled" and isinstance(run_metadata, Mapping) and run_metadata.get("quota_stopped"):
-            # The stored line names a stopping Session; to that Session it reads "you".
-            from storage.quota_callers import stopped_for
-
-            own = stopped_for({"metadata": dict(run_metadata), "result_text": run["result_text"]}, callback_session_id)
-            return enqueue_session_callback(
-                self.request_store, session_id=callback_session_id, message=own or run["result_text"],
-                source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
-                metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
-            )
         if isinstance(run_metadata, Mapping) and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
             return None  # The sender already got the withdrawal result.
         if status not in {"failed", "canceled"}:
@@ -8866,12 +8855,6 @@ class ScheduledTaskService:
         )
         source_kind = (metadata or {}).get("source_kind")
         source_actor = (metadata or {}).get("source_actor")
-        suppress_report_hint = await self._store_step(
-            self._has_dispatch_pair,
-            source_kind=source_kind,
-            dispatcher_session_id=session_id,
-            recipient_session_id=source_actor,
-        )
 
         return MessageContext(
             user_id=session_target_context["user_id"],
@@ -8945,7 +8928,6 @@ class ScheduledTaskService:
                 "callback_session_id": (metadata or {}).get("callback_session_id"),
                 "callback_mode": (metadata or {}).get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY),
                 "no_reply": bool((metadata or {}).get(AGENT_RUN_NO_REPLY_METADATA_KEY)),
-                "suppress_report_hint": suppress_report_hint,
                 "suppress_delivery": bool(target_info.suppress_delivery) if target_info else False,
                 "agent_session_target": (
                     {
@@ -8968,31 +8950,6 @@ class ScheduledTaskService:
                 ),
             },
         )
-
-    def _has_dispatch_pair(
-        self,
-        *,
-        source_kind: Any,
-        dispatcher_session_id: Optional[str],
-        recipient_session_id: Optional[str],
-    ) -> bool:
-        """Probe the accepted dispatch ledger for a reverse Session pair."""
-
-        dispatcher = str(dispatcher_session_id or "").strip()
-        recipient = str(recipient_session_id or "").strip()
-        if str(source_kind or "").strip() != "agent":
-            return False
-        if not dispatcher or not recipient or dispatcher == recipient:
-            return False
-        backend = self.request_store.sqlite_backend
-        if backend is None:
-            return False
-        with backend.engine.connect() as conn:
-            return has_dispatch_pair(
-                conn,
-                sender_session_id=dispatcher,
-                recipient_session_id=recipient,
-            )
 
     def _definition_display_fields(
         self, definition_id: Optional[str]

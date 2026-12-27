@@ -10213,7 +10213,7 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
     assert activity_store.list_activities() == []
 
 
-@pytest.mark.parametrize('waiter', ['own', 'sync', 'other'])
+@pytest.mark.parametrize('waiter', ['own', 'other'])
 def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch, waiter):
     # The command already told its author. The usual cancellation callback would
     # start a redundant Turn. Neither it nor a different waiter answers for the target.
@@ -10221,7 +10221,6 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     from storage.agent_session_rows import reserve_write_lock
     from storage.background_turn_runs import run_update_event_transaction
     from config.json_time import utc_now
-    from vibe.cli_agent import _wait_for_run_result
 
     caller = _make_avibe_session(monkeypatch, tmp_path)
     target = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_box_target')
@@ -10230,7 +10229,7 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     requests = TaskExecutionStore()
     request = requests.enqueue_agent_run(
         session_id=target, message='private', agent_name='worker', callback_session_id=callback,
-        callback_active=waiter != 'sync', source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
+        source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
     )
     service = ScheduledTaskService(
         controller=_avibe_controller_double(
@@ -10243,8 +10242,6 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     with run_update_event_transaction(requests.sqlite_backend.engine) as conn:
         reserve_write_lock(conn)
         assert withdraw(conn, caller, number=number, now=utc_now())['ok']
-    if waiter == 'sync':
-        assert asyncio.run(_wait_for_run_result(requests, request.id, wait_timeout=1))['status'] == 'canceled'
     asyncio.run(service._drain_callbacks())
     asyncio.run(service._drain_callbacks())
     callbacks = [r for r in requests.list_runs() if r['source_kind'] == 'callback']

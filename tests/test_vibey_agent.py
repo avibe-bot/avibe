@@ -2366,7 +2366,7 @@ async def test_silent_only_result_completes_without_forced_retry_or_notice(
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = (
-        "[Harness: read receipt]\nRead." if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
+        "[Harness: product is idle, your 1 has no answer]\n" if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
     )
     human_input = "Please answer"
     human_kind = "original" if input_kind == "dictated" else input_kind
@@ -3962,7 +3962,8 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     engine, speech_partner, tmp_path,
 ):
     """Two calls may share a response sequence; use ledger order, never the last reply fallback."""
-    from storage import session_delegations, turn_speech
+    from core.speech import spoken
+    from storage import session_delegations
 
     harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
     request = harness.request('answer', author='harness')
@@ -4001,8 +4002,9 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
                 id=source, run_type='agent_run', status='completed', agent_name='vibey', session_id='ses_main',
                 source_kind=source, source_actor=actor, delivery_id=delivery,
                 created_at=NOW, updated_at=NOW, metadata_json='{}'))
-            assert turn_speech.run_outcome(conn, source) == dict(handle='main', numbers=expected, addressed=bool(actor))
-            assert session_delegations.dispatched_turn_reply(conn, source) == ''
+            turn = conn.execute(session_delegations.dispatched_turn_query(source)).mappings().one()
+            wrote = [s.number for s in spoken(conn, turn['id']) if actor and s.kind == 'session' and s.destination == actor]
+            assert wrote == expected
 
 
 def _recorded_pushes(monkeypatch) -> list[dict]:

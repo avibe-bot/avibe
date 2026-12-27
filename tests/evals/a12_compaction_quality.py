@@ -301,8 +301,7 @@ def write_fixture(root: Path, window: int) -> None:
 
 
 def vibe(command: Sequence[str], *args: str) -> dict:
-    """One CLI call's JSON. A synchronous Agent run must have succeeded: one that failed, was canceled, or is still
-    running when the wait ends (detached) would let the next Turn read the previous Turn's reply."""
+    """One CLI call's JSON."""
     result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=TURN_TIMEOUT_S + 60)
     try:
         payload = json.loads(result.stdout)
@@ -310,9 +309,27 @@ def vibe(command: Sequence[str], *args: str) -> dict:
         raise SystemExit(f"vibe {' '.join(args[:2])} printed no JSON: {result.stderr.strip()[:500]}") from error
     if not payload.get("ok", False):
         raise SystemExit(f"vibe {' '.join(args[:2])} failed: {json.dumps(payload)[:800]}")
-    if "--sync" in args and (payload.get("run") or {}).get("status") != "succeeded":
-        raise SystemExit(f"vibe agent run did not succeed: {json.dumps(payload.get('run'))[:800]}")
     return payload
+
+
+def ended(command: Sequence[str], session_id: str) -> None:
+    """Its newest Run must have succeeded: one that failed, was canceled or is still running would let the next Turn read
+    the previous Turn's reply."""
+    deadline = time.monotonic() + TURN_TIMEOUT_S
+    while True:
+        run = vibe(command, "runs", "list", "--session-id", session_id, "--limit", "1")["runs"][0]
+        if run["status"] == "succeeded":
+            return
+        if run["status"] in {"failed", "canceled"} or time.monotonic() >= deadline:
+            raise SystemExit(f"the Turn did not succeed: {json.dumps(run)[:800]}")
+        time.sleep(2)
+
+
+def say(command: Sequence[str], session_id: str, message: str) -> None:
+    sent = subprocess.run([*command, "send", session_id], input=message, capture_output=True, text=True, timeout=60)
+    if sent.returncode:
+        raise SystemExit(f"vibe send failed: {sent.stderr.strip()[:500]}")
+    ended(command, session_id)
 
 
 def model_window(model: str) -> tuple[int, int]:
@@ -452,10 +469,11 @@ def run(args: argparse.Namespace) -> tuple[dict, bool]:
 
     def turn(message: str) -> None:
         nonlocal session_id
-        target = ("--session-id", session_id) if session_id else ("--agent", agent, "--create-session", "--cwd", str(root))
-        payload = vibe(command, "agent", "run", *target, "--sync", "--no-callback",
-                       "--wait-timeout", str(TURN_TIMEOUT_S), "--message", message)
-        session_id = session_id or payload["session_id"]
+        if session_id:
+            say(command, session_id, message)
+        else:
+            session_id = vibe(command, "agent", "run", "--agent", agent, "--cwd", str(root), "--message", message)["run"]["session_id"]
+            ended(command, session_id)
         transcript.append({"message": message, "reply": rows.last_result(session_id)})
 
     def carried() -> int:
@@ -483,8 +501,7 @@ def run(args: argparse.Namespace) -> tuple[dict, bool]:
         answer, probe_calls = "", None
         if not problems:  # an invalid run is not probed
             mark = rows.mark()
-            vibe(command, "agent", "run", "--session-id", session_id, "--sync", "--no-callback",
-                 "--wait-timeout", str(TURN_TIMEOUT_S), "--message", PROBE)
+            say(command, session_id, PROBE)
             answer, probe_calls = rows.last_result(session_id), rows.tool_results(session_id, mark)
             if probe_calls:
                 problems.append(f"the probe ran {probe_calls} tool(s) instead of answering from memory")

@@ -186,7 +186,6 @@ HARNESS_SOURCE_FIELDS = (
     "callback_session_id",
     "callback_mode",
     "no_reply",
-    "suppress_report_hint",
     "im_origin",
     "message_number",
     "answers",
@@ -436,7 +435,7 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
         sender = ""
     if spec.get("no_reply") is True:
         return no_reply_hint(has_sender=bool(sender))
-    if not sender or spec.get("suppress_report_hint") is True:
+    if not sender:
         return ""
     command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
     return (
