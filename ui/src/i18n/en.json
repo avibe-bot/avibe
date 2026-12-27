@@ -10600,6 +10600,10 @@
     },
     "ended": "Topic ended",
     "endedPlaceholder": "Write here and the topic comes back",
+    "swipe": {
+      "end": "End",
+      "archive": "Archive"
+    },
     "menu": {
       "end": "End topic",
       "move": "Move to…",
