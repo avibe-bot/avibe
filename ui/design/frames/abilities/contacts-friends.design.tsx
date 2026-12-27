@@ -87,7 +87,7 @@ const designFrames = frames([
   phoneFrame('book-friends', '通讯录 · 好友、申请与已拉黑', <FriendsBookScene />),
   phoneFrame('requests', '通讯录 · 好友申请（收到与提议）', <FriendsRequestsScene />),
   phoneFrame('friend-card', '通讯录 · 外面好友的名片', <FriendCardScene variant="outside" />),
-  phoneFrame('friend-card-menu', '通讯录 · 好友名片的更多操作', <FriendCardScene variant="outside" menu />),
+  { ...phoneFrame('friend-card-menu', '通讯录 · 好友名片的更多操作', <FriendCardScene variant="outside" />), click: ['[data-friend-menu]'] },
   phoneFrame('friend-card-own', '通讯录 · 我的另一台 Avibe 名片', <FriendCardScene variant="own" />),
   phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的好友名片', <FriendCardScene variant="stopped" />),
   phoneFrame('sent-card', '通讯录 · 发出的好友申请', <SentRequestCardScene />),
