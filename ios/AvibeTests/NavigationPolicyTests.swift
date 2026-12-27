@@ -4438,7 +4438,14 @@ final class NavigationPolicyTests: XCTestCase {
             if await condition() {
                 return
             }
-            try await Task.sleep(for: .milliseconds(50))
+            // Use libdispatch's main-queue timer rather than Task.sleep, which
+            // has fired 100–392 s late on CI simulators (see WebKitReadiness).
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                    continuation.resume()
+                }
+            }
+            try Task.checkCancellation()
         }
         XCTFail(
             "\(description) did not become true within \(timeout).",
