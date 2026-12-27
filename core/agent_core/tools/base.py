@@ -38,7 +38,8 @@ class CallInstance:
 
     session_id: str
     response_id: str
-    response_seq: int
+    #: None: a command of another backend than Vibey. It has no response here, and ``response_id`` is its Turn.
+    response_seq: int | None
     tool_call_id: str
 
 

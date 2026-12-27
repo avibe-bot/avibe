@@ -8,6 +8,9 @@ from secrets import token_hex
 from core.agent_core.tools.base import CallInstance
 
 ENV = 'AVIBE_SPEECH_CALL'
+#: What every shell of another backend than Vibey carries. Nobody can tell there which command belongs to which step, so a
+#: word belongs to the Turn its Session has running, also that of a process in the background (Product, 2026-12-27).
+TURN = 'turn'
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -38,6 +41,26 @@ def live_shell(token):
         if live_call(*binding):
             return binding
     return None
+
+
+def _of_the_turn(conn, sid, key) -> CallInstance | None:
+    """The Turn a command of another backend speaks in; asked again with the same key, the one it has spoken in."""
+    from storage import turn_speech
+    from storage.message_deliveries import active_turn
+
+    turn = conn.exec_driver_sql('SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
+    if not turn and (live := active_turn(conn, sid)) and live['backend'] != 'vibey' and turn_speech.marked(conn, live['id']):
+        turn = live['id']
+    return CallInstance(sid, turn, None, key) if turn else None
+
+
+def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
+    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one."""
+    if token != TURN:
+        return token, _identity(token) if token else None
+    with engine.connect() as conn:
+        call = _of_the_turn(conn, sid, key) if sid and key else None
+    return (TURN, call) if call else (None, None)
 
 
 def _identity(token: str) -> CallInstance | None:
@@ -89,11 +112,10 @@ def send_room(controller, request) -> dict | None:
     handle = rooms.address_of(sid) if sid else None
     raw = args['address']
     name, _, suffix = raw.strip().partition('/')
-    token = args.get('speech_call')
-    call = _identity(token) if token else None
+    engine = get_cached_sqlite_engine()
+    token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
-    engine = get_cached_sqlite_engine()
     if name == sid != handle:
         # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
         # its full id names itself as somebody else would: a letter.
@@ -132,10 +154,10 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
     from storage.background import run_update_event_transaction
 
     try:
-        prepared = prepare_reply_media(text) if token in _shells else None
+        prepared = prepare_reply_media(text) if token == TURN or token in _shells else None
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            binding = live_shell(token)
+            binding = (call.response_id, call) if token == TURN and speech.runs(conn, call) else live_shell(token)
             if binding and binding[1] == call:
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
@@ -149,8 +171,7 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
     """``vibe topic new``: the topic and its first words, or neither."""
-    token = args.speech_call
-    call = _identity(token) if token else None
+    token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
     if not call or call.session_id != sid:
         with engine.connect() as conn:
             return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
