@@ -418,7 +418,7 @@ class SQLiteTranscriptStore:
                     "files": [list(item) for item in rendered.files],
                     **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
                     **({"quoted_body": True} if rendered.quoted_body else {}),
-                    **({"letters": list(rendered.letters)} if rendered.letters else {}),
+                    **({"line": rendered.line, "letters": list(rendered.letters)} if rendered.letters else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the

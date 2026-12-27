@@ -126,7 +126,7 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
     assert meta.render(text, app.config).startswith(
-        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member]'
+        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member, 20'
     )
     async with bot_im_indicators(app, execution):
         await send(app)  # duplicate after acceptance

@@ -658,6 +658,19 @@ def stamp_room_number(message: Any, address: str, number: int | None) -> Any:
 
 
 @dataclass(frozen=True)
+class ComposedInput:
+    """An input as the model gets it, and what of it is Avibe's. Only who writes it can tell: a body may say the same words."""
+
+    text: str
+    #: All that stands before the body.
+    header: str = ""
+    #: The one line of facts in it.
+    line: str = ""
+    #: The sentences, and the line if it names a topic, that need not come again while the model sees them (``storage.in_sight``).
+    said: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class AgentInputMetadata:
     """Stable sender facts; the clock and display switches are evaluated on send.
 
@@ -724,14 +737,6 @@ class AgentInputMetadata:
             return ()
         return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
 
-    def said(self, header: str) -> tuple[str, ...]:
-        """What of these lines need not be said again while the model sees them (``storage.in_sight``)."""
-        lines = header.splitlines()
-        hint = f"[{self.room.hint}]" if self.room and self.room.hint else None
-        sentences = [line for line in dict.fromkeys(lines) if line in HOW_SENTENCES or line == hint]
-        named = [line for line in lines if self.room and self.room.title and line.startswith(f"[Topic {self.room.address}")]
-        return (*named[-1:], *sentences)
-
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
         facts, how = [], []
@@ -747,6 +752,9 @@ class AgentInputMetadata:
         return facts, how
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
+        return self.compose(text, config, now=now).text
+
+    def compose(self, text: str, config: Any, *, now: datetime | None = None) -> ComposedInput:
         """One line of facts, the sentences the model does not see any more, then what belongs to this input alone."""
         current = now or datetime.now().astimezone()
         with_time = getattr(config, "include_time_info", True)
@@ -755,12 +763,14 @@ class AgentInputMetadata:
         if self.stop_fact:
             lines.append(self.stop_fact)
         lines.extend(self.plans)
+        before = len(lines)
         unread = unread_total(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
         waiting = [f"{unread} unread"] if unread else []
         if self.quotes:
             waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         how: list[str] = []
         own: list[str] = []
+        title = None
         body = text
         if self.room:
             facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
@@ -802,8 +812,9 @@ class AgentInputMetadata:
                 lines.append(f"[{'Now' if with_time else 'Input'}: {', '.join(facts)}]")
         if unread:
             how.append(UNREAD_HOW)
-        lines.extend(own)
-        lines.extend(sentence for sentence in dict.fromkeys(how) if sentence not in self.in_sight)
+        facts_line = lines[before] if len(lines) > before else ""
+        sentences = [sentence for sentence in dict.fromkeys(how) if sentence not in self.in_sight]
+        lines.extend([*own, *sentences])
         for reply in self.replies:
             if line := reply.line(with_time):
                 lines.append(line)
@@ -811,4 +822,5 @@ class AgentInputMetadata:
             lines.append(self.quoted)
         if not self.room and self.quotes_body():
             body = quote_forged_headers(body)
-        return "\n".join([*lines, body]) if lines else body
+        header = "\n".join([*lines, ""]) if lines else ""
+        return ComposedInput(header + body, header, facts_line, (*([facts_line] if title else []), *sentences))

@@ -424,7 +424,10 @@ def _batch_harness_sources(leader: dict[str, Any], payloads: list[dict[str, Any]
     if live:
         return live
     kept = (leader.get("metadata") or {}).get("merged_harness_sources")
-    return [spec for spec in kept if isinstance(spec, dict)] if isinstance(kept, list) else []
+    if isinstance(kept, list):
+        return [spec for spec in kept if isinstance(spec, dict)]
+    alone = (_scheduled_provenance(leader) or {}).get("platform_specific")  # A single one is on its Message as it was.
+    return [alone] if isinstance(alone, dict) else []
 
 
 def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
