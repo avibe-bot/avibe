@@ -1,4 +1,4 @@
-name: Published wheel page continuity
+name: Linux wheel with source record
 on:
   push:
     branches: [ci/published-pages]
@@ -6,46 +6,34 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE_REVISION: e8406fdde1b97a74ce5a4061f15e6b8389b0d217
-  TARGET_DIGEST: a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a
+  SOURCE_REVISION: 8360bc95a5adea16f1cdd83149b1eb46f21ee0ee
+  TARGET_DIGEST: trial
 jobs:
-  pages:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: env.TARGET_DIGEST == 'trial'
         with:
+          repository: avibe-bot/avibe
           ref: ${{ env.SOURCE_REVISION }}
-          persist-credentials: false
+          fetch-depth: 2
           path: product
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '26.13.1'
-      - name: Prepare the existing picture instrument
-        working-directory: ui
-        run: |
-          npm ci --silent
-          npx --no-install playwright install --only-shell chromium
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
-      - name: Prepare verified native bundle
-        if: env.TARGET_DIGEST == 'trial'
+      - name: Bind checkout and job and prepare verified native bundle
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python .github/published/stage.py bundle
-      - name: Build trial wheel
-        if: env.TARGET_DIGEST == 'trial'
+        run: python .github/published/package_wheel.py inputs
+      - name: Build packaged UI
         working-directory: product/ui
         run: |
           npm ci --silent
@@ -53,5 +41,13 @@ jobs:
           python -m pip install --quiet build
         env:
           CI: 'true'
-      - name: Measure both surfaces in one home
-        run: python .github/published/stage.py check
+      - name: Build wheel and record contents
+        run: python .github/published/package_wheel.py wheel
+      - name: Upload wheel, native archive and provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x64-wheel-${{ env.SOURCE_REVISION }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
