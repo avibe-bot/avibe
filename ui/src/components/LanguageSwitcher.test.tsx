@@ -92,6 +92,27 @@ describe('LanguageSwitcher menu', () => {
   });
 });
 
+describe('LanguageSwitcher over a sheet', () => {
+  it('closes on a press beside it and takes that press for itself', async () => {
+    const closeSheet = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <button type="button" data-testid="backdrop" onClick={closeSheet} />
+        <LanguageSwitcher />
+      </ToastProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'language.en' }));
+    // The sheet's backdrop takes no pointer while the menu is open, so the press lands on the page.
+    await expect(user.click(screen.getByTestId('backdrop'))).rejects.toThrow(/pointer-events/);
+    await userEvent.setup({ pointerEventsCheck: 0 }).click(document.documentElement);
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(closeSheet).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId('backdrop'));
+    expect(closeSheet).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('LanguageSwitcher role-aware persistence', () => {
   it('keeps a member browser preference without reading or writing the instance default', async () => {
     authorization.capabilities.can_manage_instance = false;

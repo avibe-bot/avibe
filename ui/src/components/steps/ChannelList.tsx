@@ -1769,6 +1769,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 hover
                 collisionPadding={8}
                 label={t('channelList.cantFindChannel')}
+                className="rounded focus-visible:ring-2 focus-visible:ring-ring"
+                contentClassName="whitespace-pre-line"
                 trigger={(
                   <span className="flex cursor-help items-center gap-1 text-[12px] text-muted">
                     <HelpCircle size={13} />
@@ -2200,6 +2202,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               hover
               collisionPadding={8}
               label={t('channelList.cantFindChannel')}
+              className="rounded focus-visible:ring-2 focus-visible:ring-ring"
+              contentClassName="whitespace-pre-line"
               trigger={(
                 <span className="flex cursor-help items-center gap-1 text-sm text-muted">
                   <HelpCircle size={14} />

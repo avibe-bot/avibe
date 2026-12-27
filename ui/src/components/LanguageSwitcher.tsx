@@ -14,7 +14,8 @@ interface LanguageSwitcherProps {
 
 const shortLabel = (code: string) => (code === 'zh' ? '中' : code.slice(0, 2).toUpperCase());
 
-/** The menu is a popover: it finds its own place on the screen, also from a corner of a phone's sheet. */
+/** The menu is a popover: it finds its own place on the screen, also from a corner of a phone's sheet.
+ *  Modal, so the tap that closes it does nothing else: beside it lies the sheet's own backdrop. */
 export const LanguageSwitcher: React.FC<LanguageSwitcherProps> = ({ variant = 'label' }) => {
   const { languages, current: currentLang, select } = useLanguageSelection();
   const [isOpen, setIsOpen] = useState(false);
@@ -26,7 +27,7 @@ export const LanguageSwitcher: React.FC<LanguageSwitcherProps> = ({ variant = 'l
 
   const round = variant === 'icon-round';
   return (
-    <Popover open={isOpen} onOpenChange={setIsOpen}>
+    <Popover modal open={isOpen} onOpenChange={setIsOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"

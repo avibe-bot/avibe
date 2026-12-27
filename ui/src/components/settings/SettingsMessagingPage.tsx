@@ -203,6 +203,7 @@ export const SettingsMessagingPage: React.FC = () => {
                   hover
                   collisionPadding={8}
                   label={t('dashboard.audioTranscription')}
+                  className="rounded-full focus-visible:ring-2 focus-visible:ring-ring"
                   trigger={<HelpCircle className="size-3.5 cursor-help text-muted/60" />}
                   content={t('dashboard.audioTranscriptionRequiresRemoteAccessTooltip')}
                 />

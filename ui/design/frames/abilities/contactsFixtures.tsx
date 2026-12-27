@@ -185,7 +185,7 @@ export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
     <DesktopScreen
       page={
         <ContactsPageView
-              partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
+          partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
           selectedHandle={opened ? release.handle : null}
           detailOpen={opened}
