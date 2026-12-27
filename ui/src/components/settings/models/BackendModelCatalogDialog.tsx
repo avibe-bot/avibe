@@ -1010,12 +1010,20 @@ export const BackendModelCatalogDialog: React.FC<{
                     const activeModel = draft.find((entry) => entry.id === activeId);
                     if (!activeModel) return null;
                     return (
-                      <div className="model-hub-catalog-row model-hub-drag-overlay flex min-w-0 flex-col justify-center">
+                      <div aria-hidden="true" className="model-hub-catalog-row model-hub-drag-overlay flex min-w-0 flex-col justify-center">
                         <div className="flex min-w-0 flex-1 items-center gap-3">
                           <span className="model-hub-catalog-grip">
                             <GripVertical className="model-hub-catalog-grip-icon" aria-hidden="true" />
                           </span>
                           {rowBody(activeModel)}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="model-hub-catalog-action">
+                              <Pencil className="size-[15px]" aria-hidden="true" />
+                            </span>
+                            <span className="model-hub-catalog-action model-hub-catalog-action--danger">
+                              <Trash2 className="size-[15px]" aria-hidden="true" />
+                            </span>
+                          </div>
                         </div>
                       </div>
                     );

@@ -130,6 +130,23 @@ describe('dragging a phone sheet', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it('recognizes a hold handle through its descendant ordinal and pre-activation active cursor', () => {
+    const onDismiss = vi.fn();
+    mount(
+      onDismiss,
+      <button type="button" data-drag-handle={DRAG_HANDLE_HOLD} style={{ cursor: 'grabbing', touchAction: 'manipulation' }}>
+        <span data-testid="ordinal" style={{ cursor: 'grab' }}>1</span>
+      </button>,
+    );
+    const ordinal = screen.getByTestId('ordinal');
+    touch('touchstart', 100, 0, ordinal);
+    touch('touchmove', 110, 8, ordinal);
+    touch('touchmove', 400, 16, ordinal);
+    expect(sheet.style.translate).toBe('0 290px');
+    touch('touchend', 400, 20, ordinal);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it('still blocks sheet pull on an immediate-drag grab handle', () => {
     const onDismiss = vi.fn();
     mount(

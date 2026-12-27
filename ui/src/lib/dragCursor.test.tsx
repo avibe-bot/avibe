@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DRAGGING_ATTRIBUTE,
   beginWindowDrag,
-  cancelActiveDndKitDrag,
   useWindowDragCursor,
 } from './dragCursor';
 
@@ -62,20 +61,5 @@ describe('window drag cursor attribute', () => {
     expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(true);
     second();
     expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(false);
-  });
-
-  it('cancels dnd-kit sensors via window visibilitychange without firing document listeners', () => {
-    const winListener = vi.fn();
-    const docListener = vi.fn();
-    window.addEventListener('visibilitychange', winListener);
-    document.addEventListener('visibilitychange', docListener);
-    try {
-      cancelActiveDndKitDrag();
-      expect(winListener).toHaveBeenCalledTimes(1);
-      expect(docListener).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener('visibilitychange', winListener);
-      document.removeEventListener('visibilitychange', docListener);
-    }
   });
 });

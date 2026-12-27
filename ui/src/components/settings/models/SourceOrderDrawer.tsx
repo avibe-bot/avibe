@@ -388,12 +388,17 @@ export const SourceOrderDrawer: React.FC<{
                         if (activeIndex < 0) return null;
                         const activeSource = ordered[activeIndex];
                         return (
-                          <div className="model-hub-order-row model-hub-order-row--ordered model-hub-drag-overlay">
+                          <div aria-hidden="true" className="model-hub-order-row model-hub-order-row--ordered model-hub-drag-overlay">
                             <span className="model-hub-order-handle">
                               <GripVertical aria-hidden />
                               <span className={cn('model-hub-order-ordinal', activeIndex === 0 && 'is-first')}>{activeIndex + 1}</span>
                             </span>
                             <SourceIdentity source={activeSource} />
+                            <span className="model-hub-order-row-actions">
+                              <span className={cn('inline-flex items-center justify-center text-muted model-hub-route-action model-hub-order-row-action', activeIndex === 0 && 'opacity-50')}><ArrowUp aria-hidden /></span>
+                              <span className={cn('inline-flex items-center justify-center text-muted model-hub-route-action model-hub-order-row-action', activeIndex === ordered.length - 1 && 'opacity-50')}><ArrowDown aria-hidden /></span>
+                              <span className="inline-flex items-center justify-center text-muted model-hub-route-action model-hub-order-row-action"><Minus aria-hidden /></span>
+                            </span>
                           </div>
                         );
                       }}

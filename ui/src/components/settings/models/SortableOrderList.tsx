@@ -5,14 +5,15 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import {
-  DndContext, DragOverlay, KeyboardSensor, MouseSensor, TouchSensor, closestCenter,
+  DndContext, DragOverlay, KeyboardSensor, closestCenter,
   defaultDropAnimationSideEffects, useSensor, useSensors, type Announcements, type Modifier,
 } from '@dnd-kit/core';
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useTranslation } from 'react-i18next';
 
-import { DRAG_HANDLE_HOLD, cancelActiveDndKitDrag, useWindowDragCursor } from '@/lib/dragCursor';
+import { CancelableMouseSensor, CancelableTouchSensor, cancelActivePointerSensors } from '@/lib/dndSensors';
+import { DRAG_HANDLE_HOLD, useWindowDragCursor } from '@/lib/dragCursor';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useReducedMotion } from '@/lib/motion';
 import { useSortableItems } from '@/lib/sortableItems';
@@ -30,7 +31,7 @@ export type PointerSortableHandle = {
   onPointerDown?: React.PointerEventHandler<HTMLButtonElement>;
 };
 
-export const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
 
 const holdPress: React.PointerEventHandler<HTMLElement> = (event) => selectNothingWhileHeld(event);
 
@@ -43,10 +44,10 @@ const SILENT_DND_ANNOUNCEMENTS: Announcements = {
   onDragCancel: () => undefined,
 };
 
-export function usePointerSortableSensors() {
+function usePointerSortableSensors() {
   return useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
+    useSensor(CancelableMouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(CancelableTouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
   );
 }
 
@@ -69,7 +70,7 @@ export const PointerSortableList: React.FC<{
   const sensors = usePointerSortableSensors();
   const ids = useSortableItems(items);
   const [activeId, setActiveId] = React.useState<string | null>(null);
-  const dragCursor = useWindowDragCursor(cancelActiveDndKitDrag);
+  const dragCursor = useWindowDragCursor(cancelActivePointerSensors);
 
   React.useEffect(() => () => {
     if (draggingRef) draggingRef.current = false;
@@ -223,10 +224,14 @@ export function SortableOrderList<Row>({
   children: (row: Row, index: number, handle: OrderDragHandle) => React.ReactNode;
 }) {
   const { t } = useTranslation();
-  const dragCursor = useWindowDragCursor(cancelActiveDndKitDrag);
+  const dragLostRef = React.useRef(false);
+  const dragCursor = useWindowDragCursor(() => {
+    dragLostRef.current = true;
+    cancelActivePointerSensors();
+  });
   const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
+    useSensor(CancelableMouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(CancelableTouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
       keyboardCodes: { start: ['Space'], cancel: ['Escape'], end: ['Space'] },
@@ -269,10 +274,19 @@ export function SortableOrderList<Row>({
           onDragCancel: ({ active }) => t('settings.models.tools.order.dragCancelled', { source: name(active.id) }),
         },
       }}
-      onDragStart={() => dragCursor.start()}
-      onDragCancel={() => dragCursor.end()}
-      onDragEnd={({ active, over }) => {
+      onDragStart={() => {
+        dragLostRef.current = false;
+        dragCursor.start();
+      }}
+      onDragCancel={() => {
+        dragLostRef.current = false;
         dragCursor.end();
+      }}
+      onDragEnd={({ active, over }) => {
+        const lost = dragLostRef.current;
+        dragLostRef.current = false;
+        dragCursor.end();
+        if (lost) return;
         const from = ids.indexOf(String(active.id));
         const to = ids.indexOf(String(over?.id));
         if (from < 0 || to < 0 || from === to) return;

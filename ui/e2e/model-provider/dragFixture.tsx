@@ -82,7 +82,7 @@ const makeSupply = (): AgentSupply => ({
   catalog_models: savedCatalog,
 });
 
-export function installDragFixtureApi(): void {
+if (params.get('view') === 'drag') {
   modelsApi.listSources = async () => dragSources;
   modelsApi.getAgentChain = async () => savedChain;
   modelsApi.getAgentProvenance = async () => null;

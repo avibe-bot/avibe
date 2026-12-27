@@ -61,18 +61,6 @@ export function beginWindowDrag(onLost?: () => void): () => void {
 }
 
 /**
- * Ask any active `@dnd-kit/core` sensor to cancel its drag. Both `AbstractPointerSensor`
- * and `KeyboardSensor` register a `visibilitychange` cancel listener on `window` (whereas
- * browsers dispatch real `visibilitychange` on `document`, without bubbling), so a
- * non-bubbling event on `window` cancels the sensor cleanly without triggering Escape
- * handlers or `document` visibility listeners.
- */
-export function cancelActiveDndKitDrag(): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(new Event('visibilitychange'));
-}
-
-/**
  * Manages the root `data-dragging` attribute for one drag surface, ensuring
  * cleanup on drop, cancel, unmount, and window pointer/focus loss.
  */

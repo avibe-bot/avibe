@@ -52,6 +52,8 @@ const EXIT_PROPERTIES = ['--sheet-drag', '--sheet-exit-duration', '--sheet-exit-
 
 /** Inputs and editors keep their own touch (selecting, scrolling a field). */
 const OWN_TOUCH = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [data-sheet-no-drag]';
+/** Hold-to-drag handles share touches with the sheet until a resting finger activates `data-dragging`. */
+const HOLD_HANDLE = `[${DRAG_HANDLE_ATTRIBUTE}="${DRAG_HANDLE_HOLD}"]`;
 
 /** Whether a `touch-action` leaves vertical moves to the browser, and so not to a gesture of the page's own
  *  (an image stage that pans and zooms, a drag handle: `none`). */
@@ -61,22 +63,20 @@ const browserPansVertically = (touchAction: string) =>
 /** Whether a touch at `target` inside `sheet` may drag it: `both` ways where nothing scrolls under it,
  *  only `down` from a scroller at its top, and `none` from a scroller scrolled down, from a field, or from
  *  anything that handles its own touch: a stage that pans (its `touch-action`), an active drag, or an
- *  immediate drag handle (its `grab` cursor). Hold-to-drag handles (`data-drag-handle="hold"`) share the
- *  touch: a quick swipe scrolls or pulls the sheet, while a resting finger activates `data-dragging` and
- *  hands off from sheet drag. */
+ *  immediate drag handle (its `grab` cursor). Hold-to-drag handles (`data-drag-handle="hold"`) and their
+ *  descendants (which inherit `grab` / `:active` `grabbing`) share the touch: a quick swipe scrolls or
+ *  pulls the sheet, while a resting finger activates `data-dragging` and hands off from sheet drag. */
 function dragAllowance(target: Element, sheet: HTMLElement): 'both' | 'down' | 'none' {
   if (document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)) return 'none';
   if (target.closest(OWN_TOUCH)) return 'none';
+  const holdHandle = target.closest(HOLD_HANDLE);
   let allowance: 'both' | 'down' = 'both';
   for (let node: Element | null = target; node && sheet.contains(node); node = node.parentElement) {
     if (!(node instanceof HTMLElement)) continue;
     const style = getComputedStyle(node);
-    const holdsToDrag = node.getAttribute(DRAG_HANDLE_ATTRIBUTE) === DRAG_HANDLE_HOLD;
-    if (
-      !browserPansVertically(style.touchAction)
-      || style.cursor === 'grabbing'
-      || (style.cursor === 'grab' && !holdsToDrag)
-    ) return 'none';
+    if (!browserPansVertically(style.touchAction)) return 'none';
+    const inHoldHandle = holdHandle !== null && holdHandle.contains(node);
+    if (!inHoldHandle && (style.cursor === 'grab' || style.cursor === 'grabbing')) return 'none';
     if (node.scrollHeight <= node.clientHeight + 1) continue;
     if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue;
     if (node.scrollTop > 0) return 'none';

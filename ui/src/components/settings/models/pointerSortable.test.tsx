@@ -171,23 +171,30 @@ describe('PointerSortableList drag lifecycle', () => {
     expect(screen.getAllByRole('button').map((node) => node.textContent)).toEqual(['a', 'b', 'c']);
   });
 
-  it('cancels the drag and clears data-dragging when the window loses focus', () => {
+  it('cancels the drag and clears data-dragging on window blur without firing visibilitychange on window', () => {
     const onReorder = vi.fn();
-    render(<Harness onReorder={onReorder} />);
+    const windowVisibility = vi.fn();
+    window.addEventListener('visibilitychange', windowVisibility, true);
+    try {
+      render(<Harness onReorder={onReorder} />);
 
-    startMouseDrag(screen.getByRole('button', { name: 'a' }), 0);
-    moveMouseToRow(2);
-    expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(true);
+      startMouseDrag(screen.getByRole('button', { name: 'a' }), 0);
+      moveMouseToRow(2);
+      expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(true);
 
-    act(() => {
-      window.dispatchEvent(new Event('blur'));
-    });
-    expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(false);
+      act(() => {
+        window.dispatchEvent(new Event('blur'));
+      });
+      expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(false);
+      expect(windowVisibility).not.toHaveBeenCalled();
 
-    // A later mouseup must not commit a stale drag.
-    dropMouse(2);
-    expect(onReorder).not.toHaveBeenCalled();
-    expect(screen.getAllByRole('button').map((node) => node.textContent)).toEqual(['a', 'b', 'c']);
+      // A later mouseup must not commit a stale drag.
+      dropMouse(2);
+      expect(onReorder).not.toHaveBeenCalled();
+      expect(screen.getAllByRole('button').map((node) => node.textContent)).toEqual(['a', 'b', 'c']);
+    } finally {
+      window.removeEventListener('visibilitychange', windowVisibility, true);
+    }
   });
 
   it('clears data-dragging when unmounted mid-drag', () => {

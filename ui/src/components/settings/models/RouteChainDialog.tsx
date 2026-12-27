@@ -907,8 +907,10 @@ export const RouteChainDialog: React.FC<{
       : joined
         ? sourceName(sources, hop.source_id)
         : hop.source_id;
+    const actionClass = "model-hub-route-action grid shrink-0 place-items-center text-muted";
     return (
       <div
+        aria-hidden="true"
         data-editable=""
         className="model-hub-route-hop model-hub-drag-overlay flex items-center border border-edge"
       >
@@ -925,7 +927,28 @@ export const RouteChainDialog: React.FC<{
             {index + 1}
           </span>
         </span>
-        {renderHopCopy(hop, index, displayedSource, missing, joined, false)}
+        {renderHopCopy(hop, index, displayedSource, missing, joined, true)}
+        {index === recordedHopIndex && recordedTurn.record && (
+          <RecordedTurnBadge record={recordedTurn.record} />
+        )}
+        <span className="model-hub-route-actions flex shrink-0 items-center">
+          {isMobile ? (
+            <span className="model-hub-route-menu-anchor">
+              <span className={cn(actionClass, "model-hub-route-more")}>
+                <MoreHorizontal aria-hidden="true" />
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className={cn(actionClass, "model-hub-route-edit")}>
+                <Pencil aria-hidden="true" />
+              </span>
+              <span className={cn(actionClass, "model-hub-route-remove")}>
+                <X aria-hidden="true" />
+              </span>
+            </>
+          )}
+        </span>
       </div>
     );
   };

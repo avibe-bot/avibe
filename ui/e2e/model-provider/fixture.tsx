@@ -16,7 +16,7 @@ import { createSourceCollectionReadAuthority } from '../../src/components/settin
 import { modelsApi } from '../../src/components/settings/models/modelsApi';
 import { readSurfaceLanding, type TrackSourceMutation } from '../../src/components/settings/models/mutationSettlement';
 import { CONTRACT_VERSION, type Source } from '../../src/components/settings/models/types';
-import { DragFixture, installDragFixtureApi } from './dragFixture';
+import { DragFixture } from './dragFixture';
 
 const params = new URLSearchParams(location.search);
 const language = createInstance();
@@ -32,31 +32,33 @@ let saved: Source = {
   })),
 };
 const calls: string[] = [];
-modelsApi.listSources = async () => [saved];
-// Detection may start; it never answers here, and saving must not wait for it.
-modelsApi.observeApiKeySource = () => new Promise(() => undefined);
-modelsApi.createApiKeySource = async (draft) => {
-  calls.push('save');
-  if (!draft.save_unverified) throw new Error('Save must not require detection');
-  saved = { ...saved, client_nonce: draft.client_nonce, protocol: draft.protocol ?? saved.protocol };
-  return { source: saved, added_to: [], adopted_by: [] };
-};
-modelsApi.probeSource = async (id, model) => {
-  calls.push('test:' + id + '/' + model);
-  saved = { ...saved, verification_pending: null };
-  // A probe tests a model; a search service Source has none to test.
-  const protocol = saved.protocol;
-  if (protocol === 'search') throw new Error('Search services are not model-probed');
-  return { source_id: id, model_id: model, protocol, reachable: true, latency_ms: 123, error: null };
-};
-modelsApi.refreshSource = async () => { calls.push('refetch'); return { source: saved, removed_hops: [], interrupted: [] }; };
-modelsApi.addCustomModel = async (_id, draft) => {
-  calls.push('manual');
-  saved = { ...saved, models: [...saved.models, {
-    id: draft.model_id, display_name: null, origin: 'manual', reasoning_efforts: [], reasoning_efforts_source: null,
-  }] };
-  return saved;
-};
+if (params.get('view') !== 'drag') {
+  modelsApi.listSources = async () => [saved];
+  // Detection may start; it never answers here, and saving must not wait for it.
+  modelsApi.observeApiKeySource = () => new Promise(() => undefined);
+  modelsApi.createApiKeySource = async (draft) => {
+    calls.push('save');
+    if (!draft.save_unverified) throw new Error('Save must not require detection');
+    saved = { ...saved, client_nonce: draft.client_nonce, protocol: draft.protocol ?? saved.protocol };
+    return { source: saved, added_to: [], adopted_by: [] };
+  };
+  modelsApi.probeSource = async (id, model) => {
+    calls.push('test:' + id + '/' + model);
+    saved = { ...saved, verification_pending: null };
+    // A probe tests a model; a search service Source has none to test.
+    const protocol = saved.protocol;
+    if (protocol === 'search') throw new Error('Search services are not model-probed');
+    return { source_id: id, model_id: model, protocol, reachable: true, latency_ms: 123, error: null };
+  };
+  modelsApi.refreshSource = async () => { calls.push('refetch'); return { source: saved, removed_hops: [], interrupted: [] }; };
+  modelsApi.addCustomModel = async (_id, draft) => {
+    calls.push('manual');
+    saved = { ...saved, models: [...saved.models, {
+      id: draft.model_id, display_name: null, origin: 'manual', reasoning_efforts: [], reasoning_efforts_source: null,
+    }] };
+    return saved;
+  };
+}
 const sourceReads = createSourceCollectionReadAuthority(modelsApi);
 
 export function Fixture() {
@@ -133,8 +135,6 @@ function IdentityFixture() {
     </main>
   </I18nextProvider>;
 }
-
-if (params.get('view') === 'drag') installDragFixtureApi();
 
 createRoot(document.getElementById('root')!).render(
   <ToastProvider>
