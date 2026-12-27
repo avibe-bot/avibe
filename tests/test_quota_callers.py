@@ -511,6 +511,32 @@ def test_after_the_wait_a_failure_or_that_it_is_idle_but_not_both(callers, mode)
     assert not h.requests.list_pending_callbacks()
 
 
+@pytest.mark.parametrize("wrote", [False, True])
+def test_a_letter_that_answers_can_hold_work_whose_failure_is_told(callers, wrote):
+    """It opens no debt, so none tells whether its sender still waits: only a word back since does."""
+    h = callers
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    run = dispatch(h, answers=1)
+    cut(h, _accept(h, run, finish=False))
+    assert not _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ["sesA"]
+    trial = claim(h)
+    accept(h, trial)
+    if wrote:
+        _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    finish(h, trial, "failed")
+    for callback in h.requests.list_pending_callbacks():
+        assert asyncio.run(h.service._process_run_callback(callback))
+    assert bool(h.requests.get_run(run.id)["callback_run_id"]) is not wrote
+    assert not h.requests.list_pending_callbacks()
+
+
+def test_of_two_letters_the_later_one_stands_for_both(callers):
+    h = callers
+    first, second = dispatch(h), dispatch(h)
+    cut(h, _accept(h, first, second, finish=False))
+    assert [row["source_actor"] for row in events(h, "waiting")] == [f"quota-waiting:{second.id}"]
+
+
 @pytest.mark.parametrize("fault", ["before", "after", "transferred", "terminal", "sent", "authority"])
 def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault):
     from storage import quota_callers

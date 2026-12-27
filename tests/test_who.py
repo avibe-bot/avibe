@@ -661,6 +661,15 @@ def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     run(db, "ask", "lead", "agent_run", "running", "child")
     accept("ask", "lead", "m2")
     assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
+    # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.
+    run(db, "question", "lead", "agent_run", "succeeded", "child")
+    accept("question", "lead", "m3")
+    run(db, "reply", "child", "agent_run", "succeeded", "lead")
+    accept("reply", "child", "m4")
+    run(db, "next", "child", "agent_run", "queued", "lead")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1}',))
+    assert view().detail("lead")["waits"] == []
 
 
 def test_wait_preview_keeps_the_caller_without_hiding_overflow(db):

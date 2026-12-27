@@ -909,7 +909,8 @@ def _resolve_bot_run_target(args) -> None:
 
 #: Forms of ``agent run`` that are gone (owner, 2026-12-28): a result is a letter, and nothing waits for one.
 _GONE = (("sync_run", "--sync"), ("wait_timeout", "--wait-timeout"), ("callback", "--callback"),
-         ("callback_session_id", "--callback-session-id"), ("no_callback", "--no-callback"))
+         ("callback_session_id", "--callback-session-id"), ("no_callback", "--no-callback"),
+         ("queue", "--queue"), ("no_reply", "--no-reply"))
 _RUN_OPTIONS = (
     ("agent", "--agent"), ("fork_session", "--fork-session"), ("fork_after_message", "--fork-after-message"),
     ("fork_self", "--fork-self"), ("same_scope", "--same-scope"), ("scope_id", "--scope-id"), ("project", "--project"),

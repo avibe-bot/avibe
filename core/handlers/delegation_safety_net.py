@@ -71,11 +71,11 @@ class DelegationSafetyNet:
             pair = eligible_pair(conn, observation)
             if pair is None:
                 return False
-            if pair.get("unavailable") or pair.get("answered"):
+            if pair.get("unavailable"):
                 conn.execute(update(session_delegations).where(
                     session_delegations.c.sender_session_id == pair["sender_session_id"],
                     session_delegations.c.recipient_session_id == pair["recipient_session_id"],
-                ).values(state="answered" if pair.get("answered") else "unavailable"))
+                ).values(state="unavailable"))
                 return False
             if target is None:
                 return False

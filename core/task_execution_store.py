@@ -1229,6 +1229,10 @@ class TaskExecutionStore:
             write_atomic(path, json.dumps(payload, indent=2))
             return
 
+    def adopt_waited_runs(self) -> None:
+        if self._sqlite is not None:
+            self._sqlite.adopt_waited_runs()
+
     def mark_callback_pending(self, run_id: str) -> None:
         if self._sqlite is not None:
             self._sqlite.mark_callback_pending(run_id)

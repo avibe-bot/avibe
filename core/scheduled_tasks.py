@@ -783,6 +783,10 @@ class ScheduledTaskService:
         self._sweep_ownership_unavailable_logged = False
         self._requires_service_lease = runtime.service_instance_lock_attached_to_process()
         self._drain_dirty = True
+        try:  # Before anything is settled that a stopped service left behind.
+            self.request_store.adopt_waited_runs()
+        except Exception:
+            logger.exception("Could not take over the Runs that a command of an older version waited for")
         self._recover_activity_lifecycle()
 
     def recover_processing_requests(self) -> None:

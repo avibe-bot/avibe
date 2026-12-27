@@ -1296,6 +1296,10 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
      "Not started: --no-callback is gone. This is now `vibe agent run --agent worker --message-file brief.md`."),
     (["--callback-session-id", "sesabc", "--fork-self", "--visible", "--speed", "fast", "--close-after", "--message", "x"], None,
      "Not started: --callback-session-id is gone. This is now `vibe agent run --fork-self --speed fast --close-after --visible --message '…'`."),
+    (["--agent", "worker", "--queue", "--message", "x"], None,
+     "Not started: --queue is gone. This is now `vibe agent run --agent worker --message '…'`."),
+    (["--agent", "worker", "--no-reply", "--message", "x"], None,
+     "Not started: --no-reply is gone. This is now `vibe agent run --agent worker --message '…'`."),
 ])
 def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, capsys, argv, caller, line):
     """Owner, 2026-12-28. Sessions have the old forms in their memory and people in scripts: one line, and nothing half done."""
@@ -1319,6 +1323,7 @@ def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, ca
     now = shlex.split(line.split("`")[1])[1:]
     assert cli.build_parser().parse_args(now).command == ("send" if "Not sent" in line else "agent")
     assert not {"--bot", "--session-id", "--sync", "--queue", "--callback", "--no-callback"} & set(now)
+    assert "--no-reply" not in now or now[0] == "send"
     # A command from before an update can still be asking this service.
     arguments = {key: value for key, value in vars(args).items() if value is not None}
     arguments.pop("message_file", None)

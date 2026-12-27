@@ -720,7 +720,7 @@ def test_the_line_holds_nothing_of_the_other_one(harness, scenario, reply):
     assert notice["prompt"] == f"sesB is idle, your {len(runs)} has no answer." and reply not in str(dict(notice))
 
 
-def test_marked_partner_success_sends_no_explicit_callback_even_with_a_person_input(harness):
+def test_who_speaks_by_send_and_ends_without_a_word_is_told_of_like_anybody(harness):
     h = harness
     run = _send(h, callback_session_id='sesA')
     turn = _accept(h, run, finish=False)
@@ -736,6 +736,8 @@ def test_marked_partner_success_sends_no_explicit_callback_even_with_a_person_in
     asyncio.run(h.service._drain_callbacks())
     assert h.requests.get_run(run.id)['status'] == 'succeeded'
     assert not [r for r in h.requests.list_runs() if r['source_kind'] == 'callback']
+    # Its final message is shown to nobody, and the line holds nothing of it.
+    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 1 has no answer."
 
 
 def test_no_reply_is_ignored_only_for_itself_in_a_merged_batch(harness):
@@ -821,7 +823,7 @@ def test_multipart_answers_stay_answers_until_dispatcher_sends_again(harness, me
 
 
 @pytest.mark.parametrize("blocker", ["turn", "queued_run", "queued_input", "outgoing-report", "watch", "once", "letter-on-its-way",
-                                     "delegate", "delegate-working", "approval", "approved"])
+                                     "delegate", "delegate-working", "approval", "signing", "approved"])
 def test_only_real_pending_work_suppresses_then_releasing_it_allows_notice(harness, blocker):
     h = harness
     run = _send(h)
@@ -844,11 +846,11 @@ def test_only_real_pending_work_suppresses_then_releasing_it_allows_notice(harne
     elif blocker.startswith("delegate"):
         order = _send(h, sender="sesB", recipient="sesC")
         working = _accept(h, order, finish=blocker == "delegate")
-    elif blocker.startswith("approv"):
+    elif blocker in {"approval", "signing", "approved"}:
         with h.engine.begin() as conn:
             conn.execute(vault_requests.insert().values(
                 id="vrq_1", request_type="access", requester='{"session_id":"sesB"}', created_at=NOW,
-                **({"status": "pending"} if blocker == "approval" else {"status": "approved", "callback_status": "pending"})))
+                **{"approval": {"status": "pending"}, "signing": {"status": "signing"}, "approved": {"status": "approved", "callback_status": "pending"}}[blocker]))
     assert not h.lane._notify(pair)
     items, _ = h.lane.scan(limit=10, occupied=frozenset(), cursor=None)
     assert next(item for item in items if item.partition_key == run.id).cursor_only
@@ -862,7 +864,7 @@ def test_only_real_pending_work_suppresses_then_releasing_it_allows_notice(harne
     elif blocker in {"watch", "once"}:
         with h.engine.begin() as conn:
             conn.execute(update(run_definitions).where(run_definitions.c.id == "future").values(retired_at=NOW))
-    elif blocker.startswith("approv"):
+    elif blocker in {"approval", "signing", "approved"}:
         with h.engine.begin() as conn:
             conn.execute(update(vault_requests).values(status="approved", callback_status="sent"))
     else:
@@ -964,6 +966,35 @@ def test_a_failure_notice_preempts_the_safety_net_only_until_it_lands(harness, s
     assert not _notices(h)
 
 
+def test_a_late_failure_of_one_letter_leaves_the_next_one_owed(harness):
+    """B fails at the first, has taken in the second and goes idle: that the first failed is no answer to the second."""
+    h = harness
+    first = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    _accept(h, first)
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == first.id).values(status="failed"))
+    failure = h.service._enqueue_callback_run(h.requests.get_run(first.id))
+    second = _send(h)
+    _accept(h, second)
+    _accept(h, failure)
+    assert (_pair(h)["run_id"], _pair(h)["state"]) == (second.id, "open")
+    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 2 has no answer."
+
+
+def test_after_an_update_the_failure_of_a_run_a_command_waited_for_is_told(harness):
+    """Until then the command itself was the answer, and it did not outlive its service. What it had read is not told again."""
+    h = harness
+    live, read = (_send(h, callback_session_id="sesA", armed=False) for _ in range(2))
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == read.id).values(status="failed", completed_at=NOW))
+    service = ScheduledTaskService(h.service.controller, store=h.service.store, request_store=h.requests)
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == live.id).values(status="failed", completed_at=NOW))
+    asyncio.run(service._drain_callbacks())
+    [told] = [run for run in h.requests.list_runs() if run["source_kind"] == "callback"]
+    assert (told["session_id"], told["parent_run_id"]) == ("sesA", live.id)
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
 @pytest.mark.parametrize(("status", "count", "public_status"), [
     ("failed", 1, "The run failed."),
@@ -1014,6 +1045,10 @@ def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, s
         )
     else:
         assert callback["message"] == f"The run was canceled after producing the result below.\n\n{reply}"
+    # One notice stands for every Run of that Turn, so nothing of it is still owed.
+    from core.scheduled_tasks import TaskExecutionRequest
+    _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(callback["id"])))
+    assert (_pair(h)["run_id"], _pair(h)["state"]) == (runs[-1].id, "answered")
 
 
 def test_outage_held_failure_notice_stays_private_after_recovery(harness, monkeypatch):

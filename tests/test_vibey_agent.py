@@ -3867,7 +3867,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
         assert turn_speech.marked(conn, tid) is bool(mark)
         facts = json.loads(turn['terminal_evidence_json'])
         assert 'speech' not in facts and 'at_rest' not in facts
-        assert facts['delegation_receipt_eligible'] is not bool(mark)
+        assert facts['delegation_receipt_eligible'] is True
 
 
 @pytest.mark.parametrize('watch_steer', [False, True])

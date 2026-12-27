@@ -110,12 +110,13 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             session_delegations.c.recipient_session_id == sender,
             session_delegations.c.state.in_(("open", "notified")),
         )
-        if run["source_kind"] == "callback" and (parent := run["parent_run_id"]):
-            from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER
-
-            # A delayed cancellation notice is about this Run, not the next dispatch.
-            if actor == f"{parent}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled" and _canceled_carry(conn, parent):
-                reverse = reverse.where(session_delegations.c.run_id == parent)
+        if run["source_kind"] == "callback":
+            # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile.
+            covered = agent_runs.alias("covered")
+            reverse = reverse.where(exists(select(covered.c.id).where(
+                covered.c.id == session_delegations.c.run_id,
+                or_(covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"]),
+            )))
         answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
         facts = _object(run["metadata_json"])
         # A word back opens nothing, whether it names the letter it answers or only settles one. It can hold a question or be
@@ -200,11 +201,11 @@ def own_work_queries(session_id: str):
             or_(run_definitions.c.definition_type == "watch", run_definitions.c.schedule_type == "at"),
         ),
         select(agent_runs.c.id).where(
-            literal_column("+agent_runs.source_kind") == "agent", agent_runs.c.source_actor == session_id,
+            agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == session_id,
             agent_runs.c.status.in_(_LIVE_RUN_STATUSES), _NOT_ACCEPTED, func.coalesce(_run_fact("no_reply"), 0) != 1,
         ),
+        select(vault_requests.c.id).where(vault_requests.c.status.in_(("pending", "signing")), requester == session_id),
         # Decided and not yet told: the word is on its way.
-        select(vault_requests.c.id).where(vault_requests.c.status == "pending", requester == session_id),
         select(vault_requests.c.id).where(vault_requests.c.callback_status == "pending", requester == session_id),
     )
 

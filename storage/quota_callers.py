@@ -25,8 +25,7 @@ WAITING_PREFIX = (
     "It continues by itself when its route is available again{expected}"
 )
 CANCEL = "\nTo end it instead: `vibe runs cancel {run_id}`."
-WAITING = WAITING_PREFIX + "; its result comes to you then." + CANCEL
-WAITING_FOR_FIRE = WAITING_PREFIX + "." + CANCEL
+WAITING = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
     "#<{session}> was stopped{by} while it waited for quota and will not continue. "
@@ -69,13 +68,23 @@ def _time(value: str) -> str:
 
 
 def _open(conn: Connection, run: Row) -> bool:
+    """Whether whoever gave this work has heard nothing since. A later letter of his stands for the ones before it."""
     if run["source_kind"] != "agent":
         return True
-    pair = session_delegations.c
-    return bool(conn.scalar(select(pair.run_id).where(
-        pair.sender_session_id == run["source_actor"], pair.recipient_session_id == run["session_id"],
-        pair.run_id == run["id"], pair.state == "open",
-    )))
+    r, d, pair = agent_runs.c, message_deliveries.c, session_delegations.c
+    giver, taker = run["source_actor"], run["session_id"]
+    latest = conn.execute(select(pair.run_id, pair.state, r.created_at).join(agent_runs, r.id == pair.run_id).where(
+        pair.sender_session_id == giver, pair.recipient_session_id == taker)).first()
+    if latest and latest.run_id == run["id"]:
+        return latest.state == "open"
+    given = conn.execute(select(r.created_at, d.materialized_at).select_from(
+        agent_runs.outerjoin(message_deliveries, d.id == r.delivery_id)).where(r.id == run["id"])).first()
+    if not given or latest and latest.created_at > given.created_at:
+        return False
+    # A letter that answers opens no debt, and can hold work all the same: then only a word back since tells.
+    return not given.materialized_at or conn.scalar(select(r.id).where(
+        r.source_kind == "agent", r.session_id == giver, r.source_actor == taker, r.created_at > given.materialized_at,
+    ).limit(1)) is None
 
 
 def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
@@ -232,8 +241,7 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
         waiting = prior.get("notice")
         if not waiting and owner["state"] != "accepted":
             reset = cut.get("reset_at")
-            template = WAITING_FOR_FIRE if run["run_type"] in AUTOMATIC else WAITING
-            waiting = _notify(conn, run, "waiting", template.format(
+            waiting = _notify(conn, run, "waiting", WAITING.format(
                 session=run["session_id"], cut_at=_time(cut["at"]), run_id=rid,
                 cause_source=" ".join(cut["source_label"].splitlines()),
                 expected=EXPECTED.format(reset_at=_time(reset)) if reset and store._utc_instant(reset) > store._utc_instant(cut["at"]) else "",
