@@ -199,18 +199,40 @@ describe('with Bots', () => {
   });
 
   it('greys a muted kind count pill on each of its rows, and pictures the mode on the bell', () => {
-    // The live Bot list decides the kind, as on the server; an id pattern does not.
+    // The live Bot list and server-declared row category decide the kind; an id pattern does not.
     mountWithBots(
-      [botRow('ses_cso', 1), { ...row(7, 2), session_id: 'ses_ordinary' }],
-      { ses_cso: 1, ses_ordinary: 3 },
+      [
+        botRow('ses_cso', 1),
+        { ...row(5, 2), session_id: 'top_cso_1', partner: 'cso', category: 'bot' },
+        { ...row(7, 3), session_id: 'ses_ordinary', category: 'session' },
+      ],
+      { ses_cso: 1, top_cso_1: 2, ses_ordinary: 3 },
       { enabled: true, bots: true, sessions: false },
     );
     const csoPill = peekRow('ses_cso').querySelector('[data-unread-count]')!;
+    const topicPill = peekRow('top_cso_1').querySelector('[data-unread-count]')!;
     const sesPill = peekRow('ses_ordinary').querySelector('[data-unread-count]')!;
     expect(csoPill.className).toContain('bg-mint');
+    expect(topicPill.className).toContain('bg-mint');
     expect(sesPill.className).not.toContain('bg-mint');
     expect(sesPill.className).toContain('bg-foreground');
     expect(screen.getByRole('button', { name: 'workbench.notifications.open' }).textContent).toContain('workbench.notifications.mode.bots');
+  });
+
+  it('mutes a partner topic pill under Sessions only', () => {
+    mountWithBots(
+      [
+        { ...row(5, 1), session_id: 'top_cso_1', partner: 'cso', category: 'bot' },
+        { ...row(7, 2), session_id: 'ses_ordinary', category: 'session' },
+      ],
+      { top_cso_1: 2, ses_ordinary: 3 },
+      { enabled: true, bots: false, sessions: true },
+    );
+    const topicPill = peekRow('top_cso_1').querySelector('[data-unread-count]')!;
+    const sesPill = peekRow('ses_ordinary').querySelector('[data-unread-count]')!;
+    expect(topicPill.className).not.toContain('bg-mint');
+    expect(topicPill.className).toContain('bg-foreground');
+    expect(sesPill.className).toContain('bg-mint');
   });
 
   it('swaps in the notification switches from the bell and back', () => {

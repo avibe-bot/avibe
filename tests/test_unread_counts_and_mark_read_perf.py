@@ -394,6 +394,7 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
         "marked_unread": [],
         "unread_counts": {proj_b["scope_id"]: 1},
         "unread_by_session": {"ses_b": 1, main_bot.session_id: 1},
+        "category_by_session": {"ses_b": "session", main_bot.session_id: "bot"},
         "unread_by_category": {"bot": 1, "session": 1},
         "badge_total": 2,
     }
@@ -407,6 +408,7 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
                 "marked_unread": [],
                 "unread_counts": {proj_b["scope_id"]: 1},
                 "unread_by_session": {"ses_b": 1, main_bot.session_id: 1},
+                "category_by_session": {"ses_b": "session", main_bot.session_id: "bot"},
                 "unread_by_category": {"bot": 1, "session": 1},
                 "badge_total": 2,
             },
@@ -467,6 +469,7 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
         "marked_unread": [],
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_edge": 1},
+        "category_by_session": {"ses_edge": "session"},
         "unread_by_category": {"bot": 0, "session": 1},
         "badge_total": 1,
     }
@@ -491,6 +494,7 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
         "marked_unread": [],
         "unread_counts": {},
         "unread_by_session": {},
+        "category_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},
         "badge_total": 0,
     }
@@ -513,6 +517,7 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
         "marked_unread": [],
         "unread_counts": {},
         "unread_by_session": {},
+        "category_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},
         "badge_total": 0,
     }

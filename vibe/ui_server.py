@@ -16289,7 +16289,7 @@ async def sessions_messages_create(session_id: str):
         from vibe.sse_broker import broker
 
         try:
-            broker.publish("queue.updated", {"session_id": where.person})
+            broker.publish("queue.updated", {"session_id": session_id})
         except Exception:
             logger.warning("Could not refresh the committed queue", exc_info=True)
     if state == "retired":
@@ -16531,7 +16531,11 @@ async def sessions_cancel(session_id: str):
 @app.route("/api/sessions/<session_id>/mark-unread", methods=["POST"])
 @app.route("/api/sessions/<session_id>/mark-read", methods=["POST"])
 def sessions_mark_read(session_id: str):
-    from core.notification_categories import current_bot_session_ids, split_unread_counts
+    from core.notification_categories import (
+        categories_for_unread,
+        current_bot_session_ids,
+        split_unread_counts,
+    )
     from core.notification_preferences import (
         badge_total as notification_badge_total,
         get_notification_preferences,
@@ -16643,12 +16647,13 @@ def sessions_mark_read(session_id: str):
             logger.warning('Could not record displayed revisions')
     preferences = get_notification_preferences(user_key)
     unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
+    category_by_session = categories_for_unread(unread_by_session, bot_session_ids=bots)
     current_badge_total = notification_badge_total(
         unread_by_category,
         preferences,
     )
     counts = dict(marked_unread=marked_unread, unread_counts=unread_counts, unread_by_session=unread_by_session,
-                  unread_by_category=unread_by_category, badge_total=current_badge_total)
+                  category_by_session=category_by_session, unread_by_category=unread_by_category, badge_total=current_badge_total)
     if updated:
         previous = dict(unread_by_session)
         previous[session_id] = before_target.get(session_id, 0)
@@ -16782,7 +16787,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
     if removed:
-        broker.publish("queue.updated", {"session_id": row["session_id"]})
+        broker.publish("queue.updated", {"session_id": session_id})
     return jsonify({"removed": bool(removed)})
 
 
@@ -17263,7 +17268,11 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
     if not isinstance(data, dict):
         return payload
 
-    from core.notification_categories import current_bot_session_ids, split_unread_counts
+    from core.notification_categories import (
+        categories_for_unread,
+        current_bot_session_ids,
+        split_unread_counts,
+    )
     from core.notification_preferences import (
         badge_total as notification_badge_total,
         get_notification_preferences,
@@ -17285,9 +17294,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             include_visible_bots=context is None or context.can_read_instance,
             hidden_session_ids=hidden_session_ids,
         )
+        bots = current_bot_session_ids(conn)
         unread_by_category = split_unread_counts(
             unread_by_session,
-            bot_session_ids=current_bot_session_ids(conn),
+            bot_session_ids=bots,
+        )
+        category_by_session = categories_for_unread(
+            unread_by_session,
+            bot_session_ids=bots,
         )
         from storage import topic_list, topic_list_setting
 
@@ -17308,6 +17322,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 "marked_unread": marked_unread,
                 "unread_counts": unread_counts,
                 "unread_by_session": unread_by_session,
+                "category_by_session": category_by_session,
                 "unread_by_category": unread_by_category,
                 "badge_total": current_badge_total,
             },
@@ -17640,6 +17655,7 @@ def inbox_list():
 
     from storage import messages_service
     from core.notification_categories import (
+        categories_for_unread,
         current_bot_session_ids,
         normalize_category,
         split_unread_counts,
@@ -17706,9 +17722,14 @@ def inbox_list():
         result["at_hand"] = reactions.at_hand(conn, message_reactions.person(context))
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
+        bots = current_bot_session_ids(conn)
         category_counts = split_unread_counts(
             per_session,
-            bot_session_ids=current_bot_session_ids(conn),
+            bot_session_ids=bots,
+        )
+        result["category_by_session"] = categories_for_unread(
+            per_session,
+            bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
         result["badge_total"] = badge_total(

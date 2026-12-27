@@ -644,6 +644,7 @@ def _search_columns(rows):
         rows.c.created_at,
         agent_sessions.c.title,
         agent_sessions.c.status,
+        case((agent_sessions.c.visibility == "topic", agent_sessions.c.metadata_json)).label("topic_metadata"),
         scopes.c.native_id.label("project_id"),
         scopes.c.display_name.label("project_name"),
     ).select_from(
@@ -946,18 +947,39 @@ def search_messages(
     # Keep the indexed lookup page-wide, even if every hit belongs to a different room.
     hits = [dict(row) for row in rows]
     room_numbers.attach(conn, hits)
+    topic_meta = {
+        row["session_id"]: _parse_json_dict(row["topic_metadata"])
+        for row in hits
+        if row.get("topic_metadata")
+    }
+    partner_by_session: dict[str, str] = {}
+    if topic_meta:
+        from storage.workbench_sessions_service import partner_handles
+
+        agent_ids = {
+            agent
+            for meta in topic_meta.values()
+            if isinstance(agent := meta.get("partner_agent_id"), str) and agent
+        }
+        handles = partner_handles(conn, agent_ids) if agent_ids else {}
+        for sid, meta in topic_meta.items():
+            handle = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
+            if isinstance(handle, str) and handle.strip():
+                partner_by_session[sid] = handle.strip()
     grouped: dict[str, dict[str, Any]] = {}
     total = 0
     for row in hits:
         session_id = row["session_id"]
         bucket = grouped.get(session_id)
         if bucket is None:
+            partner = partner_by_session.get(session_id)
             bucket = {
                 "session_id": session_id,
                 "title": row["title"],
                 "project_id": row["project_id"],
                 "project_name": row["project_name"],
                 "archived": row["status"] == "archived",
+                **({"partner": partner} if partner else {}),
                 "matches": [],
             }
             grouped[session_id] = bucket

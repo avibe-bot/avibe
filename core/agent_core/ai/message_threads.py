@@ -349,6 +349,18 @@ async def plan_send(
             ordinary = "carry_projection_changed"
         elif repair:
             ordinary = "history_repair"
+    if isinstance(session, CheckpointThread) and session.first_parent_of:
+        chat, session.first_parent_of = session.first_parent_of, None
+        # Check the *actual* serialized prefix with the ordinary planner. An ineligible parent must neither
+        # change the checkpoint's create/cache plan nor be consumed. A preview or a witness cannot claim it.
+        candidate = parents.get(chat)
+        if (not ordinary and not create_only and parent is None and isinstance(candidate, Parent)
+                and candidate.message_id and candidate.route == route and candidate.carry_projection == carry_projection):
+            delta = await asyncio.to_thread(prepare, wire, ep, gateway, candidate, route, None, checkpoint=True)
+            # Planning yields. Claim only the exact object inspected, in one loop turn, before exposing the delta.
+            if delta.mode == "continue" and parents.get(chat) is candidate and candidate.expires > time.monotonic():
+                del parents[chat]
+                return delta
     return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary,
                                    create_only=create_only, checkpoint=isinstance(session, CheckpointThread))
 

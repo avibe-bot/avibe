@@ -19,8 +19,8 @@ ASKS = {
     "core/web_push_notifications.py",
     "storage/agent_session_rows.py", "storage/context_rewrite.py", "storage/message_revisions.py",
     "storage/messages_service.py", "storage/project_access_service.py", "storage/restore_points.py",
-    "storage/revision_display.py", "storage/revision_replies.py", "storage/room_numbers.py", "storage/rooms.py",
-    "storage/sessions_service.py", "storage/topic_list.py", "storage/workbench_sessions_service.py",
+    "storage/room_numbers.py", "storage/rooms.py",
+    "storage/sessions_service.py", "storage/topic_list.py", "storage/turn_speech.py", "storage/workbench_sessions_service.py",
     "vibe/cli_send.py", "vibe/cli_session.py", "vibe/ui_server.py",
 }
 

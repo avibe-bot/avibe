@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from sqlalchemy import case, func, literal, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
@@ -18,6 +18,7 @@ from storage.agent_session_rows import (
 )
 from storage.db import escape_sql_like
 from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
+from storage.revision_display import Projection
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
 
@@ -184,6 +185,14 @@ def _places(context, project_ids):
     if context.can_manage_instance:
         test = or_(test, agent_sessions.c.scope_id.is_(None))
     return test
+
+
+def listed_topics(conn: Connection, context: AuthorizationContext):
+    """Partner rooms in the same places as the topic list, before a CLI page is cut."""
+    if not topic_list_setting.enabled(conn):
+        return False
+    projects = projects_service.list_projects(conn, authorization_context=context)
+    return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
 
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
@@ -367,7 +376,9 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if card is not None:
         fields['sentence'] = card['sentence']
     elif answer:
-        fields["sentence"] = messages_service.row_sentences(conn, [row._mapping], context).get(sid)
+        # Live fields are asked for only while topics are on.
+        fields["sentence"] = messages_service.row_sentences(
+            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
     return fields
 
 

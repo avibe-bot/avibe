@@ -490,7 +490,7 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     )
     assert rendered.splitlines()[0] == (
         "[Harness: message from product/50414, write back when done; "
-        "message from sesr3l8q5w2n7/50415, answers your 50412, write back when done; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412, write back if something is asked or still open; "
         "message 50416 from the CLI, 2026-12-24 01:12 UTC+00:00]"
     )
     assert rendered.splitlines()[1] == WRITE_BACK_HOW
@@ -632,7 +632,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("code, sentence, anew", [
-    ("not_partner", "only a Bot can change what it said to the user.", False),
+    ("not_partner", "only the Session that sent it with `vibe send` can change it.", False),
     ("not_owner", "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.", False),
     ("not_running", "it can be done only while a Turn of yours is running.", False),
     ("stopped", "this Turn was stopped.", False),

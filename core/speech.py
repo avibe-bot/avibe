@@ -123,7 +123,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
     if author_id and name is None:
         row['author_display_state'] = 'removed'
     display = message_revisions.receipt(conn, row, final=True, committed=False, files=bool(parsed.files),
-                                        secrets=bool(parsed.secret_requests), author_id=agent, turn_token=turn)
+                                        secrets=bool(parsed.secret_requests), turn_token=turn)
     if display:
         row.update(Projection(conn).take(display, sid, row['type']))
     conn.exec_driver_sql('UPDATE agent_sessions SET last_active_at=?, updated_at=? WHERE id=?',

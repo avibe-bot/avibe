@@ -18,7 +18,7 @@ import {
 } from './WorkbenchInboxContext';
 import { useNotificationPreferences } from './NotificationPreferencesContext';
 import { useBotRoster } from './BotRosterContext';
-import { badgeTotal as loudUnread, inboxCategory, isCategoryLoud, unreadByCategory as splitUnread } from '../lib/notificationPreferences';
+import { badgeTotal as loudUnread, inboxCategory, isCategoryLoud, unreadByCategory as splitUnread, type InboxCategory } from '../lib/notificationPreferences';
 import { sessionActivityInboxAction } from '../lib/inboxActivity';
 import { seenChats } from '../lib/seenChats';
 import { syncFaviconBadge } from '../lib/faviconBadge';
@@ -60,7 +60,39 @@ const INBOX_SNAPSHOT_WRITE_DELAY_MS = 1000;
 const MARK_ALL_HOLD_MS = 6000;
 const MARK_ALL_TOAST_KEY = 'inbox-mark-all-read';
 
-type InboxSnapshot = { sessions: InboxSession[]; unread: Record<string, number> };
+type InboxSnapshot = {
+  sessions: InboxSession[];
+  unread: Record<string, number>;
+  categories?: Record<string, InboxCategory>;
+};
+
+function sameCategoryMap(a: Record<string, InboxCategory>, b: Record<string, InboxCategory>): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key] || !Object.prototype.hasOwnProperty.call(b, key)) return false;
+  }
+  return true;
+}
+
+function normalizeCategoryMap(raw: unknown): Record<string, InboxCategory> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, InboxCategory> = {};
+  for (const [sessionId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === 'bot' || value === 'session') out[sessionId] = value;
+  }
+  return out;
+}
+
+function extractRowCategories(rows: readonly InboxSession[]): Record<string, InboxCategory> {
+  const out: Record<string, InboxCategory> = {};
+  for (const row of rows) {
+    if (row.category === 'bot' || row.category === 'session') out[row.session_id] = row.category;
+  }
+  return out;
+}
 
 function sameUnreadMap(a: Record<string, number>, b: Record<string, number>): boolean {
   if (a === b) return true;
@@ -75,14 +107,20 @@ function sameUnreadMap(a: Record<string, number>, b: Record<string, number>): bo
 
 const parseInboxSnapshot = (value: unknown): InboxSnapshot | null => {
   if (!value || typeof value !== 'object') return null;
-  const { sessions, unread } = value as Partial<InboxSnapshot>;
+  const { sessions, unread, categories } = value as Partial<InboxSnapshot>;
   if (!Array.isArray(sessions) || !unread || typeof unread !== 'object') return null;
   const rowsValid = sessions.every((row) =>
     row && typeof row === 'object'
     && typeof row.session_id === 'string'
     && typeof row.last_activity_at === 'string');
   const countsValid = Object.values(unread).every((count) => typeof count === 'number');
-  return rowsValid && countsValid ? { sessions: sessions.slice(0, PAGE_SIZE), unread } : null;
+  if (!rowsValid || !countsValid) return null;
+  const normalizedCategories = normalizeCategoryMap(categories);
+  return {
+    sessions: sessions.slice(0, PAGE_SIZE),
+    unread,
+    ...(normalizedCategories ? { categories: normalizedCategories } : {}),
+  };
 };
 
 // Sort matches the backend keyset order: last activity (any author) desc, then
@@ -153,8 +191,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // excludes any held "Mark all read" clear until its writes actually go, so
   // closing the app during the 6 s undo window never leaves the app icon at 0.
   const [appBadgeUnreadBySession, setAppBadgeUnreadBySession] = useState<Record<string, number>>({});
+  const [categoryBySession, setCategoryBySession] = useState<Record<string, InboxCategory>>({});
   // Raw server unread counts (before pending single-session clears or the 6 s mark-all hold).
   const serverUnreadRef = useRef<Record<string, number>>({});
+  const serverCategoriesRef = useRef<Record<string, InboxCategory>>({});
   // Active "Mark all read" 6 s hold; writes fire on toast leave/replace or in-app navigation.
   const heldAllRef = useRef<HeldMarkAll | null>(null);
   const holdTokenRef = useRef(0);
@@ -502,7 +542,21 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     });
   }, []);
 
-  const applyUnreadMap = useCallback((map: Record<string, number>) => {
+  const commitCategories = useCallback((next: Record<string, InboxCategory>) => {
+    serverCategoriesRef.current = next;
+    setCategoryBySession((prev) => (sameCategoryMap(prev, next) ? prev : next));
+  }, []);
+
+  const mergeRowCategories = useCallback((rows: readonly InboxSession[]) => {
+    const incoming = extractRowCategories(rows);
+    if (Object.keys(incoming).length === 0) return;
+    commitCategories({ ...serverCategoriesRef.current, ...incoming });
+  }, [commitCategories]);
+
+  const applyUnreadMap = useCallback((
+    map: Record<string, number>,
+    categories?: Record<string, InboxCategory>,
+  ) => {
     wholeUnreadAppliedRef.current = true;
     // Rows go down only with counts the server reported, never with a clear a write still owes.
     lowerRowCounts((sessionId) => map[sessionId] ?? 0);
@@ -512,6 +566,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if ((count || 0) > 0) normalized[sessionId] = count;
     }
     serverUnreadRef.current = normalized;
+    const normalizedCategories = normalizeCategoryMap(categories);
+    if (normalizedCategories) {
+      commitCategories({
+        ...extractRowCategories(inboxSessionsRef.current),
+        ...normalizedCategories,
+      });
+    }
     const hadHold = heldAllRef.current !== null;
     heldAllRef.current = reconcileHoldWithServer(heldAllRef.current, normalized);
     if (hadHold && heldAllRef.current === null) dismissHoldToast();
@@ -519,17 +580,18 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     setUnreadReassertEpoch((epoch) => epoch + 1);
     setUnreadLoaded(true);
     wholeUnreadOwedRef.current = false;
-  }, [dismissHoldToast, lowerRowCounts, syncPendingRestores, syncProjectedUnread]);
+  }, [commitCategories, dismissHoldToast, lowerRowCounts, syncPendingRestores, syncProjectedUnread]);
 
   const applyWholeUnreadRead = useCallback((
     read: WorkbenchSessionReadStamp,
     map: Record<string, number>,
+    categories?: Record<string, InboxCategory>,
   ) => {
     committedWholeUnreadGenerationRef.current = Math.max(
       committedWholeUnreadGenerationRef.current,
       read.generation,
     );
-    applyUnreadMap(map);
+    applyUnreadMap(map, categories);
   }, [applyUnreadMap]);
 
   /** ``reported`` is false for mark-read's instant clear: a write the server may still
@@ -632,12 +694,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       } else {
         const snapshotsToRevalidate = acceptFeedRows(read, result.sessions, true);
         setInboxSessions(() => mergeTargetedSnapshots(result.sessions));
+        mergeRowCategories(result.sessions);
         markFeedAuthoritative();
         applyNextCursor(result.next_cursor);
         for (const sessionId of snapshotsToRevalidate) reconcileSessionRef.current(sessionId);
       }
       if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-        applyWholeUnreadRead(read, result.unread_by_session ?? {});
+        applyWholeUnreadRead(read, result.unread_by_session ?? {}, result.category_by_session);
       }
     } catch (err) {
       if (!retryAfterInvalidation()) {
@@ -654,7 +717,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       broadReadInFlightRef.current = false;
       flushFeedReadIntent();
     }
-  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeTargetedSnapshots, queueRefreshIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueRefreshIntent]);
 
   // One page of a "Load more" pursuit. Serialized with the broad reads like every
   // feed read, so a page waits for a refresh or reconcile to settle and then reads
@@ -696,6 +759,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       const added = result.sessions.filter((row) => !loaded.has(row.session_id));
       acceptFeedRows(read, result.sessions);
       setInboxSessions((prev) => mergeTargetedSnapshots(appendPage(prev, result.sessions)));
+      mergeRowCategories(result.sessions);
       applyNextCursor(result.next_cursor);
       pursuit.pages += 1;
       // The unread map covers every page, so whether a row shows on the Unread tab
@@ -724,7 +788,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         flushFeedReadIntent();
       }
     }
-  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mergeTargetedSnapshots, queueLoadMoreIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, endLoadMore, flushFeedReadIntent, mergeRowCategories, mergeTargetedSnapshots, queueLoadMoreIntent]);
 
   const loadMore = useCallback(async (goal: InboxLoadMoreGoal = 'any') => {
     loadMorePursuitRef.current = { goal, pages: 0 };
@@ -817,7 +881,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // derives from it, so clearing here clears the dot without touching the
       // feed order (a read doesn't change last activity).
       const map = result.unread_by_session;
-      if (map && wholeMapCurrent) applyUnreadMap(map);
+      if (map && wholeMapCurrent) applyUnreadMap(map, result.category_by_session);
       else if (map) applySessionUnread(sessionId, map[sessionId] ?? 0);
       else {
         const remaining = current.cleared !== undefined ? Math.max(0, current.restore - current.cleared) : 0;
@@ -1008,6 +1072,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           merged.sort(byActivityDesc);
           return mergeTargetedSnapshots(merged);
         });
+        mergeRowCategories(result.sessions);
         for (const sessionId of snapshotsToRevalidate) reconcileSessionRef.current(sessionId);
         // Cursor: the loaded feed is always a contiguous run from the top, and
         // this reads the newest `limit` rows. If the read shares ANY row with what
@@ -1022,7 +1087,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         if (!overlap || !hadLiveWindow) applyNextCursor(result.next_cursor);
       }
       if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-        applyWholeUnreadRead(read, result.unread_by_session ?? {});
+        applyWholeUnreadRead(read, result.unread_by_session ?? {}, result.category_by_session);
       }
     } catch (err) {
       if (!retryAfterInvalidation()) {
@@ -1038,7 +1103,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       broadReadInFlightRef.current = false;
       flushFeedReadIntent();
     }
-  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeTargetedSnapshots, queueReconcileIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueReconcileIntent]);
 
   // Counts-only read for routes that render no feed. Same endpoint and the same
   // pagination-independent unread map as refresh()/reconcile(), with the row
@@ -1088,7 +1153,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           }
           reconcileNativeNotifications(result.unread_by_session, asOf);
           if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-            applyWholeUnreadRead(read, result.unread_by_session);
+            applyWholeUnreadRead(read, result.unread_by_session, result.category_by_session);
           } else if (staleReadNeedsReread(read)) {
             unreadReadPendingRef.current = true;
           }
@@ -1153,11 +1218,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     heldAllRef.current = null;
     dismissHoldToast();
     serverUnreadRef.current = {};
+    commitCategories({});
     syncProjectedUnread();
     setUnreadLoaded(false);
     discardAuthorizedFeed();
     setFeedStatus('failed');
-  }, [discardAuthorizedFeed, dismissHoldToast, syncProjectedUnread]);
+  }, [commitCategories, discardAuthorizedFeed, dismissHoldToast, syncProjectedUnread]);
 
   // Targeted reconcile for one session (contract A6 foreground restore): fetch
   // that exact session by id and upsert its card, so a restored session
@@ -1224,6 +1290,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
                   ? upsertSession(prev, row)
                   : prev.filter((candidate) => candidate.session_id !== sessionId),
               );
+              if (row) mergeRowCategories([row]);
             }
             const newerCommittedWholeUnread =
               committedWholeUnreadGenerationRef.current > read.generation;
@@ -1250,7 +1317,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         targetedReadInFlightRef.current.delete(sessionId);
       }
     },
-    [api, applySessionUnread, isFeedActive, oweWholeUnread],
+    [api, applySessionUnread, isFeedActive, mergeRowCategories, oweWholeUnread],
   );
   useLayoutEffect(() => {
     discardRevokedInboxRef.current = discardRevokedInbox;
@@ -1379,6 +1446,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         targetedSnapshotsRef.current.delete(row.session_id);
         acceptSessionMutation(row.session_id);
         setInboxSessions((prev) => upsertSession(prev, row));
+        mergeRowCategories([row]);
         if (row.unread_count > 0) {
           serverUnreadRef.current = { ...serverUnreadRef.current, [row.session_id]: row.unread_count };
         } else if (row.session_id in serverUnreadRef.current) {
@@ -1407,7 +1475,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           } else {
             acceptUnreadMutation();
           }
-          applyUnreadMap(data.unread_by_session);
+          applyUnreadMap(data.unread_by_session, data.category_by_session);
           return;
         }
         // The counts changed and the event did not say how, so nothing here can
@@ -1471,6 +1539,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     discardAuthorizedFeed,
     dismissHoldToast,
     isFeedActive,
+    mergeRowCategories,
     oweWholeUnread,
     readFeedForActiveConsumer,
     reconcile,
@@ -1504,6 +1573,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       if (seededUnread && !wholeUnreadAppliedRef.current) {
         serverUnreadRef.current = {};
+        commitCategories({});
         setUnreadBySession({});
         setAppBadgeUnreadBySession({});
       }
@@ -1520,10 +1590,14 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         seededPrincipal = principal;
         inboxSessionsRef.current = snapshot.sessions;
         setInboxSessions(snapshot.sessions);
+        mergeRowCategories(snapshot.sessions);
       }
       if (!wholeUnreadAppliedRef.current) {
         if (Object.keys(serverUnreadRef.current).length === 0) {
           serverUnreadRef.current = snapshot.unread;
+          if (snapshot.categories) {
+            commitCategories({ ...serverCategoriesRef.current, ...snapshot.categories });
+          }
           seededPrincipal = principal;
           seededUnread = true;
           setUnreadBySession(snapshot.unread);
@@ -1547,7 +1621,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       cancelled = true;
       unsubscribe();
     };
-  }, []);
+  }, [commitCategories, mergeRowCategories]);
 
   // Keep the snapshot current: write the first page and the whole unread map a
   // moment after they settle, and right away when the page is hidden (a mobile
@@ -1561,6 +1635,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       void writeLocalSnapshot(INBOX_SNAPSHOT_KEY, INBOX_SNAPSHOT_SCHEMA, {
         sessions: inboxSessions.slice(0, PAGE_SIZE),
         unread: unreadBySession,
+        categories: categoryBySession,
       } satisfies InboxSnapshot);
     };
     const timer = window.setTimeout(write, INBOX_SNAPSHOT_WRITE_DELAY_MS);
@@ -1572,7 +1647,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onHidden);
     };
-  }, [inboxSessions, unreadBySession, unreadLoaded]);
+  }, [categoryBySession, inboxSessions, unreadBySession, unreadLoaded]);
 
   const totalUnread = useMemo(
     () => Object.values(unreadBySession).reduce((sum, n) => sum + (n || 0), 0),
@@ -1588,7 +1663,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // the better number.
   const { preferences, loaded: preferencesLoaded } = useNotificationPreferences();
   const { roster } = useBotRoster();
-  const unreadSplit = splitUnread(unreadBySession, roster.sessionIds);
+  const unreadSplit = splitUnread(unreadBySession, roster.sessionIds, categoryBySession);
   const unreadByCategory = useMemo(
     () => ({ bot: unreadSplit.bot, session: unreadSplit.session }),
     [unreadSplit.bot, unreadSplit.session],
@@ -1596,7 +1671,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const badgeTotal = useMemo(() => loudUnread(unreadByCategory, preferences), [unreadByCategory, preferences]);
   // OS app-icon badge (PWA setAppBadge / native badge / Android notifications) keeps
   // the server's number until held "Mark all read" writes actually go.
-  const appBadgeUnreadSplit = splitUnread(appBadgeUnreadBySession, roster.sessionIds);
+  const appBadgeUnreadSplit = splitUnread(appBadgeUnreadBySession, roster.sessionIds, categoryBySession);
   const appBadgeTotal = useMemo(
     () => loudUnread({ bot: appBadgeUnreadSplit.bot, session: appBadgeUnreadSplit.session }, preferences),
     [appBadgeUnreadSplit.bot, appBadgeUnreadSplit.session, preferences],
@@ -1647,10 +1722,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     return watchNativeCompatibilityReady(() => {
       if (!hasAndroidLocalNotifications()) return;
       syncAndroidLocalNotifications(Object.fromEntries(Object.entries(appBadgeUnreadBySession).filter(
-        ([sessionId, count]) => count > 0 && isCategoryLoud(preferences, inboxCategory(sessionId, roster.sessionIds)),
+        ([sessionId, count]) => count > 0 && isCategoryLoud(preferences, inboxCategory(sessionId, roster.sessionIds, categoryBySession)),
       )));
     });
-  }, [badgeKnown, preferences, roster.sessionIds, appBadgeUnreadBySession, unreadReassertEpoch]);
+  }, [badgeKnown, preferences, roster.sessionIds, appBadgeUnreadBySession, categoryBySession, unreadReassertEpoch]);
 
   // A worker can finish a background badge write after this page's last
   // unread update. Revalidate on its completion signal and whenever the page
@@ -1710,6 +1785,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     () => ({
       inboxSessions,
       unreadBySession,
+      categoryBySession,
       unreadLoaded,
       totalUnread,
       unreadSessions,
@@ -1722,6 +1798,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }),
     [
       actionsValue,
+      categoryBySession,
       inboxSessions,
       unreadBySession,
       unreadLoaded,
@@ -1739,6 +1816,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     createWorkbenchInboxTrackedStore({
       inboxSessions,
       unreadBySession,
+      categoryBySession,
       unreadLoaded,
       totalUnread,
       unreadSessions,

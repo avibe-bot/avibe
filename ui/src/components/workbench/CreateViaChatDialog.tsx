@@ -8,6 +8,7 @@ import type { WorkbenchProject } from '../../context/ApiContext';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
 import { Select } from '../ui/select';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { errorMessage } from '@/lib/errorMessage';
 import { cn } from '@/lib/utils';
 
@@ -31,7 +32,12 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
   const navigate = useNavigate();
   const [selectedKind, setSelectedKind] = useState<CreateViaChatKind>(kind);
   const effectiveKind = chooseKind ? selectedKind : kind;
-  const [projects, setProjects] = useState<WorkbenchProject[] | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [loadState, setLoadState] = useState<{
+    attempt: number;
+    failed: boolean;
+    projects: WorkbenchProject[] | null;
+  }>({ attempt: -1, failed: false, projects: null });
   const [projectId, setProjectId] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,29 +45,34 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
   useEffect(() => {
     let cancelled = false;
     api
-      .listProjects()
+      .listProjects(false, { quiet: true })
       .then((result) => {
         if (cancelled) return;
         const chatProjects = result.projects.filter((project) => project.capabilities.can_chat);
-        setProjects(chatProjects);
-        if (chatProjects.length > 0) {
-          // Default to the most recently active project so the user can
-          // usually just hit "Open chat" without touching the picker.
-          const sorted = [...chatProjects].sort((a, b) => {
-            const aTs = a.last_active_at || a.created_at;
-            const bTs = b.last_active_at || b.created_at;
-            return bTs.localeCompare(aTs);
-          });
-          setProjectId(sorted[0].id);
-        }
+        // Default to the most recently active project so the user can
+        // usually just hit "Open chat" without touching the picker.
+        const sorted = [...chatProjects].sort((a, b) => {
+          const aTs = a.last_active_at || a.created_at;
+          const bTs = b.last_active_at || b.created_at;
+          return bTs.localeCompare(aTs);
+        });
+        setLoadState({ attempt: retryNonce, failed: false, projects: chatProjects });
+        setProjectId((cur) => (cur && chatProjects.some((p) => p.id === cur) ? cur : (sorted[0]?.id ?? '')));
       })
       .catch((err) => {
-        if (!cancelled) setError(err?.message ?? String(err));
+        if (cancelled) return;
+        const refused = isAuthorizationRefusal(err);
+        if (refused) setProjectId('');
+        setLoadState((prev) => ({
+          attempt: retryNonce,
+          failed: true,
+          projects: refused ? null : prev.projects,
+        }));
       });
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, retryNonce]);
 
   const open = async () => {
     if (!projectId || submitting) return;
@@ -95,7 +106,10 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
     }
   };
 
-  const noProjects = projects !== null && projects.length === 0;
+  const projects = loadState.projects;
+  const loading = loadState.attempt !== retryNonce;
+  const loadFailed = loadState.attempt === retryNonce && loadState.failed;
+  const noProjects = !loading && !loadFailed && projects !== null && projects.length === 0;
 
   return (
     <Dialog open onOpenChange={(next) => { if (!next) onClose(); }}>
@@ -158,10 +172,25 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
           <label className="font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-muted">
             {t('harness.createDialog.projectLabel')}
           </label>
-          {projects === null ? (
+          {loading && projects === null ? (
             <div className="flex items-center gap-2 rounded-md border border-edge bg-surface-2 px-3 py-2 text-[12px] text-muted shadow-elevation-0">
               <Loader2 className="size-3 animate-spin" />
               {t('common.loading')}
+            </div>
+          ) : loadFailed && projects === null ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+            >
+              <span>{t('waits.loadErrorInitial')}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => setRetryNonce((n) => n + 1)}
+              >
+                {t('common.retry')}
+              </Button>
             </div>
           ) : noProjects ? (
             <div className="rounded-md border border-dashed border-border bg-foreground/[0.02] px-3 py-2 text-[12px] text-muted">
@@ -173,7 +202,7 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
               onChange={(e) => setProjectId(e.target.value)}
               className="text-[12.5px]"
             >
-              {projects.map((p) => (
+              {(projects ?? []).map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.display_name}
                 </option>
@@ -202,7 +231,7 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
             variant="brand-violet"
             size="sm"
             onClick={open}
-            disabled={submitting || noProjects || !projectId}
+            disabled={submitting || loading || loadFailed || noProjects || !projectId}
           >
             {submitting ? (
               <>

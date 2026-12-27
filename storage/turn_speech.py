@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
@@ -66,7 +66,8 @@ def held_back(conn: Connection, session_id: str) -> bool:
 
     The name alone does not tell: ``ses_vibey`` can be an ordinary chat of the Agent vibey. Only such names ask the catalog.
     """
-    return not is_bot_session(conn, session_id) and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION})
+    return (not (is_partner_topic(session_id) or is_bot_session(conn, session_id))
+            and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION}))
 
 
 def in_web_chat(conn, session_id) -> bool:
@@ -76,25 +77,45 @@ def in_web_chat(conn, session_id) -> bool:
     return bool(row and row.visibility in ('foreground', 'background') and (row.scope_id is None or row.scope_id.startswith('avibe::')))
 
 
-def _learnt_the_old_way(conn, session_id) -> bool:
+def _learnt_the_old_way(conn, session_id) -> str | None:
     """Whether the last thing its memory knows is that a final message is shown: then the way has changed since, and it is
-    told once. So it is again where that was the way for a while in between. A fork knows what it took along."""
+    told once. So it is again where that was the way for a while in between. A fork knows what it took along.
+
+    ``final``: that was the way. ``asker``: it spoke by send already, and only answered somebody in between who reads
+    nothing but the final message. Then the next one is again shown to nobody, but its earlier ones never were.
+    """
     from storage.agent_transcript import fork_link
 
     t, d, m = session_turns.c, message_deliveries.c, messages.c
-    until = None
+    until, scripts = None, False
     for _ in range(20):  # A fork of a fork of a fork.
-        last = select(t.terminal_evidence_json).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted')
+        turns = select(t.id, t.terminal_evidence_json, t.created_at).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted')
         if until is not None:
-            last = last.where(select(m.id).where(d.id == t.initial_delivery_id, m.id == d.message_id, m.context_seq <= until).exists())
-        if (facts := conn.scalar(last.order_by(t.created_at.desc()).limit(1))) is not None and json.loads(facts).get('speaks_by_send') is True:
-            return False
-        if _showed_finals(conn, session_id, until):
-            return True
-        if not (link := fork_link(conn, session_id)):  # A silent Turn of its own said nothing: what it took along counts.
-            return False
+            turns = turns.where(select(m.id).where(d.id == t.initial_delivery_id, m.id == d.message_id, m.context_seq <= until).exists())
+        first = None  # The earliest answer to a script: what was shown since proves nothing.
+        for back in range(20):
+            last = conn.execute(turns.order_by(t.created_at.desc()).limit(1).offset(back)).first()
+            if last is not None and json.loads(last[1]).get('speaks_by_send') is True:
+                return 'asker' if scripts else None
+            if last is not None and _for_its_asker(conn, last[0]):
+                scripts, first = True, last[2]
+            elif _showed_finals(conn, session_id, until, first):
+                return 'final'
+            elif last is None:
+                break
+        else:
+            return 'asker' if scripts else None  # Nobody knows what was before so many: only what is true in any case.
+        if not (link := fork_link(conn, session_id)):
+            break
         session_id, until = link[0], link[1] if until is None else min(until, link[1])
-    return False
+    return 'final' if scripts else None  # It has only ever answered scripts: then those are its earlier ones.
+
+
+def _for_its_asker(conn, turn_id) -> bool:
+    """A Turn that showed its final message only because its asker reads nothing else."""
+    from storage import message_deliveries as store
+
+    return not all_reachable(conn, [row['id'] for row in store.deliveries_for_turn(conn, turn_id)])
 
 
 #: Runs for whose answer nobody waits, or a Session does, which has an address. Whoever else starts one, a script on the
@@ -143,8 +164,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
-    if _learnt_the_old_way(conn, session_id):
-        facts['pending'] = 'final'
+    if way := _learnt_the_old_way(conn, session_id):
+        facts['pending'] = way
     if slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
@@ -159,24 +180,28 @@ def take_transition(conn: Connection, turn: dict) -> dict:
     """The news is told with the input that began the Turn, once it was accepted, and not to a preview."""
     facts = json.loads(turn['terminal_evidence_json'] or '{}')
     news = facts.get('speaks_by_send') is True and facts.get('pending') and not _was_told(conn, turn['id'])
-    return {'speaking_transition': True} if news else {}
+    return {'speaking_transition': facts['pending'] == 'final' or 'again'} if news else {}
 
 
-def _showed_finals(conn, session_id, until=None) -> bool:
-    """``until``: only those a fork took along. A word that was sent is none, and has no place in the memory of its Session."""
+def _showed_finals(conn, session_id, until=None, before=None) -> bool:
+    """``until``: only those a fork took along. ``before``: only those from before it began to answer scripts.
+    A word that was sent is none, and has no place in the memory of its Session."""
     m, a = messages.c, agent_messages.c
     sent = select(a.number).where(a.room_message_id == m.id, a.sender_turn_id.is_not(None)).exists()
     prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')), ~sent)
     if until is not None:
         prior = prior.where(m.context_seq <= until)
+    if before is not None:
+        prior = prior.where(m.created_at < before)
     return conn.scalar(prior.limit(1)) is not None
 
 
-def _tells(row) -> bool:
+def _tells(row) -> bool | str | None:
+    """The news this input was told with: True, that the way has changed; ``again``, that it is what it was before."""
     from storage import message_deliveries as store
 
-    return any(isinstance(e, dict) and e.get('speaking_transition') is True and e.get('outcome') == 'accepted'
-               for e in store._history(row['delivery_history_json'])['events'])
+    return next((e['speaking_transition'] for e in store._history(row['delivery_history_json'])['events']
+                 if isinstance(e, dict) and e.get('speaking_transition') in (True, 'again') and e.get('outcome') == 'accepted'), None)
 
 
 def _was_told(conn, turn_id) -> bool:
@@ -186,11 +211,11 @@ def _was_told(conn, turn_id) -> bool:
     return any(_tells(row) for row in store.deliveries_for_turn(conn, turn_id))
 
 
-def first_input(conn: Connection, message_id: str) -> bool:
+def first_input(conn: Connection, message_id: str) -> bool | str:
     from storage import message_deliveries as store
 
     row = store.get_delivery(conn, message_id)
-    return bool(row and row.get('message_id') == message_id and _tells(row))
+    return bool(row and row.get('message_id') == message_id) and (_tells(row) or False)
 
 
 def facts(conn, turn_id):

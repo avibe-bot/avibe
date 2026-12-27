@@ -142,10 +142,16 @@ async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, manag
     assert told('owner', 'user') is None  # What it heard was said in the topic, and stands there.
 
 
-def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F811
+def test_taking_back_what_still_waits(talk, here, management_http, monkeypatch):  # noqa: F811
     """MESSAGE-DELIVERY-022: withdrawal wins before the partner takes it, from any page of the owner, and only here."""
     engine, owner, wakes = talk
+    from vibe.sse_broker import broker
+
+    changed = []
+    monkeypatch.setattr(broker, 'publish', lambda event, data: changed.append(data['session_id']) if event == 'queue.updated' else None)
     keep, gone = send(owner, here, 'keep', 'one'), send(owner, here, 'privatewalnut', 'two')
+    assert here in changed
+    changed.clear()
     route = f"/api/sessions/{here}/queue/{gone['id']}"
     elsewhere = create(owner, 'main')
     assert owner('DELETE', route.replace(here, elsewhere)).get_json() == {'removed': False}
@@ -154,6 +160,7 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
         assert owner('DELETE', route.replace(here, PERSON)).get_json() == {'removed': False}
     owner = management_http('owner')
     assert owner('DELETE', route).get_json() == {'removed': True}
+    assert here in changed and elsewhere not in changed
     assert waiting(owner, here) == [keep['id']]
     assert 'privatewalnut' not in owner('GET', f'/api/sessions/{here}/bootstrap').text
     with pytest.raises(RuntimeError, match='claim lost'):
@@ -228,7 +235,9 @@ def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published)
     manager._engine = engine
     manager._active_identity = lambda *_: None
     manager._run = AsyncMock()
+    published.clear()
     assert asyncio.run(manager.cancel(PERSON, person_stop=True))['ok']
+    assert ('queue.updated', {'session_id': here}) in published
     unsent, = page(owner, here, 'queue')['queued']
     assert unsent['id'] == original['id'] and unsent['unconfirmed'] and unsent['content']['attachments'] == body['content']['attachments']
     assert shown(owner, here) == []

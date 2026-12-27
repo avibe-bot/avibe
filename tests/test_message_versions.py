@@ -16,11 +16,10 @@ MAIN = 'ses_main'
 
 
 def _original(conn, sid, **options):
-    author = message_revisions.revision_author(conn, sid)
     row = messages_service.append(conn, session_id=sid, scope_id=None, platform='avibe', author='agent',
-                                  source='agent', message_type='result', text='original', metadata={'author_agent_id': author},
+                                  source='agent', message_type='result', text='original', metadata={'author_agent_id': 'agt_any'},
                                   content={'quick_replies': ['yes', 'no']}, **options)
-    assert message_revisions.receipt(conn, row, final=True, committed=False, files=False, secrets=False, author_id=author)
+    assert message_revisions.receipt(conn, row, final=True, committed=False, files=False, secrets=False)
     return row['id']
 
 

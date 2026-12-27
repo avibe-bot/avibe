@@ -34,6 +34,7 @@ def conversation(request, management_http):  # noqa: F811
 @in_every_room
 def test_reminder_across_devices(conversation, management_http, monkeypatch):  # noqa: F811
     room, sid = conversation
+    category = "session" if room == "chat" else "bot"
     engine = get_cached_sqlite_engine()
     first, second = management_http('owner'), management_http('owner')
     path = f'/api/sessions/{sid}/'
@@ -62,7 +63,8 @@ def test_reminder_across_devices(conversation, management_http, monkeypatch):  #
         assert inbox['marked_unread'] == ([sid] if n else [])
         assert inbox['badge_total'] == inbox['unread_total'] == n
         assert inbox['unread_by_session'] == ({sid: n} if n else {})
-        assert inbox['unread_by_category']['session' if room == 'chat' else 'bot'] == n
+        assert inbox['unread_by_category'][category] == n
+        assert inbox['category_by_session'] == ({sid: category} if n else {})
         with engine.connect() as conn:
             for unread_only in (True, False):
                 cards = service.list_inbox_sessions(conn, topics=True, unread_only=unread_only)['sessions']
@@ -87,18 +89,22 @@ def test_reminder_across_devices(conversation, management_http, monkeypatch):  #
         badges.clear()
         result = post('mark-unread')
         assert result['updated'] == 1 and result['marked_unread'] == [sid]
+        assert result['category_by_session'] == {sid: category}
         assert post('mark-unread') == {**result, 'updated': 0}
         assert len(badges) == 1
         [(kind, data)] = events
         assert kind == 'inbox.unread.changed' and data['delta'] == 1
+        assert data['category_by_session'] == {sid: category}
         projected = _event(kind, data)
+        assert projected['category_by_session'] == {sid: category}
         assert projected['marked_unread'] == [sid] and projected['unread_by_session'] == {sid: 1}
         assert post('mark-read', mark_read=False, on_screen=[mid])['updated'] == 0
         assert post('mark-read', mark_read=False, seen_revisions=[])['marked_unread'] == [sid]
         check(1)
         with engine.connect() as conn:
             assert service.session_unread_summary(conn, sid, topics=True) == {'unread_count': 0, 'first_unread_message_id': None}
-        assert post('mark-read', **cutoff)['updated'] == 1
+        read = post('mark-read', **cutoff)
+        assert read['updated'] == 1 and read['category_by_session'] == {}
         assert events[-1][1]['marked_unread'] == [] and events[-1][1]['delta'] == -1
         check(0)
         assert stamps() == before
