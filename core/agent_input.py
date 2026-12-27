@@ -555,16 +555,14 @@ def topic_title_hint(address: str) -> str:
 def resolve_room_input(
     conn: Any, session_id: str, delivery: Mapping[str, Any], first: Mapping[str, Any],
 ) -> RoomInputEntry | None:
-    """The room of a person's input to a partner, live or from its accepted Message. None for any other input.
+    """The room of a person's input, live or from its accepted Message. None for any other input.
 
     A batch has one room and becomes one Message, so its first Delivery speaks for all.
     """
-    from core.bots import bot_handle_for_session_id
     from storage import room_numbers, rooms, topic_list
 
-    handle = bot_handle_for_session_id(session_id)
     topic = rooms.topic_of(delivery)
-    if not handle or first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
+    if first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
         return None
     title = hint = None
     if topic:
@@ -572,7 +570,7 @@ def resolve_room_input(
         title = topic_list.given_title(conn, topic)
         hint = None if title else topic_title_hint(topic)
     shown = rooms.shown_id(str(delivery.get("message_id") or delivery["id"]))
-    return RoomInputEntry(topic or handle, room_numbers.number_for(conn, topic or session_id, shown), title, hint)
+    return RoomInputEntry(topic or rooms.address_of(session_id), room_numbers.number_for(conn, topic or session_id, shown), title, hint)
 
 
 _HOST_PREFIX_TAGS = ("<environment>\n", "<instructions_notice>\n", "<fork>\n")

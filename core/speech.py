@@ -10,13 +10,12 @@ from typing import Literal
 from sqlalchemy.engine import Connection
 
 from core.agent_core.tools.base import CallInstance
-from core.bots import bot_handle_for_session_id
 from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
-from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session_id, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
 from vibe.i18n import t
 
@@ -35,7 +34,7 @@ class Spoken:
 
 
 def _word(sid, mid, number, answers):
-    address = bot_handle_for_session_id(sid) or sid
+    address = rooms.address_of(sid)
     return Spoken('room' if mid else 'session', sid, mid, number, answers, f'{address}/{number}')
 
 
@@ -58,11 +57,11 @@ def _reference(conn, sid, target):
     if type(target) is int and 0 < target < 2**63:
         target = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND held_state='room' ''', (target, sid)).scalar()
-    error = RoomRefused('room_wrong_answer', address=bot_handle_for_session_id(sid) or sid, number=requested)
+    error = RoomRefused('room_wrong_answer', address=rooms.address_of(sid), number=requested)
     if not isinstance(target, str) or not target:
         raise error
     row = conn.exec_driver_sql('''SELECT id, type, context_seq FROM messages WHERE id=? AND session_id=?
-        AND platform='avibe' AND scope_id IS NULL AND coalesce(json_extract(metadata_json,'$.delivery_suppressed'),0)=0''',
+        AND platform='avibe' AND coalesce(json_extract(metadata_json,'$.delivery_suppressed'),0)=0''',
         (target, sid)).first()
     if not row or row.type not in WORD_TYPES or row.id.startswith(deliveries.TOPIC_INPUT):
         raise error
@@ -81,6 +80,10 @@ def stopped(conn, turn):
     return stop_requested(conn, turn)
 
 
+def _agent_of(conn, sid):
+    return conn.exec_driver_sql('SELECT agent_id FROM agent_sessions WHERE id=?', (sid,)).scalar()
+
+
 def _live(conn, turn_id, call):
     from storage import turn_speech
 
@@ -90,18 +93,19 @@ def _live(conn, turn_id, call):
             raise RoomRefused('room_stopped')
         if turn_speech.live_call(turn_id, call):
             return
-    raise RoomRefused('room_no_live_turn', handle=bot_handle_for_session_id(call.session_id))
+    raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
 
 def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
-    """The partner's word, as a row of the room it is said in."""
+    """The word of a Session, as a row of the room it is said in."""
     from core.message_mirror import _session_row
     from core.workbench_media import rewrite_agent_media
     from storage import assistant_history, message_revisions
     from storage.revision_display import Projection
 
-    body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=parsed.text, prepared=prepared) if parsed.files else parsed.text
     session = _session_row(conn, person)
+    body = parsed.text if not parsed.files else rewrite_agent_media(
+        conn, scope_id=session['scope_id'] if sid == person else None, session_id=sid, text=parsed.text, prepared=prepared)
     metadata = {'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn}
     author_id, name = assistant_history.mirror_author(conn, agent, session['agent_name'], session['agent_backend'])
     content = {'kind': 'result'}
@@ -109,7 +113,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
         content['quick_replies'] = [b.text for b in parsed.buttons]
     if parent:
         metadata['answer_to'] = parent
-    row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+    row = messages_service.append(conn, scope_id=session['scope_id'] if sid == person else None, session_id=sid, platform='avibe', author='agent',
         author_id=author_id, author_name=name, message_type='result', source='agent',
         text=body, content=content, metadata=metadata, native_message_id=native)
     if author_id and name is None:
@@ -191,7 +195,7 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
           key: str, *, prepared=None, quick_replies=True, reopen=False) -> Spoken:
-    """Say something in one of the partner's rooms. Use run_update_event_transaction.
+    """Say something in a room of the Session itself. Use run_update_event_transaction.
 
     An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
     """
@@ -202,11 +206,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     turn = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.turn_id') FROM messages
         WHERE id=? AND session_id=? AND context_seq=? AND author='agent' ''',
         (caller.response_id, source, caller.response_seq)).scalar()
-    handle = bot_handle_for_session_id(source)
-    agent = visible_bot_session_agent_id(conn, source)
-    main = address == handle
-    sid = source if main else address
-    if not agent or not (main or is_partner_topic(sid)):
+    handle = rooms.address_of(source)
+    sid = rooms.spoken_in(source, address)
+    main = sid == source
+    agent = visible_bot_session_agent_id(conn, source) if is_bot_session_id(source) else _agent_of(conn, source)
+    if not sid or (is_bot_session_id(source) and not agent):
         raise RoomRefused('room_not_found', address=address)
     if not main:
         binding = conn.exec_driver_sql('''SELECT status, json_extract(metadata_json,'$.partner_agent_id') AS partner

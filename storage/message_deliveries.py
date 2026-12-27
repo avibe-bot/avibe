@@ -1183,7 +1183,9 @@ def insert_turn(
     start_attempt_id: str | None = None,
     dispatch_text: str | None = None,
     now: str | None = None,
+    delivery_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    """``delivery_ids``: all that begin the Turn together, where they are more than the initial one."""
     from storage.agent_session_rows import require_runnable_session
 
     require_runnable_session(session_id)
@@ -1216,7 +1218,8 @@ def insert_turn(
         "settled_by": None,
         "terminal_evidence_kind": None,
         "terminal_evidence_json": turn_speech.snapshot(
-            conn, session_id, backend, topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
+            conn, session_id, backend, delivery_ids=delivery_ids or [initial_delivery_id],
+            topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1574,6 +1577,7 @@ def claim_start_batch(
         backend=backend,
         start_attempt_id=resolved_attempt_id,
         dispatch_text=dispatch_text,
+        delivery_ids=[str(delivery["id"]) for delivery in deliveries],
     )
     claimed: list[dict[str, Any]] = []
     for position, delivery in enumerate(deliveries):
@@ -1644,7 +1648,8 @@ def activate_waiting_successor(
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
             "terminal_evidence_json": turn_speech.snapshot(
-                conn, turn['session_id'], turn['backend'], topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
+                conn, turn['session_id'], turn['backend'], delivery_ids=[turn['initial_delivery_id']],
+                topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },

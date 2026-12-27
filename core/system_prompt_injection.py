@@ -382,7 +382,7 @@ def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
     return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
 
 
-def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str, topics: bool, slip: bool) -> RenderedPromptBlock:
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool) -> RenderedPromptBlock:
     from core.speaking_texts import speaking_section
 
     updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip), block.text, count=1)
@@ -458,8 +458,8 @@ def build_system_prompt_blocks(
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     capabilities_block = render_prompt_block("base-capabilities-body")
-    if speaks_by_send and bot is not None:
-        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle, topics, slip)
+    if speaks_by_send:
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle if bot is not None else None, topics, slip)
     blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:

@@ -444,45 +444,42 @@ class SQLiteTranscriptStore:
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                         )
                         alt_models.append(active_model)
-            from storage.agent_session_rows import is_bot_session_id
+            is_first = False
+            try:
+                from storage import turn_speech
 
-            if is_bot_session_id(session_id):
+                first_fn = getattr(turn_speech, "first_input", None)
+                is_first = bool(callable(first_fn) and first_fn(conn, message_id))
+            except ImportError:
                 is_first = False
-                try:
-                    from storage import turn_speech
+            except Exception:
+                import logging
 
-                    first_fn = getattr(turn_speech, "first_input", None)
-                    is_first = bool(callable(first_fn) and first_fn(conn, message_id))
-                except ImportError:
-                    is_first = False
-                except Exception:
-                    import logging
+                logging.getLogger(__name__).warning(
+                    "Could not read first_input for %s", message_id, exc_info=True
+                )
+            if is_first:
+                from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
 
-                    logging.getLogger(__name__).warning(
-                        "Could not read first_input for %s", message_id, exc_info=True
+                if (
+                    render
+                    and isinstance(render.get("header"), str)
+                    and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
+                ):
+                    render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
+                if render.get("handoff_chars"):
+                    render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
+                base_with_transition = stamp_speaking_transition(message)
+                active_message = stamp_speaking_transition(active_message)
+                active_model = _canonical(
+                    {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                )
+                alt_models.append(
+                    _canonical(
+                        {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
                     )
-                if is_first:
-                    from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
-
-                    if (
-                        render
-                        and isinstance(render.get("header"), str)
-                        and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
-                    ):
-                        render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
-                    if render.get("handoff_chars"):
-                        render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
-                    base_with_transition = stamp_speaking_transition(message)
-                    active_message = stamp_speaking_transition(active_message)
-                    active_model = _canonical(
-                        {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
-                    )
-                    alt_models.append(
-                        _canonical(
-                            {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
-                        )
-                    )
-                    alt_models.append(active_model)
+                )
+                alt_models.append(active_model)
             if seq is not None:
                 # A replay may supply the decoded canonical message, without transient render bookkeeping.
                 if render and render != meta.get("carry_render"):

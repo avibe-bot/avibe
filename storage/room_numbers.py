@@ -20,13 +20,15 @@ def number_for(conn: Connection, room_session_id: str, message_id: str) -> int |
         WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
 
 
+def _web(row) -> bool:
+    """A message of a Web chat. A partner's has no Project, any other Session's may have one."""
+    return row.get('platform', 'avibe') == 'avibe' and str(row.get('scope_id') or 'avibe::').startswith('avibe::')
+
+
 def record(conn: Connection, row: dict) -> None:
     """Called only after winning the Message insert or a visibility transition."""
     sid = row.get('session_id')
-    if (not sid or row['platform'] != 'avibe' or row['type'] not in WORD_TYPES
-            or row['id'].startswith('topic:') or row.get('scope_id') is not None):
-        return
-    if not (is_partner_topic(sid) or is_bot_session_id(sid)):
+    if not sid or not _web(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
         return
     try:
         with optional_step(conn):
@@ -38,6 +40,12 @@ def record(conn: Connection, row: dict) -> None:
         row['number'] = number
 
 
+def _speaks(conn, sid) -> bool:
+    from storage import turn_speech
+
+    return turn_speech.every_session(conn) and turn_speech.in_web_chat(conn, sid)
+
+
 def _allocate(conn, sid, row):
     if is_partner_topic(sid):
         sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
@@ -46,7 +54,7 @@ def _allocate(conn, sid, row):
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif visible_bot_session_agent_id(conn, sid):
+    elif visible_bot_session_agent_id(conn, sid) if is_bot_session_id(sid) else _speaks(conn, sid):
         sender = sid
     else:
         return
@@ -79,8 +87,7 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
         room = sid or row.get('session_id')
         # Find supplies the room explicitly and filters before dropping type.
         eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
-        if (eligible and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
-                and (is_bot_session_id(room) or is_partner_topic(room))):
+        if eligible and room and _web(row):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:
         return

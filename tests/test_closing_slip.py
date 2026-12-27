@@ -143,7 +143,7 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
 
 async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_path, monkeypatch):  # noqa: F811
     """A prompt still cached from before asks for no slip, and every silent Turn would end in prose."""
-    monkeypatch.undo()
+    monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: False)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Nothing new, so I told nobody.'))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Look', **FROM_A_TASK))
     assert len(harness.provider.requests) == 1
