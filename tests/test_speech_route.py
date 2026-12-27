@@ -182,6 +182,32 @@ async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_what_a_script_writes_to_its_own_session_is_a_letter_to_it(talk, monkeypatch):
+    """Nobody reads what a Watch or Task is refused. The shell of a Turn that one of them woke has the same source, and a platform."""
+    from storage import turn_speech
+    from tests.test_vibey_agent import _insert_session
+
+    engine, _, _ = talk
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesordinary01', None)
+        turn_speech.set_every_session(conn, True)
+    for sid, name in (('ses_main', 'main'), ('sesordinary01', 'sesordinary01')):
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        for source in ('watch', 'scheduled_task'):
+            monkeypatch.setenv('AVIBE_CALLER_SOURCE', source)
+            assert send_room(None, _request(name)) is None and send_room(None, _request(name + '/7')) is None
+            assert send_room(None, _request(name, speech_call='gone', operation_key=uuid4().hex))['code'] == 'room_no_live_turn'
+            for sign, value in (('AVIBE_CALLER_BACKEND', 'vibey'), ('AVIBE_CALLER_PLATFORM', 'avibe')):  # Either will do.
+                with monkeypatch.context() as turn:
+                    turn.setenv(sign, value)
+                    assert send_room(None, _request(name))['code'] == 'room_no_live_turn'
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    tid, topic, _, call = await _call(talk)  # Also while its Session is at work; in a topic it stays refused.
+    with _running(tid, call):
+        assert send_room(None, _request('main')) is None and send_room(None, _request(topic))['code'] == 'room_background'
+
+
+@pytest.mark.asyncio
 async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk, monkeypatch):
     tid, _, _, call = await _call(talk, marked=False, main=True)
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')

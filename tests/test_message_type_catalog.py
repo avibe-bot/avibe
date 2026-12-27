@@ -315,10 +315,10 @@ def test_web_push_candidate_exact_and_unread_sets_match_current_service() -> Non
 
     for message_type in _catalog_types():
         spec = spec_for(message_type)
-        for event in (None, "backend_failure", "other"):
+        for event in (None, "backend_failure", "model_auth_expired", "other"):
             metadata = {"event": event} if event is not None else {}
             legacy_expected = message_type in {"result", "error"} or (
-                message_type == "notify" and event == "backend_failure"
+                message_type == "notify" and event in {"backend_failure", "model_auth_expired"}
             )
             assert (
                 spec["webPush"] or event in spec["webPushWhenEvents"]

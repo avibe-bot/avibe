@@ -1070,6 +1070,107 @@ describe('ArchivedChatsPage (/archived)', () => {
     expect(removedRow.querySelector('img, svg')).toBeNull();
   });
 
+  it('offers inline Bring back on restorable ordinary chats and ended topics without navigating', async () => {
+    let resolveRestore!: (value: unknown) => void;
+    let handlers: WorkbenchEventHandlers | undefined;
+    const restoreSession = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolveRestore = resolve; }),
+    );
+    const api = {
+      listArchivedChats: vi.fn().mockResolvedValue({
+        total: 3,
+        rows: [
+          row({ id: 'top_ended', title: '已结束话题', partner: 'product', restorable: true }),
+          row({ id: 'ses_restorable', title: '普通归档', restorable: true }),
+          row({ id: 'top_locked', title: '不可找回', restorable: false }),
+        ],
+        next: null,
+      }),
+      restoreSession,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={api}>
+          <MemoryRouter initialEntries={['/archived']}>
+            <Routes>
+              <Route path="/archived" element={<ArchivedChatsPage />} />
+              <Route path="/chat/:id" element={<div data-testid="navigated-chat">chat</div>} />
+            </Routes>
+          </MemoryRouter>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('已结束话题')).toBeTruthy());
+    const topicRestoreBtn = document.querySelector<HTMLButtonElement>('[data-archived-restore="top_ended"]');
+    const chatRestoreBtn = document.querySelector<HTMLButtonElement>('[data-archived-restore="ses_restorable"]');
+    expect(topicRestoreBtn?.textContent).toContain('找回');
+    expect(chatRestoreBtn?.textContent).toContain('找回');
+    expect(topicRestoreBtn?.getAttribute('aria-labelledby')).toBeTruthy();
+    const labelledIds = (topicRestoreBtn?.getAttribute('aria-labelledby') ?? '').split(' ');
+    expect(labelledIds.map((id) => document.getElementById(id)?.textContent).join(' ')).toContain('已结束话题');
+    expect(document.querySelector('[data-archived-restore="top_locked"]')).toBeNull();
+
+    // Real server ordering: SSE `restored` removes the row before the POST answers.
+    topicRestoreBtn!.focus();
+    fireEvent.click(topicRestoreBtn!);
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledExactlyOnceWith('top_ended'));
+    await act(async () => {
+      handlers?.onSessionActivity?.({ session_id: 'top_ended', scope_id: null, event: 'restored' });
+    });
+    expect(screen.queryByText('已结束话题')).toBeNull();
+    await act(async () => {
+      resolveRestore({ session: { id: 'top_ended', status: 'active' } });
+    });
+    expect(screen.queryByTestId('navigated-chat')).toBeNull();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-archived-row="ses_restorable"]'));
+    });
+  });
+
+  it('reloads /archived on terminal restore refusals, and keeps rows intact on generic network errors', async () => {
+    const listArchivedChats = vi.fn().mockResolvedValue({
+      total: 1,
+      rows: [row({ id: 'top_refused', title: '话题一', partner: 'product', restorable: true })],
+      next: null,
+    });
+    const restoreSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network'))
+      .mockRejectedValueOnce(Object.assign(new Error('archived'), { code: 'project_archived' }));
+    const api = {
+      listArchivedChats,
+      restoreSession,
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={api}>
+          <MemoryRouter initialEntries={['/archived']}>
+            <ArchivedChatsPage />
+          </MemoryRouter>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('话题一')).toBeTruthy());
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-archived-restore="top_refused"]')!);
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledTimes(1));
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-archived-restore="top_refused"]')!);
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listArchivedChats).toHaveBeenCalledTimes(2));
+  });
+
   it('Finding H: keeps the Project as small word while partner roster is not listed yet, and drops it once listed confirms removal', async () => {
     const baseBots: BotsState = {
       enabled: true,

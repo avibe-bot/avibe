@@ -463,8 +463,23 @@ class _ModelHubUsageAndProbeMixin:
                 return
             except asyncio.TimeoutError:
                 pass
-            self._request_subscription_check()
+            if check := self._request_subscription_check():
+                await asyncio.shield(check)
+            if stopping.is_set():
+                return
+            await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
+
+    async def _notify_expired_subscriptions_logged(self) -> None:
+        try:
+            config = await asyncio.to_thread(self.store.load)
+            if not config.enabled:
+                return
+            from .auth_expired_notices import deliver_expired_subscription_notices
+
+            await deliver_expired_subscription_notices(config.sources, now=self.now())
+        except Exception as exc:
+            logger.warning("Model Hub expired sign-in notice failed: %s", type(exc).__name__)
 
     async def _refresh_due_sources_logged(self, *, max_age: timedelta | None = None) -> None:
         try:

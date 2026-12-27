@@ -28,7 +28,7 @@ export function usePetReplyActivities(
       void Promise.all(inbox.filter((item) => item.unread && item.session_id !== epoch.binding).map(async (item): Promise<RunningAgent | null> => {
         const { session, status } = await api.getSessionResult(item.session_id);
         if (status >= 500) throw new Error('Reply visibility read unavailable');
-        if (status !== 200 || !session || session.visibility !== 'foreground' || session.status !== 'active') return null;
+        if (status !== 200 || !session || (session.visibility !== 'foreground' && session.visibility !== 'topic') || session.status !== 'active') return null;
         return {
           backend: session.agent_backend ?? '', state: 'idle',
           session_id: session.id, title: session.title, agent_name: session.agent_name,
