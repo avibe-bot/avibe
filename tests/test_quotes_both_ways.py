@@ -56,23 +56,21 @@ async def _spoken(engine, owner, wakes, room, words=SAID):
 
 @pytest.mark.parametrize("picked, line", [
     ("Two tests are left", "> Two tests are left"),
-    # Nothing picked: the whole message, by its first line and its number.
-    (None, "> The page is green.… [{address}/{number}]"),
+    # Nothing picked: the whole message, in the header by its number and first words.
+    (None, None),
     # Words that do not stand there quote the message, never something like them.
-    ("Three tests are left", "> The page is green.… [{address}/{number}]"),
+    ("Three tests are left", None),
 ])
-async def test_the_partner_reads_what_he_quotes_right_above_his_words(talk, here, picked, line):  # noqa: F811
+async def test_the_partner_reads_which_message_he_quotes(talk, here, picked, line):  # noqa: F811
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here)
     _say(owner, here, "Which one?", "quoting", {"message_id": said["id"], "text": picked})
     address = "main" if here == PERSON else here
-    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-2:] == [
-        line.format(address=address, number=said["number"]), "Which one?"]
-    # The header stands first, so an answer has its address there and not in the quote.
+    fact = f'quotes all of {said["number"]} "The page is green.…"]'
     start(engine, wakes[-1:], "turn_quote")
     lines = await asyncio.to_thread(_read, engine, wakes[-1:], "turn_quote")
-    assert lines[0].startswith(f"[Topic {address}") and lines[-2:] == [
-        line.format(address=address, number=said["number"]), "Which one?"]
+    assert lines[0].startswith(f"[Topic {address}") and lines[0].endswith(fact) is (line is None)
+    assert [each for each in lines if each.startswith(">")] == ([line] if line else []) and lines[-1] == "Which one?"
 
 
 async def test_two_messages_about_one_sentence_carry_it_once_and_other_words_never(talk, here):  # noqa: F811

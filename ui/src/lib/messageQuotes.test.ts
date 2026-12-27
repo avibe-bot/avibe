@@ -12,7 +12,6 @@ describe('pointing at a message', () => {
   it('says of the whole message its first line, and that there is more', () => {
     expect(quoteOf(message({ text: '\n## The **page**\n\nis green' }))).toMatchObject({ text: 'The page', more: true, selection: null });
     expect(quoteOf(message({ text: 'All of it' }))).not.toHaveProperty('more');
-    expect(quoteOf(message({ text: 'a\nb c' }), 'a\n b')).toMatchObject({ text: 'a b', selection: 'a b', picked: true });
   });
 
   it('names a picture or a file where there are no words', () => {

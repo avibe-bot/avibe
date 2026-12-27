@@ -5,6 +5,7 @@ import {
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
 import type { MessageQuote } from '../context/ApiContext';
+import type { QuotedPassage } from './passages';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -43,6 +44,7 @@ export type UnacknowledgedSend = {
   text: string;
   attachments: SessionDraftAttachment[];
   quote?: MessageQuote;
+  passages?: QuotedPassage[];
   sentAt: number;
 };
 
@@ -96,6 +98,7 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       text: value.text,
       attachments: value.attachments,
       ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
+      ...(Array.isArray(value.passages) ? { passages: value.passages } : {}),
       sentAt: value.sentAt,
     };
   } catch {

@@ -16,10 +16,9 @@ export function canBeQuoted(message: WorkbenchMessage | undefined): message is W
 }
 
 /** The quote as it will stand on the page, before the instance has answered. */
-export function quoteOf(message: WorkbenchMessage, picked: string | null = null): MessageQuote {
+export function quoteOf(message: WorkbenchMessage): MessageQuote {
   const plain = words(markdownToPlainText(message.text ?? ''));
-  const line = words(markdownToPlainText((message.text ?? '').trim().split('\n', 1)[0]));
-  const text = picked ? words(picked) : line;
+  const text = words(markdownToPlainText((message.text ?? '').trim().split('\n', 1)[0]));
   const [file] = (Array.isArray(message.content?.attachments) ? message.content.attachments : []) as { kind?: string; name?: string }[];
   const shown = formatMentionsPlainText(text, (message.content as { references?: MentionReference[] } | null)?.references);
   return {
@@ -31,7 +30,8 @@ export function quoteOf(message: WorkbenchMessage, picked: string | null = null)
     state: 'ok',
     text,
     ...(shown === text ? {} : { shown }),
-    ...(picked ? { picked: true, selection: text } : { selection: null, ...(plain !== line ? { more: true } : {}) }),
+    selection: null,
+    ...(plain !== text ? { more: true } : {}),
     ...(!text && file ? (file.kind === 'image' ? { kind: 'image' as const } : { kind: 'file' as const, name: file.name ?? null }) : {}),
   };
 }

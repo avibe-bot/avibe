@@ -2,7 +2,7 @@ import { platformText } from '@/lib/platforms';
 import { isComposingKey } from '@/lib/imeComposition';
 import type { TFunction } from 'i18next';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ContactsActionLink } from '../workbench/contacts/contactsPrimitives';
 import {
@@ -24,6 +24,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { useBots } from '../../context/BotsContext';
 import { nextBotActivityReadOrder } from '../../lib/bots';
 import { useToast } from '../../context/ToastContext';
@@ -332,6 +333,10 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
   const { showToast } = useToast();
   const usableMainBotName = mainBot && !mainBotUnavailable ? botDisplayName(mainBot) : null;
   const [codes, setCodes] = useState<BindCodeItem[]>([]);
+  const [codesLoaded, setCodesLoaded] = useState(false);
+  const [codesLoading, setCodesLoading] = useState(true);
+  const [codesFailed, setCodesFailed] = useState(false);
+  const codesSeqRef = useRef(0);
   const [showFormModal, setShowFormModal] = useState(false);
   const [showAllModal, setShowAllModal] = useState(false);
   const [newType, setNewType] = useState<'one_time' | 'expiring'>('one_time');
@@ -340,16 +345,39 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
   const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
 
-  const loadCodes = async () => {
+  const readCodes = useCallback(async () => {
+    const seq = (codesSeqRef.current += 1);
     try {
       const result = await api.getBindCodes();
-      if (result.ok) setCodes(result.bind_codes || []);
+      if (seq !== codesSeqRef.current) return;
+      if (result?.ok && Array.isArray(result.bind_codes)) {
+        setCodes(result.bind_codes);
+        setCodesLoaded(true);
+        setCodesFailed(false);
+      } else {
+        setCodesFailed(true);
+      }
     } catch (e) {
-      console.error('Failed to load bind codes:', e);
+      if (seq !== codesSeqRef.current) return;
+      if (isAuthorizationRefusal(e)) {
+        setCodes([]);
+        setCodesLoaded(false);
+      }
+      setCodesFailed(true);
+    } finally {
+      if (seq === codesSeqRef.current) setCodesLoading(false);
     }
-  };
+  }, [api]);
 
-  useEffect(() => { loadCodes(); }, [refreshTrigger]);
+  const loadCodes = useCallback(async () => {
+    setCodesLoading(true);
+    setCodesFailed(false);
+    await readCodes();
+  }, [readCodes]);
+
+  useEffect(() => {
+    void readCodes();
+  }, [readCodes, refreshTrigger]);
 
   const getCodeStatus = (bc: BindCodeItem) => {
     if (!bc.is_active) return bc.type === 'one_time' && bc.used_by.length > 0 ? 'used' : 'inactive';
@@ -432,11 +460,30 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
               copied={copiedCode === primary.code}
               t={t}
             />
+          ) : !codesLoaded && codesLoading ? (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted" aria-label={t('common.loading')}>
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+            </span>
+          ) : !codesLoaded && codesFailed ? (
+            <div role="alert" className="flex items-center gap-2 text-[11px] text-destructive-ink">
+              <span>{t('waits.loadErrorInitial')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={() => void loadCodes()}>
+                {t('common.retry')}
+              </Button>
+            </div>
           ) : (
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold tracking-[0.12em] text-muted">
               <span className="size-1.5 rounded-full bg-muted" />
               {t('bindCode.noActiveCode')}
             </span>
+          )}
+          {codesLoaded && codesFailed && (
+            <div role="alert" className="flex items-center gap-2 text-[11px] text-destructive-ink">
+              <span>{t('waits.loadError')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={() => void loadCodes()} disabled={codesLoading}>
+                {t('common.retry')}
+              </Button>
+            </div>
           )}
           <div className="flex flex-wrap items-center gap-2">
             {moreCount > 0 || otherCodes.length > 0 ? (
@@ -669,6 +716,8 @@ export const UserList: React.FC = () => {
     keys: ReadonlySet<string>;
   }>({ bot: '', keys: new Set() });
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [configFailed, setConfigFailed] = useState(false);
+  const [configRetryNonce, setConfigRetryNonce] = useState(0);
   const [usersLoaded, setUsersLoaded] = useState(false);
   const [usersLoading, setUsersLoading] = useState(true);
   const [usersLoadFailed, setUsersLoadFailed] = useState(false);
@@ -695,6 +744,10 @@ export const UserList: React.FC = () => {
   const [savingRows, setSavingRows] = useState<Record<string, number>>({});
   const [newSessionRows, setNewSessionRows] = useState<Record<string, boolean>>({});
   const [usersByPlatform, setUsersByPlatform] = useState<Record<string, Record<string, UserConfig>>>({});
+  const usersByPlatformRef = useRef<Record<string, Record<string, UserConfig>>>({});
+  useEffect(() => {
+    usersByPlatformRef.current = usersByPlatform;
+  }, [usersByPlatform]);
   const [config, setConfig] = useState<any>({});
   const [browsingCwdFor, setBrowsingCwdFor] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -725,19 +778,28 @@ export const UserList: React.FC = () => {
       } catch {
         setConfig(loadedConfig);
       } finally {
+        setConfigFailed(false);
         setConfigLoaded(true);
       }
-    }).catch(() => {
+    }).catch((err) => {
+      if (isAuthorizationRefusal(err)) {
+        setUsersByPlatform({});
+      }
+      setConfigFailed(true);
       setConfigLoaded(true);
       setUsersLoadFailed(true);
-      setUsersLoaded(true);
+      setUsersLoaded(false);
       setUsersLoading(false);
       setLastPageLoadOrder(nextBotActivityReadOrder());
     });
-  }, []);
+  }, [configRetryNonce]);
 
   const loadAllUsers = async () => {
     const seq = ++loadUsersSeqRef.current;
+    if (configFailed) {
+      setUsersLoading(false);
+      return;
+    }
     if (!enabledPlatforms.length) {
       setUsersByPlatform({});
       setUsersLoadFailed(false);
@@ -751,21 +813,35 @@ export const UserList: React.FC = () => {
       enabledPlatforms.map(async (p) => {
         try {
           const r = await api.getUsers(p);
-          return [p, r.ok ? (r.users || {}) : {}, !r.ok] as const;
-        } catch {
-          return [p, {}, true] as const;
+          return [p, r.ok ? (r.users || {}) : null, !r.ok, false] as const;
+        } catch (err) {
+          return [p, null, true, isAuthorizationRefusal(err)] as const;
         }
       })
     );
     if (seq !== loadUsersSeqRef.current) return;
-    const next: Record<string, Record<string, UserConfig>> = {};
     const activeBotFilter = searchParams.get('bot')?.trim() || null;
     const matchedKeys: string[] = [];
     let hadFailure = false;
-    for (const [p, u, failed] of results) {
-      if (failed) hadFailure = true;
-      const map = u as Record<string, UserConfig>;
-      next[p] = map;
+    let hadSuccess = false;
+    let allRefused = results.length > 0;
+    const prevUsers = usersByPlatformRef.current;
+    const mergedNext: Record<string, Record<string, UserConfig>> = {};
+    for (const [p, u, failed, refused] of results) {
+      if (!refused) allRefused = false;
+      if (failed) {
+        hadFailure = true;
+        if (!refused && prevUsers[p]) {
+          mergedNext[p] = prevUsers[p];
+        }
+      } else {
+        hadSuccess = true;
+        mergedNext[p] = (u || {}) as Record<string, UserConfig>;
+      }
+    }
+    usersByPlatformRef.current = mergedNext;
+    setUsersByPlatform(mergedNext);
+    for (const [p, map] of Object.entries(mergedNext)) {
       if (activeBotFilter) {
         for (const [userId, cfg] of Object.entries(map)) {
           if (!cfg?.routing?.agent_name && cfg?.routing?.bot_handle === activeBotFilter) {
@@ -774,13 +850,28 @@ export const UserList: React.FC = () => {
         }
       }
     }
-    setUsersByPlatform(next);
     setUsersLoadFailed(hadFailure);
-    setUsersLoaded(true);
+    if (allRefused) {
+      setUsersLoaded(false);
+    } else if (hadSuccess) {
+      setUsersLoaded(true);
+    }
     setUsersLoading(false);
     setLastPageLoadOrder(nextBotActivityReadOrder());
     pinBotFilterUserKeys(activeBotFilter, matchedKeys);
-    openLinkedUser(next);
+    openLinkedUser(mergedNext);
+  };
+
+  const retryLoadUsers = () => {
+    if (configFailed) {
+      setConfigFailed(false);
+      setConfigLoaded(false);
+      setUsersLoadFailed(false);
+      setUsersLoading(true);
+      setConfigRetryNonce((n) => n + 1);
+      return;
+    }
+    void loadAllUsers();
   };
 
   // A chat that cannot show a settings form links to its row (`?platform=…&user=…`):
@@ -863,9 +954,9 @@ export const UserList: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!botFilter || !usersLoaded) return;
+    if (!botFilter || (!usersLoaded && !usersLoadFailed)) return;
     void refreshBots?.();
-  }, [botFilter, lastPageLoadOrder, refreshBots, usersLoaded]);
+  }, [botFilter, lastPageLoadOrder, refreshBots, usersLoadFailed, usersLoaded]);
 
   const activePinnedUsers = botFilter && pinnedBotFilterUsers.bot === botFilter
     ? pinnedBotFilterUsers.keys
@@ -1140,7 +1231,7 @@ export const UserList: React.FC = () => {
     platformSupportsToolcallDelivery(config, platform) ? ['assistant', 'toolcall'] : ['assistant'];
 
   const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
-  const pageReadsPending = !configLoaded || !usersLoaded || usersLoading;
+  const pageReadsPending = !configLoaded || usersLoading || (!usersLoaded && !usersLoadFailed);
   const rosterFreshForFilter = rosterReadOrder > Math.max(lastPageLoadOrder, lastBindingSaveOrder);
   const readableBoundDirect = botFilter
     ? aggregated.filter(
@@ -1182,6 +1273,9 @@ export const UserList: React.FC = () => {
                   setPinnedBotFilterUsers({ bot: botFilter, keys: new Set() });
                 }
                 setRefreshTrigger((v) => v + 1);
+                if (configFailed) {
+                  retryLoadUsers();
+                }
               }}
               title={t('common.refresh')}
               className="px-3"
@@ -1231,9 +1325,11 @@ export const UserList: React.FC = () => {
         <div className="flex items-center justify-between px-1 py-2">
           <div className="flex items-center gap-2">
             <span className="text-[15px] font-semibold text-foreground">{t('userList.allUsers')}</span>
-            <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[11px] font-bold text-muted">
-              {totalCount}
-            </span>
+            {usersLoaded && (
+              <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[11px] font-bold text-muted">
+                {totalCount}
+              </span>
+            )}
           </div>
           <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-muted">
             <span>{t('userList.showDisabled')}</span>
@@ -1244,12 +1340,34 @@ export const UserList: React.FC = () => {
           </label>
         </div>
 
+        {usersLoaded && usersLoadFailed && visibleUsers.length > 0 && !botFilter && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+          >
+            <span>{t('waits.loadError')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={retryLoadUsers} disabled={usersLoading}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+
         {/* User cards (ui/design: settings/direct-messages/default) */}
         <div className="flex-1 space-y-3 overflow-y-auto p-px">
           {visibleUsers.length === 0 ? (
             pageReadsPending ? (
               <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
                 {t('common.loading')}
+              </div>
+            ) : !usersLoaded && usersLoadFailed && !botFilter ? (
+              <div
+                role="alert"
+                className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted"
+              >
+                <span>{t('waits.loadErrorInitial')}</span>
+                <Button type="button" variant="outline" size="xs" onClick={retryLoadUsers}>
+                  {t('common.retry')}
+                </Button>
               </div>
             ) : searchQuery ? (
               <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
@@ -1263,6 +1381,16 @@ export const UserList: React.FC = () => {
                     : t('userList.noUsersForBot', { name: botFilterName })}
                 </div>
               )
+            ) : usersLoadFailed ? (
+              <div
+                role="alert"
+                className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted"
+              >
+                <span>{t('waits.loadErrorInitial')}</span>
+                <Button type="button" variant="outline" size="xs" onClick={retryLoadUsers}>
+                  {t('common.retry')}
+                </Button>
+              </div>
             ) : (
               <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
                 {t('userList.noUsers')}

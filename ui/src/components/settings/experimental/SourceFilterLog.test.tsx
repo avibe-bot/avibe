@@ -417,4 +417,34 @@ describe('SettingsSourceFilterLogPage', () => {
     await screen.findByText('当前筛选条件下没有记录。');
     expect(screen.queryByText('正在加载改写详情…')).toBeNull();
   });
+
+  it('hides summaryEmpty on initial 500 failure and recovers on Retry', async () => {
+    let attempts = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/experimental/source-filter') {
+        return jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] });
+      }
+      attempts += 1;
+      if (attempts === 1) {
+        return jsonResponse({ ok: false, error: 'internal' }, 500);
+      }
+      return jsonResponse({
+        ok: true,
+        contract_version: 1,
+        entries: SAMPLE_ENTRIES,
+        next_cursor: null,
+        count: 2,
+        bytes: 4096,
+        max_entries: 200,
+        max_days: 7,
+      });
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log', 'en');
+    await screen.findByRole('alert');
+    expect(screen.queryByText('No records yet')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Web fetch')).toBeTruthy();
+  });
 });

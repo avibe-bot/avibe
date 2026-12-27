@@ -113,6 +113,7 @@ def admit_bot_im_input(
     The IM context supplies facts only. No raw adapter payload, routing override,
     recipient, or platform credentials travel to the Bot's execution context.
     """
+    text = message_deliveries.human_text(text)
     if not message_deliveries.has_substantive_input(text, has_attachments=bool(attachments)):
         raise ValueError("Message contains no deliverable text or attachment")
     address, native_id = bot_im_identity(context)

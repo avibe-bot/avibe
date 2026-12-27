@@ -3,6 +3,7 @@ import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '.
 import { onPageReactivated } from '../pageActivity';
 import { getSafeLocalStorage } from '../safeStorage';
 import { joinDraft, sameQuote, splitDraft } from '../draftWithQuote';
+import { passages } from '../passages';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import { quoteToSend, sessionDraftQuotes } from '../sessionDraftQuotes';
 import {
@@ -90,6 +91,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
     const controller = new AbortController();
     let timedOut = false;
     const { text, quote } = splitDraft(draft.text);
+    const inside = passages.in(sessionId, text);
     const timeout = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -100,7 +102,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote }),
+          body: JSON.stringify({ text, expected_updated_at: draft.expectedUpdatedAt, quote, ...(inside.length ? { passages: inside } : {}) }),
           signal: controller.signal,
         },
         `/api/sessions/${sessionId}/draft`,
@@ -108,6 +110,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       );
       const hasServerDraft = payloadJson?.draft && typeof payloadJson.draft === 'object';
       const server = sessionDraftServerState(payloadJson?.draft);
+      passages.read(sessionId, payloadJson?.draft?.passages);
       if (res.status === 409 && payloadJson?.code === 'draft_conflict') {
         return { ok: false, conflict: true, server };
       }
@@ -176,6 +179,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
       sessionDraftQuotes.discardAll();
+      passages.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       transport.clearReadCache();
     };
