@@ -90,7 +90,7 @@ def _learnt_the_old_way(conn, session_id) -> bool:
             return True
         if facts is not None or not (link := fork_link(conn, session_id)):
             return False
-        session_id, until = link
+        session_id, until = link[0], link[1] if until is None else min(until, link[1])
     return False
 
 

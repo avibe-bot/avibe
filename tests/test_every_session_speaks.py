@@ -176,6 +176,7 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     assert pending(early) and pending(fork('sesfork3', sid, heard - 1))
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
+    assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
     # A word that was sent is no final message that was shown.
     await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
     assert pending(new) is None
