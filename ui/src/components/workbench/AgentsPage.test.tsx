@@ -419,6 +419,32 @@ describe('AgentsPage contextual selection', () => {
     view.unmount();
   });
 
+  it('stays among the templates when another one is chosen after ?agent= opened the page', async () => {
+    const agentA = brief('agent-a', 'A');
+    const agentB = brief('agent-b', 'B');
+    apiRef.current = makeApi(
+      vi.fn().mockResolvedValue(listResult([agentA, agentB])),
+      vi.fn().mockImplementation((name: string) => Promise.resolve(fullAgent(name === 'agent-b' ? agentB : agentA, `${name} loaded`))),
+    );
+    const LocationProbe = () => <output data-testid="search">{useLocation().search}</output>;
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <MemoryRouter initialEntries={['/agents?agent=agent-b']}>
+          <AgentsPage hidePartners />
+          <LocationProbe />
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(shown('B')).toBeTruthy());
+
+    fireEvent.click(screen.getAllByText('agent-a').find((node) => node.closest('button'))!.closest('button')!);
+    await waitFor(() => expect(shown('A')).toBeTruthy());
+    // A bare `/agents` would be 智能 (`AgentsRoute`), and the chosen template gone with this page.
+    expect(screen.getByTestId('search').textContent).toBe('?tab=definitions');
+  });
+
   it('leaves the default selection alone when ?agent= names an Agent the list does not have', async () => {
     const agentA = brief('agent-a', 'A');
     const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(agentA, 'A loaded'));
