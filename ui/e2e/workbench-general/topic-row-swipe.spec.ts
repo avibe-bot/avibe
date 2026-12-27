@@ -19,12 +19,41 @@ interface SwipeFixture {
 }
 
 async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
+  // Keep the page's EventSource open (as a real server does) so Undo's `restored` event
+  // arrives immediately instead of hitting reconnect backoff after a closed mock stream.
+  await page.addInitScript(() => {
+    const streams = new Set<EventTarget>();
+    class FixtureEvents extends EventTarget {
+      readyState = 1;
+      constructor() {
+        super();
+        streams.add(this);
+        queueMicrotask(() => {
+          this.dispatchEvent(new Event('open'));
+        });
+      }
+      close() {
+        streams.delete(this);
+        this.readyState = 2;
+      }
+    }
+    Object.defineProperty(window, 'EventSource', { configurable: true, value: FixtureEvents });
+    (
+      window as unknown as {
+        __emitSse: (type: string, data: object) => void;
+      }
+    ).__emitSse = (type, data) => {
+      for (const stream of streams) {
+        stream.dispatchEvent(new MessageEvent(type, { data: JSON.stringify({ type, data }) }));
+      }
+    };
+  });
+
   const denied = await serveProduct(page, 'en');
   const now = new Date().toISOString();
   const archiveCalls: string[] = [];
   const restoreCalls: string[] = [];
   const archived = new Set<string>();
-  const pendingEvents: string[] = [];
 
   const makeRow = (
     id: string,
@@ -94,14 +123,35 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
     }),
   );
 
-  // Short-retry SSE mock so pending `session.activity` (`restored`) events are delivered promptly after Undo.
-  await page.route('**/api/events**', (route) => {
-    const chunks = pendingEvents.splice(0, pendingEvents.length);
-    const body = chunks.length > 0 ? `retry: 80\n\n${chunks.join('')}` : 'retry: 80\n\n: idle\n\n';
+  await page.route('**/api/topic-list**', (route) => {
+    if (route.request().url().includes('/api/topic-list/row/')) {
+      return route.fallback();
+    }
+    const visible = allRows.filter((row) => !archived.has(row.id));
     return route.fulfill({
-      status: 200,
-      headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
-      body,
+      json: {
+        root: {
+          rows: visible.slice(0, 20),
+          next: null,
+          unread_rest: 0,
+          total: visible.length,
+          unread: 0,
+        },
+        projects: Array.from({ length: 12 }, (_, idx) => ({
+          id: `proj-${idx + 1}`,
+          scope_id: `avibe::project::proj-${idx + 1}`,
+          display_name: `project-${idx + 1}`,
+          folder_path: `/fixture/work/project-${idx + 1}`,
+          created_at: '2026-01-01T00:00:00Z',
+          last_active_at: now,
+          archived: false,
+          capabilities: { can_chat: true, has_folder: true },
+          total: 0,
+          unread: 0,
+        })),
+        open: {},
+        unread_projects: {},
+      },
     });
   });
 
@@ -114,61 +164,33 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
     return route.fulfill({ json: { row } });
   });
 
-  await page.route('**/api/topic-list**', (route) => {
-    const visible = allRows.filter((row) => !archived.has(row.id));
-    return route.fulfill({
-      json: {
-        root: {
-          rows: visible.slice(0, 20),
-          next: null,
-          unread_rest: 0,
-          total: visible.length,
-          unread: 0,
-        },
-        projects: [
-          {
-            id: 'proj-1',
-            scope_id: 'avibe::project::proj-1',
-            display_name: 'avibe',
-            folder_path: '/fixture/work/avibe',
-            created_at: '2026-01-01T00:00:00Z',
-            last_active_at: now,
-            archived: false,
-            capabilities: { can_chat: true, has_folder: true },
-            total: 0,
-            unread: 0,
-          },
-        ],
-        open: {},
-        unread_projects: {},
-      },
-    });
-  });
-
   await page.route('**/api/sessions/*/archive-preview', (route) =>
     route.fulfill({
       json: { tasks: 0, watches: 0, runs: 0, queued: 0, show_page_online: false },
     }),
   );
 
-  await page.route('**/api/sessions/*/restore', (route) => {
+  await page.route('**/api/sessions/*/restore', async (route) => {
     const match = /\/api\/sessions\/([^/]+)\/restore/.exec(route.request().url());
     const id = match ? decodeURIComponent(match[1]!) : '';
     restoreCalls.push(id);
     archived.delete(id);
     const row = byId.get(id)!;
-    pendingEvents.push(
-      `event: session.activity\ndata: ${JSON.stringify({
-        type: 'session.activity',
-        data: {
-          session_id: id,
-          scope_id: row.scope_id,
-          project_id: row.project_id,
-          event: 'restored',
-        },
-      })}\n\n`,
+    await route.fulfill({ json: { session: { ...row, status: 'active' } } });
+    await page.evaluate(
+      (payload) => {
+        (window as unknown as { __emitSse?: (type: string, data: object) => void }).__emitSse?.(
+          'session.activity',
+          payload,
+        );
+      },
+      {
+        session_id: id,
+        scope_id: row.scope_id,
+        project_id: row.project_id,
+        event: 'restored',
+      },
     );
-    return route.fulfill({ json: { session: { ...row, status: 'active' } } });
   });
 
   await page.route('**/api/sessions/*', (route) => {
@@ -333,7 +355,7 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   // 5. Real touch drag downward on Chromium scrolls the list without moving the row.
   if (cdp) {
     const scroller = page.locator('#app-shell-scroll');
-    const row = page.locator('a[data-topic="top_end_1"]');
+    const row = page.locator('a[data-topic="top_fill_1"]');
     const box = (await row.boundingBox())!;
     await cdpDrag(
       cdp,
@@ -345,7 +367,7 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
       40,
     );
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(80);
-    expect(await settledTx(page, 'top_end_1')).toBe(0);
+    expect(await settledTx(page, 'top_fill_1')).toBe(0);
     expect(page.url()).toContain('/projects');
   }
 
