@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { AgentGraphTab } from './AgentGraphTab';
 import { AgentGraphDetail } from './AgentGraphDetail';
 import type { AgentGraphNode } from '../../lib/agentGraph';
@@ -237,5 +238,38 @@ describe('AgentGraphTab SSE refresh coalescing', () => {
     expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
 
     view.unmount();
+  });
+});
+
+describe('what one partner started', () => {
+  afterEach(() => { cleanup(); vi.clearAllMocks(); });
+
+  it('is found also while the partner itself is at rest, and leaves nothing to filter', async () => {
+    const node = (session_id: string, title: string, status: AgentGraphNode['status']) => ({
+      session_id, title, status, live: status === 'active', agent_name: 'vibey', agent_backend: 'vibey', model: null, reasoning_effort: null,
+      scope_id: null, project_id: null, scope_label: null, platform: null, workdir: null, openable_in_chat: true,
+      created_at: '2026-12-26T00:00:00Z', last_active_at: null, elapsed_seconds: 5, run_counts: { total: 1, running: 1 },
+    });
+    // As the server: an edge comes only with both its ends, and an ended Session only where ended ones do.
+    api.getAgentsGraph.mockImplementation(async (params: { includeEnded?: boolean }) => ({
+      ok: true, triggers: [], trigger_nodes: [],
+      nodes: [...(params.includeEnded ? [node('ses_cso', 'Security', 'succeeded')] : []), node('ses_child', 'Audit the tokens', 'active'), node('ses_other', 'Somebody else', 'active')],
+      edges: params.includeEnded ? [{ kind: 'spawn', from: 'ses_cso', to: 'ses_child' }] : [],
+    }));
+    api.getRunningAgents.mockResolvedValue({ ok: true, agents: [] });
+    api.listProjects.mockResolvedValue({ projects: [] });
+    api.connectWorkbenchEvents.mockReturnValue(() => {});
+    const cso = { handle: 'cso', display_name: 'Security', agent_name: 'cso', session_id: 'ses_cso', role: '', avatar: null, builtin: false, hide_details: true };
+    render(
+      <BotsContext.Provider value={{ bots: [cso], displayName: () => 'Security' } as unknown as BotsState}>
+        <MemoryRouter><AgentGraphTab fromHandle="cso" onClearFrom={vi.fn()} /></MemoryRouter>
+      </BotsContext.Provider>,
+    );
+    expect(await screen.findByText('Audit the tokens')).toBeTruthy();
+    expect(screen.queryByText('Somebody else')).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('button', { name: 'agents.graph.filters.clearFrom' })).toBeTruthy();
   });
 });

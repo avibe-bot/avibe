@@ -347,6 +347,17 @@ const BALANCE_ALL_FORMS: BalanceSummary = {
       ],
     },
     BALANCE_LOW.accounts[1],
+    {
+      id: 'bal_relay_unread',
+      kind: 'relay',
+      host: 'relay-c.example.net',
+      display_name: null,
+      state: 'error',
+      error_key: 'models.balance.error.unavailable',
+      fetched_at: null,
+      balances: [],
+      sources: [],
+    },
   ],
 };
 
@@ -532,7 +543,7 @@ const designFrames = frames([
     name: 'balance-forms',
     title: '余额 · 一行，各种样子',
     width: 390,
-    height: 520,
+    height: 590,
     status: 'shipped',
     fixtures,
     render: () => (

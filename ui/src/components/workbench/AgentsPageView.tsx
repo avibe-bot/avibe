@@ -22,7 +22,7 @@ import {
 import clsx from 'clsx';
 
 import type { VibeAgentBrief } from '../../context/ApiContext';
-import type { AgentsTabKey } from '../../lib/agentsViewMemory';
+import type { AgentsTabKey } from '../../lib/agentsTabs';
 import { BACKEND_LABEL, BACKEND_ORDER, BACKEND_TEXT as BACKEND_ICON_CLASS, NATIVE_BACKEND_ORDER, isBackend, type Backend } from '../../lib/backendAccent';
 import { agentDisplayLabel, type NativeCliBackend } from '../../lib/agentBackends';
 import { botDisplayName, botLimitReached, botRole, type Bot, type BotLimit } from '../../lib/bots';
@@ -150,7 +150,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
       <CapabilityTabs />
       <WorkbenchPageHeader
         icon={<BotIcon className="size-5" />}
-        title={t('agents.title')}
+        title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
         subtitle={
           bots !== null
             ? t('agents.subtitleWithBots', { bots: botCount, agents: agentCount })
