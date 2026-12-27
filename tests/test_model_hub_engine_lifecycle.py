@@ -1178,12 +1178,13 @@ def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_ge
     from vibe import system_secrets
     from vibe.model_hub_runtime.state import (
         EngineCredentialHelperUnavailableError,
+        EngineCredentialStorageError,
         EngineStateError,
         EngineStateStore,
     )
 
-    # First prove EngineStateStore maps avault_unavailable -> EngineCredentialHelperUnavailableError,
-    # while corrupt_envelope stays ordinary EngineStateError.
+    # Reading a stored key that cannot be unsealed (avault unavailable or a damaged
+    # envelope) is credential custody unavailable, not an engine generation failure.
     state_dir = tmp_path / "state-check"
     store = EngineStateStore(state_dir)
     monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: True)
@@ -1207,9 +1208,10 @@ def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_ge
         "_unseal",
         lambda items: [{"key": item["key"], "ok": False, "code": "corrupt_envelope"} for item in items],
     )
-    with pytest.raises(EngineStateError) as corrupt_exc:
+    with pytest.raises(EngineCredentialStorageError) as corrupt_exc:
         store.read_api_keys([ref])
-    assert not isinstance(corrupt_exc.value, EngineCredentialHelperUnavailableError)
+    assert corrupt_exc.value.reason == "credential_unreadable"
+    assert isinstance(corrupt_exc.value, EngineCredentialHelperUnavailableError)
 
     # Now exercise real EngineLifecycle confirmation (preflight_only, no previous target).
     transient_dir = tmp_path / "transient"
@@ -1244,7 +1246,7 @@ def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_ge
     assert journal_after_recovery["blocked"] is None
     assert supervisor.running == baseline["generation"]
 
-    # Control: an ordinary EngineStateError (e.g. corrupt envelope) still quarantines.
+    # Control: an ordinary EngineStateError (not a credential read failure) still quarantines.
     corrupt_dir = tmp_path / "corrupt"
     corrupt_dir.mkdir()
     control_owner, control_supervisor, control_baseline = owner_fixture(corrupt_dir, monkeypatch)
@@ -1266,6 +1268,7 @@ def test_credential_sealing_failure_during_confirmation_does_not_quarantine_gene
     from vibe.model_hub_runtime.state import (
         EngineCredentialHelperUnavailableError,
         EngineCredentialStorageError,
+        EngineStateError,
         EngineStateStore,
     )
 
