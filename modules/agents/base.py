@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
-from core.agent_input import AgentInputMetadata
+from core.agent_input import AgentInputMetadata, ComposedInput
 from core.agent_session_context import resolve_context_agent_session_target
 from core.agent_output import DeliveryReceipt, Reply, TurnEnd, TurnOutcome, emit_output
 from core.citations import CitationBundle
@@ -150,12 +150,16 @@ class BaseAgent(ABC):
 
     def render_input(self, text: str, metadata: AgentInputMetadata | None) -> str:
         """Build a native request copy at the last write boundary."""
+        return self.compose_input(text, metadata).text
+
+    def compose_input(self, text: str, metadata: AgentInputMetadata | None) -> ComposedInput:
+        """The same, with what of it is Avibe's own."""
         if metadata is None:
-            return text
+            return ComposedInput(text)
         refresh = getattr(self.controller, "_refresh_config_from_disk", None)
         if callable(refresh):
             refresh()
-        return metadata.render(text, self.config)
+        return metadata.compose(text, self.config)
 
     def _get_formatter(self, context: MessageContext):
         return getattr(self._get_im_client(context), "formatter", self.im_client.formatter)

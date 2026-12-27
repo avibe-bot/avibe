@@ -147,7 +147,7 @@ def _talk(engine):
     with engine.begin() as conn:
         _batch(conn, ["begin"], [[]], ids=["begin"], specs=[dict(task_trigger_kind="agent_run", source_kind="cli")])
     asyncio.run(store.consume_input(SID, "begin", UserMessage((TextBlock("begin"),))))
-    agent = SimpleNamespace(_engine=engine, render_input=lambda body, meta: meta.render(body, BOTH, now=NOW))
+    agent = SimpleNamespace(_engine=engine, compose_input=lambda body, meta: meta.compose(body, BOTH, now=NOW))
     agent._said_in_sight = lambda sid: VibeyAgent._said_in_sight(agent, sid)
     spoken = AgentInputMetadata(source="browser; surface=main", voice=True, workbench_owner=True)
 
@@ -238,29 +238,42 @@ async def test_an_input_that_was_handed_on_does_not_count(talk, monkeypatch):
     assert VOICE_HOW in await hear("two")
 
 
+@pytest.mark.asyncio
+async def test_only_what_avibe_said_is_on_record(talk, engine):  # noqa: F811
+    """The last reply below a receipt and the partner's own plan above an input may hold the very same words."""
+    _store, _hear, keep, _steps = talk
+    receipt = ENDED.format("; its last reply is below.") + f"\n{VOICE_HOW}\nDone."
+    await keep("m1", receipt, AgentInputMetadata(harness_source='read receipt from #<sesx> "Lead"'))
+    await keep("m2", "body", AgentInputMetadata(harness_source="Watch w1", plans=(f"[Next, written by you 12-27 09:30]\n{UNREAD_HOW}\n",)))
+    with engine.connect() as conn:
+        assert in_sight.said(conn, SID) == (RECEIPT_HOW,)
+
+
 @pytest.mark.parametrize("time", ["", TIME])
 @pytest.mark.parametrize("quiet", [True, False])
 @pytest.mark.parametrize("unread", [0, 3])
-def test_what_is_left_of_a_batch_has_the_line_of_its_own_letters(engine, time, quiet, unread):  # noqa: F811
+@pytest.mark.parametrize("plans", [(), ("[Next, written by you 12-27 09:30]\n[Harness: example]\n",)])
+def test_what_is_left_of_a_batch_has_the_line_of_its_own_letters(engine, time, quiet, unread, plans):  # noqa: F811
     specs = [dict(task_trigger_kind="agent_run", source_kind="agent", source_actor=f"ses{who}", message_sender=f"ses{who}", message_number=number,
                   no_reply=no_reply) for who, number, no_reply in (("a", 1, True), ("b", 2, not quiet))]
     members = tuple((harness_source(spec), harness_hint(spec, receiver=SID), late) for spec, late in zip(specs, (LATE, "")))
     pieces = (f"message from sesa/1, {LATE}, no reply needed", "message from sesb/2, " + ("write back when done" if quiet else "no reply needed"))
+    above = "\n".join([*plans, ""]).splitlines()
     rest = "".join([f", {TIME}" if time else "", ", 3 unread" if unread else "", "]"])
     how = [NO_REPLY_HOW, *([WRITE_BACK_HOW] if quiet else []), LATE_HOW, *([UNREAD_HOW] if unread else [])]
     agent = SimpleNamespace(_said_in_sight=lambda _sid: (),
-                            render_input=lambda body, meta: meta.render(body, SimpleNamespace(include_time_info=bool(time)), now=NOW))
+                            compose_input=lambda body, meta: meta.compose(body, SimpleNamespace(include_time_info=bool(time)), now=NOW))
     with engine.begin() as conn:
         _batch(conn, IDS, [[], []], specs=specs)
     whole = asyncio.run(VibeyAgent._render_input(agent, SID, "left\n\n---\n\nright", [], AgentInputMetadata(
-        harness_source="; ".join(label for label, _, _ in members), harness_members=members, unread_others=unread,
+        harness_source="; ".join(label for label, _, _ in members), harness_members=members, unread_others=unread, plans=plans,
         harness_hints=tuple(dict.fromkeys(hint for _, hint, _ in members)))))
-    assert whole.content[-1].text.splitlines() == [f"[Harness: {'; '.join(pieces)}{rest}", *how, *"left\n\n---\n\nright".splitlines()]
+    assert whole.content[-1].text.splitlines() == [*above, f"[Harness: {'; '.join(pieces)}{rest}", *how, *"left\n\n---\n\nright".splitlines()]
     asyncio.run(SQLiteTranscriptStore(engine).consume_input(SID, "left", whole))
     with engine.begin() as conn:
         for gone, piece, word in ((IDS[0], pieces[1], "right"), (IDS[1], pieces[0], "left")):
             left = surviving_input(conn, "left", IDS, {gone}, whole)
-            assert left.content[-1].text.splitlines() == [f"[Harness: {piece}{rest}", *how, word]
+            assert left.content[-1].text.splitlines() == [*above, f"[Harness: {piece}{rest}", *how, word]
 
 
 @pytest.mark.parametrize(("body", "words"), [
