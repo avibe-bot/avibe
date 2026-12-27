@@ -168,6 +168,23 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
             assert conn.exec_driver_sql("SELECT count(*) FROM agent_messages WHERE receiver_session_id=?", (sid,)).scalar() == 0
 
 
+def test_the_internal_door(chat):
+    from types import SimpleNamespace
+
+    from vibe import cli
+
+    engine = chat[0]
+
+    def door(*words):
+        args = cli.build_parser().parse_args(['bot', 'speaking', '+every', *words])
+        answer = cli._bot_speaking_operation(args, SimpleNamespace(caller_env={}, stores=SimpleNamespace(session_engine=engine)))
+        return answer['enabled'], answer['changed']
+
+    assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door('on') == (True, True)
+    with engine.connect() as conn:
+        assert turn_speech.every_session(conn) and not turn_speech.slip_enabled(conn)
+
+
 def test_its_prompt_says_how_to_speak_and_names_no_session():
     """Thousands of Sessions share this prompt and its cache; one id in it would part them."""
     from core.speaking_texts import T03_SESSION_SECTION
