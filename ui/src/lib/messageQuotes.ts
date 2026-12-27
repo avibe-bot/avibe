@@ -6,9 +6,10 @@ import { markdownToPlainText } from './messageExcerpt';
 
 const words = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-/** Only what one of the two said in this chat, and only once the instance has it (`storage/message_quotes.py`). */
+/** Only what one of the two said in this chat, and only once the instance has it (`storage/message_quotes.py`). What came
+ *  from a chat app is none of its own: words picked there go into the box as text. */
 export function canBeQuoted(message: WorkbenchMessage | undefined): message is WorkbenchMessage {
-  if (!message || message.withdrawn || message.unsent || message.delivery_pending) return false;
+  if (!message || message.withdrawn || message.unsent || message.delivery_pending || message.platform !== 'avibe') return false;
   const files = message.content?.attachments;
   return ((message.author === 'user' && message.type === 'user') || (message.author === 'agent' && (message.type === 'result' || message.type === 'output')))
     && Boolean(message.text?.trim() || (Array.isArray(files) && files.length));

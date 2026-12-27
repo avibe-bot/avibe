@@ -4,7 +4,7 @@ import type { WorkbenchMessage } from '../context/ApiContext';
 import { canBeQuoted, closeQuotes, quoteOf } from './messageQuotes';
 
 const message = (over: object) => ({
-  id: 'one', author: 'agent', type: 'result', text: 'Words', content: {}, created_at: '2026-12-26T12:00:00Z', ...over,
+  id: 'one', platform: 'avibe', author: 'agent', type: 'result', text: 'Words', content: {}, created_at: '2026-12-26T12:00:00Z', ...over,
 }) as unknown as WorkbenchMessage;
 const sentence = (line: number, lines = 1) => ({ line, lines, text: '', message_id: 'one' });
 
@@ -31,6 +31,7 @@ describe('pointing at a message', () => {
     [false, { author: 'user', type: 'user', unsent: true }],
     [false, { author: 'harness', type: 'harness' }],
     [false, { type: 'notify' }],
+    [false, { platform: 'slack' }],
   ])('is possible (%s) with %o', (possible, over) => {
     expect(canBeQuoted(message(over))).toBe(possible);
   });

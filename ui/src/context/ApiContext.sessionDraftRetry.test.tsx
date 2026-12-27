@@ -245,6 +245,24 @@ describe('ApiProvider session draft reconnect', () => {
     expect(new SessionDraftLocalCache(window.localStorage).read('session-a')?.dirty ?? false).toBe(dirty);
   });
 
+  it.each([
+    ['told more exactly', { message_id: 'report', selection: 'Login | slow', text: 'Login | slow', state: 'ok' }, 'Login | slow'],
+    ['of a message taken back', undefined, undefined],
+  ])('keeps a quote %s as it was saved when a read from before lands after it', async (_, held, shown) => {
+    let read!: (response: Response) => void;
+    apiFetch.mockImplementation(async (_path: string, init?: RequestInit) => (init?.method === 'PUT'
+      ? Response.json({ ok: true, draft: { text: 'typed', updated_at: 'rev-b', ...(held ? { quote: held } : {}) } })
+      : new Promise<Response>((resolve) => { read = resolve; })));
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    sessionDraftQuotes.set('session-a', { message_id: 'report', number: null, author: 'agent', author_name: null, at: 'then', state: 'ok', text: 'Login slow', selection: 'Login slow' });
+    const reading = capturedApi!.getSessionDraft('session-a');
+    await capturedApi!.setSessionDraft('session-a', 'typed');
+    expect(sessionDraftQuotes.get('session-a')?.text).toBe(shown);
+    read(Response.json({ text: '', updated_at: 'rev-a' }));
+    expect((await reading).text).toBe('typed');
+    expect(sessionDraftQuotes.get('session-a')?.text).toBe(shown);
+  });
+
   it('rebases and retries text restored after a rejected send', async () => {
     let resolveDraft!: (response: Response) => void;
     const draft = new Promise<Response>((resolve) => { resolveDraft = resolve; });
