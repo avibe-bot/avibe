@@ -21,6 +21,10 @@ if sys.argv[1] == "compare":
         bad += not ok
         print(("ok  " if ok else "BAD ") + what, flush=True)
 
+    def where(x, y):
+        at = next((i for i, (m, n) in enumerate(zip(x, y)) if m != n), min(len(x), len(y)))
+        return f"at {at}: old {x[max(0, at - 90):at + 90]!r} new {y[max(0, at - 90):at + 90]!r}"
+
     must(len(old["requests"]) == len(new["requests"]) and len(old["requests"]) > 10, f"the model is asked as often: {len(old['requests'])}, {len(new['requests'])}")
     for n, (a, b) in enumerate(zip(old["requests"], new["requests"])):
         if a != b:
@@ -29,7 +33,7 @@ if sys.argv[1] == "compare":
     must(old["requests"] == new["requests"], f"every request to the model is the same, {sum(map(len, old['requests'])):,} characters in all, but for ids and times")
     for name in old["tables"]:
         a, b = old["tables"][name], new["tables"][name]
-        must(a == b, f"{name}: the same {len(a)} rows" + "".join(f"\n    old {x}\n    new {y}" for x, y in list(zip(a, b)) if x != y)[:1500])
+        must(a == b, f"{name}: the same {len(a)} rows" + "".join(f"\n    {where(x, y)}" for x, y in zip(a, b) if x != y)[:3000])
     for name in old["pages"]:
         must(old["pages"][name] == new["pages"][name], f"the page reads the same: {name}" + ("" if old["pages"][name] == new["pages"][name] else f"\n    old {json.dumps(old['pages'][name])[:900]}\n    new {json.dumps(new['pages'][name])[:900]}"))
     must(old["numbers"] == new["numbers"] == 0, f"no message of an ordinary chat has a number: {old['numbers']}, {new['numbers']}")
@@ -93,7 +97,7 @@ def plain(text):
 
     def named(found):
         return names.setdefault(found[0], f"<id{len(names)}>")
-    text = re.sub(r'("client_message_id\\?": \\?")[0-9a-f]{16}', r"\1RANDOM", text)
+    text = re.sub(r'("client_message_id\\?": ?\\?")[0-9a-f]{16}', r"\1RANDOM", text)
     text = text.replace(str(WORK), "WORK").replace(str(NEW), "VENV")
     text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z| ?UTC[+-]\d\d:\d\d|[+-]\d\d:\d\d)?", "TIME", text)
