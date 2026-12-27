@@ -73,7 +73,7 @@ function mount(preferences: NotificationPreferences = { enabled: true, bots: tru
 }
 
 beforeEach(() => {
-  writeInboxFilter('all', 0);
+  writeInboxFilter('all');
   feed.inboxSessions = [row('sesa1', 'Fix cache'), row('ses_cso', null), row('sesb2', 'Audit'), row('sesc3', 'Billing')];
   feed.unreadBySession = { ses_cso: 2, sesa1: 1, sesb2: 3 };
   feed.markRead.mockClear();

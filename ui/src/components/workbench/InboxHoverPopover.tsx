@@ -78,7 +78,7 @@ export const InboxHoverPopover: React.FC<{
   const rows = sessions.slice(0, PEEK_ROWS);
 
   const openFullInbox = (filter?: 'unread') => {
-    if (filter) writeInboxFilter(filter, 0);
+    if (filter) writeInboxFilter(filter);
     navigate('/inbox');
   };
 
