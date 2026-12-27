@@ -236,14 +236,24 @@ test.describe('Model Hub drag handles on phone sheet (touch scroll vs hold-to-dr
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: startY }] });
       await expect.poll(() => isWindowDragging(page)).toBe(true);
-      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: endY }] });
+      for (let i = 1; i <= 6; i += 1) {
+        await page.waitForTimeout(16);
+        const y = Math.round(startY + ((endY - startY) * i) / 6);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }] });
+      }
       expect(await translateOf(sheet)).toMatch(/^(none|0px)$/);
+      await expect.poll(() => movableRows.nth(1).evaluate((el) => getComputedStyle(el).transform)).not.toBe('none');
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else {
       await dispatchSyntheticTouch(handle0, 'touchstart', x, startY);
       await expect.poll(() => isWindowDragging(page)).toBe(true);
-      await dispatchSyntheticTouch(handle0, 'touchmove', x, endY);
+      for (let i = 1; i <= 6; i += 1) {
+        await page.waitForTimeout(16);
+        const y = Math.round(startY + ((endY - startY) * i) / 6);
+        await dispatchSyntheticTouch(handle0, 'touchmove', x, y);
+      }
       expect(await translateOf(sheet)).toMatch(/^(none|0px)$/);
+      await expect.poll(() => movableRows.nth(1).evaluate((el) => getComputedStyle(el).transform)).not.toBe('none');
       await dispatchSyntheticTouch(handle0, 'touchend', x, endY);
     }
 
