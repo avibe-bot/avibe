@@ -1878,7 +1878,7 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     first.input_metadata = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True, source="iphone_app; surface=main")
     await harness.agent.handle_message(first)
     [live] = [entry for entry in await harness.context_rows() if entry.row_id == first.context.platform_specific["delivery_id"]]
-    assert f"{VOICE_HOW}\n[Source: iphone_app; surface=main]\ncheck the release" in live.message.content[-1].text
+    assert live.message.content[-1].text.endswith(f"iphone_app, voice]\n{VOICE_HOW}\ncheck the release")
 
     second = harness.request("watch the deploy")
     turn_id = _turn(second.context)
@@ -1914,7 +1914,8 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     await harness.agent.handle_message(harness.request("anything new?"))
 
     [recovered] = [entry for entry in await harness.context_rows() if entry.row_id == "dlv_dictated_steer"]
-    assert recovered.message.content[-1].text.endswith(f"{VOICE_HOW}\n[Source: mac_app; surface=mini; evidence=hint]\nalso the smoke test")
+    # What "voice" means stands above the first one, which it still sees.
+    assert recovered.message.content[-1].text.endswith("mac_app, surface=mini, evidence=hint, voice]\nalso the smoke test")
 
 
 async def _blocked_second_turn(engine, tmp_path, *, finished_step: bool):
