@@ -1051,6 +1051,23 @@ def test_one_notice_settles_what_ended_with_its_turn_also_before_the_second_run_
     assert (_pair(h)["run_id"], _pair(h)["state"]) == (runs[1].id, state)
 
 
+def test_one_notice_about_inputs_that_were_given_up_settles_all_of_them(harness):
+    """It names no Turn, its parent is the first letter, and the debt stands on the last (``_record_turn_carry_notices``)."""
+    from core.scheduled_tasks import TaskExecutionRequest
+
+    h = harness
+    runs = [_send(h) for _ in range(2)]
+    _accept(h, *runs)
+    assert (_pair(h)["run_id"], _pair(h)["state"]) == (runs[1].id, "open")
+    notice = h.requests.enqueue_agent_run(
+        message="These inputs will not be retried", session_id="sesA", session_policy="existing", agent_backend="vibey",
+        source_kind="callback", source_actor=f"{runs[0].id}{deliveries.TURN_CARRY_NOTICE_ACTOR_MARKER}exhausted", parent_run_id=runs[0].id, metadata={"source_session_id": "sesB"})
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id.in_([run.id for run in runs])).values(callback_run_id=notice.id))
+    _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(notice.id)))
+    assert h.requests.get_run(notice.id).get("callback_terminal_turn_id") is None and _pair(h)["state"] == "answered"
+
+
 def test_the_notice_reads_in_the_language_of_the_page(harness):
     h = harness
     h.service.controller.config.language = "zh"
