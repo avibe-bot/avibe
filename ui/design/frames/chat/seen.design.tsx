@@ -10,7 +10,7 @@ import regionUrl from '../../assets/annotation-region.svg';
 import { frames, type FrameSpec } from '../../frame';
 import { ChangedLayer, ChangedStrip } from '../../kit/changed-lab';
 import { type PartnerActs, PointLayer, PointStrip } from '../../kit/point-lab';
-import { type ChangedVariant, lab, labTime, type Quote, type Reaction, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version } from '../../kit/seen-lab';
+import { type ChangedVariant, lab, labTime, type LabState, type Quote, type Reaction, type ReadyMessage, SEEN_VARIANTS, SeenLab, type SeenVariant, type Version, type WordMark } from '../../kit/seen-lab';
 import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import type { DesignResponder } from '../../shell/network';
 import { agentsApi } from '../../shell/teamFixtures';
@@ -258,11 +258,71 @@ function changedHistory(): { messages: WorkbenchMessage[]; versions: Record<stri
 
 // ----- A conversation in which messages point at messages: reactions, quotes, and the eyes -----
 
-function pointHistory(): { messages: WorkbenchMessage[]; versions: Record<string, Version[]>; cases: Record<string, string>; reactions: Record<string, Reaction[]> } {
+/** A message that lists four things, three of them answered with an emoji on their words. The words here are a
+ *  stand-in; the page he holds is given the partner's own list by its address (`?four=`), which stays out of
+ *  this repository. */
+interface Listed {
+  text: string;
+  marks: { words: string; emoji: string }[];
+}
+const FOUR_STAND_IN: Listed = {
+  text: [
+    '**更新说明可以看了，三分钟：** 草稿就在这个话题里，往上翻一点就是。',
+    '',
+    '1. 先看标题。**只留两个字**，别的都删了。',
+    '2. 再看升级提示，放在「**最前面**」，单独一行。',
+    '3. 余额那张表只改了**一格**，「多久更新」。改之前是十分钟，现在是五分钟，别的没动。',
+    '4. 最后看结尾那句「这一版就到这里，下一版见」。我想删掉，你说留就留。',
+    '',
+    '英文版我照中文的意思重写过，不是逐句翻的。',
+  ].join('\n'),
+  marks: [
+    { words: '只留两个字', emoji: '✅' },
+    { words: '放在「最前面」，单独一行', emoji: '✅' },
+    { words: '这一版就到这里，下一版见', emoji: '👍' },
+  ],
+};
+function listed(): Listed {
+  try {
+    const given = JSON.parse(new URLSearchParams(window.location.search).get('four') ?? 'null') as Listed | null;
+    if (given && typeof given.text === 'string' && Array.isArray(given.marks)) return given;
+  } catch {
+    // Not readable: the stand-in.
+  }
+  return FOUR_STAND_IN;
+}
+/** A table, and words with code in them: an emoji on a cell, one on a sentence, and one on the whole message. */
+const TABLE: Listed = {
+  text: [
+    '三处改动，各在哪儿：',
+    '',
+    '| 位置 | 改了什么 |',
+    '| --- | --- |',
+    '| 标题 | 只留「话题」两个字 |',
+    '| 余额那张表 | 更新间隔从十分钟改成五分钟 |',
+    '| 结尾 | 删掉「感谢使用」 |',
+    '',
+    '命令行那段没动：`vibe update` 之后跟 `vibe status`。',
+  ].join('\n'),
+  marks: [
+    { words: '更新间隔从十分钟改成五分钟', emoji: '👍' },
+    { words: 'vibe update 之后跟 vibe status', emoji: '✅' },
+  ],
+};
+const seeded = (list: Listed): WordMark[] => list.marks.map((each) => ({ start: -1, length: 0, words: each.words, emoji: each.emoji }));
+
+function pointHistory(): {
+  messages: WorkbenchMessage[];
+  versions: Record<string, Version[]>;
+  cases: Record<string, string>;
+  reactions: Record<string, Reaction[]>;
+  marks: Record<string, WordMark[]>;
+} {
   const base = history();
   const versions: Record<string, Version[]> = {};
   const cases: Record<string, string> = {};
   const reactions: Record<string, Reaction[]> = {};
+  const marks: Record<string, WordMark[]> = {};
   const rows: WorkbenchMessage[] = [...base];
   const said = (author: 'user' | 'agent', at: number, text: string, extra: Record<string, unknown> = {}) => {
     const made = row(author, text, { ...stamp(at), ...extra } as Partial<WorkbenchMessage>);
@@ -314,7 +374,18 @@ function pointHistory(): { messages: WorkbenchMessage[]; versions: Record<string
   const order = said('agent', 2.5, '看了，顺序没变：先列改了什么，再写。');
   reactions[order.id] = [{ emoji: '👍', by: 'he' }, { emoji: '❤️', by: 'other' }];
   said('user', 1, '发之前再提醒我一下');
-  return { messages: rows, versions, cases, reactions };
+  // His emoji on words: on a table cell and on a sentence with code in it, with one on the whole message besides.
+  const table = said('agent', 0.9, TABLE.text);
+  marks[table.id] = seeded(TABLE);
+  reactions[table.id] = [{ emoji: '❤️', by: 'he' }];
+  cases[table.id] = 'table';
+  said('user', 0.7, '好，我一条一条看');
+  // Four things listed, three answered: which one is open?
+  const four = listed();
+  const list = said('agent', 0.5, four.text);
+  marks[list.id] = seeded(four);
+  cases[list.id] = 'four';
+  return { messages: rows, versions, cases, reactions, marks };
 }
 const POINT_OWN = ['标题再短一点', '好', '这段放最前面，别的往后排，字数不要超', '发之前给我看一眼', '英文版也照这个改'];
 const POINT_ANSWERS = ['好，先不发。', '收到，我改完放在这里。', '明白，按第一版来。', '这句我改了，你再看一眼。'];
@@ -335,8 +406,8 @@ const pointActs: PartnerActs = {
   },
 };
 const SIGHTS = [
-  { key: 'react', label: '看表态' },
-  { key: 'quote', label: '看引用' },
+  { key: 'four', label: '四条' },
+  { key: 'table', label: '表格' },
 ];
 
 // ----- What he can send with one tap -----
@@ -399,6 +470,8 @@ interface Opening {
   variant: SeenVariant;
   /** The conversation in which messages point at messages; the lab's own seen signs are off. */
   point?: boolean;
+  /** Where his emoji on words stands. Not given: as the address says (`?form=b`), else in the line. */
+  form?: LabState['form'];
   /** The conversation with its changed messages, and which mark they carry. */
   changed?: ChangedVariant;
   busy?: boolean;
@@ -417,8 +490,8 @@ function begin(opening: Opening) {
   const past = opening.point
     ? pointHistory()
     : opening.changed
-      ? { ...changedHistory(), reactions: {} }
-      : { messages: history(), versions: {}, cases: {}, reactions: {} };
+      ? { ...changedHistory(), reactions: {}, marks: {} }
+      : { messages: history(), versions: {}, cases: {}, reactions: {}, marks: {} };
   lab.begin({
     sessionId: TOPIC_ID,
     messages: [...past.messages, ...tail.map((each) => each.row)],
@@ -426,6 +499,8 @@ function begin(opening: Opening) {
     variant: opening.variant,
     signs: !opening.point,
     reactions: past.reactions,
+    marks: past.marks,
+    form: opening.form ?? (asked.get('form') === 'b' ? 'edge' : 'inline'),
     eyes: asked.get('eyes') === 'drawn' ? 'drawn' : 'noto',
     changed: opening.changed,
     versions: past.versions,
@@ -584,7 +659,7 @@ const designFrames = frames([
     ...revising,
     ...phone,
     name: 'point-try',
-    title: '指向一条消息，拿在手里试：眼睛、表态、引用；上面让伙伴回答、只表态、引一句',
+    title: '指向一条消息，拿在手里试：眼睛、表态、引用，和落在几个字上的表情（A 行内 / B 边上）',
     render: () => {
       begin({ variant: 'emoji', point: true, changed: 'line' });
       return (
@@ -613,6 +688,31 @@ const designFrames = frames([
       );
     },
   })),
+  // His emoji on some words, at rest, in its two forms: the list of four at the end of the conversation
+  // (three answered, which one is open?), and a taller page that also shows the table above it.
+  ...(['inline', 'edge'] as const).flatMap((form) =>
+    [
+      { name: '', size: phone },
+      { name: '-tall', size: { width: 390, height: 1320 } },
+      { name: '-desk', size: { width: 1280, height: 800 } },
+    ].map(({ name, size }): FrameSpec => ({
+      ...revising,
+      ...size,
+      name: `point-words-${form === 'inline' ? 'a' : 'b'}${name}`,
+      title: `表情落在几个字上 · ${form === 'inline' ? 'A 行内：跟在这几个字后面' : 'B 边上：在气泡边上，和这几个字同一行'}`,
+      wait: 900,
+      render: () => {
+        begin({ variant: 'emoji', point: true, changed: 'line', form });
+        return (
+          <SeenLab partner={who} film={{ at: null }} asTouch={size.width < 768}>
+            <Page />
+            <ChangedLayer />
+            <PointLayer partner={who} />
+          </SeenLab>
+        );
+      },
+    })),
+  ),
 ]);
 
 export default designFrames;

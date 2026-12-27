@@ -68,11 +68,24 @@ export interface Quote {
   changed?: boolean;
 }
 
+/** His emoji on some words of a message: which letters (counted without spaces, from `start`), and the words
+ *  themselves, which is what the partner is told. `start` below zero: not found on the page yet. */
+export interface WordMark {
+  start: number;
+  length: number;
+  words: string;
+  emoji: string;
+}
+
 export interface LabState {
   variant: SeenVariant;
   /** `false`: the lab's own seen signs are off (another layer draws them). */
   signs: boolean;
   reactions: Record<string, Reaction[]>;
+  /** His emojis on words, by message. */
+  marks: Record<string, WordMark[]>;
+  /** Where an emoji on words stands: in the line, after the words; or on the bubble's edge, beside their line. */
+  form: 'inline' | 'edge';
   /** What he is about to quote: a message, and the words picked from it (null: the whole message). */
   draft: { id: string; text: string | null } | null;
   /** The eyes: the animated set's own pair, played once when his message is seen; or the drawn pair, which
@@ -101,6 +114,8 @@ interface LabSetup {
   variant?: SeenVariant;
   signs?: boolean;
   reactions?: Record<string, Reaction[]>;
+  marks?: Record<string, WordMark[]>;
+  form?: 'inline' | 'edge';
   eyes?: 'noto' | 'drawn';
   changed?: ChangedVariant;
   versions?: Record<string, Version[]>;
@@ -119,7 +134,7 @@ export const labTime = () => new Date().toISOString();
 function createLab() {
   let setup: LabSetup | null = null;
   let state: LabState = {
-    variant: 'emoji', signs: true, reactions: {}, draft: null, eyes: 'noto',
+    variant: 'emoji', signs: true, reactions: {}, marks: {}, form: 'inline', draft: null, eyes: 'noto',
     changed: 'today', versions: {}, cases: {}, open: null, busy: false, messages: [], seen: {}, said: '',
   };
   const listeners = new Set<() => void>();
@@ -242,6 +257,8 @@ function createLab() {
         variant: next.variant ?? 'emoji',
         signs: next.signs ?? true,
         reactions: next.reactions ?? {},
+        marks: next.marks ?? {},
+        form: next.form ?? 'inline',
         draft: null,
         eyes: next.eyes ?? 'noto',
         changed: next.changed ?? 'today',
@@ -255,6 +272,23 @@ function createLab() {
       };
     },
     setEyes: (eyes: 'noto' | 'drawn') => set({ eyes }),
+    setForm: (form: 'inline' | 'edge') => set({ form }),
+    /** His emoji on some words. The same one again on the same words takes it back, another one takes its
+     *  place; words that reach into words marked already take that mark's place. */
+    markWords(id: string, next: WordMark) {
+      const had = state.marks[id] ?? [];
+      const same = had.find((each) => each.start === next.start && each.length === next.length);
+      const rest = had.filter((each) => each === same || each.start < 0 || each.start + each.length <= next.start || next.start + next.length <= each.start);
+      const now = !same ? [...rest, next] : same.emoji === next.emoji ? rest.filter((each) => each !== same) : rest.map((each) => (each === same ? next : each));
+      set({ marks: { ...state.marks, [id]: now } });
+    },
+    /** A mark made before its words stood on the page has been found there. Nothing is told: nothing changed. */
+    foundWords(id: string, mark: WordMark, start: number, length: number) {
+      mark.start = start;
+      mark.length = length;
+      void id;
+    },
+    clearWords: () => set({ marks: {} }),
     setDraft: (draft: LabState['draft']) => set({ draft }),
     /** A quote of a message as the server would serve it: the words picked, or its first line. */
     quoteOf,

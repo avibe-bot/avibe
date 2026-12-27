@@ -166,6 +166,132 @@ async function shoot(frame, t) {
 
 // SCRATCH (the seen lab), never merged.
 const seenLines = [];
+// An emoji on some words of a message: both forms walked as a hand would, and what moved when it landed.
+async function wordsWalk(dir, walkTheme) {
+  const all = {};
+  for (const form of ['a', 'b']) {
+    const page = await context.newPage();
+    const notes = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error') notes.push(`console: ${message.text()}`);
+    });
+    page.on('pageerror', (error) => notes.push(`page: ${String(error)}`));
+    const seen = {};
+    const step = async (name, act) => {
+      try {
+        await act();
+      } catch (error) {
+        notes.push(`${name}: ${String(error).split('\n')[0]}`);
+      }
+    };
+    let shot = 0;
+    const snap = (name) => page.screenshot({ path: join(dir, `words-${form}-${String(shot++).padStart(2, '0')}-${name}.png`) });
+    const chip = (label) => page.click(`[data-agent-hidden] button:text-is("${label}")`, { timeout: 3000 });
+    const facts = () => page.evaluate(() => {
+      const of = (key) => {
+        const bubble = document.querySelector(`[data-point-case="${key}"] [data-message-bubble]`);
+        if (!bubble) return null;
+        const home = bubble.getBoundingClientRect();
+        const rel = (el) => {
+          const box = el.getBoundingClientRect();
+          return `${Math.round(box.left - home.left)},${Math.round(box.top - home.top)} ${Math.round(box.width)}x${Math.round(box.height)}`;
+        };
+        // The letter before an emoji in the line: the emoji must stand on its line, never begin one alone.
+        const before = (el) => {
+          let node = el.previousSibling;
+          while (node && node.nodeType !== 3) node = node.lastChild;
+          if (!node || !node.data.length) return null;
+          const one = document.createRange();
+          one.setStart(node, node.data.length - 1);
+          one.setEnd(node, node.data.length);
+          return one.getBoundingClientRect();
+        };
+        const inline = [...bubble.querySelectorAll('[data-words-mark]')];
+        return {
+          size: `${Math.round(home.width)}x${Math.round(home.height)}`,
+          inline: inline.map((el) => `${el.dataset.emoji}@${rel(el.querySelector('[data-words-emoji]'))}${el.querySelector('svg') ? '' : ' (glyph)'}`),
+          alone: inline.filter((el) => {
+            const letter = before(el);
+            const box = el.querySelector('[data-words-emoji]').getBoundingClientRect();
+            return letter && Math.abs((letter.top + letter.bottom) / 2 - (box.top + box.bottom) / 2) > 8;
+          }).length,
+          chips: [...bubble.querySelectorAll(':scope > [data-words-chip]')].map((el) => `${el.dataset.emoji}@${rel(el)}`),
+          lines: [...bubble.querySelectorAll('[data-words-lines] > span')].map(rel),
+          pill: bubble.querySelector(':scope > [data-point-pill]') ? rel(bubble.querySelector(':scope > [data-point-pill]')) : null,
+        };
+      };
+      return {
+        four: of('four'),
+        table: of('table'),
+        bar: Boolean(document.querySelector('[data-point-bar]')),
+        lights: document.querySelectorAll('[data-words-light]').length,
+        moved: (window.__wordsMoved ?? []).length,
+      };
+    });
+    const put = async (key, words, emoji, name) => {
+      const selected = await page.evaluate(([k, w]) => window.__pointSelect?.(k, w) ?? false, [key, words]);
+      if (!selected) {
+        notes.push(`not selected: ${words}`);
+        return;
+      }
+      await page.waitForTimeout(1100);
+      if (name) await snap(`${name}-menu`);
+      await page.click(`body > [role="toolbar"] [data-point-emojis] button[aria-label="${emoji}"]`, { timeout: 3000 });
+      if (name) {
+        await page.waitForTimeout(90);
+        await snap(`${name}-landing`);
+        await page.waitForTimeout(2100);
+        await snap(`${name}-landed`);
+      } else await page.waitForTimeout(700);
+    };
+    const mark = (key, emoji) => (form === 'a'
+      ? `[data-point-case="${key}"] [data-words-mark][data-emoji="${emoji}"] [data-words-emoji]`
+      : `[data-point-case="${key}"] [data-words-chip][data-emoji="${emoji}"]`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1&form=${form}`);
+    await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
+    await step('open', async () => { await page.waitForTimeout(900); await snap('open'); seen.open = await facts(); });
+    // The open one of the four: words in the middle of its line, with text after them.
+    await step('third', async () => { await put('four', '改之前是十分钟，现在是五分钟', '🎉', 'third'); seen.third = await facts(); });
+    await step('same again', async () => { await put('four', '改之前是十分钟，现在是五分钟', '🎉'); seen.takenBack = await facts(); });
+    // Words that reach into words marked already: the new one takes the old one's place.
+    await step('overlap', async () => { await put('four', '先看标题。只留两个字', '❤️', 'overlap'); seen.overlap = await facts(); });
+    await step('tap', async () => {
+      await page.click(mark('four', '✅'), { timeout: 3000 });
+      await page.waitForTimeout(350); await snap('tapped'); seen.tapped = await facts();
+      await page.click('[data-point-bar] button[aria-label="😂"]', { timeout: 3000 });
+      await page.waitForTimeout(700); await snap('another'); seen.another = await facts();
+      await page.click(mark('four', '😂'), { timeout: 3000 });
+      await page.waitForTimeout(350);
+      await page.click('[data-point-bar] button[aria-label="😂"]', { timeout: 3000 });
+      await page.waitForTimeout(500); seen.tappedBack = await facts();
+    });
+    // In a paragraph, in the middle of a line.
+    await step('paragraph', async () => { await put('four', '草稿就在这个话题里', '✅', 'paragraph'); seen.paragraph = await facts(); });
+    // At the very end of a list line.
+    await step('line end', async () => { await put('four', '我想删掉，你说留就留。', '✅', 'line-end'); seen.lineEnd = await facts(); });
+    await step('table', async () => {
+      await chip('表格');
+      await page.waitForTimeout(1400); await snap('table'); seen.table = await facts();
+      await put('table', '只留「话题」两个字', '😂', 'cell'); seen.cell = await facts();
+    });
+    await step('other form', async () => {
+      await chip(form === 'a' ? 'B 边上' : 'A 行内');
+      await page.waitForTimeout(500); await snap('other-form'); seen.otherForm = await facts();
+      await chip(form === 'a' ? 'A 行内' : 'B 边上');
+      await page.waitForTimeout(300);
+    });
+    await step('clear', async () => {
+      await chip('四条'); await page.waitForTimeout(1200);
+      await chip('清空'); await page.waitForTimeout(500); await snap('cleared'); seen.cleared = await facts();
+    });
+    seen.moved = await page.evaluate(() => window.__wordsMoved ?? []);
+    all[form] = { notes, seen };
+    await page.close();
+  }
+  await writeFile(join(dir, 'words.json'), JSON.stringify(all, null, 1));
+}
+
 // Pointing at one message: the eyes, reactions and quotes, walked as a hand would.
 async function pointWalk(dir, walkTheme) {
   const page = await context.newPage();
@@ -302,6 +428,10 @@ async function seenWalk() {
   const dir = join(out, '_walk');
   await mkdir(dir, { recursive: true });
   const walkTheme = theme ?? 'light';
+  if (prefixes.every((each) => each.startsWith('chat/seen/point-words'))) {
+    await wordsWalk(dir, walkTheme);
+    return;
+  }
   if (prefixes.every((each) => each.startsWith('chat/seen/point'))) {
     await pointWalk(dir, walkTheme);
     return;
