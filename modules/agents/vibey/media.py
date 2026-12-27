@@ -36,11 +36,12 @@ from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z
 from core.live_database_files import require_non_database_file
 from core.attachment_io import attachment_bytes
+from core.agent_core.ai.image_limits import png_upload
 from core.agent_core.ai.provider import MediaUnavailable
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import agent_sessions, media_objects, runtime_records
+from storage.models import agent_sessions, media_objects, runtime_records, state_meta
 
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 #: How old a file no row registers must be before ``sweep`` removes it: longer than any Turn holds a save it has not
@@ -73,6 +74,28 @@ class MediaSnapshots:
         if path.parent == self._root and path.stem != await asyncio.to_thread(_digest, data):
             raise MediaUnavailable(f"media {media_token} no longer matches its snapshot")
         return data, mime
+
+    async def png_model_copy(self, token: str) -> tuple[bytes, str | None] | None:
+        """Only after loading the original. A damaged or absent copy is never a missing picture."""
+        def lookup():
+            with self._engine.connect() as conn:
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _upload_key(token)))
+
+        try:
+            value = await asyncio.to_thread(lookup)
+            if not value:
+                return None
+            digest, size, note = json.loads(value)
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not (note is None or isinstance(note, str)):
+                return None
+            if type(size) is not int or size <= 0:
+                return None
+            data = await attachment_bytes(self._root / f"{digest}.webp", max_bytes=size)
+            if await asyncio.to_thread(_digest, data) == digest:
+                return data, note
+        except Exception:
+            pass  # optional evidence cannot lose the original
+        return None
 
     def refused_images(self, identity: str, add: set[str] | None = None) -> set[str]:
         """One bounded, atomic record outside the transcript, invisible to older readers."""
@@ -113,6 +136,20 @@ class MediaSnapshots:
             return path, media_service.prepare_reply_file(str(path), 'image')
 
         path, prepared = await read_folder(self._root, store)
+        if mime_type == "image/png":
+            try:
+                candidate = await asyncio.to_thread(png_upload, data)
+                if candidate:
+                    encoded, note = candidate
+
+                    def store_copy():
+                        copy = self._store(encoded, "image/webp")
+                        return copy, media_service.prepare_reply_file(str(copy), "image"), note
+
+                    upload = await read_folder(self._root, store_copy)
+                    return await asyncio.to_thread(self._register, path, prepared, mime_type, session_id, name, upload)
+            except Exception:
+                pass  # no binding committed; the ordinary snapshot and the sweep still work
         return await asyncio.to_thread(self._register, path, prepared, mime_type, session_id, name)
 
     async def snapshot_file(
@@ -217,11 +254,24 @@ class MediaSnapshots:
             return None
         return info.st_size if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff else None
 
-    def _register(self, path: Path, prepared, mime_type: str, session_id: str, name: Optional[str]) -> str:
+    def _register(self, path: Path, prepared, mime_type: str, session_id: str, name: Optional[str], upload=None) -> str:
         with self._engine.begin() as conn:
             scope_id = conn.execute(
                 select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id)
             ).scalar_one_or_none()
+
+            def bind(token: str) -> None:
+                # Keep the rendition under the same sweep and scope as the original. Never put a media
+                # capability in metadata, nor attach a new rendition to a token old history already uses.
+                copy, info, note = upload
+                media_service.register(
+                    conn, scope_id=scope_id, session_id=session_id, kind="image", source="agent_model_copy",
+                    local_path=str(copy), content_type="image/webp", prepared=info,
+                )
+                conn.execute(state_meta.insert().values(
+                    key=_upload_key(token), value_json=json.dumps([copy.stem, info[1], note]), updated_at=utc_now_iso_z(),
+                ))
+
             return media_service.register(
                 conn,
                 scope_id=scope_id,
@@ -232,7 +282,12 @@ class MediaSnapshots:
                 file_name=name or path.name,
                 content_type=mime_type,
                 prepared=prepared,
+                on_create=bind if upload else None,
             )
+
+
+def _upload_key(token: str) -> str:
+    return "image_upload:" + _digest(token.encode())
 
 
 def _digest(data: bytes) -> str:
