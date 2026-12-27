@@ -26,9 +26,11 @@ def __getattr__(name: str):
 
 def _owner_binding():
     from vibe import ui_server
+    from vibe.authorization import manages
 
     viewer = ui_server._device_viewer()
-    if viewer and viewer[2]:
+    context = ui_server._request_authorization_context()
+    if viewer and manages(context):
         binding, subject, _, sid = viewer
         if binding and sid and subject:
             return cs.Actor(binding)

@@ -198,11 +198,17 @@ describe.each([
     expect(within(onRow).getByText(badgeOn)).toBeTruthy();
   });
 
-  it('hides the row and redirects direct URL visits for non-owners without calling the API', async () => {
+  it('shows the row to a Member, and hides it and redirects direct URL visits for Viewers without calling the API', async () => {
     const server = createTopicSettingServer(false);
     server.install();
     await renderView({ lng, role: 'member', path: '/settings/experimental', topicList: false });
     await screen.findByRole('link', { name: lng === 'zh' ? /信息茧房/ : /Information cocoon/ });
+    expect(screen.getByRole('link', { name: new RegExp(title) })).toBeTruthy();
+
+    cleanup();
+    apiFetch.mockClear();
+    server.install();
+    await renderView({ lng, role: 'viewer', path: '/settings/experimental', topicList: false });
     expect(screen.queryByRole('link', { name: new RegExp(title) })).toBeNull();
     expect(apiFetch.mock.calls.some(([path]) => path === TOPIC_LIST_SETTING_PATH)).toBe(false);
 

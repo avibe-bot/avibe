@@ -314,7 +314,7 @@ export const SkillsPage: React.FC = () => {
         />
 
         {showMcp ? (
-          capabilities.is_instance_owner && mcpHubShown ? (
+          capabilities.can_manage_instance && mcpHubShown ? (
             <Button type="button" variant="brand" size="xs" onClick={() => mcpHub.current?.openAdd()}>
               <Plus />
               {t('mcpHub.add')}

@@ -1,6 +1,7 @@
-"""Owner-only detached context reads and a release-gated save."""
+"""Manager-gated detached context reads and a release-gated save."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from core.handlers import restore_points as points_api
@@ -80,7 +81,7 @@ def _read(engine, sid, expected, system, action, payload):
 
 async def handle(manager, data: dict) -> dict:
     try:
-        require_preview_owner(data.get("caller"))
+        await asyncio.to_thread(require_preview_owner, data.get("caller"))
         action, sid, payload = data.get("action"), data.get("session_id"), data.get("payload")
         if action == "save" and not _save_released():
             raise PointError("feature_off")

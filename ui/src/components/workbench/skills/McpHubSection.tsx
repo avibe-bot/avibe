@@ -645,7 +645,7 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
   const api = useApi();
   const { showToast } = useToast();
   const { capabilities } = useInstanceAuthorization();
-  const canManage = capabilities.is_instance_owner;
+  const canManage = capabilities.can_manage_instance;
   const projectId = project?.id ?? null;
   const [servers, setServers] = useState<McpServerSummary[]>([]);
   const [oauthMode, setOauthMode] = useState<'direct' | 'paste'>('direct');

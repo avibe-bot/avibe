@@ -70,11 +70,15 @@ describe('settings section memory', () => {
       .toBe('/settings/service');
   });
 
-  it('falls back to General when a Member remembers Owner-only Experimental or a Viewer remembers Computer Use', () => {
-    expect(settingsResumePath(true, storageHolding('/settings/experimental'), false))
+  it('falls back to General when a Member remembers Owner-only Voicebox or a Viewer remembers Experimental/Computer Use', () => {
+    expect(settingsResumePath(true, storageHolding('/settings/experimental/voicebox'), false))
       .toBe(SETTINGS_LANDING_PATH);
-    expect(settingsResumePath(true, storageHolding('/settings/experimental'), true))
+    expect(settingsResumePath(true, storageHolding('/settings/experimental/voicebox'), true))
+      .toBe('/settings/experimental/voicebox');
+    expect(settingsResumePath(true, storageHolding('/settings/experimental'), false))
       .toBe('/settings/experimental');
+    expect(settingsResumePath(false, storageHolding('/settings/experimental'), false))
+      .toBe(SETTINGS_LANDING_PATH);
     expect(settingsResumePath(false, storageHolding('/settings/computer-use'), false))
       .toBe(SETTINGS_LANDING_PATH);
     expect(settingsResumePath(true, storageHolding('/settings/computer-use'), false))

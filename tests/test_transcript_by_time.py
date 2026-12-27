@@ -14,6 +14,7 @@ from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.two_rooms import begin, step
 
+NOW, EDGE, OLD = ((date.today() - timedelta(days=days)).isoformat() for days in (0, 14, 15))
 INSERT = ("INSERT INTO messages (id, session_id, platform, author, type, source, content_text, created_at, updated_at, delivered_at, metadata_json, content_json) "
           "VALUES (?, ?, 'avibe', 'user', 'user', 'user', ?, ?, ?, ?, '{}', '{}')")
 
@@ -40,6 +41,47 @@ async def ask(talk):  # noqa: F811
         conn.exec_driver_sql("UPDATE messages SET content_text='other words', updated_at='2026-12-21T00:00:00Z' WHERE id='changed'")
     path = Path(engine.url.database)
     return lambda sql: read_only_query.run_read_only_query(sql, db_path=path, page_request=PageRequest(page=1, limit=200)).rows
+
+
+async def test_the_table_itself_gives_the_same_rows_both_ways(ask, monkeypatch):
+    """Many ask ``messages`` out of habit."""
+    way = read_only_query._messages_by_time
+    statements = ["SELECT * FROM messages WHERE created_at>='2026-12-12' ORDER BY created_at, id",
+                  "SELECT m.id, substr(m.content_text, 1, 9) AS t FROM messages m WHERE m.created_at BETWEEN '2026-12-12' AND '2026-12-15' ORDER BY m.id DESC LIMIT 7",
+                  "SELECT id FROM messages WHERE coalesce(delivered_at, created_at)>'2026-12-19' ORDER BY id",
+                  "SELECT type, count(*) AS n FROM messages WHERE '2026-12-11'<=created_at AND content_text LIKE '%word%' GROUP BY type ORDER BY type",
+                  "SELECT count(*) AS n FROM messages WHERE created_at>='2026-12-01'"]
+    monkeypatch.setattr(read_only_query, "_messages_by_time", lambda _: False)
+    before = [ask(statement) for statement in statements]
+    chosen = []
+    monkeypatch.setattr(read_only_query, "_messages_by_time", lambda statement: chosen.append(way(statement)) or True)
+    assert [ask(statement) for statement in statements] == before and all(before)
+    assert {row["session_id"] for row in before[0]} >= {None, "sesa", "sesb", "zz", "ses_main"}
+    if date(2026, 12, 11) >= date.today() - read_only_query._LONG_AGO:
+        assert all(chosen[:4])  # The last one counts, and the index has all it needs.
+
+
+@pytest.mark.parametrize("statement,chosen", [
+    ("SELECT id FROM messages WHERE created_at >= '{0}' ORDER BY created_at", True), ("SELECT session_id, count(*) FROM messages WHERE created_at > datetime('now', '-1 hour') GROUP BY session_id", True),
+    ("SELECT * FROM messages WHERE created_at >= '{0}' ORDER BY created_at", True), ("SELECT m.* FROM messages m WHERE m.created_at >= '{0}' ORDER BY m.created_at", True),
+    # One index has all that these need, and is read faster than one Session after the other.
+    ("SELECT type, count(*) AS n FROM messages WHERE created_at >= '{0}' GROUP BY type", False), ("SELECT count( * ) FROM messages WHERE created_at >= '{0}'", False),
+    # By an index of its own, with another table, by what only a table has, without an order.
+    ("SELECT id FROM messages WHERE session_id='x' AND created_at >= '{0}' ORDER BY created_at", False), ("SELECT id FROM messages WHERE author='user' AND created_at >= '{0}' ORDER BY id", False),
+    ("SELECT m.id FROM messages m JOIN agent_sessions s ON s.id=m.session_id WHERE m.created_at >= '{0}' ORDER BY m.id", False),
+    ("SELECT rowid FROM messages WHERE created_at >= '{0}' ORDER BY rowid", False), ("SELECT id FROM main.messages WHERE created_at >= '{0}' ORDER BY id", False),
+    ("SELECT id FROM messages INDEXED BY ix_messages_created WHERE created_at >= '{0}' ORDER BY id", False), ("SELECT id FROM messages WHERE created_at >= '{0}' LIMIT 5", False),
+    # A second source, however it is joined, may ask what only a table can say, or read this one by its name itself.
+    ("SELECT messages.id FROM messages JOIN pragma_table_info('messages') p ON p.name='id' WHERE messages.created_at >= '{0}' ORDER BY messages.id", False),
+    ("SELECT m.id FROM messages JOIN transcript t USING (session_id) WHERE created_at >= '{0}' ORDER BY 1", False), ("SELECT m.id FROM messages m, agent_sessions s WHERE m.created_at >= '{0}' ORDER BY m.id", False),
+    ("SELECT id FROM messages WHERE created_at >= '{0}' AND turn IN (SELECT id FROM session_turns) ORDER BY id", False), ("WITH x AS (SELECT id FROM messages WHERE created_at >= '{0}') SELECT * FROM x ORDER BY id", False),
+    ("SELECT m.'rowid', m.id FROM messages m WHERE created_at >= '{0}' ORDER BY id", False), ('SELECT m."_rowid_", m.id FROM messages AS m WHERE created_at >= \'{0}\' ORDER BY id', False),
+    ('SELECT "id" FROM "messages" AS "m" WHERE "created_at" >= \'{0}\' ORDER BY "id"', True),
+    # A function around it leaves no index to seek in.
+    ("SELECT id FROM messages WHERE datetime(created_at) >= '{0}' ORDER BY id", False), ("SELECT id FROM messages WHERE created_at < '{0}' ORDER BY id", False),
+])
+def test_when_the_table_goes_this_way(statement, chosen):
+    assert read_only_query._messages_by_time(statement.format(NOW)) is chosen
 
 
 async def test_both_ways_give_the_same_rows(ask, monkeypatch):
@@ -73,7 +115,6 @@ def test_the_time_is_sought_in_each_session(ask, talk):  # noqa: F811
     assert "SEARCH m USING INDEX ix_messages_session_transcript_id (session_id=? AND <expr>>? AND <expr><?)" in found
 
 
-NOW, EDGE, OLD = ((date.today() - timedelta(days=days)).isoformat() for days in (0, 14, 15))
 
 
 @pytest.mark.parametrize("where,chosen", [

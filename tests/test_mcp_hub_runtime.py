@@ -479,17 +479,22 @@ def test_prompt_and_list_page_like_the_skills_catalog(runtime, capsys, monkeypat
     assert mcp_cli.main(["--list", "--page", "0"]) == 2
 
 
-@pytest.mark.parametrize(("argv", "allowed"), [(["--list"], True), (["echo", "--refresh"], False)])
-def test_editor_discovers_but_cannot_manage(generated, argv, allowed, capsys):
+@pytest.mark.parametrize(("role", "argv", "allowed"), [
+    ("member", ["--list"], True),
+    ("member", ["echo", "--refresh"], True),
+    ("viewer", ["--list"], False),
+    ("viewer", ["echo", "--refresh"], False),
+])
+def test_editor_discovers_but_cannot_manage(generated, role, argv, allowed, capsys):
     from vibe import mcp_cli
     from vibe.authorization import AuthorizationContext, invocation_authority
 
-    editor = AuthorizationContext(instance_role="member", is_remote=True, instance_kind="organization")
-    with invocation_authority(editor):
+    caller = AuthorizationContext(instance_role=role, is_remote=True, instance_kind="organization")
+    with invocation_authority(caller):
         code = mcp_cli.main(argv)
     assert (code == 0) is allowed
     if not allowed:
-        assert "owner" in capsys.readouterr().err
+        assert "member" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

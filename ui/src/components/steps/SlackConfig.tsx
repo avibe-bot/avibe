@@ -32,7 +32,7 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
   const { t } = useTranslation();
   const api = useApi();
   const { capabilities, provisional } = useInstanceAuthorization();
-  const isOwner = capabilities.is_instance_owner === true && !provisional;
+  const canManage = capabilities.can_manage_instance === true && !provisional;
   const { showToast } = useToast();
   const [botToken, setBotToken] = useState(secretInputValue(data.slack, 'bot_token') || data.slackBotToken || '');
   const [appToken, setAppToken] = useState(secretInputValue(data.slack, 'app_token') || data.slackAppToken || '');
@@ -145,10 +145,10 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
 
   const slackValidationParts = useMemo(
     () =>
-      authResult?.ok && isOwner && validatedKey === currentValidationKey
+      authResult?.ok && canManage && validatedKey === currentValidationKey
         ? formatSlackValidationIdentity(authResult)
         : [],
-    [authResult, currentValidationKey, isOwner, validatedKey]
+    [authResult, currentValidationKey, canManage, validatedKey]
   );
 
   const slackValidationLabel = authResult?.ok

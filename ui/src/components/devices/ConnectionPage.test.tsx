@@ -184,10 +184,10 @@ describe('ConnectionPage · settings', () => {
     expect(screen.queryByRole('radiogroup', { name: '传输协议' })).toBeNull();
   });
 
-  it('sends anyone but the owner back to the Devices page and reads nothing', async () => {
-    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: false };
+  it('sends a viewer back to the Devices page and reads nothing, while a member reads connection settings without owner-only address or rebind', async () => {
+    const viewerCapabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: false, is_instance_owner: false };
     render(
-      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'member', capabilities }}>
+      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'viewer', capabilities: viewerCapabilities }}>
         <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
           <Routes>
             <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
@@ -200,6 +200,23 @@ describe('ConnectionPage · settings', () => {
     expect(read).not.toHaveBeenCalled();
     expect(devicesApi.address).not.toHaveBeenCalled();
     expect(devicesApi.rebind).not.toHaveBeenCalled();
+
+    cleanup();
+    const memberCapabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: false };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'member', capabilities: memberCapabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+          <Routes>
+            <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+            <Route path="/settings/remote-access" element={<div>devices</div>} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(devicesApi.address).not.toHaveBeenCalled();
+    expect(devicesApi.rebind).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
   });
 
   it('lets a remote session see that binding again is done at the computer, not the control', async () => {

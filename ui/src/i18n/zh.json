@@ -4042,7 +4042,7 @@
           "emptyEditText": "修改或新增的消息内容不能为空。"
         },
         "errors": {
-          "notOwner": "只有实例拥有者可以使用上下文改写。请用拥有者账号登录。",
+          "notOwner": "当前角色无法使用上下文改写。",
           "featureOff": "上下文改写尚未开启，请先在「设置 › 实验性」中打开。",
           "notFound": "找不到这个会话，它可能已被删除。请回到会话列表重新选择。",
           "notVibey": "只有 Vibey 会话支持上下文改写。请选一个 Vibey 会话。",
@@ -7267,7 +7267,7 @@
         "archived": "已归档的会话为只读，不能保存、修改或回到存档点。请新建一个会话。",
         "not_found": "找不到这个存档点，可能已被删除。请刷新列表。",
         "not_vibey": "存档点目前仅支持 Vibey 会话。请换用 Vibey 会话。",
-        "not_owner": "只有实例所有者可以使用存档点。请用所有者身份登录，或联系所有者。",
+        "not_owner": "当前角色无法使用存档点。",
         "invalid_payload": "名称不能为空，长度不超过 160 个字符，且不能包含控制字符。"
       }
     },
@@ -9688,7 +9688,7 @@
       "not_generated": "未生成"
     },
     "stateMissing": "{{state}}：{{names}}",
-    "pendingApprovalHint": "该服务器定义在项目仓库中。Owner 批准前，它的工具不可用。",
+    "pendingApprovalHint": "该服务器定义在项目仓库中。批准前，它的工具不可用。",
     "needsConfigHint": "设置这些变量以完成配置：{{names}}",
     "notGeneratedHint": "当前定义尚未生成工具。点击刷新以连接并生成。",
     "approve": "批准",

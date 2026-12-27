@@ -129,7 +129,7 @@ function makeBotsState(
 function wrap(
   children: React.ReactNode,
   opts: {
-    role?: 'owner' | 'member';
+    role?: 'owner' | 'member' | 'viewer';
     bots?: Bot[];
     listed?: boolean;
     mainBotUnavailable?: MainBotUnavailableCode | null;
@@ -137,6 +137,7 @@ function wrap(
 ) {
   const role = opts.role ?? 'owner';
   const isOwner = role === 'owner';
+  const canManage = role !== 'viewer';
   return (
     <I18nextProvider i18n={testI18n}>
       <InstanceAuthorizationContext.Provider
@@ -146,6 +147,7 @@ function wrap(
           instanceRole: role,
           capabilities: {
             ...OWNER_INSTANCE_CAPABILITIES,
+            can_manage_instance: canManage,
             is_instance_owner: isOwner,
             can_manage_access_members: isOwner,
           },
@@ -155,7 +157,7 @@ function wrap(
           value={makeBotsState(
             opts.bots ?? activeBots,
             opts.listed ?? true,
-            isOwner,
+            canManage,
             opts.mainBotUnavailable ?? null,
           )}
         >
@@ -302,7 +304,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     );
     expect(screen.getByText('暂无可用伙伴')).toBeTruthy();
 
-    // Member lock reason is linked via aria-describedby on the radiogroup.
+    // Viewer lock reason is linked via aria-describedby on the radiogroup.
     rerender(
       wrap(
         <RoutingConfigPanel
@@ -313,7 +315,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
           showRequireMention
           inheritsFromKey="slack"
         />,
-        { role: 'member' },
+        { role: 'viewer' },
       ),
     );
     const radiogroup = screen.getByRole('radiogroup', { name: '绑定到' });
@@ -695,7 +697,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       routing: { bot_handle: null, agent_name: null },
     });
 
-    // Member sees archived Bot locked with no "switch" instruction.
+    // Viewer sees archived Bot locked with no "switch" instruction.
     rerender(
       wrap(
         <RoutingConfigPanel
@@ -706,7 +708,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
           showRequireMention
           inheritsFromKey="slack"
         />,
-        { role: 'member' },
+        { role: 'viewer' },
       ),
     );
     expect(screen.getByText('只有所有者能改')).toBeTruthy();
@@ -714,7 +716,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     expect((screen.getByRole('radio', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('locks Bot-bound rooms whole for members while letting members keep editing Agent rooms', async () => {
+  it('lets Members manage Bot bindings (keeping 仅绑定用户 Owner-only) while locking Bot-bound rooms for Viewers', async () => {
     const onChange = vi.fn();
     const { rerender } = render(
       wrap(
@@ -735,13 +737,40 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       ),
     );
 
+    // Member: 绑定到 is unlocked, while 仅绑定用户 stays Owner-only with its lock hint.
+    expect(screen.getByRole('radiogroup', { name: '绑定到' }).getAttribute('aria-describedby')).toBeNull();
+    expect(screen.getByText('只有所有者能改')).toBeTruthy();
+    expect((screen.getByRole('radio', { name: '伙伴' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('radio', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('switch', { name: '需要 @提及' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('switch', { name: '仅绑定用户' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Viewer: Bot-bound room is locked whole.
+    rerender(
+      wrap(
+        <RoutingConfigPanel
+          value={baseValue({
+            require_bind: true,
+            require_mention: true,
+            routing: { bot_handle: 'main', agent_name: null },
+            bot_available: true,
+          })}
+          onChange={onChange}
+          onBrowseDirectory={vi.fn()}
+          globalConfig={{}}
+          showRequireMention
+          inheritsFromKey="slack"
+        />,
+        { role: 'viewer' },
+      ),
+    );
     expect(screen.getByText('只有所有者能改')).toBeTruthy();
     expect((screen.getByRole('radio', { name: '伙伴' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('radio', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('switch', { name: '需要 @提及' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('switch', { name: '仅绑定用户' }) as HTMLButtonElement).disabled).toBe(true);
 
-    // Agent room for member: only 伙伴 side is locked; Agent route + @mention + message types stay editable.
+    // Agent room for member: both 伙伴 and Agent routes are editable, while 仅绑定用户 stays Owner-only.
     rerender(
       wrap(
         <RoutingConfigPanel
@@ -756,8 +785,8 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       ),
     );
 
-    expect(screen.getByText('绑定伙伴只有所有者能改')).toBeTruthy();
-    expect((screen.getByRole('radio', { name: '伙伴' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText('绑定伙伴只有所有者能改')).toBeNull();
+    expect((screen.getByRole('radio', { name: '伙伴' }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole('switch', { name: '需要 @提及' }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole('switch', { name: '仅绑定用户' }) as HTMLButtonElement).disabled).toBe(true);
 
@@ -1139,7 +1168,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     );
   });
 
-  it('sends default_bot_on_enable when Owner enables a new group and opens the room with main Bot + 仅绑定用户 on, while Member omits it', async () => {
+  it('sends default_bot_on_enable for both Owner and Member when enabling a new group and explains require_bind lock for Member', async () => {
     api.getConfig.mockResolvedValue({
       platform: 'slack',
       platforms: { enabled: ['slack'] },
@@ -1183,7 +1212,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
 
     unmount();
 
-    // Non-owner (Member) enabling a new group does NOT send default_bot_on_enable.
+    // Member enabling a new group also sends default_bot_on_enable (main Bot + 仅绑定用户 tightened on server).
     api.patchScopeSettings.mockClear();
     api.patchScopeSettings.mockResolvedValueOnce({
       ok: true,
@@ -1192,10 +1221,11 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
         show_message_types: ['assistant'],
         custom_cwd: null,
         require_mention: true,
-        require_bind: null,
-        routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: null },
+        require_bind: true,
+        routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: 'main' },
         expected_agent_name: null,
-        expected_bot_handle: null,
+        expected_bot_handle: 'main',
+        bot_available: true,
       },
     });
 
@@ -1208,12 +1238,15 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
       platform: 'slack',
       scope: 'channel',
       id: 'C_NEW',
+      default_bot_on_enable: true,
       changes: { enabled: true, require_mention: true },
     });
-    expect(api.patchScopeSettings.mock.calls[0][0]).not.toHaveProperty('default_bot_on_enable');
+    // Member sees why 仅绑定用户 is locked (Owner-only) and never the Owner's "can turn off" note.
+    expect(await screen.findByText('只有所有者能改')).toBeTruthy();
+    expect(screen.queryByText('绑定伙伴时已打开，可以关')).toBeNull();
   });
 
-  it('sends default_bot_on_enable when Owner enables a disabled Telegram topic, and omits it for Member', async () => {
+  it('sends default_bot_on_enable for both Owner and Member when enabling a disabled Telegram topic', async () => {
     const channelRow = {
       enabled: true,
       show_message_types: ['assistant'],
@@ -1272,11 +1305,18 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
 
     unmount();
 
-    // Member enabling a disabled Telegram topic omits default_bot_on_enable.
+    // Member enabling a disabled Telegram topic also sends default_bot_on_enable.
     api.patchScopeSettings.mockClear();
     api.patchScopeSettings.mockResolvedValueOnce({
       ok: true,
-      settings: { ...disabledTopic, enabled: true },
+      settings: {
+        ...disabledTopic,
+        enabled: true,
+        require_bind: true,
+        routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: 'main' },
+        expected_bot_handle: 'main',
+        bot_available: true,
+      },
     });
 
     render(wrap(<ChannelList isPage />, { role: 'member' }));
@@ -1285,7 +1325,14 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     await userEvent.click(within(memberTopicCard).getByRole('switch'));
 
     await waitFor(() => expect(api.patchScopeSettings).toHaveBeenCalledTimes(1));
-    expect(api.patchScopeSettings.mock.calls[0][0]).not.toHaveProperty('default_bot_on_enable');
+    expect(api.patchScopeSettings).toHaveBeenNthCalledWith(1, {
+      platform: 'telegram',
+      scope: 'thread',
+      id: '-1001',
+      thread_id: '57',
+      default_bot_on_enable: true,
+      changes: { enabled: true },
+    });
   });
 
   it('shows the bind-code main-Bot sentence once on BindCodeCard for Owners when a usable main Bot exists (incl. reusable codes) and hides it otherwise', async () => {
