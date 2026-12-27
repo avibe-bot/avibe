@@ -498,6 +498,9 @@ class RuntimeWorkSupervisor:
         assert current is not None
         owner_task: asyncio.Task[_T] | None = None
         while True:
+            if self._requires_service_lease and not await runtime.check_service_lease():
+                self._stop_for_lost_lease()
+                raise RuntimeError('runtime work partition is stopping')
             self._require_live_partition_admission(registration)
             owner = registration.workers.get(partition)
             if owner is current:
@@ -726,7 +729,7 @@ class RuntimeWorkSupervisor:
     def _owns_service_instance(self) -> bool:
         return (
             not self._requires_service_lease
-            or runtime.current_process_owns_service_instance()
+            or runtime.current_process_owns_service_instance(cached=True)
         )
 
     async def _coordinate(self, registration: _Registration) -> None:
@@ -745,6 +748,15 @@ class RuntimeWorkSupervisor:
                 if not self._owns_service_instance():
                     self._stop_for_lost_lease()
                     return
+                # These scans can themselves reap workers, expire requests or sweep files.
+                if self._requires_service_lease and lane in (
+                    RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.VAULT_CALLBACKS, RuntimeWorkLane.MAIL_EXCHANGE,
+                ):
+                    if not await runtime.check_service_lease():
+                        self._stop_for_lost_lease()
+                        return
+                    if not registration.live or self._stopping or not self._active:
+                        break
                 # Every admitted worker reserves room for its exact partition in
                 # the bounded backoff ledger. Once that ledger is full, wait for an
                 # existing deadline instead of accepting failures whose identity
@@ -926,6 +938,13 @@ class RuntimeWorkSupervisor:
         partition = item.partition_key
         should_backoff = False
         try:
+            if self._requires_service_lease:
+                held = await runtime.check_service_lease()
+                if not registration.live or self._stopping or not self._active:
+                    return
+                if not held:
+                    self._stop_for_lost_lease()
+                    return
             if registration.live and self._owns_service_instance():
                 with track_read_op("runtime_work_item"):
                     processed = await registration.handler.process(item)

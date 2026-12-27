@@ -2600,7 +2600,7 @@ def test_reconcile_jobs_stops_after_service_lease_loss(tmp_path: Path, monkeypat
     service.scheduler = _StubScheduler()
     service._running = True
     service._requires_service_lease = True
-    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda: False)
+    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda *, cached=False: False)
 
     service.reconcile_jobs()
 
@@ -3625,7 +3625,7 @@ def test_task_definition_projection_follows_the_exact_terminal_cas_winner(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             teardown = service._service_teardown_task
@@ -3894,7 +3894,7 @@ def test_service_teardown_terminalizes_transferred_turn_without_starting_queued_
         service._requires_service_lease = True
         monkeypatch.setattr(
             "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-            lambda: False,
+            lambda *, cached=False: False,
         )
         assert service._owns_service_instance() is False
         assert shutdown_reasons == ["service lease lost"]
@@ -4624,7 +4624,7 @@ def test_service_lease_loss_cancels_inflight_execution(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -4852,7 +4852,7 @@ def test_run_task_uses_tracked_execution_for_lease_loss(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -13979,7 +13979,7 @@ def test_request_recovery_registration_is_owned_by_exact_service_generation(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             stop_task = asyncio.create_task(service.stop())

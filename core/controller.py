@@ -63,7 +63,7 @@ from vibe.i18n import get_supported_languages, t as i18n_t
 from core.loop_watchdog import EventLoopWatchdog
 from storage.configured_assistants import configured_id
 from storage import db as sqlite_db, loop_writers
-from vibe.runtime import current_process_owns_service_instance, mark_service_instance_started
+from vibe.runtime import check_service_lease, current_process_owns_service_instance, mark_service_instance_started
 
 if TYPE_CHECKING:
     pass
@@ -1527,6 +1527,10 @@ class Controller:
         except Exception as exc:
             logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
 
+    async def _startup_owner(self) -> bool:
+        owner = await check_service_lease()
+        return owner and not self.shutdown_requested and not getattr(self, '_cleanup_owns_loop', False)
+
     async def _on_runtime_ready(self) -> None:
         """Start aggregate services, and announce readiness once they are started.
 
@@ -1551,7 +1555,10 @@ class Controller:
         if self.primary_platform == "avibe":
             workbench_platforms.add("")
         restore_started_at = time.monotonic()
-        if current_process_owns_service_instance() and not getattr(self, 'folder_monitor', None):
+        owner = await self._startup_owner()
+        if self.shutdown_requested or getattr(self, '_cleanup_owns_loop', False):
+            return
+        if owner and not getattr(self, 'folder_monitor', None):
             from core.folder_monitor import FolderMonitor
 
             self.folder_monitor = FolderMonitor(self)
@@ -1710,7 +1717,7 @@ class Controller:
         try:
             # A notice the database update left (no backup kept on a nearly full
             # disk). Only the service delivers it, and only once.
-            if current_process_owns_service_instance() and getattr(self, "storage_notice_task", None) is None:
+            if await self._startup_owner() and getattr(self, "storage_notice_task", None) is None:
                 from core.storage_notices import deliver_storage_notices
 
                 self.storage_notice_task = asyncio.create_task(deliver_storage_notices(self._t))
@@ -1718,7 +1725,7 @@ class Controller:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
 
         try:
-            if current_process_owns_service_instance():
+            if await self._startup_owner():
                 from core.live_activities import controller_service
 
                 controller_service(self).start()
@@ -1738,7 +1745,7 @@ class Controller:
         try:
             # Only the service process owns the runtime's Web UI; a controller
             # embedded in a test or tool must never start one.
-            if current_process_owns_service_instance() and (
+            if await self._startup_owner() and (
                 self.web_ui_watchdog_task is None or self.web_ui_watchdog_task.done()
             ):
                 self.web_ui_watchdog_task = asyncio.create_task(watch_web_ui(lambda: self.shutdown_requested))
