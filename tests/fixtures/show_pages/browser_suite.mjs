@@ -372,6 +372,40 @@ async function checkOwnRouteFetch(browser, engine, surface, baseUrl) {
   })
 }
 
+async function checkRefusedAddressWindow(browser, engine, surface, baseUrl) {
+  const url = `${baseUrl}src/item%5B1%5D.js`
+  const label = `${engine}:12-refused-window:${surface}`
+  const context = await browser.newContext({ acceptDownloads: true })
+  const page = await context.newPage()
+  const pageErrors = []
+  const downloads = []
+
+  page.on("pageerror", (err) => { pageErrors.push(String(err)) })
+  page.on("download", (dl) => { downloads.push(dl.suggestedFilename()) })
+
+  try {
+    const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    assert(response, `${label}: no document response for ${url}`)
+    assert.equal(response.status(), 404, `${label}: expected 404 for ${url}, got ${response.status()}`)
+    const contentType = (response.headers()["content-type"] ?? "").toLowerCase()
+    assert(contentType.includes("text/html"), `${label}: expected text/html content-type, got ${JSON.stringify(contentType)}`)
+    assert.deepEqual(downloads, [], `${label}: browser triggered a download instead of showing a readable page`)
+    const { heading, bodyText } = await page.evaluate(() => ({
+      heading: (document.querySelector("h1")?.textContent ?? "").trim(),
+      bodyText: (document.body?.innerText ?? "").trim()
+    }))
+    assert(heading.length > 0 && bodyText.length > 0, `${label}: expected readable error page, got heading=${JSON.stringify(heading)} body=${JSON.stringify(bodyText)}`)
+    assert.deepEqual(pageErrors, [], `${label}: page errors on ${url}`)
+    console.log(`PASS ${label} (${url})`)
+  } catch (err) {
+    const bodyText = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "<unreadable>")
+    console.error(`FAIL ${label} (${url})`, { downloads, pageErrors, bodyText: bodyText.slice(0, 300) })
+    throw err
+  } finally {
+    await context.close()
+  }
+}
+
 async function checkStayOpen(browser, engine, url) {
   await openAndCheck(browser, `${engine}:9-stay-open:public`, url, async (page) => {
     await waitForText(page, "#stay-heading", "Shared page open one minute")
@@ -403,17 +437,30 @@ try {
     await checkQueryParams(webkitBrowser, "webkit", surface, `${origin}${pages.query_params[pathKey]}`)
   }
 
-  // Case 11: own client routes with parameters (navigation + reload first, then fetch) in Chromium and WebKit.
+  // Case 11 navigation (direct 1-param, 2-param + reload, trailing slash) in Chromium and WebKit.
   for (const [browser, engine] of [[chromiumBrowser, "chromium"], [webkitBrowser, "webkit"]]) {
     for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
       await checkOwnRouteNavigation(browser, engine, surface, `${origin}${pages.own_routes[pathKey]}`)
     }
   }
+
+  // Case 11 fetch + Case 12 not-found window check in Chromium and WebKit.
+  const routeAndNotFoundFailures = []
   for (const [browser, engine] of [[chromiumBrowser, "chromium"], [webkitBrowser, "webkit"]]) {
     for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
-      await checkOwnRouteFetch(browser, engine, surface, `${origin}${pages.own_routes[pathKey]}`)
+      try {
+        await checkOwnRouteFetch(browser, engine, surface, `${origin}${pages.own_routes[pathKey]}`)
+      } catch (err) {
+        routeAndNotFoundFailures.push(`${engine}:11-route-fetch:${surface}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      try {
+        await checkRefusedAddressWindow(browser, engine, surface, `${origin}${pages.template[pathKey]}`)
+      } catch (err) {
+        routeAndNotFoundFailures.push(`${engine}:12-refused-window:${surface}: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
   }
+  assert.deepEqual(routeAndNotFoundFailures, [], "Route fetch or not-found window checks failed")
 
   // Case 9: shared page /p/... left open for a minute in Chromium and WebKit in parallel.
   const stayUrl = `${origin}${pages.stay_open.publicPath}`
@@ -421,7 +468,7 @@ try {
     checkStayOpen(chromiumBrowser, "chromium", stayUrl),
     checkStayOpen(webkitBrowser, "webkit", stayUrl)
   ])
-  console.log("All Show Page browser checks passed (Chromium 1-11, WebKit 1, 6, 9, 11).")
+  console.log("All Show Page browser checks passed (Chromium 1-12, WebKit 1, 6, 9, 11, 12).")
 } finally {
   await Promise.allSettled([chromiumBrowser.close(), webkitBrowser.close()])
 }
