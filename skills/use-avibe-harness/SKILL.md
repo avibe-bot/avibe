@@ -16,10 +16,10 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
-| Watch | Managed waiter that fires when an external condition becomes true |
-| Run | One execution record: status, result, or error |
+| Watch | Waiter that fires when an external condition becomes true |
+| Run | One execution: status, result, or error |
 
-Tasks and Watches create future triggers, and every trigger creates a Run. In the app people find them under **Timers & waits** (定时和等待), Runs behind it in **Run history** (运行记录).
+Each trigger creates a Run. People see all three in the app under Timers & waits (定时和等待).
 
 ### Choosing the shape
 | Need | Use |
