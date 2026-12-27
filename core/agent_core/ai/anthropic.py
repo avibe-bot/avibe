@@ -1122,6 +1122,11 @@ class AnthropicAdapter(ProviderAdapter):
                             rejected = True
                             break
                         if isinstance(event, ProviderError):
+                            if event.oversized_bytes or (event.status == 413 and not silence_replay):
+                                # Neither a speculative plain replay of the same body nor a create can make it fit.
+                                # Leave a definitive pre-output size refusal to the Agent's overflow ladder.
+                                yield event
+                                return
                             binding("provider_error")
                             if (not portable_replay and not checkpoint_replay
                                     and event.refusal is not None and event.refusal.kind == "image"):

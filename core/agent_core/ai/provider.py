@@ -268,6 +268,8 @@ class ProviderError:
     #: A definite pre-output refusal of the plain thread fallback; the Turn
     #: may try untouched queued inputs, never replay this failed request.
     pending_input_retry: bool = False
+    # Local rejection before upload, distinct from an HTTP status the provider sent.
+    oversized_bytes: int = 0
 
 
 class UnsupportedResume(ProviderError):

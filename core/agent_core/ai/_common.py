@@ -37,6 +37,7 @@ from core.agent_core.ai.request_artifacts import (
     stage_attempt,
 )
 from core.agent_core.ai.sse import SSEEvent, SSEParseError, SSEParser
+from core.agent_core.ai import wire_json
 from core.agent_core.ai.wire_json import build_request
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import (
@@ -2075,13 +2076,17 @@ async def drive_sse_stream(
                 )
             # HTTPX now owns the exact bytes used for upload and failure capture.
             del json_body
-            if request is not None and not cancel.cancelled:
+            oversized = request is not None and len(request.content) > wire_json.MAX_BODY_BYTES
+            if request is not None and not cancel.cancelled and not oversized:
                 if on_encoded is not None:
                     on_encoded(request.content)
                 if on_send is not None:
                     on_send(len(request.content))
             if cancel.cancelled or request is None:
                 candidate = assembler.aborted(cancel.reason)
+            elif oversized:
+                candidate = ProviderError("overflow", "request_too_large", False, oversized_bytes=len(request.content),
+                                          partial=assembler.partial() if assembler.streamed else None)
             else:
                 body_bytes = len(request.content)
                 if capture_artifact:
@@ -2159,7 +2164,7 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
-                            if (trial and trial.sent and 400 <= response.status_code < 500
+                            if (trial and trial.sent and response.status_code != 413 and 400 <= response.status_code < 500
                                     and candidate.kind in ("invalid_request", "overflow")):
                                 error = (json_object(body or "") or {}).get("error")
                                 image_error = error if isinstance(error, dict) else {}
@@ -2505,7 +2510,15 @@ async def prepare_messages(
             endpoint=endpoint,
             speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint, image_trial)
+        messages = transformed.messages
+        budget = image_trial.body if image_trial else None
+        if budget:
+            messages = await _await_injected(asyncio.to_thread(
+                budget.project, messages, media_loader, endpoint.source_identity if endpoint else None,
+            ), cancel)
+        loaded_images = await load_images(messages, media_loader, cancel, endpoint, image_trial)
+        if budget:
+            budget.measured(loaded_images)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2520,7 +2533,6 @@ async def prepare_messages(
             continuable=False,
         )
     # Project before protocol-specific rendering: some tool formats separate text from images.
-    messages = transformed.messages
     missing = {token: TextBlock(image.note) for token, image in loaded_images.items() if image.data is None and image.note}
     if missing:
         def project(message):

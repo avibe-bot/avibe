@@ -141,6 +141,19 @@ class MediaSnapshots:
             conn.execute(state_meta.insert().values(key=key, value_json=value, updated_at=utc_now_iso_z()))
             return value
 
+    def image_cut(self, scope: tuple[str, str, str], marker: str | None = None) -> str | None:
+        """Only an ordinal witness, never the user's paths, text, media tokens or the Source identity."""
+        key = "image_cut:" + _digest(json.dumps(scope).encode())
+        with self._engine.begin() as conn:
+            if marker is None:
+                raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+                return json.loads(raw) if raw else None
+            stmt = insert(state_meta).values(key=key, value_json=json.dumps(marker), updated_at=utc_now_iso_z())
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_={
+                "value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at,
+            }))
+            return marker
+
     def refused_images(self, identity: str, add: set[str] | None = None) -> set[str]:
         """One bounded, atomic record outside the transcript, invisible to older readers."""
         key = "vibey_refused_images"

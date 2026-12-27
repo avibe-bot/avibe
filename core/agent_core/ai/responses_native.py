@@ -20,6 +20,7 @@ from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_netwo
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
+from . import wire_json
 from .wire_json import build_request
 
 
@@ -226,6 +227,9 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             )
             if packet is None or cancel.cancelled:
                 break
+            if len(packet.content) > wire_json.MAX_BODY_BYTES:
+                yield ProviderError("overflow", "request_too_large", False, oversized_bytes=len(packet.content))
+                return
             attempt = {
                 "mode": "continue" if parent else "recovery" if offset is not None or obs.ordinary_retry else "create",
                 "reason": reason,
