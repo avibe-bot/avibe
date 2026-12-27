@@ -463,6 +463,7 @@ class _ModelHubUsageAndProbeMixin:
                 return
             except asyncio.TimeoutError:
                 pass
+            self._request_subscription_check()
             await self._refresh_due_sources_logged()
 
     async def _refresh_due_sources_logged(self, *, max_age: timedelta | None = None) -> None:
@@ -809,7 +810,12 @@ class _ModelHubUsageAndProbeMixin:
         reader = getattr(self.adapter, "subscription_quota", None)
         if not callable(reader):
             raise SubscriptionQuotaError("unavailable")
-        return await reader(source_id, vendor, credential_ref)
+        try:
+            return await reader(source_id, vendor, credential_ref)
+        except SubscriptionQuotaError as error:
+            if error.reason == "auth_expired":
+                self._request_subscription_check()
+            raise
 
     def _quota_sources_and_identities(self) -> tuple[list[QuotaSourceRef], list[SourceIdentity]]:
         config = self.store.load()
@@ -1245,10 +1251,35 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
-    async def route_eligible_for_held_trial(self, backend: str, model_id: str) -> bool:
-        """Admission only: claiming the half-open hop is still the inference owner's job."""
-        route = await self._managed_recovery_route(backend, model_id)
-        return route is not None and any(hop.runnable for hop in route.inspected_hops)
+    async def route_eligible_for_held_trial(
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+    ) -> bool | Callable[[dict | None], bool]:
+        """True for an open route; on a terminal route only due quota cuts share its FIFO."""
+        try:
+            route = await self._managed_recovery_route(backend, model_id)
+            if not route or not route.inspected_hops:
+                return False
+            if any(hop.runnable for hop in route.inspected_hops):
+                return True
+            if not quota_cut or not all(
+                hop.source and hop.model_id and hop.source.state_for(hop.model_id).status == "needs_action"
+                for hop in route.inspected_hops
+            ):
+                return False
+            ids = {hop.source_id for hop in route.inspected_hops}
+            now = self.now()
+
+            def due(cut):
+                return bool(cut and cut.get("source_id") in ids and (
+                    not cut.get("reset_at") or parse_model_hub_timestamp(cut["reset_at"]) <= now
+                ))
+
+            if not due(quota_cut):
+                return False
+            await asyncio.to_thread(self._ensure_config_writable)
+            return due if (await self.adapter.status()).health is EngineHealth.OK else False
+        except Exception:
+            return False
 
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
@@ -1644,14 +1675,22 @@ class _ModelHubUsageAndProbeMixin:
             else "needs_action"
         )
         saved = source.state_for(target_model_id) if target_model_id is not None else source.state
-        if saved.status == status and saved.detail_key == detail_key:
+        unchanged = saved.status == status and saved.detail_key == detail_key
+        if unchanged and (renewal is None or "blocked_at" in source.subscription_times):
             return False
         state = ModelHubSourceStateConfig(status=status, detail_key=detail_key)
+        if renewal is not None:
+            times = {"blocked_at": self.now().isoformat()}
+            if renewal.access_token_expires_at is not None:
+                times["expires_at"] = renewal.access_token_expires_at.isoformat()
+            source = replace(source, subscription_times=times, manual_test_identity=None)
         updated = self._replace_source(
             config, source.with_model_state(target_model_id, state) if target_model_id is not None
             else replace(source, state=state),
         )
         persisted = await self._save_runtime_config(config, updated)
+        if unchanged:
+            return False  # Backfill an older mark without a second transition or event.
         if persisted and target_model_id is not None:
             self.recovery.succeeded(source, target_model_id)
         if persisted and (target_model_id is None or not any(
