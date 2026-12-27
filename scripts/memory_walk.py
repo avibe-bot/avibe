@@ -5,6 +5,7 @@ import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -110,8 +111,23 @@ def call(path, payload=None, method=None, *, binary=False):
             data = res.read()
             return data if binary else json.loads(data or b'{}')
     except urllib.error.HTTPError as exc:
-        log('http', req.get_method(), path.split('/')[2], exc.code)
+        try:
+            error = json.loads(exc.read()).get('error')
+        except (ValueError, AttributeError):
+            error = None
+        log('http', req.get_method(), path.split('/')[2], exc.code, enum(error))
         raise
+
+
+def enum(value):
+    return value if isinstance(value, str) and re.fullmatch('[a-z][a-z_]{1,50}', value) else '-'
+
+
+def status():
+    runtime = call('/api/models/runtime/status')['runtime']
+    log('runtime', *[enum(runtime.get(k)) for k in ('state', 'status', 'reason', 'last_result')],
+        runtime.get('running') is True, runtime.get('installed') is True)
+    return runtime
 
 
 def rows(sql, *args):
@@ -150,6 +166,10 @@ def service(py, stage):
         assert getattr(lab, 'inode', inode) == inode
         lab.inode = inode
         log('ready', stage, proc.pid, inode)
+        runtime = status()
+        if not runtime.get('running') and runtime.get('state') != 'running':
+            call('/api/models/runtime/start', {})
+            status()
         yield
         check(proc.poll() is None, 'lost-service')
     finally:
@@ -210,6 +230,7 @@ class Model(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        log('discovery', self.path.split('?')[0].endswith('/models'))
         body = json.dumps(dict(data=[dict(id=model, type='model', display_name=model, created_at='2026-01-01T00:00:00Z')],
                                has_more=False)).encode()
         self.send_response(200)
@@ -419,10 +440,12 @@ except Exception as exc:
     log('failed', type(exc).__name__, [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__])
     if db.exists():
         log('turns', rows('SELECT state,terminal_outcome,count(*) FROM session_turns GROUP BY 1,2'))
-    for path in root.glob('*.log'):
+    for path in [*root.glob('*.log'), *(home/'logs').glob('*.log')]:
         content = path.read_text(errors='replace')
         for word in ('ValueError', 'RuntimeError', 'PermissionError', 'ImportError', 'FileNotFoundError', 'Traceback',
-                     'AttributeError', 'ConnectionError', 'TypeError', 'KeyError', 'ModuleNotFoundError', 'OSError'):
+                     'AttributeError', 'ConnectionError', 'TypeError', 'KeyError', 'ModuleNotFoundError', 'OSError',
+                     'avault_unavailable', 'engine_down', 'credential_unavailable', 'Keychain', 'engine_withdrawn',
+                     'runtime_unavailable', 'not_ready', 'discovery_failed', 'encryption_failed', 'storage_failed'):
             if word in content:
-                log(path.stem, word, content.count(word))
+                log('service-log', word, content.count(word))
     sys.exit(1)
