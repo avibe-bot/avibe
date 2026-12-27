@@ -31,7 +31,7 @@ def says(address, words="Two things.", more=""):
     (says("main"), "main"), (says("main/17"), "main"), (says("ses_main", more=" --no-reply"), "ses_main"), (says("top8w9dtxqmbt/6201", "a\n\nb `c` $d"), "top8w9dtxqmbt"),
     ('vibe send main/3 <<"MSG_END"\nhi\nMSG_END\n', "main"), ("vibe send --no-reply main <<'M'\nM", "main"), ("vibe send main --text-file /work/answer.md", "main"),
     # Whatever else a command does is work, or can be.
-    (says("main") + "\nrm -rf build", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None),
+    (says("main") + "\nrm -rf build", None), (says("main") + "\nrm -rf build\nM", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None),
     ("vibe send --edit main/17 <<'M'\nhi\nM", None), ("vibe send --withdraw main/17", None), ("vibe send --react 👍 main/17", None),
     ("vibe send main --when later <<'M'\nhi\nM", None), ("vibe send main --text-file $(make)", None), ("vibe send main", None), ("echo vibe send main", None),
 ])
@@ -104,10 +104,12 @@ async def test_a_sending_that_failed_or_went_elsewhere_stays(chat):
     await call(engine, tid, says("sesk8m4q2p7x"), told="Sent as sesk8m4q2p7x/12.")
     # Two in one response, one of them refused: only the one that stands in the chat is left out.
     await call(engine, tid, says("main/1", "first"), says("main/99", "second"), spoken={0: "main"}, told=("Sent as main/9.", "Not sent: no."))
+    # The word that did stand somewhere stands in the other room.
+    await call(engine, tid, says("main/98", "third"), says(topic, "fourth"), spoken={1: topic}, told=("Not sent: no.", f"Sent as {topic}/10."))
     end(engine, tid)
     left = steps(engine)
-    assert len(left) == 4
-    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second"), left):
+    assert len(left) == 6
+    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second", "third", "fourth"), left):
         assert words in line
 
 
