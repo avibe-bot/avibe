@@ -10600,6 +10600,10 @@
     },
     "ended": "话题已结束",
     "endedPlaceholder": "接着说，话题会回到列表",
+    "swipe": {
+      "end": "结束",
+      "archive": "归档"
+    },
     "menu": {
       "end": "结束话题",
       "move": "移到…",

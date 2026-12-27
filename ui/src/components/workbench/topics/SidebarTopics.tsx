@@ -23,6 +23,7 @@ import { FlipList } from '@/components/ui/flip-list';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
+import { DRAG_HANDLE_HOLD } from '@/lib/dragCursor';
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
@@ -44,11 +45,13 @@ import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectList';
 import { SidebarProjectRowsSkeleton, SkeletonHandoverRows } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { SidebarTopicRow, SidebarTopicRowsSkeleton } from './SidebarTopicRow';
 import { TopicCount } from './TopicCount';
 import { TopicMoreRow } from './TopicMoreRow';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
@@ -76,6 +79,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   newTopicOpen,
   onNavigate,
   onTopicMenu,
+  onTopicLeave,
   activeMenuSessionId,
   renamingSessionId,
   onRenameDone,
@@ -103,6 +107,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   newTopicOpen: boolean;
   onNavigate: (path: string) => void;
   onTopicMenu?: TopicMenuHandler;
+  onTopicLeave?: (topic: TopicRowData) => void;
   activeMenuSessionId?: string | null;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
@@ -200,9 +205,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             {open ? (
-              <FolderOpen className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-3.5 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-muted" />
             )}
             <span className="pointer-events-none flex-1 truncate text-scope-body font-medium text-foreground">
               {project.display_name}
@@ -356,6 +361,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
                 menuOpen={activeMenuSessionId === topic.id}
                 onNavigate={onNavigate}
                 onMenu={onTopicMenu}
+                onLeave={onTopicLeave}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}
               />
@@ -440,8 +446,16 @@ export function SidebarTopics({
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const hold = useTopicListHoldController({
     externalHold: menuOpen,
@@ -454,6 +468,7 @@ export function SidebarTopics({
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -610,7 +625,7 @@ export function SidebarTopics({
         <div
           ref={listRef}
           id="workbench-topic-list"
-          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5"
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-x-hidden overflow-y-auto pr-0.5"
           {...hold.bind}
         >
           {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
@@ -657,6 +672,7 @@ export function SidebarTopics({
                       menuOpen={effectiveActiveMenuSessionId === topic.id}
                       onNavigate={stableNavigate}
                       onMenu={effectiveOnTopicMenu}
+                      onLeave={handleLeaveTopic}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
                     />
@@ -700,6 +716,7 @@ export function SidebarTopics({
                         newTopicOpen={newTopicPlace === project.id}
                         onNavigate={stableNavigate}
                         onTopicMenu={effectiveOnTopicMenu}
+                        onTopicLeave={handleLeaveTopic}
                         activeMenuSessionId={effectiveActiveMenuSessionId}
                         renamingSessionId={effectiveRenamingId}
                         onRenameDone={effectiveOnRenameDone}
@@ -736,6 +753,12 @@ export function SidebarTopics({
           onClose={() => setMenuState(null)}
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
+          onArchived={handleArchivedTopic}
+        />
+
+        <TopicRowLeaveHost
+          topic={leaveTopic}
+          onDone={handleLeaveDone}
           onArchived={handleArchivedTopic}
         />
       </div>

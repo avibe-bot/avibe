@@ -340,7 +340,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert out == (
         "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
         "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
         "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"

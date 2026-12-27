@@ -38,7 +38,8 @@ import { ResponsiveMenu } from '../ui/responsive-menu';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { BackendAvatar } from '../visual/BackendIcon';
-import { agentDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
+import { agentDisplayLabel, getBackendUiMeta, isConfiguredAssistantId } from '@/lib/agentBackends';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
 import { AgentRouteTrigger } from './AgentRouteTrigger';
@@ -140,7 +141,9 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
   // on every open, and preserve the last authoritative answer across unread failures.
   const directTrialBackendsRef = useRef<Set<string>>(new Set());
   const surfaceActive = useRouteSurfaceActive();
-  const [loadingModels, setLoadingModels] = useState(false);
+  const [settledBackends, setSettledBackends] = useState<Record<string, boolean>>({});
+  const [modelsErrorByBackend, setModelsErrorByBackend] = useState<Record<string, boolean>>({});
+  const [modelRetryNonce, setModelRetryNonce] = useState(0);
   // Free-text filter for the model column — long backends (OpenCode) list dozens.
   const [modelQuery, setModelQuery] = useState('');
   // Vibey-only quiet hint for newly listed first-party provider models (ui/design: models/new-models-hint/one).
@@ -268,6 +271,18 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         delete next.opencode;
         return next;
       });
+      setSettledBackends((prev) => {
+        if (!prev.opencode) return prev;
+        const next = { ...prev };
+        delete next.opencode;
+        return next;
+      });
+      setModelsErrorByBackend((prev) => {
+        if (!prev.opencode) return prev;
+        const next = { ...prev };
+        delete next.opencode;
+        return next;
+      });
     };
     window.addEventListener('avibe:opencode-model-options-changed', clearOpenCodeModels);
     return () => {
@@ -288,6 +303,8 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
       setReasoningByBackend({});
       setEffortMenusByBackend({});
       setCatalogSourceByBackend({});
+      setSettledBackends({});
+      setModelsErrorByBackend({});
     }
   }
   const prevMenuSurfaceActiveRef = useRef(surfaceActive);
@@ -309,6 +326,43 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     return groups;
   }, [visibleAgents]);
 
+  const clearBackendCatalog = useCallback((targetBackend: string) => {
+    loadedModelBackendsRef.current.delete(targetBackend);
+    hubBackendsRef.current.delete(targetBackend);
+    directTrialBackendsRef.current.delete(targetBackend);
+    const omit = <T,>(prev: Record<string, T>): Record<string, T> => {
+      if (!Object.prototype.hasOwnProperty.call(prev, targetBackend)) return prev;
+      const next = { ...prev };
+      delete next[targetBackend];
+      return next;
+    };
+    setModelsByBackend(omit);
+    setModelLabelsByBackend(omit);
+    setModelDisplayIdsByBackend(omit);
+    setModelFamilyIdsByBackend(omit);
+    setReasoningByBackend(omit);
+    setEffortMenusByBackend(omit);
+    setCatalogSourceByBackend(omit);
+  }, []);
+
+  const retryModelLoad = useCallback(() => {
+    if (!backend) return;
+    loadedModelBackendsRef.current.delete(backend);
+    setSettledBackends((prev) => {
+      if (!prev[backend]) return prev;
+      const next = { ...prev };
+      delete next[backend];
+      return next;
+    });
+    setModelsErrorByBackend((prev) => {
+      if (!prev[backend]) return prev;
+      const next = { ...prev };
+      delete next[backend];
+      return next;
+    });
+    setModelRetryNonce((n) => n + 1);
+  }, [backend]);
+
   // Fetch the active backend's model list the first time the menu opens for it;
   // cached per backend so toggling agents doesn't refetch. A menu left open
   // under Settings reads again as it is uncovered. A Hub catalog is read again on
@@ -322,7 +376,6 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     if (!open || !surfaceActive || !backend || !backendOffersModels || loadedBackends.has(backend)) return;
     loadedBackends.add(backend);
     let reloadOnNextOpen = true;
-    setLoadingModels(true);
     const cancel = loadBackendModelsWithRefresh(
       api,
       backend,
@@ -330,6 +383,14 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         const { models, modelLabels, modelDisplayIds, modelFamilyIds, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
         const knownHub = hubBackendsRef.current.has(backend);
         const knownDirectTrial = directTrialBackendsRef.current.has(backend);
+        const hubOnlyUnread = result.hubUnread === true && !getBackendUiMeta(backend).capabilities.supports_cli;
+        if (hubOnlyUnread) {
+          loadedBackends.delete(backend);
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
+          setModelsErrorByBackend((prev) => ({ ...prev, [backend]: true }));
+          setSettledBackends((prev) => (prev[backend] ? prev : { ...prev, [backend]: true }));
+          return;
+        }
         // A Hub or direct trial answer marks its backend; a confirmed non-trial Direct
         // answer clears both; an unread failure (`hubUnread`) preserves the last known kind.
         if (effortMenus !== undefined) {
@@ -346,9 +407,18 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           || backend === 'antigravity' // Each ACP session can narrow the public menu.
           || hubBackendsRef.current.has(backend)
           || directTrialBackendsRef.current.has(backend);
-        setLoadingModels(false);
+        setSettledBackends((prev) => (prev[backend] ? prev : { ...prev, [backend]: true }));
         // A transient failure returns the native fallback: the last Hub or trial answer stands.
-        if (!supersedesHubAnswer(result, knownHub || knownDirectTrial)) return;
+        if (!supersedesHubAnswer(result, knownHub || knownDirectTrial)) {
+          setModelsErrorByBackend((prev) => ({ ...prev, [backend]: true }));
+          return;
+        }
+        setModelsErrorByBackend((prev) => {
+          if (!prev[backend]) return prev;
+          const next = { ...prev };
+          delete next[backend];
+          return next;
+        });
         setReasoningByBackend((prev) => ({ ...prev, [backend]: reasoningOptions ?? {} }));
         setEffortMenusByBackend((prev) => ({ ...prev, [backend]: effortMenus ?? {} }));
         setCatalogSourceByBackend((prev) => ({ ...prev, [backend]: catalogSource }));
@@ -364,28 +434,34 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           rememberFastModels(backend, { offered: result.fastModels ?? [], unconfirmed: result.fastUnconfirmed ?? [] });
         }
       },
-      () => {
+      (err) => {
         loadedBackends.delete(backend);
-        if (!directTrialBackendsRef.current.has(backend)) {
-          setModelsByBackend((prev) => ({ ...prev, [backend]: [] }));
-          setCatalogSourceByBackend((prev) => {
-            if (!Object.prototype.hasOwnProperty.call(prev, backend)) return prev;
-            const next = { ...prev };
-            delete next[backend];
-            return next;
-          });
-          // No catalog to consult: the backend's own ladder, as for any unknown model.
+        if (isAuthorizationRefusal(err)) {
+          clearBackendCatalog(backend);
+          // No catalog to consult: keep the backend's own effort ladder and current active row.
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: {} }));
+        } else {
+          // No catalog to consult: keep any known ladder or fall back to the backend's own.
           setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
         }
-        setLoadingModels(false);
+        setModelsErrorByBackend((prev) => ({ ...prev, [backend]: true }));
+        setSettledBackends((prev) => (prev[backend] ? prev : { ...prev, [backend]: true }));
       },
+      { quiet: true },
     );
     return () => {
       cancel();
-      setLoadingModels(false);
-      if (reloadOnNextOpen) loadedBackends.delete(backend);
+      if (reloadOnNextOpen) {
+        loadedBackends.delete(backend);
+        setSettledBackends((prev) => {
+          if (!prev[backend]) return prev;
+          const next = { ...prev };
+          delete next[backend];
+          return next;
+        });
+      }
     };
-  }, [open, surfaceActive, backend, backendOffersModels, api]);
+  }, [open, surfaceActive, backend, backendOffersModels, api, modelRetryNonce, clearBackendCatalog]);
 
   // Start each open (and every backend switch) from the full, unfiltered list.
   const [prevMenuResetKey, setPrevMenuResetKey] = useState({ backend, open });
@@ -397,6 +473,9 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     if (!open) setKeyboardNavActive(false);
   }
 
+  const backendModelsLoaded = Boolean(backend && Object.prototype.hasOwnProperty.call(modelsByBackend, backend));
+  const backendModelsFailed = Boolean(backend && modelsErrorByBackend[backend]);
+  const loadingModels = Boolean(open && surfaceActive && backend && backendOffersModels && !settledBackends[backend]);
   const models = modelsByBackend[backend] ?? [];
   const modelLabels = modelLabelsByBackend[backend] ?? {};
   const modelDisplayIds = modelDisplayIdsByBackend[backend] ?? {};
@@ -955,7 +1034,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           </div>
         </div>
       ) : null}
-      {(!backendOffersModels || (!loadingModels && assistantOwnedModel)) ? (
+      {(!backendOffersModels || (!loadingModels && !backendModelsFailed && assistantOwnedModel)) ? (
         <div className="flex flex-col gap-1 px-2 py-3 text-[11px] text-muted">
           <span>{t('settings.backends.addAssistant.capModelFallback')}</span>
           {!backendCanResume && (
@@ -964,19 +1043,54 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
             </span>
           )}
         </div>
-      ) : loadingModels && models.length === 0 ? (
+      ) : loadingModels && !backendModelsLoaded ? (
         <div className="flex items-center gap-1.5 px-2 py-3 text-[11px] text-muted">
           <Loader2 className="size-3 animate-spin" />
           {t('common.loading')}
         </div>
+      ) : backendModelsFailed && models.length === 0 ? (
+        <>
+          <div role="alert" className="flex flex-col gap-1.5 px-2 py-2.5 text-[11px] text-destructive-ink">
+            <span>{t('waits.loadErrorInitial')}</span>
+            <div>
+              <button
+                type="button"
+                onClick={retryModelLoad}
+                className="inline-flex items-center rounded border border-edge bg-surface px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-wash"
+              >
+                {t('common.retry')}
+              </button>
+            </div>
+          </div>
+          {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
+        </>
       ) : models.length === 0 && !showStaleSelectedModel ? (
         <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModels')}</div>
-      ) : filteredModels.length === 0 && !showStaleSelectedModel ? (
-        <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModelMatch')}</div>
       ) : (
         <>
-          {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
-          {filteredModels.map((model) => renderRow(model, false))}
+          {backendModelsFailed && (
+            <div
+              role="alert"
+              className="mx-1 mb-1 flex items-center justify-between gap-2 rounded border border-destructive/35 bg-destructive/[0.06] px-2 py-1 text-[10.5px] text-destructive-ink"
+            >
+              <span className="min-w-0 truncate">{t('waits.loadError')}</span>
+              <button
+                type="button"
+                onClick={retryModelLoad}
+                className="shrink-0 font-medium underline hover:opacity-80"
+              >
+                {t('common.retry')}
+              </button>
+            </div>
+          )}
+          {filteredModels.length === 0 && !showStaleSelectedModel ? (
+            <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModelMatch')}</div>
+          ) : (
+            <>
+              {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
+              {filteredModels.map((model) => renderRow(model, false))}
+            </>
+          )}
         </>
       )}
       {showNewModelsHint && (

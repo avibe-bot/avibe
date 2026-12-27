@@ -1981,6 +1981,27 @@ html[data-finger-held] :is(input, textarea, [contenteditable="true"], [contented
   user-select: text !important;
 }
 
+/* One drag-handle cursor rule (lib/dragCursor.ts): open hand while draggable, closed hand while
+   held, default arrow when disabled, and closed hand across the entire window during any drag. */
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]) {
+  cursor: grab;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]):active {
+  cursor: grabbing;
+}
+[data-drag-handle]:is(:disabled, [aria-disabled="true"]) {
+  cursor: default;
+}
+html[data-dragging],
+html[data-dragging] * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
 /* The project header remains a scroll/tap target until a touch hold activates. */
 .project-drag-header {
   cursor: pointer;
@@ -1988,9 +2009,6 @@ html[data-finger-held] :is(input, textarea, [contenteditable="true"], [contented
   -webkit-touch-callout: none;
   user-select: none;
 }
-.project-drag-header[aria-describedby] .project-drag-icon { cursor: grab; }
-.project-drag-header[aria-pressed="true"],
-.project-drag-header[aria-pressed="true"] .project-drag-icon { cursor: grabbing; }
 .project-drag-preview { animation: project-pickup 140ms ease-out; }
 @keyframes project-pickup {
   from { opacity: 0.75; transform: scale(0.98); }

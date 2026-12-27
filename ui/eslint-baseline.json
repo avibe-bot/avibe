@@ -134,7 +134,7 @@
       "react-hooks/set-state-in-effect": 1
     },
     "src/components/settings/models/RouteChainDialog.tsx": {
-      "avibe/localized-user-text": 2,
+      "avibe/localized-user-text": 1,
       "react-hooks/refs": 35,
       "react-hooks/set-state-in-effect": 2
     },
@@ -511,7 +511,7 @@
       "avibe/localized-user-text": 2
     },
     "src/components/workbench/useSessionActions.tsx": {
-      "react-hooks/refs": 5,
+      "react-hooks/refs": 4,
       "react-hooks/set-state-in-effect": 1
     },
     "src/context/ApiContext.tsx": {

@@ -17663,7 +17663,8 @@ def build_parser(*, account_browser: bool = False):
             "'send-now' promotes the exact queued head, steering it when active; "
             "'update' changes title, visibility, or scope. Commands that act on one "
             "Session take --session-id and default to the caller Session. Archived "
-            "sessions are soft-deleted and never surfaced."
+            "sessions are soft-deleted and never surfaced.\n"
+            "Topics (top...) are not Sessions; manage them with `vibe topic`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe session --help",
@@ -17800,7 +17801,7 @@ def build_parser(*, account_browser: bool = False):
         "update",
         help="Update a session's title, visibility, scope, model, reasoning effort, or speed",
         description=(
-            "Update one active Session. Moving scope never changes its stored working directory. "
+            "Update one active Session (for topics `top...`, use `vibe topic`). Moving scope never changes its stored working directory. "
             "A model, effort, or speed change reaches a running Vibey Turn at its next model request, and a "
             "Claude Code, Codex, or OpenCode Session at its next Turn (the reply's `applies_from`); "
             "`vibe session models` lists the values it accepts."
@@ -18207,6 +18208,7 @@ def build_parser(*, account_browser: bool = False):
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
+    _add_vault_topic_arg(vault_inject_parser)
     _add_vault_grant_id_arg(vault_inject_parser)
     _add_json_noop(vault_inject_parser)
 
