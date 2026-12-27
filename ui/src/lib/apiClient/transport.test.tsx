@@ -166,6 +166,22 @@ describe('createApiTransport', () => {
     expect(apiFetch).toHaveBeenCalledTimes(4);
   });
 
+  it('rejects a quiet read of the server\'s error, without a toast, so no list takes an error body for "none"', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const vault = createVaultApi(transport);
+    const refused = { ok: false, error: "'utf-8' codec can't encode characters" };
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets({ quiet: true })).rejects.toBeInstanceOf(ApiError);
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.getVaultAudit({ limit: 50 }, { quiet: true })).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).not.toHaveBeenCalled();
+    // A caller that wants the toast asks for itself and is told.
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets()).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {
     const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
     apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, code: 'db_busy', message: 'busy' }, 503));
