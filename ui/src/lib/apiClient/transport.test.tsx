@@ -218,6 +218,30 @@ describe('createApiTransport', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
+  it('rejects quiet reads of MCP servers and skills registry search on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const botsAgents = createBotsAgentsApi(transport);
+    const refused = { ok: false, error: 'bad request' };
+
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(botsAgents.listMcpServers(null)).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(botsAgents.listMcpServers('proj_a')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(botsAgents.findSkills('git')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
   it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {
     const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
     apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, code: 'db_busy', message: 'busy' }, 503));

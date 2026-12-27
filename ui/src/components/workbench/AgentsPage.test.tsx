@@ -3715,4 +3715,38 @@ describe('AgentsPage Bots and Agents', () => {
     fireEvent.click(setAsBot);
     expect(bots.openProfile).not.toHaveBeenCalled();
   });
+
+  it('hides counts and empty state on initial failure, keeps rows on transient refresh error, and clears them on 403 refusal', async () => {
+    const api = agentsApi([vibey, helper]);
+    api.listVibeAgents
+      .mockRejectedValueOnce(Object.assign(new Error('raw backend stack'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, agents: [vibey, helper], default_agent_name: 'vibey' })
+      .mockRejectedValueOnce(Object.assign(new Error('transient timeout'), { status: 503 }))
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    api.getRunningAgents
+      .mockRejectedValueOnce(Object.assign(new Error('unreachable'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, counts: { total: 3 } })
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+
+    renderPage(api, { canManageAgents: true, bots: botsState([]) });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('waits.loadErrorInitial');
+    expect(alert.textContent).not.toContain('raw backend stack');
+    expect(screen.queryByText('agents.empty')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
+    expect(screen.getByText('agents.subtitle:{"count":2}')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadError'));
+    expect(agentRow('helper')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadErrorInitial'));
+    expect(agentRow('helper')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
+  });
 });

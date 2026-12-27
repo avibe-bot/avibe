@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,9 @@ import type { ProjectSessionsState } from '../../context/WorkbenchProjectsContex
 
 const tree = vi.hoisted(() => ({
   projects: null as WorkbenchProject[] | null,
+  projectsError: null as string | null,
+  refreshProjects: vi.fn(),
+  reloadSessions: vi.fn(),
   sessions: {} as Record<string, Partial<ProjectSessionsState>>,
   expanded: new Set<string>(),
   version: 0,
@@ -46,13 +49,15 @@ vi.mock('../../context/WorkbenchProjectsContext', () => ({
     );
     return {
       projects: tree.projects,
-      projectsError: null,
+      projectsError: tree.projectsError,
+      refreshProjects: tree.refreshProjects,
       sessionsOf: (id: string): ProjectSessionsState => ({
         sessions: null, loading: false, loadingMore: false, cursor: null, error: false, ...tree.sessions[id],
       }),
       isExpanded: (id: string) => tree.expanded.has(id),
       toggleExpanded: vi.fn(),
       loadMore: vi.fn(),
+      reloadSessions: tree.reloadSessions,
       creatingSession: () => false,
       createSessionForProject: vi.fn(),
       renameProject: vi.fn(),
@@ -121,6 +126,9 @@ const fadingBox = (node: HTMLElement): HTMLElement | null => {
 beforeEach(() => {
   window.localStorage.clear();
   tree.projects = [project('a')];
+  tree.projectsError = null;
+  tree.refreshProjects.mockReset();
+  tree.reloadSessions.mockReset();
   tree.sessions = {};
   tree.expanded = new Set(['a']);
 });
@@ -183,5 +191,20 @@ describe('the sidebar project tree', () => {
     const region = loadingRegion(en.workbench.sessionsLoading)!;
     expect(region.querySelectorAll(':scope > div:not(.skeleton-shimmer)')).toHaveLength(2);
     expect(spinners()).toHaveLength(0);
+  });
+
+  it('offers clickable retry when a project session list fails instead of showing empty, and makes projectsError retryable', () => {
+    tree.projectsError = 'read failed';
+    tree.sessions = { a: { sessions: null, loading: false, error: true } };
+    render(app());
+
+    expect(screen.queryByText(en.workbench.sessionsEmpty)).toBeNull();
+    const sessionRetry = screen.getByRole('button', { name: en.projects.loadFailed });
+    fireEvent.click(sessionRetry);
+    expect(tree.reloadSessions).toHaveBeenCalledWith('a');
+
+    const projectRetry = screen.getByRole('button', { name: en.common.retry });
+    fireEvent.click(projectRetry);
+    expect(tree.refreshProjects).toHaveBeenCalledTimes(1);
   });
 });

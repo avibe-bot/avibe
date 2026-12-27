@@ -481,8 +481,10 @@ interface ProjectSessionListProps {
   activeSessionId: string | null;
   loading: boolean;
   loadingMore: boolean;
+  error?: boolean;
   hasMore: boolean;
   onLoadMore: (projectId: string) => void;
+  onRetry?: (projectId: string) => void;
   unreadBySession: Record<string, number>;
   canChat: boolean;
   canManageMetadata: boolean;
@@ -501,8 +503,10 @@ function areProjectSessionListPropsEqual(
     prev.activeSessionId === next.activeSessionId &&
     prev.loading === next.loading &&
     prev.loadingMore === next.loadingMore &&
+    prev.error === next.error &&
     prev.hasMore === next.hasMore &&
     prev.onLoadMore === next.onLoadMore &&
+    prev.onRetry === next.onRetry &&
     prev.canChat === next.canChat &&
     prev.canManageMetadata === next.canManageMetadata &&
     prev.onNavigate === next.onNavigate &&
@@ -522,8 +526,10 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
   activeSessionId,
   loading,
   loadingMore,
+  error = false,
   hasMore,
   onLoadMore,
+  onRetry,
   unreadBySession,
   canChat,
   canManageMetadata,
@@ -574,7 +580,32 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
   return (
     <div className="flex flex-col gap-0.5 pb-0.5">
       {showSkeleton && <SidebarSessionRowsSkeleton rows={3} />}
-      {sessions !== null && sessions.length === 0 && !loading && (
+      {error && !loading && (!sessions || sessions.length === 0) && (
+        <button
+          type="button"
+          role="alert"
+          onClick={() => onRetry?.(listKey)}
+          className="px-3 py-2 pl-[30px] text-left text-[11px] text-destructive-ink transition hover:underline"
+        >
+          {t('projects.loadFailed')}
+        </button>
+      )}
+      {error && !loading && sessions !== null && sessions.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 px-3 py-1.5 pl-[30px] text-[10.5px] text-destructive-ink"
+        >
+          <span className="truncate">{t('waits.loadError')}</span>
+          <button
+            type="button"
+            onClick={() => onRetry?.(listKey)}
+            className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-mint-ink"
+          >
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+      {sessions !== null && sessions.length === 0 && !loading && !error && (
         <div className="px-3 py-2 pl-[30px] text-[11px] italic text-muted">{t('workbench.sessionsEmpty')}</div>
       )}
       {visibleSessions !== null && visibleSessions.length > 0 && (
@@ -630,8 +661,10 @@ interface ProjectRowProps {
   activeSessionId: string | null;
   loading: boolean;
   loadingMore: boolean;
+  error?: boolean;
   hasMore: boolean;
   onLoadMore: (projectId: string) => void;
+  onRetry?: (projectId: string) => void;
   onToggle: (projectId: string) => void;
   onCreateSession: (projectId: string) => Promise<void> | void;
   creatingSession: boolean;
@@ -662,8 +695,10 @@ function areProjectRowPropsEqual(prev: ProjectRowProps, next: ProjectRowProps): 
     prev.activeSessionId === next.activeSessionId &&
     prev.loading === next.loading &&
     prev.loadingMore === next.loadingMore &&
+    prev.error === next.error &&
     prev.hasMore === next.hasMore &&
     prev.onLoadMore === next.onLoadMore &&
+    prev.onRetry === next.onRetry &&
     prev.onToggle === next.onToggle &&
     prev.onCreateSession === next.onCreateSession &&
     prev.creatingSession === next.creatingSession &&
@@ -692,8 +727,10 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
   activeSessionId,
   loading,
   loadingMore,
+  error = false,
   hasMore,
   onLoadMore,
+  onRetry,
   onToggle,
   onCreateSession,
   creatingSession,
@@ -936,8 +973,10 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
           activeSessionId={activeSessionId}
           loading={loading}
           loadingMore={loadingMore}
+          error={error}
           hasMore={hasMore}
           onLoadMore={onLoadMore}
+          onRetry={onRetry}
           unreadBySession={unreadBySession}
           canChat={canChat}
           canManageMetadata={canManageMetadata}
@@ -1162,11 +1201,13 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const {
     projects,
     projectsError,
+    refreshProjects,
     activateUnscoped,
     sessionsOf,
     isExpanded,
     toggleExpanded,
     loadMore,
+    reloadSessions,
     creatingSession,
     createSessionForProject,
     renameProject,
@@ -1433,8 +1474,18 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
             <>
               {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
               {projectsError && (
-                <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11px] text-destructive-ink">
-                  {t('workbench.projectsLoadError')}
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11px] text-destructive-ink"
+                >
+                  <span className="min-w-0 flex-1">{t('workbench.projectsLoadError')}</span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshProjects?.()}
+                    className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-mint-ink"
+                  >
+                    {t('common.retry')}
+                  </button>
                 </div>
               )}
               {/* True empty state — a real row, not a centered illustration. */}
@@ -1468,8 +1519,10 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
                       activeSessionId={projectActiveSessionId}
                       loading={state.loading}
                       loadingMore={state.loadingMore}
+                      error={state.error}
                       hasMore={!!state.cursor}
                       onLoadMore={loadMore}
+                      onRetry={reloadSessions}
                       onToggle={toggleExpanded}
                       onCreateSession={handleCreateSession}
                       creatingSession={creatingSession(project.id)}
@@ -1535,8 +1588,10 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
                   activeSessionId={unscopedActiveSessionId}
                   loading={unscopedState.loading}
                   loadingMore={unscopedState.loadingMore}
+                  error={unscopedState.error}
                   hasMore={!!unscopedState.cursor}
                   onLoadMore={loadMore}
+                  onRetry={reloadSessions}
                   unreadBySession={unscopedUnreadBySession}
                   canChat={canChat}
                   canManageMetadata={canManageProjects || canChat}

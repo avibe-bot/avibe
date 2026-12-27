@@ -25,6 +25,7 @@ import clsx from 'clsx';
 import { Link, useSearchParams } from 'react-router-dom';
 
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
@@ -90,7 +91,6 @@ import {
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Switch } from '../ui/switch';
-import { errorMessage } from '@/lib/errorMessage';
 import { isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // Detail-panel schedule, in words. The literal it was derived from is printed
@@ -184,8 +184,10 @@ export const HarnessPage: React.FC = () => {
   const [runsPage, setRunsPage] = useState(1);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<HarnessRun | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [detailFailed, setDetailFailed] = useState(false);
   const [agentsByName, setAgentsByName] = useState<Record<string, VibeAgentBrief>>({});
   const [search, setSearch] = useState('');
   // Default "all": a run history with the failures filtered out by default
@@ -267,7 +269,7 @@ export const HarnessPage: React.FC = () => {
     const isCurrent = () => refreshSeq.current === seq;
     if (!silent) {
       setLoading(true);
-      setError(null);
+      setLoadFailed(false);
     }
     const query = debouncedSearch || undefined;
     try {
@@ -281,18 +283,33 @@ export const HarnessPage: React.FC = () => {
         limit: PAGE_LIMIT,
       });
       if (!isCurrent()) return;
-      setError(null);
+      const page = result?.page as Awaited<ReturnType<typeof api.listHarnessRuns>> | undefined;
+      if (!result?.counts || !page || !Array.isArray(page.runs)) {
+        throw new Error('Invalid harness bootstrap response');
+      }
+      setLoadFailed(false);
       setTaskCounts(result.counts.tasks);
       setWatchCounts(result.counts.watches);
       setRunCounts(result.counts.runs);
-      const page = result.page as Awaited<ReturnType<typeof api.listHarnessRuns>>;
-      setRuns(page.runs ?? []);
+      setRuns(page.runs);
       setQueryRunCounts(page.counts);
       setRunsHasMore(page.has_more);
       if (page.run_types) setPresentRunTypes(page.run_types);
+      setLoaded(true);
     } catch (err) {
       if (!isCurrent()) return;
-      setError(errorMessage(err) ?? String(err));
+      if (isAuthorizationRefusal(err)) {
+        setRuns([]);
+        setTaskCounts(EMPTY_DEFINITION_COUNTS);
+        setWatchCounts(EMPTY_DEFINITION_COUNTS);
+        setRunCounts(EMPTY_RUN_COUNTS);
+        setQueryRunCounts(EMPTY_RUN_COUNTS);
+        setRunsHasMore(false);
+        setSelectedRunId(null);
+        setSelectedRun(null);
+        setLoaded(false);
+      }
+      setLoadFailed(true);
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -353,6 +370,18 @@ export const HarnessPage: React.FC = () => {
       onBotsChanged: () => {
         void refreshAgentsRef.current();
       },
+      onAuthorizationChanged: () => {
+        setRuns([]);
+        setTaskCounts(EMPTY_DEFINITION_COUNTS);
+        setWatchCounts(EMPTY_DEFINITION_COUNTS);
+        setRunCounts(EMPTY_RUN_COUNTS);
+        setQueryRunCounts(EMPTY_RUN_COUNTS);
+        setRunsHasMore(false);
+        setSelectedRunId(null);
+        setSelectedRun(null);
+        setLoaded(false);
+        void refreshRef.current();
+      },
       // A definition or run row changed somewhere else -- coalesce bursts into
       // one silent bootstrap refetch and one Agent catalog refresh without
       // flickering the loading indicator or polling per frame.
@@ -370,16 +399,25 @@ export const HarnessPage: React.FC = () => {
   useEffect(() => {
     if (!selectedRunId) {
       setSelectedRun(null);
+      setDetailFailed(false);
       return;
     }
     let cancelled = false;
+    setDetailFailed(false);
     api
       .getHarnessRun(selectedRunId)
       .then((result) => {
-        if (!cancelled && result.ok) setSelectedRun(result.run);
+        if (!cancelled && result.ok) {
+          setSelectedRun(result.run);
+          setDetailFailed(false);
+        }
       })
       .catch((err) => {
-        if (!cancelled) setError(err?.message ?? String(err));
+        if (cancelled) return;
+        if (isAuthorizationRefusal(err)) {
+          setSelectedRun(null);
+        }
+        setDetailFailed(true);
       });
     return () => {
       cancelled = true;
@@ -502,16 +540,18 @@ export const HarnessPage: React.FC = () => {
             >
               <HarnessTabIcon tab={key} active={active} />
               {t(`harness.tabs.${key}`)}
-              <span
-                className={clsx(
-                  'rounded-full border px-1.5 py-0 font-mono text-[9px] font-bold',
-                  active
-                    ? 'border-violet/30 bg-violet/[0.10] text-violet-ink'
-                    : 'border-edge text-muted bg-field',
-                )}
-              >
-                {count}
-              </span>
+              {loaded && (
+                <span
+                  className={clsx(
+                    'rounded-full border px-1.5 py-0 font-mono text-[9px] font-bold',
+                    active
+                      ? 'border-violet/30 bg-violet/[0.10] text-violet-ink'
+                      : 'border-edge text-muted bg-field',
+                  )}
+                >
+                  {count}
+                </span>
+              )}
             </button>
           );
         })}
@@ -539,14 +579,16 @@ export const HarnessPage: React.FC = () => {
               )}
             >
               {t(labelKey)}
-              <span
-                className={clsx(
-                  'ml-1 tabular-nums',
-                  runStatusFilter === opt ? 'text-violet-ink/70' : 'text-muted/70',
-                )}
-              >
-                {statusCount(opt)}
-              </span>
+              {loaded && (
+                <span
+                  className={clsx(
+                    'ml-1 tabular-nums',
+                    runStatusFilter === opt ? 'text-violet-ink/70' : 'text-muted/70',
+                  )}
+                >
+                  {statusCount(opt)}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -567,16 +609,28 @@ export const HarnessPage: React.FC = () => {
             </option>
           ))}
         </select>
-        {filtersActive && (
+        {filtersActive && loaded && (
           <span className="ml-auto font-mono text-[10px] text-muted">
             {t('harness.filtered', { shown: shownForTab, total: totalForTab })}
           </span>
         )}
       </div>
 
-      {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
-          {error}
+      {loaded && loadFailed && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+        >
+          <span>{t('waits.loadError')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void refresh()} disabled={loading}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
+
+      {detailFailed && !loadFailed && (
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+          {t('waits.loadError')}
         </div>
       )}
 
@@ -591,18 +645,35 @@ export const HarnessPage: React.FC = () => {
         )}
       >
         <div className={clsx('flex min-w-0 flex-col gap-2', hasSelection && 'max-lg:hidden')}>
-          <RunsList
-            runs={runs}
-            agentsByName={agentsByName}
-            loading={loading}
-            hasStoredRows={runCounts.all > 0}
-            selectedId={selectedRunId}
-            onSelect={onSelectRun}
-            page={runsPage}
-            hasMore={runsHasMore}
-            onPageChange={onRunsPageChange}
-            sliceResetKey={runsResetKey}
-          />
+          {!loaded && loading ? (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[13px] text-muted">
+              <Loader2 className="size-4 animate-spin" />
+              <span>{t('common.loading')}</span>
+            </div>
+          ) : !loaded && loadFailed ? (
+            <div
+              role="alert"
+              className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
+            >
+              <div className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</div>
+              <Button type="button" variant="outline" size="xs" onClick={() => void refresh()}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : (
+            <RunsList
+              runs={runs}
+              agentsByName={agentsByName}
+              loading={loading}
+              hasStoredRows={runCounts.all > 0}
+              selectedId={selectedRunId}
+              onSelect={onSelectRun}
+              page={runsPage}
+              hasMore={runsHasMore}
+              onPageChange={onRunsPageChange}
+              sliceResetKey={runsResetKey}
+            />
+          )}
         </div>
 
         {hasSelection && selectedRun && (
