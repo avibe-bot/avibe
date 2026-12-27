@@ -208,9 +208,9 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
     for step in steps:
         if not (said := step.get("says")) or not step.get("turn_id"):
             continue
-        if said.how != "words":
+        if said.how == "more":
             unclear.add(step["response_id"])
-        if said.how != "more" and (said.to in here or topics and is_partner_topic(said.to)):
+        elif said.to in here or topics and is_partner_topic(said.to):
             by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
     if not by_response:
         return set()

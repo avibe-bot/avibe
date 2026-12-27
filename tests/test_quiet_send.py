@@ -200,6 +200,9 @@ async def test_a_session_that_is_no_partner_keeps_its_steps(chat, tmp_path):
     assert len(left) == 1 and "make test" in left[0]
     await call(engine, tid, says(sid), told=None, person=sid)
     assert len(steps(engine, sid)) == 1
+    # A partner's topic is not its own: that is a letter to somebody else.
+    await call(engine, tid, says("top8w9dtxqmbt"), told="Sent as top8w9dtxqmbt/3.", person=sid)
+    assert len(steps(engine, sid)) == 2
 
 
 @pytest.mark.asyncio
