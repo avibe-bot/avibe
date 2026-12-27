@@ -13,6 +13,9 @@ from storage.state_switches import _enabled, enabled_switches
 
 
 _SWITCH = 'experimental.speaks_by_send.'
+#: The final message is a slip for the system, and lost words come back once (``core.closing_slip``). Internal, read
+#: with the rest when a Turn starts; off, the prompt and the end of a Turn are what they were.
+_SLIP = 'experimental.closing_slip'
 
 
 def _ready() -> bool:
@@ -46,6 +49,16 @@ def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
     conn.execute(insert(state_meta).values(key=key, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
+def set_slip(conn: Connection, enabled: bool) -> None:
+    """Internal switch of the closing slip and its net, for all partners at once."""
+    from storage.message_deliveries import turn_now_iso
+
+    if type(enabled) is not bool:
+        raise ValueError('invalid speech setting')
+    values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
+    conn.execute(insert(state_meta).values(key=_SLIP, **values).on_conflict_do_update(index_elements=['key'], set_=values))
+
+
 def _saved(conn, session_id):
     from storage.topic_list_setting import decode
 
@@ -67,9 +80,12 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, topic: bool = F
             # Each time topics come on, a partner whose finals were shown until then is told once.
             generation = topics.get('generation') or 'initial'
             pending = saved.get('pending') if on else generation if saved.get('topics') != generation else None
+            facts = {'speaks_by_send': True}
             if isinstance(pending, str) and pending:
-                return json.dumps({'speaks_by_send': True, 'pending': pending})
-            return '{"speaks_by_send":true}'
+                facts['pending'] = pending
+            if _SLIP in enabled_switches(conn, {_SLIP}):
+                facts['slip'] = True
+            return json.dumps(facts) if len(facts) > 1 else '{"speaks_by_send":true}'
     return '{}'
 
 
@@ -122,7 +138,7 @@ def first_input(conn: Connection, message_id: str) -> bool:
         for e in store._history(row['delivery_history_json'])['events']))
 
 
-def _facts(conn, turn_id):
+def facts(conn, turn_id):
     if not turn_id:
         return {}
     t = session_turns.c
@@ -131,12 +147,12 @@ def _facts(conn, turn_id):
 
 def marked(conn: Connection, turn_id: str) -> bool:
     """Read only the exact Turn. Its start receipt can change when native work resumes."""
-    return _facts(conn, turn_id).get('speaks_by_send') is True
+    return facts(conn, turn_id).get('speaks_by_send') is True
 
 
 def read(engine, tid, key):
     with engine.connect() as conn:
-        return _facts(conn, tid).get(key) is True
+        return facts(conn, tid).get(key) is True
 
 
 def private_retry(conn: Connection, turn_id: str) -> bool:

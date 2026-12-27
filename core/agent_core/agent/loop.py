@@ -438,6 +438,7 @@ class Agent:
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
+        closing: Optional[Callable[[AssistantMessage], Awaitable[Optional[AgentInput]]]] = None,
         speaks_by_send: bool = False,
     ) -> None:
         self.session_id = session_id
@@ -453,6 +454,8 @@ class Agent:
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
         self._discard_blank_final = discard_blank_final
+        # Asked once a response would end the run: an input here goes on with it, as a follow-up would.
+        self._closing = closing
         self._speaks_by_send = speaks_by_send
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
@@ -1532,6 +1535,10 @@ class Agent:
                     pending = [(item, True) for item in self._steers]
                     if not pending:
                         pending = [(item, False) for item in self._follow_ups]
+                if (not pending and not failed and not message.tool_calls and self._closing is not None
+                        and (line := await self._closing(message)) is not None):
+                    self._follow_ups.append(line)
+                    pending = [(line, False)]
                 final = not message.tool_calls and not pending and not failed
                 # A completed reply the pending input took the final word from: one cut off at its output limit
                 # never completed, as ``final_outcome`` holds for a final.

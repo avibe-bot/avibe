@@ -275,6 +275,9 @@ class _Run:
     continuations: int = 0
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
+    #: Words that nobody was told came back to the Session (``core.closing_slip``). Its work was done by then:
+    #: whatever becomes of that one more request, the Turn has completed.
+    came_back: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
@@ -665,6 +668,7 @@ class VibeyAgent(BaseAgent):
         cause = run.cause
         return bool(
             not run.stop_requested
+            and not run.came_back
             and run.reason == "error"
             and not run.final_row
             and cause is not None
@@ -1421,6 +1425,26 @@ class VibeyAgent(BaseAgent):
         )
         turn.cwd = cwd
 
+    def _bring_back(self, context: Any, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
+        """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
+        from core import closing_slip
+        from storage.session_delegations import turn_took_person_input
+
+        spec = context.platform_specific or {}
+        room = spec.get("room_input")
+        address = f"{room.address}/{room.number}" if room and room.number else room.address if room else None
+        final = "\n".join(block.text for block in message.content if isinstance(block, TextBlock) and block.text)
+        try:
+            with self._engine.begin() as conn:
+                if turn_speech.facts(conn, turn_id).get("slip") is not True:
+                    return None
+                reserve_write_lock(conn)
+                person = bool(spec.get("bot_im_origins")) or turn_took_person_input(conn, turn_id)
+                return closing_slip.bring_back(conn, session_id, turn_id, final, address=address, person=person)
+        except Exception:
+            logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
+            return None
+
     def _build_agent(
         self,
         request: AgentRequest,
@@ -1443,9 +1467,20 @@ class VibeyAgent(BaseAgent):
             turn_id = (request.context.platform_specific or {}).get("turn_token")
             return bool(turn_id) and await turn_owes_direct_reply(request.context, self._engine, turn_id)
 
+        async def closing(message: AssistantMessage) -> Optional[AgentInput]:
+            run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
+            if run is None or run.came_back or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+                return None
+            line = await asyncio.to_thread(self._bring_back, request.context, session_id, run.turn_id, message)
+            if line is None:
+                return None
+            run.came_back = True
+            return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
+
         agent = Agent(
             session_id=session_id,
             discard_blank_final=None if speaks_by_send else discard_blank_final,
+            closing=closing if speaks_by_send else None,
             speaks_by_send=speaks_by_send,
             models=router,
             tools=(),
@@ -1747,12 +1782,14 @@ class VibeyAgent(BaseAgent):
         origin = cause.origin if cause is not None else None
         source = cause is not None and cause.origin == "source"
         final = run.responses.get(run.final_row) if run.final_row else None
-        if context.platform_specific.get('speaks_by_send') and (final or not run.stop_requested):
+        if run.came_back:
+            reason, kind = "completed", None
+        if context.platform_specific.get('speaks_by_send') and (final or run.came_back or not run.stop_requested):
             lost = self._connection_broke(run, kind)
             await self._release_half(run, ended=True)
             if final and run.stop_requested and reason == 'aborted':
                 reason = 'completed'
-            explained = final.stop_reason if final and final.stop_reason in _EXPLAINED_STOPS else None
+            explained = final.stop_reason if final and not run.came_back and final.stop_reason in _EXPLAINED_STOPS else None
             if reason not in _COMPLETED or explained:
                 kind = kind or explained
                 self._log_failure(run, reason, kind, origin, diagnostic)

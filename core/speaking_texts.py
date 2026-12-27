@@ -46,6 +46,9 @@ T03_TOPICS_SECTION = (
     "`vibe topic read ADDRESS` reads one back."
 )
 
+#: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
+UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: vibe send {address}]"
+
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
 T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI. It has no address, so it cannot be answered."
@@ -67,6 +70,10 @@ T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![captio
 def speaking_section(handle: str, *, topics: bool = False) -> str:
     """Render Row 3 with the partner's own handle in the example."""
     return (T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION).format(handle=str(handle or "").strip())
+
+
+def unheard_line(address: str) -> str:
+    return UNHEARD_LINE.format(address=address)
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:
