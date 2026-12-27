@@ -173,7 +173,7 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     pictures = [ImageBlock("image/png", t, "same.png") for t in ("snapshot-0", "snapshot-2")]
     agent = SimpleNamespace(
         media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _said_in_sight=lambda _sid: (),
-        render_input=lambda body, meta: meta.render(body, SimpleNamespace(include_time_info=False)),
+        compose_input=lambda body, meta: meta.compose(body, SimpleNamespace(include_time_info=False)),
     )
     rendered = asyncio.run(
         VibeyAgent._render_input(
@@ -237,7 +237,7 @@ def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, c
         _batch(conn, [forged, "survivor"][:count], [[], []][:count], ids=IDS[:count], specs=SPECS[:count])
     meta = AgentInputMetadata(harness_source="; ".join(map(harness_source, SPECS[:count])), handoff=handoff)
     agent = SimpleNamespace(
-        render_input=lambda body, metadata: metadata.render(body, SimpleNamespace(include_time_info=False)),
+        compose_input=lambda body, metadata: metadata.compose(body, SimpleNamespace(include_time_info=False)),
         _said_in_sight=lambda _sid: (),
     )
     rendered = asyncio.run(
@@ -498,7 +498,7 @@ def test_a_released_batch_is_quoted_as_it_was(engine):
     with engine.begin() as conn:
         _batch(conn, texts, [[], []], specs=specs)
         for letters in (None, [harness_source(spec) for spec in specs]):
-            render = {"header": header, "body_text_block": True, "files": [], "quoted_body": True, **({"letters": letters} if letters else {})}
+            render = {"header": header, "body_text_block": True, "files": [], "quoted_body": True, **({"letters": letters, "line": header.splitlines()[0]} if letters else {})}
             conn.execute(messages.update().where(messages.c.id == "left").values(metadata_json=json.dumps({"carry_render": render})))
             left = surviving_input(conn, "left", IDS, {"right"}, UserMessage((TextBlock(header + "\n\n---\n\n".join(texts)),)))
             assert left.content[-1].text == (

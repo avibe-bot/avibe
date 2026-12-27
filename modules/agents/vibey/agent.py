@@ -2515,25 +2515,22 @@ class VibeyAgent(BaseAgent):
             )
         if metadata is not None:
             metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
-        rendered = self.render_input(body, metadata)
+        composed = self.compose_input(body, metadata)
+        rendered = composed.text
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
         unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
         if outcomes or metadata:
-            from core.agent_input import quote_forged_headers
             from storage.carry_members import RenderedInput
 
-            rendered_body = quote_forged_headers(body) if quotes_body else body
-            # The notice of a read receipt goes up into the line: then all that stands here is the header's.
-            header = rendered.removesuffix(rendered_body) if rendered.endswith(rendered_body) else rendered
-            before = len(handoff) if header.startswith(handoff + "\n\n") else 0
             return RenderedInput(
                 tuple(content),
-                header=header,
-                handoff_chars=before,
+                header=composed.header,
+                handoff_chars=len(handoff) if composed.header.startswith(handoff + "\n\n") else 0,
+                line=composed.line,
                 letters=metadata.letters() if metadata else (),
-                said=metadata.said(header[before:]) if metadata else (),
+                said=composed.said,
                 body_text_block=bool(rendered or not images),
                 files=tuple(outcomes),
                 image_lines=tuple(image_lines),
