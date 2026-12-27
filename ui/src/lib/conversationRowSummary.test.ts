@@ -40,6 +40,9 @@ describe('formatRowSummary through the real i18n catalogs', () => {
     expect(formatRowSummary({ text: 'Ship it', speaker: you }, tEn)).toBe('You: Ship it');
     expect(formatRowSummary({ text: '好', speaker: { kind: 'person', name: 'ann & co' } }, tZh)).toBe('ann & co：好');
     expect(formatRowSummary({ text: '？', speaker: you }, tZh)).toBe('你：？');
+    // A long name leaves room for the words, and a blank one no bare colon.
+    expect(formatRowSummary({ text: 'ok', speaker: { kind: 'person', name: 'alexandra.christopher.vanderbilt' } }, tEn)).toBe('alexandra.chris…: ok');
+    expect(formatRowSummary({ text: 'ok', speaker: { kind: 'person', name: ' ' } }, tEn)).toBe('ok');
     // Messages without words.
     expect(formatRowSummary({ kind: 'image', text: '', speaker: you }, tZh)).toBe('你：图片');
     expect(formatRowSummary({ kind: 'annotation', text: '', speaker: you }, tZh)).toBe('你：批注');
