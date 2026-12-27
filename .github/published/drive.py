@@ -16,16 +16,42 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 REPO = Path(sys.argv[2])
-CLI = ROOT / 'env/bin/vibe'
+TARGET = sys.argv[3]
+CLI = ROOT / ('env/Scripts/vibe.exe' if os.name == 'nt' else 'env/bin/vibe')
 ORIGIN = 'http://127.0.0.1:5123'
-WHEELS = {n: ROOT / f'avibe_os-3.2.15rc{n}-py3-none-any.whl' for n in (27, 29)}
+WHEELS = {n: next(ROOT.glob(f'avibe_os-3.2.15rc{n}*-py3-none-any.whl')) for n in (29, 30)}
+
+
+def runtime_ref(n):
+    with zipfile.ZipFile(WHEELS[n]) as z:
+        return json.loads(z.read('vibe/show_runtime_manifest.json'))['runtime_version']
+
+
+def processes(n, previous):
+    import psutil
+    current = []
+    root = (ROOT / 'state/show').resolve()
+    for p in psutil.process_iter(['cmdline']):
+        args = p.info.get('cmdline') or []
+        if '--workspace-root' not in args or '--fallback-delay-seconds' not in args:
+            continue
+        if Path(args[args.index('--workspace-root') + 1]).resolve() == root and p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+            current.append(p)
+    print('runtime count:', len(current))
+    if previous is not None:
+        gone = not previous.is_running() or previous.status() == psutil.STATUS_ZOMBIE
+        print('old runtime gone:', 'yes' if gone else 'no')
+        assert gone
+    server, = current
+    assert any(runtime_ref(n) in arg for arg in server.cmdline())
+    return server
 
 
 def prepare():
     for n, wheel in WHEELS.items():
         with zipfile.ZipFile(wheel) as z:
             data = json.loads(z.read('vibe/show_runtime_manifest.json'))
-        entry = data['archives']['linux-x64']
+        entry = data['archives'][TARGET]
         assert entry['url'].startswith('https://github.com/avibe-bot/avibe/releases/download/')
         file = ROOT / 'bundles' / (entry['sha256'] + '.tgz')
         if not file.exists():
@@ -64,7 +90,7 @@ def ready(n, old):
     while time.monotonic() < end:
         time.sleep(.15)
         record = read_service_instance_lock_record() or {}
-        if record.get('phase') != 'running' or record.get('avibe_version') != f'3.2.15rc{n}' or record['pid'] == old:
+        if record.get('phase') != 'running' or record.get('avibe_version') != WHEELS[n].name.split('-')[1] or record['pid'] == old:
             continue
         try:
             with urllib.request.urlopen(ORIGIN + '/status', timeout=2) as response:
@@ -91,8 +117,11 @@ def install(n, old):
 
 
 def check():
-    assert ROOT == Path(__file__).parent and sys.prefix == str(ROOT / 'env') and Path.home() == ROOT / 'home'
-    assert os.getuid() and socket.if_nameindex() == [(1, 'lo')]
+    assert ROOT == Path(__file__).parent and Path(sys.prefix).resolve() == ROOT / 'env' and Path.home() == ROOT / 'home'
+    assert (ROOT / 'isolated').is_file() and not os.getenv('GH_TOKEN') and not os.getenv('GITHUB_TOKEN')
+    if sys.platform == 'linux':
+        assert os.getuid() and socket.if_nameindex() == [(1, 'lo')]
+    assert runtime_ref(29) != runtime_ref(30)
     from config import paths
     from config.v2_config import V2Config
     assert paths.get_vibe_remote_dir() == ROOT / 'state' and not paths.get_config_path().exists()
@@ -110,7 +139,8 @@ def check():
     pid = None
     manifest = ROOT / 'fixture.json'
     failures = []
-    for step, n in enumerate([27, 29, 27, 29]):
+    server = None
+    for step, n in enumerate([29, 30, 29, 30]):
         start = time.monotonic()
         pid = install(n, pid)
         print('step', step, 'rc', n, 'service s', round(time.monotonic()-start, 3))
@@ -132,6 +162,7 @@ def check():
             failures.append(step)
             print('fixture failure', step, 'surfaces passed', exc.stdout.count(b'PASS chromium:4-pictures:'),
                   'timeout', b'Timeout' in exc.stderr, 'failed requests', b'failed requests on' in exc.stderr)
+        server = processes(n, server)
     assert not failures, failures
 
 

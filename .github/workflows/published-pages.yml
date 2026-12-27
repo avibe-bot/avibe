@@ -4,27 +4,54 @@ on:
     branches: [ci/published-pages]
 permissions:
   contents: read
+  actions: read
+env:
+  SOURCE_REVISION: 85421efddc4f4e2792a50fe3718e39304d154663
+  TARGET_DIGEST: trial
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
+  pages:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.TARGET_DIGEST == 'trial'
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+          path: product
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '26.13.1'
-      - name: Prepare published wheels and existing case 4 instrument
+      - name: Prepare the existing picture instrument
+        working-directory: ui
         run: |
-          set -euo pipefail
-          git diff --exit-code 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2 HEAD -- tests/test_show_browser_integration.py tests/fixtures/show_pages/browser_suite.mjs
-          cd ui
           npm ci --silent
           npx --no-install playwright install --only-shell chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+      - name: Prepare verified native bundle
+        if: env.TARGET_DIGEST == 'trial'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/published/stage.py bundle
+      - name: Build trial wheel
+        if: env.TARGET_DIGEST == 'trial'
+        working-directory: product/ui
+        run: |
+          npm ci --silent
+          npm run build
+          python -m pip install --quiet build
+        env:
+          CI: 'true'
       - name: Measure both surfaces in one home
-        run: bash .github/published/run.sh
+        run: python .github/published/stage.py check
