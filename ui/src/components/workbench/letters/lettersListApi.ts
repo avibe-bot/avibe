@@ -52,7 +52,10 @@ export function parseListedLetter(raw: unknown): ListedLetter | null {
     at: strOrEmpty(raw.at),
     mine: raw.mine,
     box,
-    who: { kind: raw.who.kind as LetterRow['who']['kind'], id: nonEmptyStr(raw.who.id), name: nullableStr(raw.who.name), address },
+    who: {
+      kind: raw.who.kind as LetterRow['who']['kind'], id: nonEmptyStr(raw.who.id), name: nullableStr(raw.who.name), address,
+      known: nullableStr(raw.who.known),
+    },
     partner: { bot, name },
     title: strOrEmpty(raw.title),
     first: strOrEmpty(raw.first),

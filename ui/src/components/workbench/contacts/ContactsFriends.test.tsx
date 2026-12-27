@@ -920,9 +920,15 @@ describe('ContactsPage Friends slice', () => {
       },
     });
     apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/letters?box=all&card=fr_a&bot=product') {
+        return Response.json({ next: null, letters: [{
+          id: 'l1', at: '2026-12-24T14:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'fr_a', name: 'Friend A', address: 'qa@harbor' },
+          partner: { bot: 'product', name: '产品伙伴' }, title: '', first: 'A letter', files: 0, read: true, state: null, reason: null,
+        }] });
+      }
       const res = await server.handleRequest(path, init);
       if (res) return res;
-      if (path === '/api/mail/friends/read?id=fr_a&bot=product') {
+      if (path === '/api/mail/friends/read?id=fr_a&bot=product&at=l1') {
         return Response.json({
           id: 'l1', mine: false, partner: { bot: 'product', name: null }, friend: { address: 'qa@harbor', name: 'Friend A' },
           address: 'qa@harbor', at: '2026-12-24T14:00:00Z', subject: '', text: 'A letter', state: null, older: null, more: 0,
@@ -989,9 +995,11 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('link', { name: /产品伙伴/ }));
     await waitFor(() => expect(screen.getByText('在和谁来往')).toBeTruthy());
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
-    expect(await screen.findByText('A letter')).toBeTruthy();
-    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a&with=product');
-    fireEvent.click(screen.getByRole('button', { name: 'qa@harbor' }));
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
+    fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
+    // The list's way back names the card it came from, the letter's head the friend.
+    fireEvent.click(await screen.findByRole('button', { name: 'Friend A' }));
+    expect(screen.queryByRole('button', { name: '产品伙伴' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
 

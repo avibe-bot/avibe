@@ -17,6 +17,8 @@ import { QuietLetterView } from './QuietLetterView';
 
 export interface ContactsMailProps {
   selection: MailSelection;
+  /** Whose card Back leads to; `null`: the contacts. */
+  home: 'card' | 'partner' | null;
   now: number;
   isDesktop: boolean;
   botsListed: boolean;
@@ -51,6 +53,7 @@ const opened = (row: ListedLetter): OpenLetter | null => {
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail({
   selection,
+  home,
   now,
   isDesktop,
   botsListed,
@@ -116,6 +119,7 @@ export function ContactsMail({
       resolveBotName={resolveBotName}
       onLoadLetter={boxState.getLetter}
       onHandOver={open.box === 'junk' ? junk.handOver : undefined}
+      onHandOverAll={open.box === 'junk' ? junk.handOverAll : undefined}
       onAddFriend={onAddFriend}
       onAddPerson={friends.addPerson && ((address) => friends.addPerson!({ address }))}
       onBlockStranger={friends.blockFriend}
@@ -140,7 +144,7 @@ export function ContactsMail({
   return (
     <LettersListView
       tab={tab}
-      counts={{ strangers: strangers.count, junk: junk.count }}
+      counts={{ strangers: strangers.loaded && !strangers.available ? null : strangers.count, junk: junk.count }}
       onTab={(next) => onGo({ ...selection, tab: next, open: null }, { replace: true })}
       narrowed={narrowedName ? { kind: blocked ? 'blocked' : other ? 'friend' : 'partner', name: narrowedName } : null}
       onClearNarrowed={() => onGo({ ...selection, card: null, bot: null, open: null }, { replace: true })}
@@ -149,7 +153,7 @@ export function ContactsMail({
       loadingMore={list.loadingMore}
       onMore={() => void list.more()}
       loading={list.loading}
-      error={list.loadError ? t('contacts.mailFriends.quiet.loadFailed') : list.reason ? t(UNAVAILABLE[list.reason]) : null}
+      error={list.loadError ? t('waits.loadErrorInitial') : list.reason ? t(UNAVAILABLE[list.reason]) : null}
       refreshError={list.refreshError ? t('waits.loadError') : null}
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
@@ -161,7 +165,7 @@ export function ContactsMail({
       selectedId={open?.id ?? null}
       detail={detail}
       onBack={onLeave}
-      backLabel={(card && otherName) || (!card && partnerName) || null}
+      backLabel={home === 'card' ? otherName : home === 'partner' ? partnerName : null}
     />
   );
 }

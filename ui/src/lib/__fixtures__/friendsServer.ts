@@ -46,6 +46,7 @@ export type FakeFriendsAction =
   | 'remove'
   | 'block'
   | 'unblock'
+  | 'letters'
   | 'quiet'
   | 'letter'
   | 'hand_over';
@@ -659,7 +660,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
 
   /** 「邮件」 over the two boxes. Letters with friends are counted here and not kept, so none of them is listed. */
   const getLettersPage = async (box: string, card: string | null) => {
-    rt.checkRefusal('quiet', makeQuietError);
+    rt.checkRefusal('letters', makeQuietError);
     if (!state.available) return { available: false, reason: state.reason ?? 'not_paired' };
     if (box === 'strangers' && !state.strangerLetters) return { available: false, reason: 'not_offered' };
     const of = (letters: FakeQuietLetter[] | undefined, at: 'strangers' | 'junk') =>
@@ -695,7 +696,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       return rt.execute('list', () => client.getFriends(), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/letters') {
-      return rt.execute('quiet', () => getLettersPage(url.searchParams.get('box') ?? 'all', url.searchParams.get('card')), { holdAfterCompute: true });
+      return rt.execute('letters', () => getLettersPage(url.searchParams.get('box') ?? 'all', url.searchParams.get('card')), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/quiet') {
       if (Array.from(url.searchParams.keys()).length > 0) {

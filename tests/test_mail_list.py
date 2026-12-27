@@ -135,6 +135,7 @@ def test_whoever_only_uses_the_address_of_somebody_known_does_not_get_his_name(h
         homes.relay.advance(1)
         row = _all(homes)[0]
         assert (row["who"]["name"], row["who"]["address"], row["reason"]) == (name, "li@acme.example", None if name else "outside_posing")
+        assert row["who"].get("known") == (None if name else "Lee")
 
 
 def test_narrowed_to_a_card_a_partner_or_both(homes, post):  # noqa: F811

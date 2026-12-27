@@ -167,7 +167,7 @@ describe('「邮件」 in 通讯录', () => {
   it('is narrowed from a card, and leads back to it', async () => {
     state.pages['box=all&card=f1&bot=release'] = { letters: [row('a')], next: null };
     open('/contacts?friend=f1');
-    fireEvent.click((await screen.findByText('发布负责人')).closest('button')!);
+    fireEvent.click((await element('[data-contact-handle="dealing:release"]')).closest('button')!);
     fireEvent.click(await letterRow('a'));
     expect(await screen.findByText('whole text of a')).toBeTruthy();
     systemBack();

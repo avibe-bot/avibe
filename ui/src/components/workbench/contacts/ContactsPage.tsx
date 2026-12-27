@@ -548,7 +548,7 @@ export function ContactsPage({
   );
 
   const openFriendsDetail = useCallback(
-    (selection: FriendsDetailSelection, triggerSelector?: string) => {
+    (selection: FriendsDetailSelection, triggerSelector?: string, more?: object) => {
       const targetPath = friendsDetailPath(selection);
       const currentPath = `${location.pathname}${location.search}`;
       if (targetPath === currentPath) return;
@@ -557,7 +557,7 @@ export function ContactsPage({
         if (!isDesktop) savePhoneScroll();
       }
       const state = nextCardHistoryState();
-      navigate(targetPath, state ? { state } : undefined);
+      navigate(targetPath, state || more ? { state: { ...state, ...more } } : undefined);
     },
     [
       detailOpen,
@@ -585,8 +585,8 @@ export function ContactsPage({
   );
 
   const openMail = useCallback(
-    (mail: Partial<MailSelection>, triggerSelector?: string) =>
-      openFriendsDetail({ kind: 'mail', mail: { tab: 'all', card: null, bot: null, open: null, ...mail } }, triggerSelector),
+    (mail: Partial<MailSelection>, triggerSelector?: string, more?: object) =>
+      openFriendsDetail({ kind: 'mail', mail: { tab: 'all', card: null, bot: null, open: null, ...mail } }, triggerSelector, more),
     [openFriendsDetail],
   );
 
@@ -622,7 +622,11 @@ export function ContactsPage({
       }
       if (!isDesktop) savePhoneScroll();
       navigate(mailPath(mail), {
-        state: { ...(currentListDepth > 0 ? { contactsListDepth: currentListDepth + 1 } : {}), mailDepth: mailDepth + 1 },
+        state: {
+          ...(location.state as object | null),
+          ...(currentListDepth > 0 ? { contactsListDepth: currentListDepth + 1 } : {}),
+          mailDepth: mailDepth + 1,
+        },
       });
     },
     [currentListDepth, isDesktop, location.state, mailDepth, navigate, savePhoneScroll],
@@ -632,13 +636,15 @@ export function ContactsPage({
     if (mailDepth > 0) navigate(-1);
     else goInMail({ ...activeMail, open: null }, { replace: true });
   }, [activeMail, goInMail, mailDepth, navigate]);
-  // To the card this list was opened from; without one, to the contacts.
+  // Where 「邮件」 was opened: the card it is narrowed to, of the two the one he came from; else the contacts.
+  const cameFromPartner = (location.state as { fromPartner?: boolean } | null)?.fromPartner === true;
+  const mailHome = !activeMail || (!activeMail.card && !activeMail.bot) ? null : activeMail.bot && (cameFromPartner || !activeMail.card) ? 'partner' : 'card';
   const leaveMail = useCallback(() => {
-    if (!activeMail?.card && !activeMail?.bot) handleBackToList();
+    if (!mailHome) handleBackToList();
     else if (currentListDepth > mailDepth) navigate(-(mailDepth + 1));
-    else if (activeMail.card) navigate(friendsDetailPath({ kind: 'friend', id: activeMail.card }), { replace: true });
-    else navigate(contactCardPath(activeMail.bot!), { replace: true });
-  }, [activeMail, currentListDepth, handleBackToList, mailDepth, navigate]);
+    else if (mailHome === 'card') navigate(friendsDetailPath({ kind: 'friend', id: activeMail!.card! }), { replace: true });
+    else navigate(contactCardPath(activeMail!.bot!), { replace: true });
+  }, [activeMail, currentListDepth, handleBackToList, mailDepth, mailHome, navigate]);
 
   const resolveBotName = useCallback(
     (handle: string): string => {
@@ -908,7 +914,7 @@ export function ContactsPage({
         renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
         onSelectDealingFriend={(friendId) =>
-          openMail({ card: friendId, bot: effectiveHandle })
+          openMail({ card: friendId, bot: effectiveHandle }, undefined, { fromPartner: true })
         }
       />
     );
@@ -1037,6 +1043,7 @@ export function ContactsPage({
         <ContactsMail
           key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.bot])}
           selection={activeMail}
+          home={mailHome}
           now={now}
           isDesktop={isDesktop}
           botsListed={botsListed}

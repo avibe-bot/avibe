@@ -95,7 +95,8 @@ def _row(row, names) -> dict:
         who["kind"] = "address" if facts else "friend" if row.entry_id and not row.stranger else "stranger"
         who["id"] = row.entry_id if who["kind"] == "friend" else row.block_id
         if facts and row.contact and facts["proof"] not in mail_people.SOUND:
-            who["name"] = None  # His own name for somebody is never lent to a mail that only uses the address.
+            # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
+            who["known"], who["name"] = who["name"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
                 first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) if facts else 0, read=bool(row.read_at),
                 **(settings.sent_state(row) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))
