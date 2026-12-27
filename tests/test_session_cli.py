@@ -1360,3 +1360,15 @@ def test_backfill_does_not_overwrite_agent_title(monkeypatch, tmp_path):
 
         title = conn.execute(select(agent_sessions.c.title).where(agent_sessions.c.id == "sesagent")).scalar_one()
     assert title == "Kept"
+
+
+def test_session_help_names_vibe_topic(capsys):
+    from vibe import cli
+
+    parser = cli.build_parser()
+    for argv in (["session", "--help"], ["session", "update", "--help"]):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "top..." in out and "vibe topic" in out

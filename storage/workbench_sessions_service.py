@@ -488,9 +488,11 @@ def list_project_sessions_for_cli(
     project_id = project_access_service.project_id_from_scope_id(scope_id)
     if project_id is None or not project_access_service.can_read_project(conn, context, project_id):
         return []
+    from storage import topic_list
+
     query = select(agent_sessions).where(
         agent_sessions.c.scope_id == scope_id,
-        agent_sessions.c.visibility != "topic",
+        or_(agent_sessions.c.visibility != "topic", topic_list.listed_topics(conn, context)),
         _not_bot_session(conn),
     )
     if status is not None and status != "all":
@@ -725,6 +727,7 @@ def list_sessions_page(
     platform: Optional[str] = None,
     project_id: Optional[str] = None,
     mine_session_id: Optional[str] = None,
+    title_query: Optional[str] = None,
     page: int = 1,
     limit: int = 10,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
@@ -737,7 +740,7 @@ def list_sessions_page(
     Fetches ``limit + 1`` rows so the caller learns whether a next page exists
     without a second COUNT query.
 
-    Ordinary browsing is foreground-only. ``mine_session_id`` also includes
+    Project and title searches include listed topics. Ordinary browsing is foreground-only. ``mine_session_id`` also includes
     background workers, but never runtime-owned ``system`` Sessions.
 
     ``project_id`` narrows to one Avibe Project scope. ``mine_session_id`` narrows
@@ -758,10 +761,17 @@ def list_sessions_page(
         if mine_session_id
         else agent_sessions.c.visibility == "foreground"
     )
+    title = (title_query or "").strip()
+    if not mine_session_id and (project_id or title):
+        from storage import topic_list
+
+        visibility_filter = or_(visibility_filter, topic_list.listed_topics(conn, context))
     query = select(agent_sessions).where(
         agent_sessions.c.status == "active",
         visibility_filter,
     )
+    if title:
+        query = query.where(agent_sessions.c.title.ilike(f"%{escape_sql_like(title)}%", escape="\\"))
     # Keep the CLI's existing owner roster: the Web conversation grant is not
     # authority to discover Bots through ordinary Sessions browsing.
     hidden = (
@@ -1543,6 +1553,18 @@ class SessionArchivedError(Exception):
     def __init__(self, session_id: str):
         self.session_id = session_id
         super().__init__(f"Session {session_id} is archived and cannot be modified.")
+
+
+def update_from_agent(conn: Connection, before: dict, *, if_untitled: bool, **changes: Any) -> tuple[dict, bool]:
+    """Both CLI doors read ``before`` under the write lock. First words are not a deliberate name."""
+    source = (before.get("metadata") or {}).get("title_source")
+    if source in DELIBERATE_TITLE_SOURCES and "title" in changes:
+        if if_untitled or changes["title"] == before["title"]:
+            # Repeating a user-given name must not transfer its authorship.
+            del changes["title"]
+            if not changes.keys() - {"authorization_context"}:
+                return before, False
+    return update_session(conn, before["id"], title_source="agent", **changes), True
 
 
 def update_session(

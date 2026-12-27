@@ -275,7 +275,8 @@ describe('SourceOrderDrawer keyboard ordering', () => {
     expect(screen.getByRole('heading', { name: 'Claude Code · Default routing' })).toBeTruthy();
     expect(screen.getByText('Affects only models that follow default routing. Models with their own route stay unchanged.')).toBeTruthy();
     expect(screen.getByText("Available when you set a model's route separately.")).toBeTruthy();
-    expect(handles[0].className).toContain('cursor-grab');
+    expect(handles[0].getAttribute('data-drag-handle')).toBe('hold');
+    expect(handles[0].className).not.toContain('cursor-grab');
 
     handles[0].focus();
     await user.keyboard('[Space]');

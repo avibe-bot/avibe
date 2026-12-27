@@ -529,8 +529,75 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
+@pytest.mark.parametrize("case", ["matched", "refused", "raced", "changed"])
+async def test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent(monkeypatch, tmp_path, case):
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+
+    monkeypatch.setattr(mt, "get_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(mt, "parents", type(mt.parents)())
+    monkeypatch.setattr(mt, "claims", type(mt.claims)())
+    sent = []
+
+    def gateway(wire):
+        body = json.loads(wire.content)
+        sent.append(body)
+        n = len(sent)
+        if n == 2 and case == "refused":
+            return httpx.Response(404, text="parent expired")
+        stream = _response(_text("first" if n == 1 else CHECKPOINT), stop_reason="end_turn",
+                           input_tokens=170_000, output_tokens=20)
+        return httpx.Response(200, text=stream.replace('"message": {"usage"', f'"message": {{"id":"msg_{n}", "usage"'))
+
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 8)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        adapter = AnthropicAdapter(client)
+
+        class Route(Model):
+            def stream(self, request, cancel):
+                if not sent or is_checkpoint(request):
+                    return adapter.stream(request, cancel)
+                return super().stream(request, cancel)
+
+        model = Route([[Done(assistant("after"))]])
+        await run(make_agent(model, store=store, selection=LARGE, system="fixed"), row="anchor")
+        chat = mt.parents["session"]
+        assert chat.message_id == "msg_1"
+        if case == "raced":
+            # The chat replaces the inspected parent while the asynchronous planner yields. Even an equal
+            # replacement is a different claim; it must not be removed or continued.
+            worker = mt.asyncio.to_thread
+
+            async def racing(fn, *args, **kwargs):
+                result = await worker(fn, *args, **kwargs)
+                if fn is mt.prepare and result.mode == "continue":
+                    mt.parents["session"] = replace(chat)
+                return result
+
+            monkeypatch.setattr(mt.asyncio, "to_thread", racing)
+        agent = make_agent(model, store=store, selection=LARGE, system="changed" if case == "changed" else "fixed")
+        events = await run(agent, tokens(3_000), row="cross")
+    assert any(isinstance(event, CompactionFinished) for event in events)
+    assert not any(isinstance(key, mt.CheckpointThread) for key in (*mt.parents, *mt.claims))
+    if case in ("changed", "raced"):
+        assert len(sent) == 2 and sent[1]["thread"] == {"type": "create"}
+        assert mt.parents["session"] == chat
+        if case == "raced":
+            assert mt.parents["session"] is not chat
+    else:
+        assert sent[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
+        assert "system" not in sent[1] and len(sent[1]["messages"]) < len(sent[0]["messages"])
+        assert "session" not in mt.parents
+        if case == "refused":
+            assert len(sent) == 3 and "thread" not in sent[2] and len(sent[2]["messages"]) > len(sent[0]["messages"])
+        else:
+            assert len(sent) == 2
+
+
 @pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format", "overflow", "lost_parent", "lost_format"])
-async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, case):
+async def test_checkpoint_uploads_history_once_without_claiming_an_unrelated_chat_parent(monkeypatch, tmp_path, case):
     from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
     from core.agent_core.ai import message_threads as mt
     from core.agent_core.ai.anthropic import AnthropicAdapter
@@ -2812,6 +2879,23 @@ async def test_a_mind_past_a_section_limit_is_kept_whole_shown_cut_and_given_who
     assert third.payload["mind"] == whole
 
 
+async def test_a_large_route_shares_mind_room_without_a_repair_or_a_cut_copy(tmp_path):
+    # A long Lessons used to force a repair and then lose its tail in the very next request. The whole file
+    # still fits, so the row, outward context and disk must agree that no cut was needed.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 8)
+    lessons = tokens(6_500) + " KEEP THE TAIL"
+    edit = _edit("m", tmp_path / "scratch" / MIND_FILE, (MIND_PLACEHOLDERS["# 4. Lessons"], lessons))
+    model = Model([[Done(assistant("after"))]], [_batch(edit), [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, store=store, selection=LARGE, context=_v5(tmp_path))
+    await run(agent, tokens(133_000), row="next")
+    (row,) = [row for row in await store.load("session") if row.kind == "compaction"]
+    assert len(model.checkpoint_requests) == 2
+    assert row.payload["mind"] == MIND_TEMPLATE.replace(MIND_PLACEHOLDERS["# 4. Lessons"], lessons)
+    assert not row.payload["mind_truncated"] and not (tmp_path / "checkpoints").exists()
+    assert lessons in checkpoint_message(model.conversation_requests[-1])
+
+
 async def test_a_mind_piled_past_twice_its_budget_is_not_kept(tmp_path):
     scratch = tmp_path / "scratch"
     lessons = "\n".join(f"- lesson {index}: " + "l" * 400 for index in range(130))  # ~13,000 tokens
@@ -2842,16 +2926,22 @@ async def test_a_mind_piled_past_its_budget_by_an_entry_it_just_finished_still_g
     assert second.payload["mind"] == FIRST_MIND
 
 
+async def test_an_untouched_blank_memo_entry_does_not_spend_a_repair(tmp_path):
+    (model,), (row,), store = await _consolidate(tmp_path, [[[Done(assistant(CHECKPOINT))]]], host=Host(typed={"input": ""}))
+    assert "- [ ] (#1)\n" in _request(model)
+    assert len(model.checkpoint_requests) == 1 and "repair" not in store.audits[-1][2]
+    assert row.payload["memo"] == []
+
+
 async def test_a_memo_changed_beyond_its_checkboxes_keeps_every_candidate(tmp_path):
     scratch = tmp_path / "scratch"
     garbled = [
         _batch(_edit("n", scratch / MEMO_FILE, ("typed input", "the user said to fix it"))),
         [Done(assistant(CHECKPOINT))],
-        [Done(assistant(CHECKPOINT))],
     ]
-    (model,), (row,), _ = await _consolidate(tmp_path, [garbled])
-    repair = model.checkpoint_requests[-1].messages[-1].content[0].text
-    assert "memo.md was changed beyond its checkboxes" in repair
+    (model,), (row,), store = await _consolidate(tmp_path, [garbled])
+    assert len(model.checkpoint_requests) == 2
+    assert "repair" not in store.audits[-1][2]
     assert row.payload["memo"] == [{"seq": 1, "text": "typed input", "truncated": False}]  # never fewer
 
 
@@ -2864,12 +2954,10 @@ async def test_checked_messages_past_the_memo_budget_are_all_kept_each_cut_to_a_
         await run(make_agent(Model([[Done(assistant("ok"))]]), store=store, selection=ROOMY, context=context), "t", f"turn{index}")
     seqs = [row.context_seq for row in await store.load("session") if row.kind == "input"]
     check = _batch(_edit("n", tmp_path / "scratch" / MEMO_FILE, *((f"- [ ] (#{seq})", f"- [x] (#{seq})") for seq in seqs)))
-    model = Model([[Done(assistant("after"))]], [check, [Done(assistant(CHECKPOINT))], [Done(assistant(CHECKPOINT))]])
+    model = Model([[Done(assistant("after"))]], [check, [Done(assistant(CHECKPOINT))]])
     await run(make_agent(model, store=store, selection=ROOMY, context=context), tokens(29_000), row="cross")
-    repair = model.checkpoint_requests[-1].messages[-1].content[0].text
-    # The memo's budget on ROOMY's 32,000-token window: a sixth of the user's 3,000 (section 7). Twelve messages cut to
-    # 300 tokens each, 3,600, and their entries' lines: what the checkpoint would show.
-    assert f"the checked memo messages total about 3,816 tokens, at most {memo_budget(32_000):,}" in repair
+    assert len(model.checkpoint_requests) == 2
+    assert "repair" not in store.audits[-1][2]
     (row,) = [row for row in await store.load("session") if row.kind == "compaction"]
     memo = row.payload["memo"]
     assert [item["seq"] for item in memo] == seqs and all(item["truncated"] for item in memo)

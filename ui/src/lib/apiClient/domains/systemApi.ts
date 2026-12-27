@@ -29,8 +29,12 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
 
   return {
     ...createInitialSystemApi({ transport, readAuthSession }),
-    doctor: (options: { deep?: boolean } = {}) =>
-      postJson('/api/doctor', options.deep ? { deep: true } : {}),
+    doctor: (options: { deep?: boolean; quiet?: boolean } = {}) =>
+      postJson(
+        '/api/doctor',
+        options.deep ? { deep: true } : {},
+        options.quiet ? { quiet: true } : undefined,
+      ),
     getStorageSlimStatus: async (
       options: { refresh?: boolean; signal?: AbortSignal } = {},
     ): Promise<StorageSlimStatusResponse> => {
@@ -137,6 +141,7 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
       postJson<{ logs: LogEntry[]; total: number; source: string; sources: LogSource[] }>(
         '/api/logs',
         source ? { lines, source } : { lines },
+        { quiet: true },
       ),
     requestDesktopUpdate: async (
       targetVersion: string,

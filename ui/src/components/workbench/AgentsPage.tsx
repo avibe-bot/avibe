@@ -2190,7 +2190,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         takeModelCatalog(backend, result);
         settle(accepted ? result : undefined);
       },
-      settle,
+      () => settle(),
     );
   }, [agent.backend, api, surfaceActive, takeModelCatalog]);
   const refreshModelCatalog = useCallback(() => {

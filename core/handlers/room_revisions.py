@@ -7,7 +7,6 @@ import logging
 import re
 import unicodedata
 
-from core.bots import bot_handle_for_session_id
 from core.caller_context import caller_context_from_env
 from core.citations import without_citation_markers
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -18,7 +17,7 @@ from storage import message_deliveries, message_reactions, message_revisions as 
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
-from storage.rooms import person_of
+from storage.rooms import as_called, person_of, spoken_in
 from storage.topic_list import put_away, put_away_for
 from storage.workbench_sessions_service import require_session_turn_authority
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_instance_role
@@ -63,19 +62,18 @@ def _replacement(text, quick_replies):
 def _scope(conn, sid):
     authority = default_authorization_context()
     require_instance_role(authority, 'member')
-    author = revisions.revision_author(conn, sid)
-    if author:
+    if own := revisions.author_session(conn, sid):
         require_session_turn_authority(conn, sid, authorization_context=authority)
-    return author
+    return own
 
 
 def _locked(conn, bot_sid, mid, base, ref, display, key):
-    handle = bot_handle_for_session_id(bot_sid)
+    """``bot_sid``: the Session that changes what it said."""
     try:
-        author = _scope(conn, bot_sid) if handle else None
+        own = _scope(conn, bot_sid)
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused('not_owner', ref=ref)
-    if not author:
+    if not own:
         return _refused('not_partner', ref=ref)
     numbered = base is None
     if numbered:
@@ -85,8 +83,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('invalid_request')
         if not address.answers:
             return _refused('invalid_request')
-        sid = bot_sid if address.name == handle else address.name
-        if address.name != handle and not is_partner_topic(sid):
+        if not (sid := spoken_in(bot_sid, as_called(conn, bot_sid, address.name))):
             return _refused('not_yours', ref=ref)
         if sid != bot_sid and person_of(conn, sid) == bot_sid and put_away(conn, [sid]):
             facts = put_away_for(conn, default_authorization_context(), [sid])
@@ -96,14 +93,14 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             (address.answers, sid, bot_sid)).scalar_one_or_none()
     else:
         sid = conn.exec_driver_sql('SELECT session_id FROM messages WHERE id=?', (mid,)).scalar()
-    if not mid or (sid != bot_sid and (not is_partner_topic(sid) or revisions.revision_author(conn, sid) != author)):
+    if not mid or (sid != bot_sid and (not is_partner_topic(sid) or revisions.author_session(conn, sid) != bot_sid)):
         return _refused('not_yours', ref=ref)
     target = revisions.display_target(conn, sid, mid)
-    if not target or target.author_id != author or target.type != 'result':
+    if not target or target.type != 'result':
         return _refused('not_yours', ref=ref)
     saved = key and conn.exec_driver_sql('''SELECT receipt_json FROM message_revisions
-        WHERE op_key=? AND author_session_id=? AND author_agent_id=? AND message_id=?''',
-        (key, sid, author, mid)).scalar()
+        WHERE op_key=? AND author_session_id=? AND message_id=?''',
+        (key, sid, mid)).scalar()
     # Preserve main chat's receipt retrieval after a Turn. Even a topic
     # receipt stays private outside an eligible Turn of the bound partner.
     if not saved or sid != bot_sid:
@@ -123,8 +120,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
     if saved:
         return {**json.loads(saved), 'changed': False, 'replayed': True}
     cut = latest(conn, [(sid, None)])
-    number = revisions.visible_revision(target, author, cut)
-    head = revisions.standing(conn, sid, mid, author, generation, cut.event_id if cut else None, number)
+    number = revisions.visible_revision(target, cut)
+    head = revisions.standing(conn, sid, mid, generation, cut.event_id if cut else None, number)
     if head and head.state == 'unsupported' and head.reason:
         return _refused('unsupported_content')
     if not head or number is None or head.revision != number:

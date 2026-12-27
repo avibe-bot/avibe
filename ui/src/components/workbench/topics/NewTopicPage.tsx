@@ -403,7 +403,25 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
             </div>
           ) : null}
 
-          {visibleError ? (
+          {who === null && ns.agentsError ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+            >
+              <span>{ns.agentsLoaded ? t('waits.loadError') : t('waits.loadErrorInitial')}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={ns.agentsLoading}
+                onClick={ns.retryAgents}
+              >
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : null}
+
+          {visibleError && !(who === null && ns.agentsError && !ns.agentsLoaded && !activeUncertain && !partnerGone && !ns.projectsLoadError && !storedFailedError && visibleError === t('newSession.loadError')) ? (
             <div
               role="alert"
               className="flex items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"

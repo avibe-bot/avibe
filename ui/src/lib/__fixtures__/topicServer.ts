@@ -2,8 +2,8 @@ import { vi } from 'vitest';
 
 import { ApiError, type WorkbenchEventHandlers, type WorkbenchProject, type WorkbenchSession } from '@/context/ApiContext';
 
-import type { TopicPlace, TopicSentence } from '../topicList/types';
-import type { TopicListAnswer, TopicPageAnswer, TopicWireRow } from '../topicList/wire';
+import type { TopicPlace, TopicSearchParams, TopicSentence } from '../topicList/types';
+import type { TopicListAnswer, TopicPageAnswer, TopicSearchAnswer, TopicWireRow } from '../topicList/wire';
 
 // A server for the one list of topics, as the wire describes it: it holds chats,
 // answers the reads and the move from what it holds at the moment it is asked, and
@@ -24,7 +24,7 @@ export type Chat = {
 };
 
 type Page = { rows: TopicWireRow[]; next: string | null; unread_rest: number };
-type Request = { what: 'list' | 'page' | 'row' | 'move'; detail: string; release: () => void; fail?: Error };
+type Request = { what: 'list' | 'page' | 'search' | 'row' | 'move'; detail: string; release: () => void; fail?: Error };
 
 /** ``seconds`` after a fixed noon, as the server writes times: whole seconds. */
 export const at = (seconds: number) => new Date(Date.UTC(2026, 0, 5, 12, 0, seconds)).toISOString().replace('.000Z', '+00:00');
@@ -135,6 +135,18 @@ export function topicServer({ projects }: { projects: string[] }) {
       ask('page', `${place ?? 'root'}:${limit}${cursor ? ' on' : ''}`, (): TopicPageAnswer => ({
         ...pageOf(place, limit, cursor), total: inPlace(place).length, unread: unreadOf(inPlace(place)),
       }))),
+    searchTopicList: vi.fn(({ q = '', limit = 12, exclude }: TopicSearchParams = {}) =>
+      ask('search', `${q}:${limit}${exclude ? ` -${exclude}` : ''}`, (): TopicSearchAnswer => {
+        const needle = q.trim().toLowerCase();
+        const allowed = new Set<TopicPlace>([null, ...server.projects]);
+        const rows = [...chats.values()]
+          .filter((chat) => allowed.has(chat.place) && chat.id !== exclude)
+          .filter((chat) => !needle || chat.title.toLowerCase().includes(needle))
+          .sort((a, b) => (sortKey(a) < sortKey(b) ? 1 : -1))
+          .slice(0, limit)
+          .map((chat) => ({ id: chat.id, title: chat.title || null, pinned: chat.pinned, sorted_at: chat.at }));
+        return { rows };
+      })),
     readTopicRow: vi.fn((id: string) => ask('row', id, () => (chats.has(id) ? rowOf(chats.get(id)!) : null))),
     moveSession: vi.fn((id: string, place: TopicPlace, { confirmShared = false }: { confirmShared?: boolean } = {}) =>
       ask('move', `${id} ${place ?? 'root'}${confirmShared ? ' confirmed' : ''}`, () => {

@@ -133,7 +133,7 @@ def test_a_mention_shows_a_topic_to_whom_may_read_it(topic):
         return [item.title for item in found.values()]
 
     viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="v")
-    # In a Project its readers read it. Without a known reader, as for a chat app, the marker stays a marker.
+    # In a Project its readers read it. Without a known reader, the resolver returns no title.
     assert (titles(owner), titles(viewer), titles(None)) == (["Private research"], ["Private research"], [])
     with get_cached_sqlite_engine().begin() as conn:
         sessions.update_session(conn, sid, scope_id=None, authorization_context=owner)
@@ -296,10 +296,70 @@ def test_old_cli_still_cannot_select_an_agent(topic, monkeypatch):
         old = conn.execute(select(agent_sessions).where(agent_sessions.c.id == sid)).first()
         assert old.status == "active" and old.visibility == old.agent_backend == "topic"
         assert old.workdir is old.agent_id is None
-        assert not sessions.list_project_sessions_for_cli(conn, scope_id=old.scope_id)
     monkeypatch.setattr(scheduled_tasks, "resolve_session_id_target", lambda _: old)
     with pytest.raises(ValueError, match="agent name is required"):
         cli._resolve_agent_target(agent_name=None, session_id=sid, session_key="", help_command="")
+
+
+def test_cli_project_and_title_search_follow_the_same_topic_grant(topic, partner):
+    from vibe import cli
+
+    sid, pid = topic
+    engine = get_cached_sqlite_engine()
+    reader = AuthorizationContext(instance_role='viewer', is_remote=True, subject='viewer')
+    with engine.begin() as conn:
+        root = _topic(conn, partner[0])
+        scope = sessions.get_session(conn, sid)['scope_id']
+
+    def found(*flags):
+        args = cli.build_parser().parse_args(['session', 'list', *flags])
+        return {row['id'] for row in cli._session_list_payload(args, engine=engine)['sessions']}
+
+    assert sid not in found()
+    assert found('--project', pid, '--q', 'RESEARCH') == {sid}
+    assert found('--q', 'Private research') == {sid, root}
+    assert not found('--q', 'Private%')
+    with engine.begin() as conn:
+        def recent():
+            return {row['id']: row['title'] for row in sessions.list_project_sessions_for_cli(
+                conn, scope_id=scope, authorization_context=reader)}
+
+        def search():
+            return {row['id'] for row in sessions.list_sessions_page(
+                conn, title_query='Research', authorization_context=reader).items}
+
+        assert recent() == {sid: 'Private research'} and search() == {sid}
+        topic_list_setting.update_settings(conn, {'enabled': False})
+        assert not recent() and not search()
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        projects_service.archive_project(conn, pid)
+        assert not recent() and not search()
+
+
+def test_im_never_discloses_a_topic_id_or_title(topic):
+    from core.mention_resolution import render_im_mentions
+    from vibe.i18n import t
+
+    sid, _ = topic
+    for language in ('en', 'zh'):
+        label = t('mention.topic', language)
+        for marker in (f'#<{sid}>', f'[link](#<{sid}>)', f'`#<{sid}>`', '#<topk7m2x9qf4c>'):
+            assert render_im_mentions(marker, platform='slack', language=language) == label
+        assert sid not in render_im_mentions(f'`literal #<{sid}>`', platform='wechat', language=language)
+
+
+def test_recall_names_the_bound_agent_without_binding_a_runtime(topic, partner):
+    from pathlib import Path
+    from storage.read_only_query import run_read_only_query
+
+    sid, _ = topic
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        _answer(conn, sid)
+    for view in ('sessions', 'digests'):
+        query = f"SELECT agent_name, backend FROM {view} WHERE session_id='{sid}'"
+        assert run_read_only_query(query, db_path=Path(engine.url.database), page_request=None).rows == [
+            {'agent_name': partner[0].agent.name, 'backend': partner[0].agent.backend}]
 
 
 def _answer(conn, sid):

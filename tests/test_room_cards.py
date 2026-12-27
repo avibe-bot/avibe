@@ -649,3 +649,37 @@ def test_a_reader_writes_nothing_into_a_topic_through_its_public_page(talk, monk
         assert store.list(here)['events'] == [] and shown(owner, here) == [] and not wakes
     finally:
         store.close()
+
+
+def test_vault_inject_card_stands_in_named_topic(talk, monkeypatch, tmp_path, capsys):  # noqa: F811
+    """`vibe vault inject --topic` routes its approval card like its seven neighbours."""
+    from storage.vault_crypto import Sealed
+    from tests.vault_record_helpers import create_fixture_secret
+
+    engine, owner, _ = talk
+    here = create(owner, 'main')
+    foreign = create(owner)
+    ended = create(owner, 'main')
+    assert owner('DELETE', f'/api/sessions/{ended}').get_json()['status'] == 'archived'
+    with engine.begin() as conn:
+        create_fixture_secret(conn, name='INJECT_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
+    monkeypatch.setenv('AVIBE_SESSION_ID', PERSON)
+
+    out_path = str(tmp_path / 'out.env')
+    for bad in (foreign, ended, 'top0000000000'):
+        capsys.readouterr()
+        args = cli.build_parser().parse_args(['vault', 'inject', '--env', 'INJECT_KEY', '--out', out_path, '--topic', bad])
+        assert cli.cmd_vault_inject(args) == 1
+        assert json.loads(capsys.readouterr().err)['code'] == 'room_not_found'
+    assert not cards(owner)
+
+    capsys.readouterr()
+    args = cli.build_parser().parse_args(['vault', 'inject', '--env', 'INJECT_KEY', '--out', out_path, '--topic', here])
+    assert args.topic == here
+    assert cli.cmd_vault_inject(args) == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload['code'] == 'approval_required'
+    assert payload['hint'] == f'The card stands in {here}.'
+    assert set(cards(owner, here)) == {'INJECT_KEY'}
+    row = cards(owner)['INJECT_KEY']
+    assert row['session']['id'] == here and row['requester']['session_id'] == PERSON

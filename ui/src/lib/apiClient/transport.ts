@@ -61,6 +61,8 @@ export type ApiTransportDeps = {
 export type ApiRequestOptions = {
   clearCache?: boolean;
   handleError?: boolean;
+  /** Reject as always, without a toast: the caller says it in its own place. */
+  quiet?: boolean;
   expectedCodes?: readonly string[];
 };
 
@@ -109,7 +111,7 @@ export type ApiTransport = {
   postJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
+    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
   ) => Promise<T>;
   deleteJson: <T = ApiJsonPayload>(
     path: string,
@@ -431,12 +433,13 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
     {
       clearCache = true,
       handleError = true,
+      quiet = false,
       expectedCodes,
     }: ApiRequestOptions = {},
   ): Promise<{ res: Response; payloadJson: T }> => {
     const res = await apiFetch(path, init);
-    if (!res.ok && handleError) {
-      await handleApiError(res, errorPath, { expectedCodes });
+    if (!res.ok && (handleError || quiet)) {
+      await handleApiError(res, errorPath, { expectedCodes, quiet });
     }
     const payloadJson = (await res.json().catch(() => ({}))) as T;
     if (res.ok && clearCache) {
@@ -448,7 +451,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const postJson = async <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
+    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
   ): Promise<T> => {
     const { payloadJson } = await requestJson<T>(
       path,

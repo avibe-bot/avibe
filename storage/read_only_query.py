@@ -301,10 +301,17 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
     return None, None
 
 
+# Keep sessions flattenable on the right of a LEFT JOIN. Joining agents in the
+# view materializes every Session even for a lookup of a single Turn.
+_PARTNER = "json_extract(CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json END, '$.partner_agent_id')"
 RECALL_VIEWS = {
     "transcript": transcript_view(),
     "sessions": (
-        "SELECT s.id AS session_id, s.title, s.agent_name, s.agent_backend AS backend, s.model, "
+        "SELECT s.id AS session_id, s.title, "
+        f"CASE WHEN s.visibility='topic' THEN (SELECT name FROM agents WHERE id={_PARTNER}) "
+        "ELSE s.agent_name END AS agent_name, "
+        f"CASE WHEN s.visibility='topic' THEN (SELECT backend FROM agents WHERE id={_PARTNER}) "
+        "ELSE s.agent_backend END AS backend, s.model, "
         "s.status, s.workdir, s.created_at, s.last_active_at, "
         "(SELECT r.source_actor FROM main.agent_runs r WHERE r.session_id = s.id AND r.source_kind = 'agent' "
         "AND r.session_policy IN ('none', 'create', 'fork') ORDER BY r.created_at, r.id LIMIT 1) "
@@ -330,7 +337,7 @@ RECALL_VIEWS = {
         f"|| coalesce({_GAP} || '# Latest reply' || char(10) || (SELECT m.content_text FROM messages m "
         "WHERE m.session_id = s.session_id AND m.type = 'result' AND m.content_text != '' "
         "ORDER BY m.created_at DESC, m.id DESC LIMIT 1), ''), "
-        "char(10)), '') END AS text "
+        "char(10)), '') END AS text, s.backend "
         "FROM sessions s LEFT JOIN session_digests d ON d.session_id = s.session_id) "
         "WHERE text IS NOT NULL"
     ),
