@@ -182,6 +182,12 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
         with chat.engine.begin() as conn:
             kept = keep_message(conn, chat.sid, 'ses_main', 'It is done')
             assert [(word.destination, word.number) for word in spoken(conn, tid)] == [('ses_main', kept['number'])]
+            turn_speech.set_backend(conn, chat.backend, False)
+        assert end(chat.engine, tid)
+        tid = begin(chat, 'turn_before', 'As before')  # Its shell can be older than the switch.
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'In a Turn that is answered by its final message')
+            assert spoken(conn, tid) == []
     finally:
         speech_call.reset(token)
 
