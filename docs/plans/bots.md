@@ -579,10 +579,12 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   answer, B has accepted it, and B has sent A nothing since. Read from the letters,
   in the transaction that accepts them (`session_delegations`, one row per directed
   pair with the latest such letter). Any word back settles it, also `--no-reply`.
-- **Idle**: no live or waiting Turn, no queued input, no live Run for it, no Watch or
-  job, no one-time Task or plan that is due, no approval of the user it waits for, no
-  letter of its own that nobody has accepted yet. A recurring Task does not count: it
-  comes tomorrow as well.
+- **Idle**: no live or waiting Turn, no queued input, no live Run for it, no approval of
+  the user it waits for, no letter of its own that nobody has accepted yet, and no Watch,
+  job, one-time Task or plan made after it accepted the letter. A recurring Task does not
+  count, nor a patrol that stood there before: they come tomorrow as well. Every partner
+  and nearly every lead has one, and those are waited for most (Product, 2026-12-28). So
+  somebody who waits for the right thing with an older Watch is named now and then.
 - **A letter of its own that waits for an answer** holds the line back while anybody
   further on still moves. A chain therefore unwinds from its end: the dead end is named
   to the one before it, who wakes. Where everybody in reach waits for each other, nobody

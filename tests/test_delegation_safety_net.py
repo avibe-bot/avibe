@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -878,40 +878,53 @@ def test_only_real_pending_work_suppresses_then_releasing_it_allows_notice(harne
     assert h.lane._notify(pair)
 
 
-def _define(h, kind, **values):
+def _define(h, kind, *, before=False, **values):
+    """Made after it took in the letter, for all we know because of it; ``before``: it stood there already."""
+    at = NOW if before else datetime.now(timezone.utc).isoformat()
     with h.engine.begin() as conn:
         conn.execute(run_definitions.insert().values(id="future", definition_type=kind, session_id="sesB",
-            enabled=1, created_at=NOW, updated_at=NOW, metadata_json="{}", **values))
+            enabled=1, created_at=at, updated_at=at, metadata_json="{}", **values))
 
 
-@pytest.mark.parametrize("kind", ["daily", "paused", "gone", "of-another"])
+@pytest.mark.parametrize("kind", ["daily", "paused", "gone", "of-another", "older-watch", "older-once"])
 def test_what_says_nothing_about_this_job_holds_nothing_back(harness, kind):
-    """A daily Task comes tomorrow as well, whether this job is done or not (Product, 2026-12-28)."""
+    """A daily Task comes tomorrow as well, whether this job is done or not, and so does a patrol that stood there before
+    it (Product, 2026-12-28). On the owner's Mac every partner and nearly every lead has one."""
     h = harness
-    _define(h, "scheduled", schedule_type="cron" if kind == "daily" else "at", cron="0 9 * * *" if kind == "daily" else None)
+    if kind.startswith("older"):
+        _define(h, "watch" if kind == "older-watch" else "scheduled", before=True, schedule_type=None if kind == "older-watch" else "at")
+    _accept(h, _send(h))
+    if not kind.startswith("older"):
+        _define(h, "scheduled", schedule_type="cron" if kind == "daily" else "at", cron="0 9 * * *" if kind == "daily" else None)
     change = {"paused": {"enabled": 0}, "gone": {"deleted_at": NOW}, "of-another": {"session_id": "sesD"}}.get(kind)
     if change:
         with h.engine.begin() as conn:
             conn.execute(update(run_definitions).values(**change))
-    _accept(h, _send(h))
     assert h.lane._notify(_pair(h))
 
 
 @pytest.mark.parametrize("ring", [("sesB", "sesC", "sesA"), ("sesB", "sesC", "sesD")], ids=["he-is-in-it", "outside"])
-@pytest.mark.parametrize("moving", [False, True])
+@pytest.mark.parametrize("moving", [False, "older", True])
 def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
-    """Nobody in a circle would ever wake by himself. It has three at least: between two, any word is an answer."""
+    """Nobody in a circle would ever wake by himself. It has three at least: between two, any word is an answer.
+    ``older``: the last one has a patrol that is younger than the first letter, but older than the one it took in itself."""
     h = harness
-    _accept(h, _send(h))
-    for one, next_one in zip(ring, (*ring[1:], ring[0])):
-        if one != "sesA":
-            _accept(h, _send(h, sender=one, recipient=next_one))
-    if moving:
+
+    def patrol():
         _define(h, "watch")
         with h.engine.begin() as conn:
             conn.execute(update(run_definitions).values(session_id=ring[-1]))
-    assert h.lane._notify(_pair(h)) is not moving
-    if not moving:
+
+    _accept(h, _send(h))
+    if moving == "older":
+        patrol()
+    for one, next_one in zip(ring, (*ring[1:], ring[0])):
+        if one != "sesA":
+            _accept(h, _send(h, sender=one, recipient=next_one))
+    if moving is True:
+        patrol()
+    assert h.lane._notify(_pair(h)) is (moving is not True)
+    if moving is not True:
         # Whoever is told wakes. If he is in the circle, the others wait again for somebody who moves.
         assert h.lane._notify(_pair(h, sender=ring[1], recipient=ring[2])) is (ring[2] != "sesA")
 
@@ -1672,7 +1685,7 @@ def test_busy_dispatch_page_does_not_reprobe_every_pair(harness):
 
 def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
-    queries = [candidate_query(limit=32, cursor="old"), *own_work_queries("sesB"),
+    queries = [candidate_query(limit=32, cursor="old"), *own_work_queries("sesB", NOW),
                *pending_return_queries("sesA", "sesB"),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),
@@ -1720,7 +1733,7 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
     from sqlalchemy import exists
     h = harness
     queries = [candidate_query(limit=32, cursor="0"),
-               *(select(exists(query)) for query in (*own_work_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
+               *(select(exists(query)) for query in (*own_work_queries("sesB", NOW), *pending_return_queries("sesA", "sesB"))),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),
                _canceled_delivery_query("run_x"), dispatched_turn_query("run_x"), _person_input_query("turn_x")]

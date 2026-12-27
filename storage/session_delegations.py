@@ -174,12 +174,12 @@ _NOT_ACCEPTED = ~exists(select(message_deliveries.c.id).where(
 ))
 
 
-def own_work_queries(session_id: str):
+def own_work_queries(session_id: str, since: str):
     """Session-keyed probes for what a Session is doing, is about to do, or waits for, besides a letter it can be told of.
 
-    A live or waiting Turn, queued input, a live Run for it; a Watch or job, a one-time Task or plan that is due; a letter
-    of its own that nobody has taken in yet; an approval of the user. A recurring Task says nothing about this matter: it
-    comes tomorrow as well (Product, 2026-12-28).
+    A live or waiting Turn, queued input, a live Run for it; a Watch or job, a one-time Task or plan that is due, made after
+    it took in the letter (``since``); a letter of its own that nobody has taken in yet; an approval of the user. A recurring
+    Task and an older patrol say nothing about this matter: they come tomorrow as well (Product, 2026-12-28).
     """
     requester = func.json_extract(case((func.json_valid(vault_requests.c.requester) == 1, vault_requests.c.requester)), "$.session_id")
     return (
@@ -196,7 +196,7 @@ def own_work_queries(session_id: str):
             agent_runs.c.session_id == session_id, agent_runs.c.status.in_(_LIVE_RUN_STATUSES),
         ),
         select(run_definitions.c.id).where(
-            run_definitions.c.session_id == session_id, run_definitions.c.enabled == 1,
+            run_definitions.c.session_id == session_id, run_definitions.c.enabled == 1, run_definitions.c.created_at > since,
             run_definitions.c.deleted_at.is_(None), run_definitions.c.retired_at.is_(None),
             or_(run_definitions.c.definition_type == "watch", run_definitions.c.schedule_type == "at"),
         ),
@@ -210,28 +210,28 @@ def own_work_queries(session_id: str):
     )
 
 
-def _goes_on(conn: Connection, session_id: str) -> bool:
+def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
     """Whether anything will still move this Session by itself, also through those whose answer it waits for.
 
     Somebody in that chain who is at work will answer or be told of. Somebody at its end who does nothing any more and owes
     an answer is told of to the one before him, who wakes. Where neither is there, they all wait for each other: a circle
     in which nobody would ever be told.
     """
-    seen, todo = {session_id}, [session_id]
+    seen, todo = {session_id}, [(session_id, since)]
     while todo:
-        current = todo.pop()
-        if any(_has_rows(conn, query) for query in own_work_queries(current)):
+        current, since = todo.pop()
+        if any(_has_rows(conn, query) for query in own_work_queries(current, since)):
             return True
-        others = conn.execute(select(session_delegations.c.recipient_session_id).select_from(session_delegations.join(
+        others = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
             agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
         )).where(
             session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
             agent_sessions.c.status != "archived",
-        )).scalars().all()
+        )).all()
         if not others and current != session_id:
             return True
-        todo.extend(other for other in others if other not in seen)
-        seen.update(others)
+        todo.extend((other, taken_in) for other, taken_in in others if other not in seen)
+        seen.update(other for other, _ in others)
     return False
 
 
@@ -305,7 +305,7 @@ def eligible_pair(conn: Connection, observation: dict[str, Any]) -> dict[str, An
         session = conn.execute(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)).first()
         if session is None or session.status == "archived":
             return {**dict(pair), "unavailable": True}
-    if _goes_on(conn, recipient):
+    if _goes_on(conn, recipient, pair["updated_at"]):
         return None
     if any(_has_rows(conn, query) for query in pending_return_queries(
         pair["sender_session_id"], recipient, str(pair["run_id"]),
