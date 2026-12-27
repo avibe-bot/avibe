@@ -13,7 +13,7 @@ import pytest
 
 from storage import topic_list_setting
 from storage.pagination import PageRequest
-from storage.read_only_query import run_read_only_query
+from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.two_rooms import begin, hear, said_before_the_one_road, step
@@ -164,6 +164,10 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1', "at >= datetime('now', '-1 day')", f"session_id='{here}'",
                 f"topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')"):
         assert ask(words.format(one)) == kept, one
+    # The step from Session to Session may know their ids. A statement itself may not, whether it asks by time or not.
+    for beside in ('', " WHERE EXISTS (SELECT 1 FROM transcript WHERE at >= datetime('now', '-1 day') ORDER BY at)"):
+        with pytest.raises(ReadOnlyQueryError, match='prohibited'):
+            ask(f'SELECT session_id FROM main.messages{beside}')
     # What the page shows is still there.
     assert len(ask(f"SELECT id FROM messages WHERE session_id='{here}' AND content_text LIKE 'Quagga%'")) == 4
 

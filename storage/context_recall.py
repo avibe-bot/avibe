@@ -100,7 +100,7 @@ class Recall:
             return False
         if table == 'agent_runs' and source == self.sources['sessions']:
             return column not in {'id', 'session_id', 'source_actor', 'source_kind', 'session_policy', 'created_at'}
-        if (table, column) == ('messages', 'session_id') and source == self.sources.get('sessions_there_are'):
+        if source and (table, column) == ('messages', 'session_id') and source == self.sources.get('sessions_there_are'):
             return False  # For the transcript's step from one Session to the next. What they said it reads through the mask.
         if table in _FILTERS:
             return source != self.sources[table]
