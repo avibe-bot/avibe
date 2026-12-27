@@ -334,7 +334,7 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
-    # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # + 2 Owner-only topic-list setting methods and 4 Viewer reads.
     # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
@@ -349,7 +349,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
     # + 1 Member reaction on a message of a chat he may write in.
     # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
-    assert len(endpoints) == 530
+    assert len(endpoints) == 531
+    assert ("GET", "/api/topic-list/search") in endpoints
+    assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
@@ -535,6 +537,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",

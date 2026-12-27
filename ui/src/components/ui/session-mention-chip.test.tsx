@@ -596,4 +596,61 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(container.textContent).toContain('#<sesmissing99>');
     expect(container.querySelector('[data-secret-name]')).toBeNull();
   });
+
+  it('renders user-bubble topic mentions (titled, untitled, ended, duplicate titles, old #<ses...>) with navigation and keeps stripped private #<top...> as literal plain text', () => {
+    const references: MentionReference[] = [
+      { kind: 'session', session_id: 'top2222222222', title: 'Deploy', openable: true },
+      { kind: 'session', session_id: 'top3333333333', title: 'Deploy', openable: true },
+      { kind: 'session', session_id: 'top4444444444', title: null, openable: true },
+      { kind: 'session', session_id: 'top5555555555', title: 'Ended topic', openable: true },
+      { kind: 'session', session_id: 'sesw34zgzgcvp', title: 'Legacy chat', openable: true },
+    ];
+    const content =
+      'Compare #<top2222222222>, #<top3333333333>, #<top4444444444>, #<top5555555555>, '
+      + '#<sesw34zgzgcvp>, #<toppr7vate222>, and [link #<toppr7vate222>](https://example.com).';
+
+    const { container, getByTestId } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/chat/ses_main']}>
+          <BotsContext.Provider value={mockBotsState}>
+            <LocationProbe />
+            <Markdown content={content} references={references} />
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const links = Array.from(container.querySelectorAll('a[data-session-mention]'));
+    expect(links.map((el) => [el.getAttribute('data-session-mention'), el.getAttribute('href'), el.textContent])).toEqual([
+      ['top2222222222', '/chat/top2222222222', '#Deploy'],
+      ['top3333333333', '/chat/top3333333333', '#Deploy'],
+      ['top4444444444', '/chat/top4444444444', `#${i18n.t('workbench.untitledSession')}`],
+      ['top5555555555', '/chat/top5555555555', '#Ended topic'],
+      ['sesw34zgzgcvp', '/chat/sesw34zgzgcvp', '#Legacy chat'],
+    ]);
+    // Stripped private topic stays visible verbatim (never a chip, never dropped as HTML),
+    // including inside an ordinary Markdown link label.
+    expect(container.querySelector('[data-session-mention="toppr7vate222"]')).toBeNull();
+    expect(container.textContent).toContain('#<toppr7vate222>');
+    expect(container.querySelector('a[href="https://example.com"]')?.textContent).toBe('link #<toppr7vate222>');
+
+    // Tapping a topic chip navigates to that exact topic.
+    fireEvent.click(links[1]);
+    expect(getByTestId('location').textContent).toBe('/chat/top3333333333');
+  });
+
+  it('keeps an unauthorized reader’s lone stripped #<top...> visible as plain text even when references is empty', () => {
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={mockBotsState}>
+            <Markdown content="Look at #<toppr7vate222> please." references={[]} />
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(container.querySelector('[data-session-mention]')).toBeNull();
+    expect(container.textContent).toBe('Look at #<toppr7vate222> please.');
+  });
 });

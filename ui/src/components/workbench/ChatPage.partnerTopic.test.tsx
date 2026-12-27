@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
+    listSessions: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
@@ -51,6 +52,8 @@ const mocks = vi.hoisted(() => ({
   vaultRequests: {} as Record<string, unknown[]>,
   refreshRequests: vi.fn(),
   askInNew: null as null | ((text: string) => void),
+  topicListEnabled: true,
+  topicSearch: vi.fn(),
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -155,7 +158,7 @@ vi.mock('./SelectionQuoteToolbar', () => ({
     return onAskInNew ? <span>{newTopic ? 'ask in a new topic' : 'ask in a new session'}</span> : null;
   },
 }));
-vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => true }));
+vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => mocks.topicListEnabled }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
   ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
@@ -221,6 +224,8 @@ vi.mock('./Composer', async () => {
 
 import { ChatPage } from './ChatPage';
 import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
+import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
+import { NO_TOPIC_LIST, TopicListContext, TopicListSearchContext, type TopicListStore } from '../../lib/topicList/useTopicList';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -267,16 +272,28 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     ...page,
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
+  let topicListValue: TopicListStore = NO_TOPIC_LIST;
   const tree = () => (
-    <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
-      <Routes>
-        <Route path="/chat/:sessionId" element={<ChatPage />} />
-        <Route path="*" element={<Address />} />
-      </Routes>
-    </MemoryRouter>
+    <TopicListSearchContext.Provider value={mocks.topicSearch}>
+      <TopicListContext.Provider value={topicListValue}>
+        <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+            <Route path="*" element={<Address />} />
+          </Routes>
+        </MemoryRouter>
+      </TopicListContext.Provider>
+    </TopicListSearchContext.Provider>
   );
   const view = render(tree());
-  return { ...view, again: () => view.rerender(tree()) };
+  return {
+    ...view,
+    again: () => view.rerender(tree()),
+    publishTopicList: (next: TopicListStore) => {
+      topicListValue = next;
+      view.rerender(tree());
+    },
+  };
 };
 const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
@@ -321,6 +338,7 @@ afterEach(async () => {
   mocks.botsListed = true;
   mocks.partnerStatus = {};
   mocks.vaultRequests = {};
+  mocks.topicListEnabled = true;
   mocks.capabilities.can_use_vault_secrets = false;
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
@@ -725,10 +743,60 @@ describe('a topic with a partner', () => {
   });
 
   it('offers people, partners and chats to mention', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    mocks.topicSearch.mockResolvedValue([
+      { id: 'top2222222222', title: 'Other partner topic', pinned: true, sorted_at: '2026-12-27T02:00:00Z' },
+      { id: 'top3333333333', title: '', pinned: false, sorted_at: '2026-12-27T01:00:00Z' },
+      { id: 'sesabc1234567', title: 'Ordinary chat', pinned: false, sorted_at: '2026-12-27T00:00:00Z' },
+    ]);
+    const mounted = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(mocks.composer!.onSearchAgents).toBeTypeOf('function');
     expect(mocks.composer!.onSearchSessions).toBeTypeOf('function');
+
+    // Rebuilding TopicListContext on unrelated list changes leaves onSearchSessions identical.
+    const firstSearch = mocks.composer!.onSearchSessions;
+    mounted.publishTopicList({ ...NO_TOPIC_LIST, projectsLoaded: true });
+    expect(mocks.composer!.onSearchSessions).toBe(firstSearch);
+
+    const listed = await mocks.composer!.onSearchSessions!('');
+    expect(mocks.topicSearch).toHaveBeenCalledWith({ q: '', limit: 12, exclude: TOPIC });
+    expect(mocks.api.listSessions).not.toHaveBeenCalled();
+    expect(listed).toEqual([
+      { session_id: 'top2222222222', title: 'Other partner topic' },
+      { session_id: 'top3333333333', title: '' },
+      { session_id: 'sesabc1234567', title: 'Ordinary chat' },
+    ]);
+
+    // Single-character title query still searches the whole topic list server-side.
+    await mocks.composer!.onSearchSessions!('报');
+    expect(mocks.topicSearch).toHaveBeenLastCalledWith({ q: '报', limit: 12, exclude: TOPIC });
+
+    // If the switch turned off mid-session, fall back to listSessions seamlessly.
+    mocks.topicSearch.mockRejectedValueOnce(Object.assign(new Error('off'), { code: TOPIC_LIST_DISABLED }));
+    mocks.api.listSessions.mockResolvedValueOnce({
+      sessions: [{ id: 'seslegacy1111', title: 'Legacy' }, { id: TOPIC, title: 'Self' }],
+      next_before_id: null,
+    });
+    expect(await mocks.composer!.onSearchSessions!('')).toEqual([{ session_id: 'seslegacy1111', title: 'Legacy' }]);
+  });
+
+  it('uses listSessions unchanged when the topic list switch is off', async () => {
+    mocks.topicListEnabled = false;
+    mocks.api.listSessions.mockResolvedValue({
+      sessions: [
+        { id: 'sesplain00000', title: 'Self' },
+        { id: 'sesother00001', title: 'Other session' },
+      ],
+      next_before_id: null,
+    });
+    mount({ id: 'sesplain00000', visibility: 'foreground', agent_name: 'vibey', agent_backend: 'vibey' }, [
+      message('m1', 'sesplain00000', { text: 'Done.' }),
+    ]);
+    await screen.findByText('Done.');
+    const listed = await mocks.composer!.onSearchSessions!('');
+    expect(mocks.topicSearch).not.toHaveBeenCalled();
+    expect(mocks.api.listSessions).toHaveBeenCalledWith({ status: 'active', limit: 12, cache: true });
+    expect(listed).toEqual([{ session_id: 'sesother00001', title: 'Other session' }]);
   });
 
   it('keeps the answer buttons', async () => {

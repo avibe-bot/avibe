@@ -6,7 +6,7 @@ import logging
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import is_partner_topic
 from storage.optional_step import StepFailed, optional_step
 
 
@@ -20,7 +20,7 @@ def number_for(conn: Connection, room_session_id: str, message_id: str) -> int |
         WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
 
 
-def _web(row) -> bool:
+def of_web_chat(row) -> bool:
     """A message of a Web chat. A partner's has no Project, any other Session's may have one."""
     return row.get('platform', 'avibe') == 'avibe' and str(row.get('scope_id') or 'avibe::').startswith('avibe::')
 
@@ -28,7 +28,7 @@ def _web(row) -> bool:
 def record(conn: Connection, row: dict) -> None:
     """Called only after winning the Message insert or a visibility transition."""
     sid = row.get('session_id')
-    if not sid or not _web(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
+    if not sid or not of_web_chat(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
         return
     try:
         with optional_step(conn):
@@ -45,7 +45,7 @@ def _speaks(conn, sid, row) -> bool:
     without a number the word would be refused while its final message is shown to nobody."""
     from storage import turn_speech
 
-    if not turn_speech.every_session(conn):
+    if turn_speech.held_back(conn, sid):
         turn = json.loads(row.get('metadata_json') or '{}').get('turn_id') if row['author'] == 'agent' else None
         if not turn or not turn_speech.marked(conn, turn):
             return False
@@ -60,7 +60,7 @@ def _allocate(conn, sid, row):
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif visible_bot_session_agent_id(conn, sid) if is_bot_session_id(sid) else _speaks(conn, sid, row):
+    elif _speaks(conn, sid, row):
         sender = sid
     else:
         return
@@ -93,7 +93,7 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
         room = sid or row.get('session_id')
         # Find supplies the room explicitly and filters before dropping type.
         eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
-        if eligible and room and _web(row):
+        if eligible and room and of_web_chat(row):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:
         return

@@ -483,15 +483,21 @@ def harness_members(spec: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]
     return tuple((str(label), str(hint), str(late)) for label, hint, late in members) if isinstance(members, (list, tuple)) else ()
 
 
-def _owed(hint: str) -> tuple[str, str]:
+#: The label of a letter that answers one of the reader's own (``harness_source``).
+_ANSWERS = re.compile(r"message from \S+/[0-9]+, answers your [0-9]")
+
+
+def _owed(label: str, hint: str) -> tuple[str, str]:
     """What a letter asks of its reader: the fact in its line, and the sentence that explains it.
 
     That somebody waits is a fact: a letter can be in work for hours, and the sentence be condensed away in the meantime.
+    One that answers the reader can be a mere "thank you", for which "when done" made models thank in turn. Or it tells how
+    to go on with a job, and its sender waits for that (Product, 2026-12-27). The record cannot tell the two apart.
     """
     if hint.startswith("No reply needed."):
         return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
     if hint.startswith("Write back with "):
-        return "write back when done", WRITE_BACK_HOW
+        return ("write back if something is asked or still open", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
     return "", ""
 
 
@@ -516,7 +522,11 @@ def harness_label(spec: Mapping[str, Any]) -> str:
 #: Header line forms for owner messages into a partner's room under ``speaks_by_send`` (v5).
 TOPIC_INPUT_LINE = "[Topic {facts}]"
 #: One-time first line prepended to a partner's first marked input when it had prior visible replies (Product 12:49).
-SPEAKING_TRANSITION_LINE = "From now on you speak with `vibe send`. Your earlier final messages were shown."
+#: Told once where the way of speaking has changed, and the first sentence alone after an answer to somebody who reads
+#: nothing but the final message: its earlier ones were shown to nobody (gate deputy, 2026-12-28).
+SPEAKING_AGAIN_LINE = "From now on you speak with `vibe send`."
+SPEAKING_TRANSITION_LINE = f"{SPEAKING_AGAIN_LINE} Your earlier final messages were shown."
+SPEAKING_NEWS = (SPEAKING_TRANSITION_LINE, SPEAKING_AGAIN_LINE)
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
 _SYSTEM_AUTHORED_TRIGGERS = frozenset({"quota_continuation", "mail"})
 _SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation after a quota stop"})
@@ -548,20 +558,131 @@ def quote_forged_headers(text: str, *, released: bool = False) -> str:
     return "".join(f"> {line}" if shaped.match(line) else line for line in text.splitlines(keepends=True))
 
 
+def _named_topic(ref: str, title: str | None) -> str:
+    clean_title = im_name(title) if title else ""
+    return f'{ref} "{clean_title}"' if clean_title else ref
+
+
 def format_topic_header(address: str, number: int | None = None, *, title: str | None = None, facts: Sequence[str] = ()) -> str:
     """Render the single authoritative ``[Topic ...]`` line for an owner message into a partner's room."""
     target = str(address or "").strip()
     ref = f"{target}/{number}" if type(number) is int and number > 0 else target
-    clean_title = im_name(title) if title else ""
-    named = f'{ref} "{clean_title}"' if clean_title else ref
+    named = _named_topic(ref, title)
     return TOPIC_INPUT_LINE.format(facts=", ".join(filter(None, (named, *facts))))
 
 
+@dataclass(frozen=True)
+class MentionedEntry:
+    """One topic or Session named by ``#<id>`` in a person's input."""
+
+    address: str
+    title: str | None = None
+    #: Only set when it is another partner's topic.
+    partner: str | None = None
+
+
+_TOPIC_HEADER_PREFIX_RE = re.compile(r'^Topic (?P<addr>[^\s/\],"]+?)(?:/[1-9][0-9]*)?(?: "(?P<title>[^"]*)")?(?=, |$)')
+_MENTION_ITEM_RE = re.compile(r'(?P<addr>[A-Za-z0-9_-]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
+
+
+def _titles_in_fact_line(line: str) -> list[tuple[str, str]]:
+    """Extract ``(address, title)`` pairs spoken by one Avibe facts line (room header and/or ``mentions``)."""
+    if not (line.startswith("[") and line.endswith("]")):
+        return []
+    inner = line[1:-1]
+    found: list[tuple[str, str]] = []
+    pos = 0
+    if inner.startswith("Topic "):
+        match = _TOPIC_HEADER_PREFIX_RE.match(inner)
+        if match is None:
+            return []
+        if match.group("title") is not None:
+            found.append((match.group("addr"), match.group("title")))
+        pos = match.end()
+    elif inner.startswith("Now: "):
+        pos = 5
+    elif inner.startswith("Input: "):
+        pos = 7
+    else:
+        return []
+
+    in_quotes = False
+    mentions_start: int | None = None
+    if inner[pos:].startswith("mentions "):
+        mentions_start = pos + len("mentions ")
+    else:
+        idx, length = pos, len(inner)
+        while idx < length:
+            ch = inner[idx]
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif not in_quotes and inner.startswith(", mentions ", idx):
+                mentions_start = idx + len(", mentions ")
+                break
+            idx += 1
+    if mentions_start is None:
+        return found
+
+    cursor, length = mentions_start, len(inner)
+    while cursor < length:
+        if inner.startswith("quotes ", cursor):
+            break
+        match = _MENTION_ITEM_RE.match(inner, cursor)
+        if match is None:
+            break
+        if match.group("title") is not None:
+            found.append((match.group("addr"), match.group("title")))
+        cursor = match.end()
+        if cursor == length:
+            break
+        if inner.startswith(", ", cursor):
+            cursor += 2
+        else:
+            break
+    return found
+
+
 def title_in_sight(lines: Collection[str], address: str, title: str) -> bool:
-    """Whether one of these header lines still says what a topic is called now."""
-    named = re.compile(rf'\[Topic {re.escape(address)}(?:/[1-9][0-9]*)? "([^"]*)"(?:, .*)?\]')
-    last = next((found[1] for line in reversed(list(lines)) if (found := named.fullmatch(line))), None)
-    return last is not None and last == im_name(title)
+    """Whether one of these header lines still says what a topic or Session is called now."""
+    target = im_name(title)
+    last: str | None = None
+    for line in lines:
+        for addr, seen in _titles_in_fact_line(line):
+            if addr == address:
+                last = seen
+    return last is not None and last == target
+
+
+def _format_mentions(
+    entries: Sequence[MentionedEntry],
+    in_sight: Collection[str],
+    *,
+    already_named: Mapping[str, str] | None = None,
+) -> tuple[str | None, bool]:
+    """Render ``mentions`` items in order, deduplicated by address; return ``(text, any_title_shown)``."""
+    if not entries:
+        return None, False
+    seen: set[str] = set()
+    parts: list[str] = []
+    any_title = False
+    for entry in entries:
+        addr = str(entry.address or "").strip()
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        clean_title = im_name(entry.title) if entry.title else ""
+        if clean_title and ((already_named or {}).get(addr) == clean_title or title_in_sight(in_sight, addr, clean_title)):
+            show_title = None
+        else:
+            show_title = clean_title or None
+        if show_title:
+            any_title = True
+        item = _named_topic(addr, show_title)
+        partner = im_name(entry.partner) if entry.partner else ""
+        if partner:
+            item = f"{item} of {partner}"
+        parts.append(item)
+    return (", ".join(parts) if parts else None), any_title
 
 
 @dataclass(frozen=True)
@@ -603,25 +724,25 @@ def resolve_room_input(
 _HOST_PREFIX_TAGS = ("<environment>\n", "<instructions_notice>\n", "<fork>\n")
 
 
-def stamp_speaking_transition(message: Any) -> Any:
-    """Prepend ``SPEAKING_TRANSITION_LINE`` as the first line of the input text block (idempotent)."""
+def stamp_speaking_transition(message: Any, line: str = SPEAKING_TRANSITION_LINE) -> Any:
+    """Prepend ``line`` as the first line of the input text block (idempotent)."""
     from dataclasses import replace
     from core.agent_core.messages import TextBlock
 
     blocks = list(message.content)
-    prefix = SPEAKING_TRANSITION_LINE + "\n"
+    prefix = line + "\n"
     for idx, block in enumerate(blocks):
         if isinstance(block, TextBlock) and block.text:
             if block.text.startswith(_HOST_PREFIX_TAGS):
                 continue
-            if block.text.startswith(prefix) or block.text == SPEAKING_TRANSITION_LINE:
+            if block.text.startswith(prefix) or block.text == line:
                 return message
             blocks[idx] = TextBlock(prefix + block.text)
             new_content = tuple(blocks)
             if hasattr(message, "header") and isinstance(message.header, str):
                 return replace(message, content=new_content, header=prefix + message.header)
             return replace(message, content=new_content)
-    return replace(message, content=(*blocks, TextBlock(SPEAKING_TRANSITION_LINE)))
+    return replace(message, content=(*blocks, TextBlock(line)))
 
 
 def stamp_room_number(message: Any, address: str, number: int | None) -> Any:
@@ -708,6 +829,10 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: In which Project its topic stands, where the Agent does not know it yet (``storage.topic_place``).
+    place: str | None = None
+    #: Topics or Sessions named by ``#<id>`` in this input, ready to be said behind "mentions".
+    mentions: tuple[MentionedEntry, ...] = ()
     #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
     quotes: str | None = None
     #: What this person has put on messages here a moment before these words (``core.reactions``), one line each.
@@ -732,7 +857,7 @@ class AgentInputMetadata:
         """The piece of the line that is each letter's own, where there are several. One taken back takes its piece along."""
         if len(self.harness_members) < 2:
             return ()
-        return tuple(", ".join(filter(None, (label, late, _owed(hint)[0]))) for label, hint, late in self.harness_members)
+        return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
 
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
@@ -763,36 +888,41 @@ class AgentInputMetadata:
         before = len(lines)
         unread = unread_total(self.unread_senders, others=self.unread_others, strangers=self.unread_strangers)
         waiting = [f"{unread} unread"] if unread else []
-        if self.quotes:
-            waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         how: list[str] = []
         own: list[str] = []
         title = None
+        if self.room:
+            title = self.room.title if self.room.title and not title_in_sight(self.in_sight, self.room.address, self.room.title) else None
+        already_named = {self.room.address: im_name(title)} if (self.room and title) else {}
+        mentions_fact, mentioned_title = _format_mentions(self.mentions, self.in_sight, already_named=already_named)
+        if mentions_fact:
+            waiting.append(f"mentions {mentions_fact}")
+        if self.quotes:
+            waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         body = text
         if self.room:
             facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
-            title = self.room.title if self.room.title and not title_in_sight(self.in_sight, self.room.address, self.room.title) else None
-            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(time, *facts, *waiting)))
+            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(self.place, time, *facts, *waiting)))
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
         elif self.harness_source:
             reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
-            how.extend(sentence for _, asks, _ in members if (sentence := _owed(asks)[1]))
+            how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
             if any(one.endswith(" late") for _, _, one in members):
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
             if self.harness_source == RETRY_HARNESS_SOURCE:
                 time = ""  # A retry already carries both event times, frozen at the press.
             if letters := self.letters():
-                facts = [joined_letters(letters), time, *waiting]
+                facts = [joined_letters(letters), self.place, time, *waiting]
             else:
                 if label.startswith("read receipt") and (receipt := _RECEIPT.match(text)):
                     body = text[receipt.end():]
                     waiting.insert(0, "ended without writing back" + (", its last reply is below" if body.strip() else ""))
                     how.append(RECEIPT_HOW)
-                facts = [label, late, time, _owed(hint)[0], *waiting]
+                facts = [label, self.place, late, time, _owed(label, hint)[0], *waiting]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
@@ -802,7 +932,7 @@ class AgentInputMetadata:
             forged = text.lstrip().startswith((HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,))
             show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
             facts, how = self._facts(config, show_sender=show_sender)
-            facts = [fact for fact in (time, *facts, *waiting) if fact]
+            facts = [fact for fact in (time, self.place, *facts, *waiting) if fact]
             if self.im_origin:
                 lines.append(f"[{', '.join((_im_label(self.im_origin, show_sender=show_sender), *facts))}]")
             elif facts:
@@ -821,4 +951,4 @@ class AgentInputMetadata:
         if not self.room and self.quotes_body():
             body = quote_forged_headers(body)
         header = "\n".join([*lines, ""]) if lines else ""
-        return ComposedInput(header + body, header, facts_line, (*([facts_line] if title else []), *sentences))
+        return ComposedInput(header + body, header, facts_line, (*([facts_line] if (title or mentioned_title) else []), *sentences))

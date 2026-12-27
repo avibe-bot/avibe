@@ -149,7 +149,6 @@ from core.agent_core.harness.context import (
     example_query,
     memo_budget,
     memo_item,
-    memo_problems,
     with_placeholders,
     mind_revert,
     message_tokens,
@@ -2870,8 +2869,8 @@ class Agent:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
         first v5 checkpoint) and this cut's memo list in its scratch root (section 6). Its check accepts a final reply
-        holding one checkpoint block above the floor of the route it was planned on, and asks one repair for a mind or
-        memo the validators reject (section 10); its fold commits the checkpoint row."""
+        holding one checkpoint block above the floor of the route it was planned on. Only the block and the mind
+        can ask for repair; the fold settles the memo locally and commits the checkpoint row."""
         previous = view.compaction.payload if view.compaction is not None else {}
         # Every empty section of the stored mind holds its placeholder (section 7): one stored before the placeholders,
         # or one whose turn left a section blank, so the section can be filled without a heading in oldText.
@@ -2906,7 +2905,6 @@ class Agent:
                 # With no repair left, only a reply without a checkpoint fails the turn; the files fall back (fold).
                 return found[0] if found else None
             found += review_mind(_mind_text(files), start, window).problems()
-            found += memo_problems(memo, files.get(MEMO_FILE), window)
             return "; ".join(found) or None
 
         async def fold(reply: SideReply) -> Folded:
@@ -3070,7 +3068,7 @@ class Agent:
             return prior, await self._kept_mind(prior, window)
         if review.empty:
             return "", ""
-        if not review.over:
+        if not review.needs_cut:
             return left, left
         marker = await self._mind_copy(left)
         return left, fit_mind(left, marker, window)[0]
@@ -3083,10 +3081,10 @@ class Agent:
         return shown
 
     def _mind_shown(self, mind: str, window: int) -> str:
-        """What a checkpoint shows of a kept mind on a route of ``window`` tokens: cut to its sections' limits there.
+        """What a checkpoint shows of a kept mind on a route of ``window`` tokens, fitted to that route.
         A mind kept whole on a large route is cut here on a small one; its copy was written when it was first cut,
         or is written now (``_mind_copy`` is called by the fold; a drop only points)."""
-        if not mind or not review_mind(mind, mind, window).over:
+        if not mind or not review_mind(mind, mind, window).needs_cut:
             return mind
         return fit_mind(mind, self._mind_marker(mind), window)[0]
 
@@ -3271,7 +3269,11 @@ class Agent:
                 # Persistence is optional. A failed save cannot lose the synchronous checkpoint.
                 logger.warning("Cannot save checkpoint step: %s", type(exc).__name__)
 
-        checkpoint = message_threads.CheckpointThread()
+        # Only a fresh, full checkpoint halts on the chat's actual prefix. A resumed or rolling turn
+        # always starts a private thread from scratch, even if its text happens to match an older parent.
+        checkpoint = message_threads.CheckpointThread(
+            first_parent_of=self.session_id if saved is None and turn.units is None and not turn.skip_units else None
+        )
         try:
             try:
                 seeds = saved.files if saved else turn.files

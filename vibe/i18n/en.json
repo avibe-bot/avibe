@@ -238,6 +238,9 @@
   "session": {
     "untitled": "Untitled session"
   },
+  "mention": {
+    "topic": "Topic"
+  },
   "show": {
     "systemEntry": {
       "defaultTitle": "Show Page"

@@ -8,10 +8,10 @@ from types import SimpleNamespace
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.context_boundary import latest
 
-from storage import topic_list_setting
+from storage import topic_list_setting, turn_speech
 
 enabled = topic_list_setting.enabled
 
@@ -38,18 +38,16 @@ def writer_generation(conn: Connection) -> str | None:
     return _generation(topic_list_setting.settings(conn))
 
 
-def revision_author(conn: Connection, sid: str) -> str | None:
-    if is_partner_topic(sid):
-        from storage.workbench_sessions_service import partner_handles
+def author_session(conn: Connection, sid: str) -> str | None:
+    """The Session whose words stand in this chat as its own: they are its to change, whatever Agent it had when it said
+    them (Product, 2026-12-27). None where nothing may be changed."""
+    from storage.rooms import person_of
 
-        agent = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.partner_agent_id')
-            FROM agent_sessions WHERE id=? AND visibility='topic' AND status='active' ''', (sid,)).scalar()
-        handle = partner_handles(conn, {agent}).get(agent) if agent else None
-        return agent if handle and visible_bot_session_agent_id(conn, f'ses_{handle}') == agent else None
-    # A Bot's permanent Session is its conversation with its owner. An ordinary
-    # Session's final text can also be a return to a dispatcher; extending this
-    # requires first deciding who that message is for.
-    return visible_bot_session_agent_id(conn, sid)
+    topic = is_partner_topic(sid)
+    if (not topic and (turn_speech.held_back(conn, sid) or not turn_speech.in_web_chat(conn, sid))
+            or not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=? AND status='active'", (sid,)).first()):
+        return None
+    return person_of(conn, sid) if topic else sid
 
 
 def rollback_guard(conn: Connection):
@@ -92,17 +90,15 @@ def guard_replay(conn: Connection, sid: str) -> bool:
 
     On a lookup fault keep the conservative duplicate check, not edit authority.
     """
-    if not is_bot_session_id(sid):
+    if turn_speech.held_back(conn, sid):
         return False
     with optional(conn):
-        return bool(writer_generation(conn) and revision_author(conn, sid))
+        return bool(writer_generation(conn) and author_session(conn, sid))
     return True
 
 
 def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
     """Forget edit authority, not history. Lifecycle cuts survive a disabled switch."""
-    if not (is_bot_session_id(sid) or is_partner_topic(sid)):
-        return
     with optional(conn, invalidate=sid):
         if not notice or writer_generation(conn):
             conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
@@ -257,28 +253,36 @@ def _input_parents(did, history, spec, facts):
     return parents
 
 
-def _replace(conn: Connection, sid: str, mid: str, author: str, generation: str, root: str | None,
+def _replace(conn: Connection, sid: str, mid: str, agent: str | None, generation: str, root: str | None,
              state: str, reason: str | None = None) -> None:
+    """``agent``: who said it, on record for older versions, which ask for it. A Session can be without one."""
     conn.exec_driver_sql('''
         INSERT INTO message_revision_heads(session_id,message_id,author_agent_id,generation,root_event_id,state,reason,revision)
         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
           message_id=excluded.message_id,author_agent_id=excluded.author_agent_id,generation=excluded.generation,
           root_event_id=excluded.root_event_id,state=excluded.state,reason=excluded.reason,revision=excluded.revision,
           freeze_delivery_id=CASE WHEN message_id=excluded.message_id THEN freeze_delivery_id END
-    ''', (sid, mid, author, generation, root, state, reason, 1 if state == 'live' else None))
+    ''', (sid, mid, agent or sid, generation, root, state, reason, 1 if state == 'live' else None))
 
 
 def pending(conn: Connection, row: dict) -> None:
     """Vibey can already be read between transcript commit and the display receipt."""
+    from storage.room_numbers import of_web_chat
+
     sid = row['session_id']
-    if (row['platform'] != 'avibe' or row['scope_id'] is not None or row['author'] != 'agent'
-            or row['source'] != 'agent' or row['type'] not in ('result', 'error') or not is_bot_session_id(sid)):
+    if (not of_web_chat(row) or row['author'] != 'agent' or row['source'] != 'agent' or row['type'] not in ('result', 'error')
+            or not is_bot_session(conn, sid)):
         return
     with optional(conn, invalidate=sid):
         generation = writer_generation(conn)
-        if generation and (author := revision_author(conn, sid)):
+        if generation and author_session(conn, sid):
             cut = latest(conn, [(sid, None)])
-            _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
+            _replace(conn, sid, row['id'], _agent_of(row), generation, cut.event_id if cut else None, 'pending')
+
+
+def _agent_of(row: dict) -> str | None:
+    metadata = row.get('metadata') or json.loads(row.get('metadata_json') or '{}')
+    return metadata.get('author_agent_id')
 
 
 def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
@@ -295,24 +299,33 @@ def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
     return None
 
 
+def _was_sent(conn: Connection, row: dict) -> bool:
+    """A partner may change its final messages too. Any other Session only what it sent: who asked on the command line has
+    read its final message already, and an Agent of another backend has no way to change one."""
+    sid, turn = row['session_id'], row['metadata'].get('turn_id')
+    return is_partner_topic(sid) or is_bot_session(conn, sid) or bool(isinstance(turn, str) and turn_speech.marked(conn, turn))
+
+
 def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
-    if is_bot_session_id(sid) or is_partner_topic(sid):
-        with optional(conn, invalidate=sid):
-            return _receipt(conn, row, **facts)
-    return None
+    if turn_speech.held_back(conn, sid) or not _was_sent(conn, row):
+        return None
+    with optional(conn, invalidate=sid):
+        return _receipt(conn, row, **facts)
 
 
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None, turn_token: str | None = None) -> dict | None:
+            turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
+    from storage.room_numbers import of_web_chat
+
     sid, mid = row['session_id'], row['id']
     generation = writer_generation(conn)
-    if not generation or not (author := revision_author(conn, sid)):
+    if not generation or not author_session(conn, sid):
         return
-    identity = row['metadata'].get('author_agent_id')
-    if (row['author'] != 'agent' or row['source'] != 'agent' or row['platform'] != 'avibe'
-            or row['scope_id'] is not None or row['metadata'].get('delivery_suppressed')):
+    agent = _agent_of(row)
+    if (row['author'] != 'agent' or row['source'] != 'agent' or not of_web_chat(row)
+            or row['metadata'].get('delivery_suppressed')):
         return
     cut = latest(conn, [(sid, None)])
     root = cut.event_id if cut else None
@@ -323,8 +336,8 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         pending_row = conn.exec_driver_sql('''
             SELECT m.context_seq FROM message_revision_heads h JOIN messages m ON m.id=h.message_id
             WHERE h.session_id=? AND h.message_id=? AND h.state='pending' AND h.generation=?
-              AND h.author_agent_id=? AND h.root_event_id IS ? AND m.session_id=h.session_id
-        ''', (sid, mid, generation, author, root)).first()
+              AND h.root_event_id IS ? AND m.session_id=h.session_id
+        ''', (sid, mid, generation, root)).first()
         if not pending_row:
             # A silent assistant row has no pending slot. A post-commit
             # failure can promote it to visible speech; it may close an
@@ -333,12 +346,12 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
                 SELECT 1 FROM message_revision_heads h JOIN messages old ON old.id=h.message_id
                 JOIN messages m ON m.id=? AND m.session_id=h.session_id
                 WHERE h.session_id=? AND old.session_id=h.session_id AND h.generation=?
-                  AND h.author_agent_id=? AND h.root_event_id IS ? AND m.context_seq>?
+                  AND h.root_event_id IS ? AND m.context_seq>?
                   AND CASE WHEN old.context_seq IS NOT NULL THEN m.context_seq>old.context_seq
                       ELSE (coalesce(m.delivered_at,m.created_at), m.id) >
                            (coalesce(old.delivered_at,old.created_at), old.id) END
-            ''', (mid, sid, generation, author, root, cut.seq if cut else 0)).first():
-                _replace(conn, sid, mid, author, generation, root, 'unsupported')
+            ''', (mid, sid, generation, root, cut.seq if cut else 0)).first():
+                _replace(conn, sid, mid, agent, generation, root, 'unsupported')
             return
         if cut and (pending_row[0] or 0) <= cut.seq:
             return
@@ -348,23 +361,23 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         return
     reason = _unsupported(row, files=files, secrets=secrets) if final else None
     turn = row['metadata'].get('turn_id') or turn_token
-    if (not final or row['type'] != 'result' or identity != author or author_id != author or reason
+    if (not final or row['type'] != 'result' or reason
             # A topic stands on the Web alone. A main chat's word can also stand in a chat app.
             or (turn and not is_partner_topic(sid) and (not isinstance(turn, str) or not web_only(conn, sid, turn)))):
-        _replace(conn, sid, mid, author, generation, root, 'unsupported', reason)
+        _replace(conn, sid, mid, agent, generation, root, 'unsupported', reason)
         return
     display = {**row['content'], 'revision': 1, 'revised_at': None, 'withdrawn': False}
     display.pop('quick_reply_revision', None)  # derived from the labels on each read
     conn.exec_driver_sql('''
         INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
         VALUES (?,1,?,?,?,?)
-    ''', (mid, sid, author, row['updated_at'], json.dumps(display)))
+    ''', (mid, sid, agent or sid, row['updated_at'], json.dumps(display)))
     # Tag the stored display without serializing a public projection over the model.
     conn.exec_driver_sql('''
         UPDATE messages SET content_json=json_set(content_json,'$.revision',1,'$.revised_at',NULL,'$.withdrawn',json('false'))
         WHERE id=? AND session_id=?
     ''', (mid, sid))
-    _replace(conn, sid, mid, author, generation, root, 'live')
+    _replace(conn, sid, mid, agent, generation, root, 'live')
     return display
 
 
@@ -372,27 +385,26 @@ def display_target(conn: Connection, sid: str, mid: str):
     """The same author, branch and visible-row facts for admission and commands."""
     return conn.exec_driver_sql('''
         SELECT m.id, coalesce(m.delivered_at,m.created_at) AS displayed_at,
-               m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
-               json_extract(m.metadata_json,'$.author_agent_id') AS author_id, m.type
+               m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision, m.type
         FROM messages m LEFT JOIN context_message_epochs e ON e.message_id=m.id
         WHERE m.id=? AND m.session_id=? AND m.author='agent' AND m.source='agent'
-          AND m.platform='avibe' AND m.scope_id IS NULL AND m.type IN ('result','error')
+          AND m.platform='avibe' AND coalesce(m.scope_id,'avibe::') LIKE 'avibe::%' AND m.type IN ('result','error')
           AND json_extract(m.metadata_json,'$.delivery_suppressed') IS NOT 1
     ''', (mid, sid)).first()
 
 
-def visible_revision(row, author, cut, *, pending=False):
+def visible_revision(row, cut, *, pending=False):
     if not row or (cut and (row.context_seq or 0) <= cut.seq and row.event_id != cut.event_id):
         return None
     # A list-visible transcript result does not yet have an outward author stamp.
     if pending:
         return 0
-    if row.author_id == author and row.type == 'result' and type(row.revision) is int:
+    if row.type == 'result' and type(row.revision) is int:
         return row.revision
     return None
 
 
-def standing(conn: Connection, sid: str, mid: str, author: str, generation: str, root: str | None, number: int | None):
+def standing(conn: Connection, sid: str, mid: str, generation: str, root: str | None, number: int | None):
     """What stands in the way of changing this message, as its head would say it. None: nothing gives the right to.
 
     Every word of the partner's since the person's last one may be changed. The chat keeps a head for the latest of
@@ -402,8 +414,8 @@ def standing(conn: Connection, sid: str, mid: str, author: str, generation: str,
     from storage.messages_service import canonical_message_timestamp
 
     head = conn.exec_driver_sql('''SELECT message_id, state, revision, freeze_delivery_id, reason FROM message_revision_heads
-        WHERE session_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
-        (sid, author, generation, root)).first()
+        WHERE session_id=? AND generation=? AND root_event_id IS ?''',
+        (sid, generation, root)).first()
     if not head or head.message_id == mid:
         return head
     row = conn.exec_driver_sql('SELECT content_text, content_json, metadata_json, created_at FROM messages WHERE id=?', (mid,)).one()
@@ -450,7 +462,7 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     receipt = change_receipt(mid, n, withdrawn, unread) if op_key else None
     checked(conn.exec_driver_sql('''INSERT INTO message_revisions
         (message_id,revision,author_session_id,author_agent_id,at,display_json,op_key,receipt_json)
-        VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1], now, json.dumps(display), op_key,
+        VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1] or sid, now, json.dumps(display), op_key,
                                      json.dumps(receipt) if op_key else None)))
     body = {**display, **{key: previous[key] for key in ('model', 'seen_revision') if key in previous}}
     body.pop('frozen_from', None)
@@ -475,9 +487,9 @@ def move_down(conn: Connection, sid: str, mid: str) -> bool:
     from storage.message_deliveries import turn_now_iso
     from storage.message_reactions import of_a_person
 
-    author, cut = revision_author(conn, sid), latest(conn, [(sid, None)])
+    cut = latest(conn, [(sid, None)])
     target = display_target(conn, sid, mid)
-    if (not author or visible_revision(target, author, cut) is None or of_a_person(conn, mid)
+    if (not author_session(conn, sid) or visible_revision(target, cut) is None or of_a_person(conn, mid)
             or pending_person(conn, *_whose(conn, sid), target.displayed_at) or closed_by(conn, sid, target, cut)):
         return False
     now = turn_now_iso()

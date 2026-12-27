@@ -72,9 +72,9 @@ def test_default_and_startup_route_boundary():
     assert IPC_PATH not in {route.path for route in internal_server.create_app(Mock()).routes}
     controller = device_channel_release.start_browser_controller()
     assert IPC_PATH in {route.path for route in internal_server.create_app(Mock(browser_controller=controller)).routes}
-    assert client.get(SETTING).get_json()["activation"] == "restart_required"
     internal_client.health_identity.return_value["browser_account_loaded_generation"] = lifecycle.read().id
-    assert client.get(SETTING).get_json()["activation"] == "applied"
+    starting = client.get(SETTING).get_json()
+    assert starting["activation"] == "unknown" and starting["blocked"] == "publication_pairing_verifying"
 
 
 def test_saved_on_with_missing_or_wrong_peer_generation(monkeypatch):

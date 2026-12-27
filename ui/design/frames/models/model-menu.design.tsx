@@ -167,6 +167,16 @@ const designFrames = frames([
     render: catalog('claude'),
   },
   {
+    name: 'claude-drag',
+    title: '管理模型 · 拖动行（桌面）',
+    width: 1000,
+    height: 820,
+    status: 'shipped',
+    fixtures: { api },
+    drag: { from: '.model-hub-catalog-row:not(.model-hub-catalog-row--locked) [data-drag-handle]', dy: 42 },
+    render: catalog('claude'),
+  },
+  {
     name: 'opencode',
     title: '管理模型 · OpenCode',
     width: 1000,
@@ -193,6 +203,16 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     fixtures: { api },
+    render: catalog('codex'),
+  },
+  {
+    name: 'phone-drag',
+    title: '管理模型 · 拖动行（手机）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    fixtures: { api },
+    drag: { from: '.model-hub-catalog-row:not(.model-hub-catalog-row--locked) [data-drag-handle]', dy: 42 },
     render: catalog('codex'),
   },
   {

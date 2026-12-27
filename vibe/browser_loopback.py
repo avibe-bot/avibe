@@ -100,10 +100,13 @@ async def _serve(stopped: asyncio.Event, generation, *, accepting, local: bool):
             try:
                 # A local snapshot replaces the predecessor's LAN endpoints,
                 # even on the first attempt. HTTPS-only registration omits both.
-                fields = {"lan_candidates": list(desired)} if port is not None else {}
+                snapshot = list(desired)
+                fields = {"lan_candidates": snapshot} if port is not None else {}
                 sequence += 1
                 if device_channel_release.controller_number(generation) is not None:
                     fields["publish_sequence"] = sequence
+                    if port is not None:
+                        fields["endpoints_current"] = lambda seen=snapshot: accepting() and desired == seen
                 await asyncio.to_thread(register_browser_identity, generation=generation, loopback_port=port, **fields)
             except MobileError as error:
                 if error.code == PAIRING_REQUIRED:

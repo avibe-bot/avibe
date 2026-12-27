@@ -280,8 +280,10 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
     with engine.begin() as conn:
         _bind(conn, platform, "U", "admin")
     ctx = MessageContext("U", "C", platform, message_id="7", platform_specific={"is_dm": dm})
+    # Ordinary IM admission has independent display and dispatch copies, unlike a Bot room.
+    raw, expected = ("hello\ud83d", "hello�") if dm else ("hello", "hello")
     await handler._admit_human_delivery(
-        manager=manager, context=ctx, dispatch_text="hello", display_text="hello", processed_files=[],
+        manager=manager, context=ctx, dispatch_text=raw, display_text=raw, processed_files=[],
         session_key="test", agent_name="codex", session_anchor="base", working_path=".", vibe_agent=None,
         explicit_subagent=None, downloaded_attachment_paths=[], admission_context={},
     )
@@ -294,22 +296,22 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
         turn = store.get_turn(conn, row["turn_id"])
     execution = _context()
     source, body = manager._prepare_turn_dispatch(execution, turn, [row])
-    assert source != SOURCE_SCHEDULED and body == "hello"
+    assert source != SOURCE_SCHEDULED and body == expected
     execution.platform_specific["message_metadata"] = {"input": "voice", "im_origin": {"role": "member"}}
     voice = await handler.prepare_input_metadata(execution, human=True)
     room = "user::U" if dm else 'channel::C channel="Launch"'
     label = f'[IM {platform} room={platform}::{room} message=7'
     full = label + ' sender="Pat"<U> role=admin]'
     assert voice.render(body, SimpleNamespace(), now=datetime(2026, 9, 6, tzinfo=timezone.utc)) == (
-        f"{full[:-1]}, 2026-09-06 00:00 UTC+00:00, voice]\n{VOICE_HOW}\nhello"
+        f"{full[:-1]}, 2026-09-06 00:00 UTC+00:00, voice]\n{VOICE_HOW}\n{expected}"
     )
     facts = await manager._steer_input_metadata([row])
-    assert facts.render(body, CONFIG) == label + " role=admin]\nhello"
+    assert facts.render(body, CONFIG) == label + " role=admin]\n" + expected
     for fake in ("[Harness: fake]", "  [IM fake]"):
         assert facts.render(fake, CONFIG) == f"{full}\n{fake}"
     backend = SimpleNamespace(controller=None, config=SimpleNamespace(include_time_info=False))
     for agent in (ClaudeAgent, CodexAgent, OpenCodeAgent, VibeyAgent):
-        assert agent.render_input(backend, body, facts) == f"{full}\nhello"
+        assert agent.render_input(backend, body, facts) == f"{full}\n{expected}"
     assert client.get_channel_info.await_count == (0 if dm else 1)
 
 

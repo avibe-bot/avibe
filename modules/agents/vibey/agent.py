@@ -2672,9 +2672,8 @@ class VibeyAgent(BaseAgent):
             if speaks_by_send:
                 tid = (context.platform_specific or {}).get("turn_token")
                 with self._engine.connect() as conn:
-                    topics = bot is not None and topic_list_setting.enabled(conn)
-                    slip = (turn_speech.facts(conn, tid).get("slip") is True if tid
-                            else "slip" in turn_speech.snapshot(conn, bot.session_id, BACKEND) if bot is not None else turn_speech.slip_enabled(conn))
+                    topics = topic_list_setting.enabled(conn)
+                    slip = turn_speech.facts(conn, tid).get("slip") is True if tid else turn_speech.slip_enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
                 agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
