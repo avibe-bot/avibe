@@ -18,7 +18,7 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { CARD_BUTTON, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
 import {
   formatFriendsRefusal,
@@ -29,9 +29,6 @@ import {
   sanitizeDisplayText,
   sanitizeStrangerName,
 } from './friendsModel';
-
-/** A row of the menu behind ⋯, in the form the menus of a chat's head and of a Project's row have. */
-const MENU_ITEM = 'h-auto w-full justify-start gap-2 rounded px-2 py-2 text-left text-[13px] font-normal';
 
 // Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
 // only when its key changed and traffic is stopped (one condition, easy to widen).
@@ -293,7 +290,7 @@ export function FriendCardView({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(MENU_ITEM, 'text-foreground hover:bg-wash')}
+                    className={cn(CARD_MENU_ITEM, 'text-foreground hover:bg-wash')}
                     onClick={() => {
                       setMenuOpenForId(null);
                       void handleRemove();
@@ -308,7 +305,7 @@ export function FriendCardView({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(MENU_ITEM, 'text-pink-ink hover:bg-pink/[0.08] hover:text-pink-ink')}
+                    className={cn(CARD_MENU_ITEM, 'text-pink-ink hover:bg-pink/[0.08] hover:text-pink-ink')}
                     onClick={() => {
                       focusHandedOnRef.current = true;
                       setMenuOpenForId(null);

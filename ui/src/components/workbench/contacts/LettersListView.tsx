@@ -315,7 +315,7 @@ export function LettersListView({
               })}
             </div>
             )}
-            {narrowed ? (
+            {narrowed?.name ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field py-1 pl-2.5 pr-1.5 text-xs font-medium text-foreground">
                 <Filter aria-hidden="true" className="size-3 shrink-0 text-muted" />
                 <span className="max-w-[180px] truncate">{t('waits.ownerFilter.chip', { name: narrowed.name })}</span>
@@ -384,7 +384,16 @@ export function LettersListView({
           )}
         </div>
 
-        {detail ? <aside className="min-w-0">{detail}</aside> : null}
+        {detail ? (
+          // In the window it stays in sight however far down the list was scrolled, and a long letter scrolls by
+          // itself. The room around it is for shadows and focus rings, which a scrolling box would cut off.
+          <aside
+            key={selectedId ?? undefined}
+            className="min-w-0 md:sticky md:top-4 md:-mx-2 md:max-h-[calc(100dvh-2rem)] md:overflow-y-auto md:px-2 md:pb-4"
+          >
+            {detail}
+          </aside>
+        ) : null}
       </div>
     </div>
   );

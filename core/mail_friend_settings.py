@@ -275,12 +275,13 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
             or (action not in ("add", "find", "letters") and not data.get("id"))
             or (action == "letters" and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
+                                         or {"card", "like"} <= data.keys()
                                          or "before" in data and not all(data["before"].partition("|"))))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
