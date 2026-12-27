@@ -40,6 +40,7 @@ import { ApiError } from '@/lib/apiClient/transport';
 import { forgetLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import {
   buildPendingUpdatePayload,
+  clearAdoptedSession,
   composerKeyForSession,
   discardPendingTopic,
   isPendingTopicId,
@@ -48,7 +49,6 @@ import {
   readPendingTopic,
   retryPendingTopicCreate,
   startPendingTopicCreate,
-  takeAdoptedSession,
   updatePendingTopicDraft,
   updatePendingTopicMeta,
   updatePendingTopicStagedFiles,
@@ -142,7 +142,7 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
 
     expect(composerKeyForSession('top_adopted_1')).toBe(entry.id);
     expect(peekAdoptedSession('top_adopted_1')?.id).toBe('top_adopted_1');
-    expect(takeAdoptedSession('top_adopted_1')?.id).toBe('top_adopted_1');
+    clearAdoptedSession('top_adopted_1');
     expect(peekAdoptedSession('top_adopted_1')).toBeNull();
     markPendingTopicAdopted(entry.id);
     discardPendingTopic(entry.id, api);
@@ -204,6 +204,22 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     updatePendingTopicStagedFiles(entry.id, true);
     discardPendingTopic(entry.id, api);
     resolveCreate(makeSession('ses_with_file'));
+    await entry.promise;
+
+    expect(discardEmptySession).not.toHaveBeenCalled();
+  });
+
+  it('preserves a pending topic left mid-POST with preserve=true (e.g. voice-only take)', async () => {
+    let resolveCreate!: (s: WorkbenchSession) => void;
+    const createSession = vi.fn(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
+    discardPendingTopic(entry.id, api, entry, { preserve: true });
+    resolveCreate(makeSession('ses_with_voice'));
     await entry.promise;
 
     expect(discardEmptySession).not.toHaveBeenCalled();

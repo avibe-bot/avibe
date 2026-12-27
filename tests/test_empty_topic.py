@@ -219,10 +219,16 @@ def test_cli_and_partner_topic_directories_filter_private_empty_before_paginatio
     assert pub_sid in listed_addrs
 
 
-def test_show_page_creation_blocks_other_principal_and_promotes_empty_topic(management_http, tmp_path):
+def test_show_page_creation_blocks_other_principal_and_promotes_empty_topic(management_http, monkeypatch, tmp_path):
     """GPT #4: ShowPageStore.ensure_active rejects other principals' private empty sessions and promotes creator's."""
     import pytest
     from core.show_pages import ShowPageError, ShowPageStore
+
+    monkeypatch.setattr(
+        ShowPageStore,
+        "_resolve_instance_ownership",
+        staticmethod(lambda: {"mode": "personal"}),
+    )
 
     pid = _enable_topics_and_project(tmp_path)
     owner = management_http("owner")
@@ -237,7 +243,7 @@ def test_show_page_creation_blocks_other_principal_and_promotes_empty_topic(mana
     assert exc_info.value.code == "session_not_found"
 
     page, created = store.ensure_active(sid, user_context=owner_ctx)
-    assert created is True and page["session_id"] == sid
+    assert created is True and page.session_id == sid
     # Now non-empty: cannot be silently discarded and visible to others.
     assert owner("DELETE", f"/api/sessions/{sid}/empty").get_json() == {"ok": True, "deleted": False}
 

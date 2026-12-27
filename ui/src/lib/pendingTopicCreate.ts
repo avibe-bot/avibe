@@ -22,7 +22,7 @@ import {
   subscribeLocalSnapshotPrincipal,
 } from '@/lib/localSnapshots';
 
-export const PENDING_TOPIC_PREFIX = '__new_';
+const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
 const LEGACY_ADDRESSEE_MARK = '::with:';
 
@@ -38,7 +38,7 @@ function draftStorageKeyFor(partner: string | null, projectId: string | null): s
  * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), and recovery for drafts
  * persisted when a failed pending creation is left before retrying.
  */
-export function takeLegacyNewTopicDraft(partner: string | null, projectId: string | null): string | null {
+function takeLegacyNewTopicDraft(partner: string | null, projectId: string | null): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
     const key = draftStorageKeyFor(partner, projectId);
@@ -106,6 +106,8 @@ export interface PendingTopicEntry {
   error: string | null;
   partnerGoneError: string | null;
   discarded: boolean;
+  /** Recorded when leaving with unsent input (e.g. voice-only take) so async completion keeps the session. */
+  preserve: boolean;
   adopted: boolean;
   promise: Promise<WorkbenchSession | null>;
 }
@@ -220,12 +222,6 @@ export function clearAdoptedSession(sessionId: string): void {
   adoptedSessionBySessionId.delete(sessionId);
 }
 
-export function takeAdoptedSession(sessionId: string): WorkbenchSession | null {
-  const session = adoptedSessionBySessionId.get(sessionId) ?? null;
-  if (session !== null) adoptedSessionBySessionId.delete(sessionId);
-  return session;
-}
-
 let pendingVoiceChecker: ((sessionId: string) => boolean) | null = null;
 
 export function registerPendingVoiceChecker(checker: (sessionId: string) => boolean): void {
@@ -244,9 +240,9 @@ export function openedEmptyTokenOf(session: WorkbenchSession | null | undefined)
     : undefined;
 }
 
-export function hasPendingUserState(entry: PendingTopicEntry | null | undefined): boolean {
+function hasPendingUserState(entry: PendingTopicEntry | null | undefined): boolean {
   if (!entry) return false;
-  if (entry.sending) return true;
+  if (entry.sending || entry.preserve) return true;
   if (entry.draftText.trim().length > 0) return true;
   if (entry.hasStagedFiles) return true;
   if (entry.pendingMeta && Object.keys(entry.pendingMeta).length > 0) return true;
@@ -416,6 +412,7 @@ export function startPendingTopicCreate({
     error: null,
     partnerGoneError,
     discarded: false,
+    preserve: false,
     adopted: false,
     promise: Promise.resolve(null),
   };
@@ -457,7 +454,10 @@ export function discardPendingTopic(
   if (!entry || entry.adopted || entry.sending) return;
   if (expectedEntry && entry !== expectedEntry) return;
   entry.discarded = true;
-  if (options?.preserve || hasPendingUserState(entry)) {
+  if (options?.preserve) {
+    entry.preserve = true;
+  }
+  if (entry.preserve || hasPendingUserState(entry)) {
     if (entry.status === 'resolved' && entry.session) {
       persistAbandonedEdits(entry, entry.session, api);
       adoptedKeyBySessionId.delete(entry.session.id);
