@@ -20,10 +20,10 @@ const { values } = parseArgs({
 if (!values.manifest) throw new Error("--manifest is required")
 const stayMs = Number(values["stay-ms"])
 const manifest = JSON.parse(await readFile(values.manifest, "utf8"))
-const { origin, restartUrl, pages } = manifest
+const { origin, remoteOrigin, restartUrl, pages } = manifest
 
-async function openAndCheck(browser, label, url, check) {
-  const context = await browser.newContext()
+async function openAndCheck(browser, label, url, check, contextOptions = {}) {
+  const context = await browser.newContext(contextOptions)
   const page = await context.newPage()
   const consoleErrors = []
   const pageErrors = []
@@ -340,28 +340,97 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
   }
 }
 
-async function checkOwnRouteNavigation(browser, engine, surface, baseUrl) {
+async function checkOwnRouteNavigation(browser, engine, surface, baseUrl, contextOptions = {}, tag = "11") {
   // Direct open with one parameter.
-  await openAndCheck(browser, `${engine}:11-route-1param:${surface}`, `${baseUrl}point?form=b`, async (page) => {
+  await openAndCheck(browser, `${engine}:${tag}-route-1param:${surface}`, `${baseUrl}point?form=b`, async (page) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
-  })
+  }, contextOptions)
   // Direct open with two parameters, then reload.
-  await openAndCheck(browser, `${engine}:11-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page, { reloadCleanly }) => {
+  await openAndCheck(browser, `${engine}:${tag}-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page, { reloadCleanly }) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
     await waitForText(page, "#route-view", "view=detail")
     const reloadResp = await reloadCleanly()
-    assert(reloadResp && reloadResp.status() === 200, `${engine}:11-route-reload:${surface}: expected 200, got ${reloadResp?.status()}`)
+    assert(reloadResp && reloadResp.status() === 200, `${engine}:${tag}-route-reload:${surface}: expected 200, got ${reloadResp?.status()}`)
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
     await waitForText(page, "#route-view", "view=detail")
-  })
+  }, contextOptions)
   // Direct open with trailing slash and parameter.
-  await openAndCheck(browser, `${engine}:11-route-slash:${surface}`, `${baseUrl}point/?form=c`, async (page) => {
+  await openAndCheck(browser, `${engine}:${tag}-route-slash:${surface}`, `${baseUrl}point/?form=c`, async (page) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=c")
+  }, contextOptions)
+}
+
+async function openRedirectSample(browser, url, contextOptions = {}) {
+  const context = await browser.newContext(contextOptions)
+  await context.route("https://backend.test/**", (route) =>
+    route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: "<!doctype html><h1>Auth Stub</h1>" })
+  )
+  const page = await context.newPage()
+  const pageErrors = []
+  let firstResp = null
+  let firstReqHeaders = null
+  page.on("pageerror", (err) => { pageErrors.push(String(err)) })
+  page.on("response", (res) => {
+    if (!firstResp && res.url() === url) {
+      firstResp = {
+        status: res.status(),
+        location: res.headers()["location"] ?? "",
+        contentType: (res.headers()["content-type"] ?? "").toLowerCase(),
+        request: res.request()
+      }
+    }
   })
+  try {
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    if (firstResp?.request) {
+      firstReqHeaders = await firstResp.request.allHeaders().catch(() => null)
+    }
+    const finalUrl = page.url()
+    assert.deepEqual(pageErrors, [], `page errors on ${url}`)
+    return {
+      status: firstResp?.status ?? 0,
+      location: firstResp?.location ?? "",
+      contentType: firstResp?.contentType ?? "",
+      finalUrl,
+      reqHeaders: firstReqHeaders
+        ? {
+            accept: firstReqHeaders["accept"] ?? "",
+            secFetchDest: firstReqHeaders["sec-fetch-dest"] ?? "",
+            secFetchMode: firstReqHeaders["sec-fetch-mode"] ?? ""
+          }
+        : null
+    }
+  } finally {
+    await context.close()
+  }
+}
+
+async function checkWildcardRedirectParity(browser, engine, kind, baseUrl, exactLocation) {
+  const routes = [
+    ["1param", `${baseUrl}point?form=b`],
+    ["2params", `${baseUrl}point?form=b&view=detail`],
+    ["slash", `${baseUrl}point/?form=c`]
+  ]
+  for (const [suffix, url] of routes) {
+    const label = `${engine}:13-wildcard-${kind}-${suffix}`
+    const htmlRes = await openRedirectSample(browser, url)
+    const wildRes = await openRedirectSample(browser, url, { extraHTTPHeaders: { Accept: "*/*" } })
+    assert.equal(htmlRes.status, 302, `${label}: baseline text/html expected 302, got ${JSON.stringify(htmlRes)}`)
+    assert.equal(wildRes.status, 302, `${label}: Accept:*/* expected 302 matching text/html, got ${JSON.stringify(wildRes)}`)
+    if (exactLocation) {
+      assert.equal(wildRes.location, htmlRes.location, `${label}: redirect Location mismatch (${wildRes.location} vs ${htmlRes.location})`)
+    } else {
+      const htmlTarget = new URL(htmlRes.location)
+      const wildTarget = new URL(wildRes.location)
+      assert.equal(wildTarget.origin + wildTarget.pathname, htmlTarget.origin + htmlTarget.pathname, `${label}: redirect target mismatch`)
+      assert(wildTarget.searchParams.get("state"), `${label}: missing state param in wildcard redirect`)
+    }
+    console.log(`PASS ${label} (status=302 wild=${JSON.stringify(wildRes.reqHeaders)})`)
+  }
 }
 
 async function checkOwnRouteFetch(browser, engine, surface, baseUrl) {
@@ -462,13 +531,44 @@ try {
   }
   assert.deepEqual(routeAndNotFoundFailures, [], "Route fetch or not-found window checks failed")
 
+  // Case 13: same route openings as Case 11 with Accept: */* and the browser's
+  // own Sec-Fetch headers across /show, public /p, limited /p, and signed-out /show.
+  const wildcardFailures = []
+  for (const [browser, engine] of [[chromiumBrowser, "chromium"], [webkitBrowser, "webkit"]]) {
+    for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
+      try {
+        await checkOwnRouteNavigation(
+          browser,
+          engine,
+          surface,
+          `${origin}${pages.own_routes[pathKey]}`,
+          { extraHTTPHeaders: { Accept: "*/*" } },
+          "13-wildcard"
+        )
+      } catch (err) {
+        wildcardFailures.push(`${engine}:13-wildcard:${surface}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    try {
+      await checkWildcardRedirectParity(browser, engine, "limited", `${remoteOrigin}${pages.limited_routes.publicPath}`, false)
+    } catch (err) {
+      wildcardFailures.push(`${engine}:13-wildcard:limited: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
+      await checkWildcardRedirectParity(browser, engine, "signed-out", `${remoteOrigin}${pages.own_routes.showPath}`, true)
+    } catch (err) {
+      wildcardFailures.push(`${engine}:13-wildcard:signed-out: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  assert.deepEqual(wildcardFailures, [], "Wildcard Accept navigation parity checks failed")
+
   // Case 9: shared page /p/... left open for a minute in Chromium and WebKit in parallel.
   const stayUrl = `${origin}${pages.stay_open.publicPath}`
   await Promise.all([
     checkStayOpen(chromiumBrowser, "chromium", stayUrl),
     checkStayOpen(webkitBrowser, "webkit", stayUrl)
   ])
-  console.log("All Show Page browser checks passed (Chromium 1-12, WebKit 1, 6, 9, 11, 12).")
+  console.log("All Show Page browser checks passed (Chromium 1-13, WebKit 1, 6, 9, 11-13).")
 } finally {
   await Promise.allSettled([chromiumBrowser.close(), webkitBrowser.close()])
 }
