@@ -21,6 +21,11 @@ A partner's room begins with `Topic`, an input no person typed with `Harness`,
 any other with `Now` (`Input` where the time is switched off). `quotes …` is
 always the last fact. A message named by its number brings its first words.
 
+A line also says in which Project the topic stands (`in Project avibe (/path)`)
+with its first input, and `now in Project …` or `now in no Project` with the next
+input after a move, whoever writes it, and never again: the working directory
+does not follow a move (`storage/topic_place.py`).
+
 A sentence that explains a fact (voice, unread, late, no reply needed, how to
 write back, how to name a topic) stands on a line of its own below it, and a
 topic's title in the line, only while the model does not see it any more: once in
