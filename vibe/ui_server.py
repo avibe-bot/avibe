@@ -4433,7 +4433,7 @@ class _ShowOpeningLog:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or scope['method'] not in ('GET', 'HEAD') or not scope['path'].startswith(('/show/', '/p/')):
             return await self.app(scope, receive, send)
-        started, status = time.monotonic(), 500
+        started, status = time.monotonic(), 'no_response'
 
         async def capture(message):
             nonlocal status
@@ -4460,7 +4460,7 @@ class _ShowOpeningLog:
         if dest in ('script', 'image', 'style', 'font', 'worker'):
             return
         if name and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
-            session = state.get('show_session')
+            session = state.get('show_session') if status != 'no_response' else None
             if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
                                     and await is_page_file(paths.get_show_page_dir(session), name)):
                 return

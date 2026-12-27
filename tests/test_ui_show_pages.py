@@ -13165,6 +13165,14 @@ def test_show_opening_asgi_privacy_and_cap(monkeypatch, caplog):
     asyncio.run(run())
     lines = _opening_lines(caplog)
     assert len(lines) == 11 and 'skipped=3' in lines[-1]
+
+    async def cancelled(scope, receive, send):
+        raise asyncio.CancelledError
+
+    wrapped = ui_server._ShowOpeningLog(cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hit('point'))
+    assert 'status=no_response' in _opening_lines(caplog)[-1]
     assert r'name=x\ny.ext status=403 accept=none mode=none dest=iframe client=ios via=direct' in lines[0]
     assert 'name=<redacted>' in lines[1] and 'client=desktop' in lines[1]
     assert 'dest=other client=other' in lines[2] and 'accept=other' in lines[3]
