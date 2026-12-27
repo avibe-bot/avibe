@@ -9968,7 +9968,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     ),
                     data={"thread_error_fields": dict(outcome.thread_error_fields)} if thread_attempt and outcome.thread_error_fields else None,
                     local_error_detail=format_os_errno(outcome.os_errno),
-                    status=decision.downstream_status or (
+                    # Preserve a definite size refusal for Vibey's byte ladder. Other callers still see
+                    # the generic request error, and Source settlement does not change.
+                    status=413 if (backend == "vibey" and outcome.http_status == 413
+                                   and decision.error_code == "upstream_request_invalid") else decision.downstream_status or (
                         outcome.http_status
                         if outcome.http_status is not None and 400 <= outcome.http_status <= 599
                         else 502
