@@ -11,6 +11,11 @@ from core.agent_core.harness.projection import context_view
 from core.agent_core.messages import ToolCallBlock, ToolResultMessage, UserMessage
 
 
+def covered(overlap):
+    return len(overlap) == 2 and all(any(row[k] > 0 for row in overlap)
+                                     for k in ('inputs', 'replies', 'sent', 'acts', 'results'))
+
+
 class Inventory:
     def __init__(self):
         self.expected = {}
@@ -18,6 +23,7 @@ class Inventory:
         self.results = {}
         self.inputs = {}
         self.points = []
+        self.during = {}
         self.script = []
 
     def plan(self, mid, head, script, replies):
@@ -27,11 +33,19 @@ class Inventory:
         self.script = list(replies)
         self.expected.update(script.expected)
 
+    def admit(self, mid, job):
+        if job is not None and not job.task.done():
+            self.during['input', mid] = job.base.point
+
     def observe(self, event, job):
-        if job is not None:
+        if job is not None and not job.task.done():
             point = job.base.point
             if not self.points or self.points[-1] != point:
                 self.points.append(point)
+            if isinstance(event, MessageCommitted):
+                self.during['response', event.message_id] = point
+            if isinstance(event, ToolFinished):
+                self.during['tool_result', event.event_id] = point
         if isinstance(event, MessageCommitted):
             if not self.script:
                 raise Halt('unplanned response')
@@ -67,8 +81,10 @@ class Inventory:
         folds = [r.context_seq for r in rows if r.kind == 'compaction']
         if len(folds) != 2 or len(self.points) != (2 if early else 0):
             raise Halt('unobserved boundary')
-        counts = Counter(inputs=0, replies=0, sent=0, acts=0, results=0, lost=0, duplicates=0, reordered=0, cleared=0)
+        overlap = []
         for point, end in zip(self.points, folds):
+            counts = Counter(inputs=0, replies=0, sent=0, acts=0, results=0, lost=0, duplicates=0, reordered=0, cleared=0)
+            active_calls = set()
             if point >= end:
                 raise Halt('wrong boundary')
             want = [r for r in ordered if point < r.context_seq < end]
@@ -82,18 +98,20 @@ class Inventory:
             if got != expected:
                 raise Halt('concurrent history mismatch')
             for original, (row, shown) in zip(want, seen, strict=True):
+                active = self.during.get((row.kind, row.row_id)) == point
                 if isinstance(shown, UserMessage):
-                    counts['inputs'] += 1
+                    counts['inputs'] += int(active)
                 elif isinstance(shown, ToolResultMessage):
-                    counts['results'] += 1
+                    if active and shown.tool_call_id in active_calls:
+                        counts['results'] += 1
+                        counts['sent' if shown.tool_call_id.endswith('_say') else 'acts'] += 1
                     if row.row_id in view.edited:
                         counts['cleared'] += 1
                         continue  # whole outcome independently verified in durable history
-                else:
+                elif active:
                     counts['replies'] += 1
-                    for c in shown.content:
-                        if isinstance(c, ToolCallBlock):
-                            counts['sent' if c.id.endswith('_say') else 'acts'] += 1
+                    active_calls.update(c.id for c in shown.content if isinstance(c, ToolCallBlock))
                 if shown.content != original.message.content:
                     raise Halt('concurrent body changed')
-        return dict(counts)
+            overlap.append(dict(counts))
+        return dict(covered=early and covered(overlap), folds=overlap)

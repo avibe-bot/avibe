@@ -22,7 +22,7 @@ class Clock:
 
     def left(self, end):
         w,m = self.now()
-        return min(end-w, (end-self.start[0]) - (m-self.start[1]))
+        return min(end-w, (end-self.start[0]) - (m-self.start[1])) - 2
 
     def require(self, end, seconds=0):
         if self.left(end) <= seconds: raise Halt('past admission cutoff')

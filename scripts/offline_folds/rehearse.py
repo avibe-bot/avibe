@@ -71,6 +71,11 @@ async def run():
                 data['capabilities']['context_price_steps'] = [272000]
             return data
 
+        async def transport(self, request):
+            if self.sent % 10 in (5, 7):
+                await asyncio.sleep(3)  # hold the first response of each private fold
+            return await super().transport(request)
+
         def reply(self):
             self.scratch = root / str((self.sent-1)//5) / 'scratch'
             return super().reply()
@@ -94,10 +99,17 @@ async def run():
     await trial.prepare()
     assert not box.sent
     try:
-        result = await trial.once(box, Clock(), lambda: True, 'synthetic')
+        from inventory import covered
+        result = await trial.once(box, Clock(), lambda: True, 'synthetic', release=lambda: True)
         print('PROOF final', result, 'retired', box.retired, 'requests', box.sent, flush=True)
         assert result.complete and result.drained and result.issued == box.sent == 30
-        assert len(trial._answers) == 3 and box.retired == box.completed
+        assert len(trial._answers) == 3 and box.retired == box.completed == 334
+        for family in trial.families:
+            rows = family['arms'][1]['concurrent']['folds']
+            assert covered(rows)
+            for missing in ('inputs', 'replies', 'sent', 'acts', 'results'):
+                assert not covered([{**row, missing: 0} for row in rows])
+        print('PROOF overlap negative controls 15/15', flush=True)
     finally:
         for i, item in enumerate(trial.families):
             print('PROOF arm', i, item, flush=True)

@@ -192,6 +192,8 @@ class Playback:
         tid = f'trial_{self.chain}_{self.k:04d}'
         at = datetime(2026, 12, t.day, *map(int, t.at.split(':')), 20, tzinfo=ZONE)
         mid, n = await asyncio.to_thread(admit, self.engine, t.his, at, tid)
+        if not final:
+            self.inventory.admit(mid, self.bound.lane._jobs.get(SID))
         head = AgentInputMetadata(workbench_owner=True, speaks_by_send=not final,
                                   room=None if final else RoomInputEntry(BOT, n, None, None)).render(t.his, None, now=at)
         if self.k == 1:

@@ -58,12 +58,14 @@ class Trial:
                                    input=sum(n for _, n in calls), matched=len(calls)))
         return body
 
-    async def _run(self, controller, budget, allowed, generation):
+    async def _run(self, controller, budget, allowed, generation, release):
         if order() != tuple(range(6)) or len(CASES) != 3:
             budget.stop('wrong schedule')
         budget.check()
-        approved = RowPin(generation).consume(allowed)
+        approved = RowPin(generation).consume(release)
         try:
+            if release() is not True:
+                budget.stop('late release')
             for family, (model, *_) in zip(self.families, CASES.values(), strict=True):
                 if model not in approved:
                     family['state'] = 'missing'
@@ -71,7 +73,7 @@ class Trial:
                 await self._series(op, budget)
         finally:
             approved.clear()
-        return len(self._answers) == 3
+        return len(self._answers) == 3 and all(f['arms'][1]['concurrent']['covered'] for f in self.families)
 
     async def _series(self, op, budget):
         for index, family in enumerate(self.families):
@@ -92,14 +94,14 @@ class Trial:
                 if family['state'] == 'running':
                     family['state'] = 'failed'
 
-    async def once(self, controller, clock, allowed, generation):
+    async def once(self, controller, clock, allowed, generation, *, release):
         if self.started or not self.prepared:
             raise Halt('not armed')
         self.started = True
         status = budget = None
         try:
             budget = Budget(self.root, clock)
-            status = await supervise(self._run(controller, budget, allowed, generation), budget, allowed,
+            status = await supervise(self._run(controller, budget, allowed, generation, release), budget, allowed,
                                      lambda: self.joined and self.closed)
             return status
         finally:
