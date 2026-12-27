@@ -112,6 +112,31 @@ async def test_a_chat_that_is_only_called_like_a_partner_goes_by_its_own_id(chat
 
 
 @pytest.mark.asyncio
+async def test_there_it_changes_a_message_and_puts_an_emoji_by_its_own_id_too(chat, monkeypatch):
+    """The command line and the service take both of its names. A partner's full id stays a letter to itself."""
+    from tests.test_room_revisions import _call
+    from tests.test_vibey_agent import _insert_session
+    from vibe.cli_send import _is_own_room
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+    for sid, name, own in (('ses_vibey', 'vibey', True), ('ses_main', 'main', False)):
+        send(owner, sid, 'What is left?')
+        tid = await begin(engine, wakes[-1], tid=f'turn_{sid}')
+        with engine.connect() as conn:
+            asked = room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])
+        _, word = await step(engine, tid, 'a', address=sid if own else name, words='Two things', person=sid)
+        said = word.ref.partition('/')[2]
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        assert _is_own_room(name) and _is_own_room(sid) is own
+        assert _react(engine, sid, f'{sid}/{asked}')['changed'] is own
+        assert _call(engine, f'{sid}/{said}', 'Three things', session=sid)['changed'] is own
+        assert _call(engine, f'{name}/{said}', 'Four things', session=sid)['changed']
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
