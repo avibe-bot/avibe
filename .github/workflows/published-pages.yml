@@ -6,14 +6,14 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE_REVISION: 85421efddc4f4e2792a50fe3718e39304d154663
+  SOURCE_REVISION: e8406fdde1b97a74ce5a4061f15e6b8389b0d217
   TARGET_DIGEST: trial
 jobs:
   pages:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     steps:
