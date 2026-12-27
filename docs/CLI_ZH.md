@@ -397,8 +397,8 @@ vibe data query --sql-file query.sql --limit 50
 
 | 视图 | 列 | 含义 |
 | --- | --- | --- |
-| `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。 |
-| `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。 |
+| `digests` | `session_id`、`title`、`agent_name`、`last_active_at`、`parent_session_id`、`digest_at`、`mind`、`memo`、`now`、`text`、`backend` | 每个有内容的 Session 一行：它在做什么、进展到哪里。写过压缩摘要的 Vibey Session 给出最新一份摘要里的记忆，写于 `digest_at`：`mind`（心智：为谁、为什么，目标，关键决定，经验）、`memo`（备忘：保留的用户原话）、`now`（现场：进度与下一步），`text` 是三者合在一起。其他 Session 的 `text` 是它的第一条输入和最新一条回复。对于伙伴的话题，`agent_name` 和 `backend` 取自负责回答的伙伴。 |
+| `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。对于伙伴的话题，`agent_name` 和 `backend` 取自负责回答的伙伴。 |
 | `transcript` | `session_id`、`at`、`topic`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number`、`context_seq` | 所有有正文的消息，`at` 是送达时间。伙伴的 `session_id` 包含它的主话题和其他全部话题；`topic` 说明在哪里：`top...`，主话题是它的 handle，普通 Session 为 `NULL`。话题自己的 ID 也可以当作 `session_id` 使用。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`；`context_seq` 是输入或回复在 Session 上下文里的位置。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
@@ -679,6 +679,9 @@ vibe screenshot --json
 ```bash
 vibe session list                       # 未归档会话，默认每页 20 条，按最近活跃倒序
 vibe session list --type slack          # 按平台过滤（avibe = Web/Workbench）
+vibe session list --q "Release"         # 按标题子串过滤（不区分大小写），同时包含可读的伙伴话题
+vibe session list --mine                # 在 Agent shell 内，与调用方交换过 Run 的会话
+vibe session list --project "Release"  # 指定项目内的活跃会话与可读伙伴话题（按名称或 id）
 vibe session list --page 2 --limit 50   # 第 2 页，每页 50 条（最多 100）
 vibe session get                        # 在 Avibe Agent shell 内查看调用方 Session
 vibe session get --session-id sesk8m4q2p7x                   # 其他会话的完整明细
@@ -693,6 +696,8 @@ vibe session queue list --session-id sesk8m4q2p7x            # 按 FIFO 顺序�
 vibe session queue remove msg_queued123 --session-id sesk8m4q2p7x
 vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的队头
 ```
+
+`--mine` 与 `--project` 互斥，两者都可与 `--type` 或 `--q` 组合。`--q TITLE` 按标题子串过滤（不区分大小写）。带有 `--project` 或 `--q`（且未带 `--mine`）时，结果同时包含调用方按话题列表规则可读的活跃伙伴话题；`--mine` 保持不变。
 
 除 `list` 外，每个命令都作用于一个 Session：`--session-id`，或在 Avibe Agent shell
 内默认的调用方 Session（见 [语法](#语法)）。加上 `--if-untitled` 时，`update --title`
@@ -867,6 +872,7 @@ vibe topic new --title 'Voice cards' <<'MSG_END'
 The first two drafts are ready.
 MSG_END
 vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
 vibe topic archive topk7m2x9qf4c
@@ -880,6 +886,8 @@ vibe topic restore topk7m2x9qf4c
 - `new` 用第一句话打开一个话题。这句话算未读，并像普通消息一样通知用户；伙伴的主对话里会有一行通往这个
   话题。如果这句话被拒绝，话题也不会打开。不带 `--project` 时话题不在任何项目里，只有管理这台 Avibe 的人能看到；放进
   其他人能阅读的项目，他们也能读到这个话题，回答里会说明。
+- `title` 给伙伴自己的话题起名。加上 `--if-untitled` 时，只在用户和伙伴都尚未起名时写入；
+  否则报告未修改并显示保留的原标题。
 - `archive` 结束一个话题：它离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
   命令会说明是谁在什么时候结束的。
 - 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
@@ -1014,6 +1022,22 @@ Run 记录替换它；旧记录中的 callback 字段仍可读取。
 对于新建或 fork 的 Session，如果希望 Run 结束后释放 Agent runtime，同时保留
 Session、transcript 和 Run 记录，可以使用 `--close-after`。它不能和
 `--session-id` 一起使用，因为现有 Session 自己管理 runtime 生命周期。
+
+### `vibe project`
+
+列出、查看、创建和更新本地项目（Project）。
+
+```bash
+vibe project list
+vibe project show avibe
+vibe project create avibe --path ~/Projects/avibe --description 'Local-first Agent OS'
+vibe project update avibe --description 'Updated description'
+```
+
+- `list` 分页列出活跃项目（`--page`、`--limit`）。
+- `show` 按名称或 id 显示一个项目，并在 `recent_sessions` 中附带最近最多 10 条活跃会话与可读伙伴话题。
+- `create` 注册已有目录（`--path`）或新建 `~/Projects/<name>`。
+- `update` 修改 `--name`、`--path` 或 `--description`（传空字符串可清除描述）。
 
 ### `vibe bot`
 
