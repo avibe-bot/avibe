@@ -176,11 +176,20 @@ export const postLettersJson = <TRefusal extends { error: string }>(
     ),
   );
 
-/** Files of an ordinary mail by name and size. Their place on that computer is never told. */
+/** A file of an ordinary mail. Its place on that computer is never told. */
+export interface LetterFile {
+  name: string;
+  size: number;
+  /** Its name under `/api/media/`. Null when the file is no longer there. */
+  id: string | null;
+  /** Set only for a picture, by its own bytes: its size in points. */
+  picture: { width: number; height: number } | null;
+}
+
 export interface LetterAttachments {
   /** There was more than came along. With no text and no file: the mail could not be read. */
   cut: boolean;
-  files: { name: string; size: number }[];
+  files: LetterFile[];
   missing: { name: string; size: number | null }[];
   /** How many files beyond `missing` stayed behind. */
   moreMissing: number;
@@ -193,7 +202,13 @@ export function parseLetterAttachments(raw: Record<string, unknown>): LetterAtta
   };
   return {
     cut: raw.cut === true,
-    files: parseItems(raw.files, file).map((item) => ({ name: item.name, size: item.size ?? 0 })),
+    files: parseItems(raw.files, (item): LetterFile | null => {
+      const known = file(item);
+      if (!known || !isRecord(item)) return null;
+      const id = typeof item.id === 'string' && /^letter_[0-9A-Z]{26}_[0-9]{1,2}$/.test(item.id) ? item.id : null;
+      const width = wholeNonNegInt(item.width), height = wholeNonNegInt(item.height);
+      return { name: known.name, size: known.size ?? 0, id, picture: id && width && height ? { width, height } : null };
+    }),
     missing: parseItems(raw.missing, file),
     moreMissing: wholeNonNegInt(raw.more_missing) ?? 0,
   };

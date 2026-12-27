@@ -360,7 +360,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(within(dialog).getByText('往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
     await waitFor(() => expect((within(dialog).getByLabelText('它的名字') as HTMLInputElement).value).toBe('helper'));
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
-    expect(await screen.findByText('谁都能写信给它。陌生人的信不叫醒它。')).toBeTruthy();
+    expect(await screen.findByText('谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 1 MB 左右。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
     expect(await screen.findByText(/普通邮件的寄信人不会收到提醒/)).toBeTruthy();
     view.unmount();

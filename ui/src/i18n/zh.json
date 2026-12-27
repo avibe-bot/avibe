@@ -10795,7 +10795,7 @@
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",
         "retry": "重试",
-        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。",
+        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 1 MB 左右。",
         "takenNote": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "addName": {

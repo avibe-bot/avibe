@@ -532,6 +532,7 @@ export function QuietLetterView({
         subject={letter.subject}
         text={letter.text}
         attachments={outside}
+        veiled={box === 'quiet'}
         more={letter.more}
         onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
         actions={actions}

@@ -172,7 +172,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     before = tuple_(c.date, c.id) < (row.date, row.id)
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
-    full = conn.execute(select(c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
+    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),

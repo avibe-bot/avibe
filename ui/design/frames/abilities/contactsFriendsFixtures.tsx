@@ -305,7 +305,7 @@ function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
     ...base, id: 'ol_wang', address: 'wang@harbor.example', to: outsideTo(d, 'pm'), at: '2026-12-24T14:00:00Z', reason: 'outside',
     more: 1, older: 'ol_older', subject: d('想对一下周五的验收', 'About Friday\u2019s sign-off'),
     outside: {
-      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416 }],
+      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416, id: 'letter_00000000000000000000000001_0', picture: null }],
       missing: long ? [{ name: d('现场照片.zip', 'site-photos.zip'), size: 9437184 }] : [], moreMissing: 0,
     },
     text: d('你好，我是 Harbor 的王工。周五的验收我来对接，清单在这里：\n验收清单 (https://harbor.example/list/12)\n\n看完回我一声就行。',

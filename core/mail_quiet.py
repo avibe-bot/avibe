@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, select, tuple_
 
-from core import mail, mail_key_notices
+from core import mail, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -94,7 +94,7 @@ def _facts(row):
     if not row.outside:
         return {}
     facts = json.loads(row.outside)
-    return dict(cut=facts["cut"], files=[dict(name=f["name"], size=f["size"]) for f in facts["files"]],
+    return dict(cut=facts["cut"], files=[mail_files.shown(row.id, n, file) for n, file in enumerate(facts["files"])],
                 missing=facts["missing"], more_missing=facts["more"])
 
 

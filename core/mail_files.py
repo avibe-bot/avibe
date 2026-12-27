@@ -1,7 +1,7 @@
 """What came with ordinary mail, as private files beside the database: one directory for each letter.
 
 A directory without a letter goes with the next sweep, whatever removed the letter. Nothing here
-opens, unpacks or runs a file; whose it is and what it says is told where the letter is shown.
+unpacks, decodes or runs a file; whose it is and what it says is told where the letter is shown.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import time
 import unicodedata
 from pathlib import Path
@@ -20,7 +21,9 @@ from core.private_fs import ensure_private_directory
 from storage.models import mail_letters as letters
 
 SHOWN = 16 * 1024  # Bytes of a letter's text that a partner is shown at once. The rest is one of its files.
+PIXELS = 50_000_000  # The largest a phone takes itself. A page can die of a larger one, so that is a file like any other.
 _GRACE = 3600
+_FILE = re.compile(r"letter_([0-9A-Z]{26})_([0-9]{1,2})")
 _TAKEN = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?\Z", re.I)  # Names of devices on Windows.
 _UNSEEN = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 logger = logging.getLogger(__name__)
@@ -70,6 +73,73 @@ def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
 
     whole = write("letter.txt", text.encode()) if long else None
     return [dict(name=f.name or "file", type=f.type, size=len(f.data), path=write(f.name, f.data)) for f in files], whole
+
+
+def named(token: str) -> tuple[str, int] | None:
+    """The letter and the place among its files, if this is the name of such a file on a page. It opens nothing by itself."""
+    found = _FILE.fullmatch(token)
+    return (found[1], int(found[2])) if found else None
+
+
+def place(uid: str, file: dict) -> Path:
+    """Always in the letter's own directory, whatever its row says."""
+    return root().resolve() / uid / Path(file["path"]).name
+
+
+def shown(uid: str, n: int, file: dict) -> dict:
+    """What a page may know of one file. Without `id` it is no longer there."""
+    facts = dict(name=file["name"], size=file["size"])
+    try:
+        with open(place(uid, file), "rb") as data:
+            facts["id"], seen = f"letter_{uid}_{n}", picture(data)
+    except OSError:
+        return facts
+    return facts | dict(width=seen[1], height=seen[2]) if seen else facts
+
+
+def picture(data) -> tuple[str, int, int] | None:
+    """Type, width and height by the picture's own first bytes, never by what the mail calls it. Decodes nothing."""
+    head = data.read(30)
+    if len(head) < 30:
+        return None  # No picture is that short, and nothing below has to ask again.
+    try:
+        if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+            kind, size = "image/png", struct.unpack_from(">II", head, 16)
+        elif head[:6] in (b"GIF87a", b"GIF89a"):
+            kind, size = "image/gif", struct.unpack_from("<HH", head, 6)
+        elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            kind, size = "image/webp", _webp(head)
+        elif head[:3] == b"\xff\xd8\xff":
+            kind, size = "image/jpeg", _jpeg(data)
+        else:
+            return None
+    except struct.error:
+        return None
+    return (kind, *size) if size and 0 < size[0] * size[1] <= PIXELS else None
+
+
+def _webp(head: bytes):
+    if head[12:16] == b"VP8X":
+        return tuple(int.from_bytes(head[at:at + 3], "little") + 1 for at in (24, 27))
+    if head[12:16] == b"VP8L" and head[20] == 0x2F:
+        bits, = struct.unpack_from("<I", head, 21)
+        return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+    if head[12:16] == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+        return tuple(side & 0x3FFF for side in struct.unpack_from("<HH", head, 26))
+    return None
+
+
+def _jpeg(data):
+    data.seek(2)
+    for _ in range(1000):  # Each step is one segment. The size stands in the one that begins the frame.
+        mark, kind, length = struct.unpack(">BBH", data.read(4))
+        if mark != 0xFF or length < 2:
+            return None
+        if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
+            _, high, wide = struct.unpack(">BHH", data.read(5))
+            return wide, high
+        data.seek(length - 2, os.SEEK_CUR)
+    return None
 
 
 def sweep(engine) -> None:

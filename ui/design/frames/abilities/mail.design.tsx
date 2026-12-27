@@ -6,6 +6,7 @@ import { bot, type WorkbenchFixtures } from '../../shell/fixtures';
 import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
+import chartUrl from '../../assets/weekly-messages-chart.svg';
 import { MailDeskScene, MailPhoneScene, type MailCase } from './mailScenes';
 
 const shellBots = [
@@ -13,7 +14,7 @@ const shellBots = [
   bot('pm', '产品经理', '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 }),
   bot('cso', '首席安全官', '依赖与权限的安全审计', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
 ];
-/** What `/api/mail/friends/read` answers for the letter the frames open: ordinary mail with two files, to a partner. */
+/** What `/api/mail/friends/read` answers for the letter the frames open: ordinary mail with two files and a picture, to a partner. */
 const openedLetter = {
   '/api/mail/friends/read?id=frd_chen&bot=pm': {
     id: 'ltr_3',
@@ -32,12 +33,14 @@ const openedLetter = {
     proof: 'domain',
     cut: false,
     files: [
-      { name: '服务协议-修订稿-v3.docx', size: 482_113 },
-      { name: '批注对照表.pdf', size: 1_204_877 },
+      { name: '服务协议-修订稿-v3.docx', size: 482_113, id: 'letter_00000000000000000000000003_0' },
+      { name: '修改处.png', size: 86_412, id: 'letter_00000000000000000000000003_2', width: 960, height: 540 },
+      { name: '批注对照表.pdf', size: 304_877, id: 'letter_00000000000000000000000003_1' },
     ],
     missing: [],
     more_missing: 0,
   },
+  '/api/media/letter_00000000000000000000000003_2': chartUrl,
 };
 const fixtures: WorkbenchFixtures = workbenchFixtures(
   { ...(teamFixtures.api as Record<string, unknown>), '/api/config': { ...settingsConfig, language: undefined }, ...openedLetter },

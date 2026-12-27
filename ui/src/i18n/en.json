@@ -10795,7 +10795,7 @@
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry",
-        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it. An ordinary mail can bring about 1 MB, files included.",
         "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {

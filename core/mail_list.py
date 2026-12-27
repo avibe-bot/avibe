@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
-from core import mail, mail_friend_settings as settings, mail_people, mail_quiet
+from core import mail, mail_files, mail_friend_settings as settings, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
@@ -97,6 +97,19 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, stra
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
     rows = [_row(row, names) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
     return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None)
+
+
+def file(conn, book, token, *, strangers=True) -> dict:
+    """One file of a letter that stands in this list, and of no other."""
+    named = mail_files.named(token)
+    if not named:
+        raise MailError("changed")
+    c, (uid, n) = letters.c, named
+    if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
+        facts = json.loads(conn.scalar(select(c.outside).where(c.id == uid)) or "{}")
+        if n < len(facts.get("files", ())):
+            return dict(path=str(mail_files.place(uid, facts["files"][n])))
+    raise MailError("changed")
 
 
 def _row(row, names) -> dict:
