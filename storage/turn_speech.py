@@ -87,28 +87,28 @@ def _learnt_the_old_way(conn, session_id) -> str | None:
     from storage.agent_transcript import fork_link
 
     t, d, m = session_turns.c, message_deliveries.c, messages.c
-    until, scripts, shown = None, False, False
+    until, scripts = None, False
     for _ in range(20):  # A fork of a fork of a fork.
-        turns = select(t.id, t.terminal_evidence_json).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted')
+        turns = select(t.id, t.terminal_evidence_json, t.created_at).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted')
         if until is not None:
             turns = turns.where(select(m.id).where(d.id == t.initial_delivery_id, m.id == d.message_id, m.context_seq <= until).exists())
+        first = None  # The earliest answer to a script: what was shown since proves nothing.
         for back in range(20):
             last = conn.execute(turns.order_by(t.created_at.desc()).limit(1).offset(back)).first()
             if last is not None and json.loads(last[1]).get('speaks_by_send') is True:
                 return 'asker' if scripts else None
-            if last is None or not _for_its_asker(conn, last[0]):
+            if last is not None and _for_its_asker(conn, last[0]):
+                scripts, first = True, last[2]
+            elif _showed_finals(conn, session_id, until, first):
+                return 'final'
+            elif last is None:
                 break
-            scripts = True
         else:
-            return 'asker'  # Nobody knows what was before so many: the sentence that is true in any case.
-        shown = shown or _showed_finals(conn, session_id, until)
-        link = fork_link(conn, session_id)
-        # Where all it did itself was to answer scripts, what it took along tells whether that was the way. And a silent
-        # Turn of its own said nothing.
-        if not link or shown and not (scripts and last is None):
+            return 'asker' if scripts else None  # Nobody knows what was before so many: only what is true in any case.
+        if not (link := fork_link(conn, session_id)):
             break
         session_id, until = link[0], link[1] if until is None else min(until, link[1])
-    return 'final' if shown else None
+    return 'final' if scripts else None  # It has only ever answered scripts: then those are its earlier ones.
 
 
 def _for_its_asker(conn, turn_id) -> bool:
@@ -183,13 +183,16 @@ def take_transition(conn: Connection, turn: dict) -> dict:
     return {'speaking_transition': facts['pending'] == 'final' or 'again'} if news else {}
 
 
-def _showed_finals(conn, session_id, until=None) -> bool:
-    """``until``: only those a fork took along. A word that was sent is none, and has no place in the memory of its Session."""
+def _showed_finals(conn, session_id, until=None, before=None) -> bool:
+    """``until``: only those a fork took along. ``before``: only those from before it began to answer scripts.
+    A word that was sent is none, and has no place in the memory of its Session."""
     m, a = messages.c, agent_messages.c
     sent = select(a.number).where(a.room_message_id == m.id, a.sender_turn_id.is_not(None)).exists()
     prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')), ~sent)
     if until is not None:
         prior = prior.where(m.context_seq <= until)
+    if before is not None:
+        prior = prior.where(m.created_at < before)
     return conn.scalar(prior.limit(1)) is not None
 
 

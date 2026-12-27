@@ -372,9 +372,7 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
     assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
-    # One that did nothing itself but answer a script goes by what it took along, and by its own answer where that is nothing.
-    for source, upto, way in ((sid, heard, 'asker'), (early, 1, 'final'), (new, 0, 'final')):
-        name = fork(f'sesscript{upto}', source, upto)
+    async def answer_a_script(name):
         send(owner, name, 'From a script', key=name)
         with engine.begin() as conn:
             conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
@@ -383,11 +381,18 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
         with engine.begin() as conn:
             assert not turn_speech.marked(conn, ran)
             messages_service.append(conn, scope_id=None, session_id=name, platform='avibe', author='agent', message_type='result', text='For the script', source='agent')
-        assert end(engine, ran) and pending(name) == way
+        assert end(engine, ran)
+        return pending(name)
+
+    # One that did nothing itself but answer a script goes by what it took along, and by its own answer where that is nothing.
+    for source, upto, way in ((sid, heard, 'asker'), (early, 1, 'final'), (new, 0, 'final')):
+        assert await answer_a_script(fork(f'sesscript{upto}', source, upto)) == way
+
     # A silent Turn of its own, in which a final message would have been shown, does not hide what it took along.
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, False)
-    for session in (early, new):
+    quiet = fork('sesquiet', sid, heard)
+    for session in (early, new, quiet):
         send(owner, session, 'Note this, no answer needed')
         silent = await begin(engine, wakes[-1], f'turn_{session}')
         assert end(engine, silent)
@@ -395,7 +400,11 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
             assert not turn_speech.marked(conn, silent)
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, True)
-    assert pending(early) and pending(new) is None
+    assert pending(early) and pending(new) is None and pending(quiet) is None
+    with engine.connect() as conn:
+        noted = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text LIKE 'Note this%'", (quiet,)).scalar()
+    # Nor does it where a script came after it, in the same chat or in a fork of it.
+    assert await answer_a_script(fork('sesafter', quiet, noted)) == 'asker' and await answer_a_script(quiet) == 'asker'
     # A word that was sent is no final message that was shown.
     await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
     assert pending(new) is None
