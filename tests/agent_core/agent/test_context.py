@@ -1390,9 +1390,9 @@ def test_the_checkpoint_request_and_its_repair_are_the_contract_text_verbatim():
         f"Write in the language the user writes in.\n\n{MIND_CURRENT}\n# 1. Where I stand\n@1 - a\n</context-checkpoint-request>"
     )
     assert MIND_CURRENT not in first and "@1" not in first
-    collision = "## A\n\n@17 literal\n" + "\n".join(["same"] * 16)
+    collision = "## A\n\n@17 literal\n  #6624 cancelled\n" + "\n".join(["same"] * 15)
     numbered = checkpoint_request(mind=collision).content[0].text.split(MIND_CURRENT)[-1]
-    assert numbered.startswith("\n## A\n\n@1 @17 literal\n@2 same\n")
+    assert numbered.startswith("\n## A\n\n@1 @17 literal\n@2   #6624 cancelled\n@3 same\n")
     assert numbered.endswith("\n@16 same\n@18 same\n</context-checkpoint-request>")
     assert "Your scratch directory is /s/x. " in checkpoint_request(scratch="/s/x").content[0].text
     assert f"Your scratch directory is {SCRATCH_UNAVAILABLE}. " in first

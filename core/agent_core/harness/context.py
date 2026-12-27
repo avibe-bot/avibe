@@ -1192,7 +1192,7 @@ def mind_labels(mind: str) -> dict[str, int]:
     labels = {}
     number = 1
     for index, line in enumerate(_lines(mind)):
-        if not line.strip() or line.lstrip().startswith("#"):
+        if not line.strip() or re.match(r"\s*#{1,6}(?:\s|$)", line):
             continue
         while f"@{number}" in reserved:
             number += 1
