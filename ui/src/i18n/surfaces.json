@@ -1516,8 +1516,7 @@
     "workbench.inbox.pendingRequestCount_other",
     "workbench.inbox.navUnreadAndRequests",
     "workbench.inbox.navQuiet",
-    "workbench.notifications.back",
-    "workbench.notifications.open"
+    "workbench.notifications.back"
   ],
   "settingsSetup": [
     "settings.configRestartRefused",
@@ -2020,6 +2019,8 @@
     "workbench.projectRenamePlaceholder",
     "workbench.sessionRenamePlaceholder",
     "workbench.sessionPinned",
+    "workbench.projectsLoading",
+    "workbench.sessionsLoading",
     "workbench.sessionStatus",
     "bots.slotLabelUnread",
     "bots.shortcutTooltip",
