@@ -437,8 +437,58 @@ function Wait-RollbackArtifacts([bool] $ExpectRolledBack, [string] $PrevTarget, 
     if ($ExpectRolledBack) { throw 'rollback_artifacts_not_settled' }
     throw 'update_rollback_leftovers_not_cleaned'
 }
+function Invoke-LocalService {
+    param(
+        [Parameter(Mandatory)][string] $Uri,
+        [Parameter(Mandatory)][string] $Method,
+        [Parameter(Mandatory)][string] $Path,
+        [int] $TimeoutSec = 10,
+        [hashtable] $Headers,
+        [string] $ContentType,
+        [string] $Body,
+        [object] $WebSession,
+        [ref] $OutSession
+    )
+    $params = @{ Uri = $Uri; Method = $Method; TimeoutSec = $TimeoutSec; MaximumRedirection = 0 }
+    if ($PSBoundParameters.ContainsKey('Headers')) { $params.Headers = $Headers }
+    if ($PSBoundParameters.ContainsKey('ContentType')) { $params.ContentType = $ContentType }
+    if ($PSBoundParameters.ContainsKey('Body')) { $params.Body = $Body }
+    if ($PSBoundParameters.ContainsKey('WebSession')) { $params.WebSession = $WebSession }
+    $localSession = $null
+    if ($PSBoundParameters.ContainsKey('OutSession')) { $params.SessionVariable = 'localSession' }
+    try {
+        $result = Invoke-RestMethod @params
+        if ($PSBoundParameters.ContainsKey('OutSession')) { $OutSession.Value = $localSession }
+        return $result
+    } catch {
+        $exc = $_.Exception
+        $resp = if ($exc -and $exc.PSObject.Properties['Response']) { $exc.Response } else { $null }
+        if ($null -ne $resp) {
+            $status = $null
+            try { $status = [int]$resp.StatusCode } catch { }
+            $errBody = ''
+            if ($null -ne $_.ErrorDetails -and -not [string]::IsNullOrEmpty($_.ErrorDetails.Message)) {
+                $errBody = [string]$_.ErrorDetails.Message
+            } elseif ($null -ne $resp.Content) {
+                try { $errBody = [string]$resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { $errBody = '' }
+            }
+            if ($errBody.Length -gt 500) { $errBody = $errBody.Substring(0, 500) }
+            $report.observations.local_http_error = [ordered]@{
+                method = $Method
+                path = $Path
+                status = $status
+                body = $errBody
+            }
+            Save-Journey
+            if ($null -ne $status -and $status -ge 100 -and $status -le 599) {
+                throw "local_http_$status"
+            }
+        }
+        throw
+    }
+}
 function Verify-UserData([string] $OriginUrl) {
-    $cfgAfter = Invoke-RestMethod -Uri "$OriginUrl/api/config" -TimeoutSec 10 -MaximumRedirection 0
+    $cfgAfter = Invoke-LocalService -Uri "$OriginUrl/api/config" -Method 'Get' -Path '/api/config' -TimeoutSec 10
     $savedCwd = if ($cfgAfter.runtime -and $cfgAfter.runtime.default_cwd) { [IO.Path]::GetFullPath([string]$cfgAfter.runtime.default_cwd) } else { '' }
     if ($cfgAfter.setup_completed -ne $true -or $savedCwd -ine [IO.Path]::GetFullPath($work)) { throw 'user_config_not_preserved_after_update' }
     if (!(Test-Path -LiteralPath $sentinelPath -PathType Leaf)) { throw 'user_sentinel_missing' }
@@ -509,9 +559,10 @@ try {
     Enter-Phase 'gui_preflight'
     # Complete only first-run setup in the disposable Runtime, through its
     # product HTTP API. No sign-in, provider, update API or mock feed.
-    $csrf = Invoke-RestMethod -Uri "$origin/api/csrf-token" -Headers @{ Origin = $origin } -SessionVariable session -TimeoutSec 10 -MaximumRedirection 0
-    $null = Invoke-RestMethod -Uri "$origin/api/config" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
-        -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30 -MaximumRedirection 0
+    $session = $null
+    $csrf = Invoke-LocalService -Uri "$origin/api/csrf-token" -Method 'Get' -Path '/api/csrf-token' -Headers @{ Origin = $origin } -OutSession ([ref]$session) -TimeoutSec 10
+    $null = Invoke-LocalService -Uri "$origin/api/config" -Method 'Post' -Path '/api/config' -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
+        -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30
     $sentinelDir = Join-Path $env:USERPROFILE '.avibe\state'
     New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
     $sentinelPath = Join-Path $sentinelDir 'windows-live-sentinel.json'
