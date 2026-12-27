@@ -118,7 +118,7 @@ def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
 @pytest.mark.parametrize('plan,why', [
     ({'message': 'x'}, 'neither a time nor a message'), ({'at': '2026-12-28T10:00'}, 'no message'), ({'at': '2026-12-28T10:00', 'message': '  '}, 'no message'),
     ({'at': '2026-12-27T10:59', 'message': 'x'}, 'time has passed'), ({'at': 'now', 'message': 'x'}, 'no time I can read'),
-    ({'at': 'tomorrow', 'message': 'x'}, 'no time I can read'), ({'at': 7, 'message': 'x'}, 'no time I can read'),
+    ({'at': 'tomorrow', 'message': 'x'}, 'no time I can read'), ({'at': '9999-12-31T23:59:59+00:00', 'message': 'x'}, 'no time I can read'), ({'at': 7, 'message': 'x'}, 'no time I can read'),
     ({'after': 'product/9', 'message': 'x'}, 'no message you have sent'), ({'after': 9, 'message': 'x'}, 'no message you have sent'),
     ({'after': 'nonsense', 'message': 'x'}, 'no message you have sent'), ({'at': '2026-12-28T10:00', 'message': 'x' * 4001}, 'longer than 4000'),
 ])

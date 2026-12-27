@@ -48,6 +48,7 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     ('Done. {"did": "private"}', {'did': 'private'}, 'Done.'),
     ('\n'.join(f'{n}\n{{"did": "private {n}"}}' for n in range(12)), {'did': 'private 11'}, '\n'.join(map(str, range(12)))),
     ('{"did": "one\ntwo"}', {'did': 'one two'}, ''),
+    ('{"did": "half \\ud83d", "next": {"\\ud83d": null}}', {'did': 'half ?', 'next': {'?': None}}, ''),
     # Cut inside its first key.
     ('Sent.\n{"doi', {}, 'Sent.'), ('Sent.\n```json\n{', {}, 'Sent.'), ('Is {this} it? {"a', {}, 'Is {this} it? {"a'),
 ])
@@ -213,10 +214,7 @@ async def test_what_it_has_in_hand_and_what_it_did_are_kept_once(engine, slip, t
         line = conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar()
         assert line.startswith('the quote xxx') and line.endswith('…') and len(line) == 280
         assert json.loads(final['metadata_json'])[closing_slip.TAKEN] == {'did': 'read it'} and final['content_text'] == ''
-        # A Turn that ends a second time after a restart does not take it again.
-        from datetime import datetime, timezone
-        assert not closing_slip.take(conn, SID, final['id'], {'doing': 'something else'}, datetime.now(timezone.utc))
-        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == line
+        assert closing_slip.taken(conn, final['id'])  # A Turn that ends a second time after a restart does not take it again.
 
 
 def _steps(harness):
@@ -386,6 +384,84 @@ async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
     assert sum('"closing"' in row['metadata_json'] for row in harness.rows('assistant')) == 1
+
+
+@pytest.mark.parametrize('net', [True, False])
+async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engine, slip, tmp_path, monkeypatch, net):  # noqa: F811
+    """The gate deputy's scene: a picture of the database at every commit of the Turn, and a new process that goes on from each."""
+    import shutil
+    import sqlite3
+
+    from sqlalchemy import event
+
+    from core.agent_core.messages import ToolResultMessage, UserMessage
+    from modules.agents.vibey.agent import VibeyAgent
+
+    first, last = '{"next": {"a": {"at": "1"}}}', '{"doing": "the quote", "next": {"b": {"at": "1"}}}'
+
+    def kept(self, run, wanted):
+        """Set by name, each in a write of its own, as the commands do."""
+        calls.append(run.turn_id)
+        for name in wanted:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, name, session_id, enabled, created_at, updated_at, metadata_json) "
+                                     "VALUES (?, 'scheduled', ?, ?, 1, 'n', 'n', '{}') ON CONFLICT (id) DO UPDATE SET updated_at = 'again'", (f'plan_{name}', name, SID))
+        return []
+
+    async def model(request, cancel):
+        """What it answers rests only on what it reads, as after a restart."""
+        said = [''.join(getattr(block, 'text', '') for block in message.content) if isinstance(message, UserMessage) else None for message in request.messages]
+        after = request.messages[max(n for n, words in enumerate(said) if words is not None and 'Nobody reads' not in words) + 1:]
+        if any(isinstance(message, UserMessage) for message in after):
+            yield Done(assistant(last))
+        elif any(isinstance(message, ToolResultMessage) for message in after):
+            yield Done(assistant('It is 42.' if net else last))
+        else:
+            yield Done(assistant(f'I look.\n{first}', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))
+
+    monkeypatch.setattr(VibeyAgent, '_keep_plans', kept)
+    live, pictures, calls = engine.url.database, [], []
+
+    def picture(_conn):
+        folder = tmp_path / f'picture{len(pictures)}'
+        folder.mkdir()
+        for end in ('', '-wal'):
+            if (source := type(tmp_path)(live + end)).exists():
+                shutil.copy(source, folder / f'db{end}')
+        pictures.append(folder / 'db')
+
+    harness = _Harness(engine, tmp_path, 'avibe', [model] * 9, session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    tid = _turn(request.context)
+    event.listen(engine, 'commit', picture)
+    await harness.agent.handle_message(request)
+    event.remove(engine, 'commit', picture)
+    assert len(pictures) > 10
+    for number, copy in enumerate(pictures):
+        engine.dispose()
+        with sqlite3.connect(copy) as source, sqlite3.connect(live) as target:
+            source.backup(target)
+        again = _Harness(engine, tmp_path, 'avibe', [model] * 9, session_id=SID)
+        calls.clear()
+        taken = any('"closing"' in row['metadata_json'] for row in again.rows('assistant'))
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, tid)
+            if resumed := turn['start_receipt_outcome'] == 'accepted':
+                response = last_response(conn, SID)
+                assert message_deliveries.rotate_restart_generation(
+                    conn, tid, expected_version=int(turn['version']), streak=1, response_seq=response and response.context_seq)
+        context = request.context
+        context.platform_specific.update({'speaks_by_send': True, **({'vibey_resume': True, 'vibey_source_turn_id': tid} if resumed else {})})
+        await asyncio.wait_for(again.agent.handle_message(request), 15)
+        with engine.connect() as conn:
+            plans = conn.exec_driver_sql('SELECT name FROM run_definitions ORDER BY name').scalars().all()
+            lines = conn.exec_driver_sql('SELECT count(*) FROM messages WHERE author_name = ?', (closing_slip.NET,)).scalar()
+        [terminal] = again.controller.terminals
+        assert len(calls) == (0 if taken else 1), number
+        assert not terminal['is_error'] and not again.rows('notify') and not again.rows('result') and lines == int(net), number
+        # Between the line and its answer the Turn ends with what was there: the second slip was never written.
+        assert plans == ['a', 'b'] or (net and plans == ['a'] and not again.provider.requests), (number, plans)
+        context.platform_specific.pop('vibey_resume', None)
 
 
 def test_the_internal_door(engine, speech_partner):  # noqa: F811

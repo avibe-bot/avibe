@@ -1477,18 +1477,18 @@ class VibeyAgent(BaseAgent):
         try:
             with self._engine.connect() as conn:
                 facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-            if not facts and not broken:
-                return
-            with self._engine.begin() as conn:
-                reserve_write_lock(conn)
-                if not closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc)):
+                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
                     return
             told = ["Your last slip was not read: it is not valid JSON."] if broken else []
             if plans := facts.get("next"):
-                told += self._keep_plans(run, plans)
-            if told:
-                with self._engine.begin() as conn:
-                    closing_slip.tell(conn, run.final_row, told)
+                try:
+                    told += self._keep_plans(run, plans)
+                except Exception:
+                    logger.warning("The plans of Turn=%s were not kept", run.turn_id, exc_info=True)
+                    told.append("Your plans were not kept: Avibe could not write them.")
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                closing_slip.take(conn, run.session_id, run.final_row, facts, told, datetime.now(timezone.utc))
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 

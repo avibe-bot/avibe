@@ -77,7 +77,7 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
 def _time(at: Any, read_time: Callable[[str], str], now: datetime) -> str:
     try:
         run_at = read_time(at) if isinstance(at, str) else None
-    except ValueError:
+    except (ValueError, OverflowError):
         run_at = None
     if run_at is None:
         raise NotKept(f"{json.dumps(at, ensure_ascii=False)[:60]} is no time I can read; write it like 2026-03-31T09:00+08:00")
