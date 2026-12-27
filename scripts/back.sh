@@ -476,6 +476,27 @@ pid_owned_by_avibe_home() {
   return 1
 }
 
+# What `open` starts inherits this environment (man open). Pressed from an Agent's shell that is the Agent's: its
+# Session, the old Runtime's ids and an explicit AVIBE_HOME. So the app and the stop get what the Dock would give.
+login_user="$(/usr/bin/id -un)"
+login_shell="$(/usr/bin/dscl . -read "/Users/${login_user}" UserShell 2>/dev/null | awk '{print $2}' || true)"
+CLEAN_ENV=(/usr/bin/env -i "HOME=${HOME}" "USER=${login_user}" "LOGNAME=${login_user}" "SHELL=${login_shell:-/bin/zsh}"
+  "PATH=/usr/bin:/bin:/usr/sbin:/sbin" "TMPDIR=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)")
+[ -z "${SSH_AUTH_SOCK:-}" ] || CLEAN_ENV+=("SSH_AUTH_SOCK=${SSH_AUTH_SOCK}")
+APP_ENV=("${CLEAN_ENV[@]}")
+[ "$AVIBE_HOME_DIR" = "$DEFAULT_AVIBE_HOME" ] || APP_ENV+=("AVIBE_HOME=${AVIBE_HOME_DIR}")
+
+# The Runtime's id stands only in the environment of the running service, not in its tree.
+running_py=""
+running_id=""
+for candidate in $(/bin/ps -axo pid=,command= | awk -v t="$TREES_DIR" 'index($0, t) && index($0, "service_main.py") {print $1}' || true); do
+  pid_owned_by_avibe_home "$candidate" || continue
+  running_id="$(/bin/ps eww -p "$candidate" -o command= 2>/dev/null | tr ' ' '\n' | sed -n 's/^AVIBE_DESKTOP_RUNTIME_ID=\([0-9a-f]\{64\}\)$/\1/p' | head -n 1 || true)"
+  running_py="$(/bin/ps -p "$candidate" -o command= 2>/dev/null | sed -n 's#^\(.*/python/bin/python3[0-9.]*\) .*#\1#p' || true)"
+  [ -z "$running_id" ] || [ ! -x "$running_py" ] || break
+done
+log "Running Runtime before swap: id=${running_id:0:12} python=${running_py:-none}"
+
 # 3. Record running Avibe Desktop PIDs BEFORE the swap (scoped to AVIBE_HOME_DIR).
 app_bin="${APP_DEST}/Contents/MacOS/avibe-desktop"
 cache_app_prefix="${CACHE_DIR}/staged-"
@@ -553,21 +574,14 @@ if [ -n "${old_app_pids// /}" ]; then
   fi
 fi
 
-for py in "$TREES_DIR"/*/*/python/bin/python3; do
-  [ -x "$py" ] || continue
-  tree_dir="$(dirname "$(dirname "$(dirname "$py")")")"
-  rt_id=""
-  if [ -f "${tree_dir}/manifest.json" ]; then
-    rt_id="$(/usr/bin/perl -0777 -ne 'if (/"runtime_id"\s*:\s*"([0-9a-f]{64})"/i) { print $1 }' "${tree_dir}/manifest.json" 2>/dev/null || true)"
-  fi
-  if [ -n "$rt_id" ]; then
-    log "Stopping Desktop-managed runtime via ${py} -I -B -m vibe stop --expect-runtime-id ${rt_id:0:12}... (40s timeout)"
-    run_with_timeout 40 env HOME="$HOME" AVIBE_HOME="$AVIBE_HOME_DIR" AVIBE_DESKTOP_MANAGED_RUNTIME=1 AVIBE_DESKTOP_RUNTIME_ID="$rt_id" "$py" -I -B -m vibe stop --expect-runtime-id "$rt_id" >/dev/null 2>&1 || true
-  else
-    log "Stopping runtime via ${py} -I -B -m vibe stop (40s timeout)"
-    run_with_timeout 40 env HOME="$HOME" AVIBE_HOME="$AVIBE_HOME_DIR" "$py" -I -B -m vibe stop >/dev/null 2>&1 || true
-  fi
-done
+if [ -n "$running_id" ] && [ -x "$running_py" ]; then
+  log "Stopping Runtime ${running_id:0:12} via vibe stop --expect-runtime-id (40s timeout)"
+  stop_rc=0
+  run_with_timeout 40 "${CLEAN_ENV[@]}" AVIBE_HOME="$AVIBE_HOME_DIR" AVIBE_DESKTOP_MANAGED_RUNTIME=1 AVIBE_DESKTOP_RUNTIME_ID="$running_id" "$running_py" -I -B -m vibe stop --expect-runtime-id "$running_id" >/dev/null 2>&1 || stop_rc=$?
+  log "vibe stop ended with ${stop_rc}"
+else
+  log "No running Desktop Runtime to stop in order"
+fi
 sleep 1
 
 lingering_runtime=""
@@ -583,7 +597,7 @@ if [ -n "${lingering_runtime// /}" ]; then
 fi
 
 # 6. Launch new app in background without stealing focus (safe when screen is locked).
-if ! /usr/bin/open -g -n "$LAUNCH_APP"; then
+if ! "${APP_ENV[@]}" /usr/bin/open -g -n "$LAUNCH_APP"; then
   if [ "$FROM_CACHE" -eq 0 ] && [ -e "$BACKUP_APP" ]; then
     log "open -g -n failed; restoring previous app from ${BACKUP_APP}"
     rm -rf "$APP_DEST"
