@@ -276,6 +276,7 @@ def test_the_internal_door(chat):
 def test_its_prompt_says_how_to_speak_and_names_no_session():
     """Thousands of Sessions share this prompt and its cache; one id in it would part them."""
     from core.speaking_texts import T03_SESSION_SECTION
+    from core.system_prompt_injection import BotPromptInfo
     from core.system_prompt_injection import build_system_prompt_blocks
 
     def text(**facts):
@@ -284,6 +285,11 @@ def test_its_prompt_says_how_to_speak_and_names_no_session():
     spoken, before = text(speaks_by_send=True), text()
     assert T03_SESSION_SECTION in spoken and '<silent>' not in spoken and '<silent>' in before
     assert spoken.partition(T03_SESSION_SECTION)[0] == before.partition('## Silent replies')[0]
+    # A fork of a partner is that partner in every other section, and speaks in its own chat.
+    partner = BotPromptInfo(**{**dict.fromkeys(BotPromptInfo.__dataclass_fields__, ''), 'handle': 'product', 'session_id': 'ses_product'})
+    for where, own in (('ses_product', True), ('sesfork000001', False)):
+        said = text(speaks_by_send=True, topics=True, bot=partner, context=_context(where))
+        assert ('vibe send product/' in said) is own and (T03_SESSION_SECTION in said) is not own and ('vibe topic' in said) is own
     # With the slip its status line comes from there, so nothing asks it to keep one by command.
     agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
     assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)
