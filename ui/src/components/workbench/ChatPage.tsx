@@ -95,6 +95,10 @@ import { usePartnerRoute } from './bots/usePartnerRoute';
 import { takeCarriedKeyboard } from '../../lib/softKeyboard';
 import { uploadWorkbenchAttachment } from '../../lib/workbenchUpload';
 import {
+  sessionDraftAttachmentsCache,
+  type SessionDraftAttachment,
+} from '../../lib/sessionDraftAttachmentsCache';
+import {
   buildPendingUpdatePayload,
   clearAdoptedSession,
   composerKeyForSession,
@@ -5471,11 +5475,39 @@ export const ChatPage: React.FC = () => {
     const queued = pendingImmediateSendRef.current;
     if (!queued || !sessionId || queued.sessionId !== sessionId || !writable) return;
     pendingImmediateSendRef.current = null;
+    const persistFailedDeferredSubmission = () => {
+      if (queued.text.trim().length > 0 && !(api.getCachedSessionDraft(queued.sessionId) ?? '').trim()) {
+        api.cacheSessionDraft(queued.sessionId, queued.text);
+        void api.setSessionDraft(queued.sessionId, queued.text).catch(() => undefined);
+      }
+      const readyDrafts: SessionDraftAttachment[] = (queued.attachments ?? [])
+        .filter((item) => item.token && item.url)
+        .map((item) => ({
+          token: item.token,
+          name: item.name,
+          mime: item.mime,
+          size: item.size,
+          kind: item.kind,
+          url: item.url,
+          ...(typeof item.width === 'number' ? { width: item.width } : {}),
+          ...(typeof item.height === 'number' ? { height: item.height } : {}),
+        }));
+      if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(queued.sessionId).length === 0) {
+        sessionDraftAttachmentsCache.write(queued.sessionId, readyDrafts);
+      }
+    };
     void sendMessage(queued.text, queued.attachments, queued.metadata, queued.references, { fromComposer: true }).then(
-      (outcome) => queued.resolve(outcome !== false),
-      () => queued.resolve(false),
+      (outcome) => {
+        const ok = outcome !== false;
+        if (!ok) persistFailedDeferredSubmission();
+        queued.resolve(ok);
+      },
+      () => {
+        persistFailedDeferredSubmission();
+        queued.resolve(false);
+      },
     );
-  }, [sendMessage, sessionId, writable]);
+  }, [api, sendMessage, sessionId, writable]);
 
   const unsentComposerBySessionRef = useRef<Map<string, boolean>>(new Map());
   const handleComposerAttachmentsChange = useCallback(
