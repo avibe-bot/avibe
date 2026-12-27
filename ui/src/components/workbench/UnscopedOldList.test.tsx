@@ -1200,10 +1200,10 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
   });
 
   afterEach(async () => {
+    cleanup();
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
     await forgetLocalSnapshots();
-    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -1279,6 +1279,10 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
 
       const router = createMemoryRouter(
         [
+          {
+            path: '/',
+            element: <div>Home</div>,
+          },
           {
             path: '/projects',
             element: <div>Projects</div>,

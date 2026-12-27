@@ -5387,10 +5387,18 @@ export const ChatPage: React.FC = () => {
           } catch (err) {
             setError(errorMessage(err) ?? String(err));
             // Adopt the created session without re-queuing the rejected route PATCH so the
-            // ordinary adoption effect never retries it, while keeping words & attachments intact.
-            if (text.trim().length > 0) {
-              api.cacheSessionDraft(created.id, text);
-              void api.setSessionDraft(created.id, text).catch(() => undefined);
+            // ordinary adoption effect never retries it, while keeping both the rejected
+            // submission and any newer draft typed while waiting intact.
+            const liveNextDraft =
+              (sessionIdRef.current === pendingId ? composerRef.current?.readText() : undefined)
+              ?? readPendingTopic(pendingId)?.draftText
+              ?? '';
+            const recovered = liveNextDraft.trim().length > 0
+              ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
+              : text;
+            if (recovered.trim().length > 0) {
+              api.cacheSessionDraft(created.id, recovered);
+              void api.setSessionDraft(created.id, recovered).catch(() => undefined);
             }
             const readyDrafts: SessionDraftAttachment[] = (uploadedAttachments ?? [])
               .filter((item) => item.token && item.url)

@@ -404,10 +404,10 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
   });
 
   afterEach(async () => {
+    cleanup();
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
     await forgetLocalSnapshots();
-    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -430,6 +430,7 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     );
     const router = createMemoryRouter(
       [
+        { path: '/', element: <div>Home</div> },
         { path: '/projects', element: <div>Projects</div> },
         { path: '/topics/new', element: wrap(<RedirectNewTopic />) },
         { path: '/chat/:sessionId', element: wrap(<ChatPage />) },
