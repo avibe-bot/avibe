@@ -10,7 +10,14 @@ import unicodedata
 #: Rewritten by the page before it reads any Markdown: a mention becomes a name, a request for a secret a card.
 _MENTION = re.compile(r'[@#]<[^<>\n]+>')
 _SECRET_REQUEST = re.compile(r'\$<[A-Za-z_][A-Za-z0-9_]*>')
-_TASK = re.compile(r'\[[ xX]\]\s+')
+#: The box of a task, where the source has it: code, an escape or bold text only look like one.
+_TASK = re.compile(r'\[[\sxX]\]\s+')
+
+
+#: The rest of an address in plain text, up to a space, a tag or a Chinese letter. No mark counts in it, but the ones
+#: at its end are not part of it.
+_ADDRESS = re.compile(r'(?<![A-Za-z])https?$')
+_ITS_REST = re.compile(r'://[^\s<\u0080-\U0010ffff]*[^\s<\u0080-\U0010ffff?!.,:*_~\'")]')
 
 
 def _wide(letter):
@@ -27,6 +34,18 @@ def _before_markdown(state, silent):
     if not silent:
         state.pending += found[0]
     state.pos = found.end()
+    return True
+
+
+def _address(state, silent):
+    if state.src[state.pos] != ':' or not _ADDRESS.search(state.src, max(0, state.pos - 6), state.pos):
+        return False
+    rest = _ITS_REST.match(state.src, state.pos)
+    if not rest:
+        return False
+    if not silent:
+        state.pending += rest[0]
+    state.pos = rest.end()
     return True
 
 
@@ -65,6 +84,7 @@ def _parser():
     parser = MarkdownIt('commonmark', {'strikethrough_single_tilde': True}).enable(['table', 'strikethrough'])
     parser.inline.ruler.at('emphasis', _emphasis)
     parser.inline.ruler.after('text', 'before_markdown', _before_markdown)
+    parser.inline.ruler.after('before_markdown', 'address', _address)
     return parser
 
 
@@ -89,7 +109,8 @@ def shown_words(text, asks=False):
             out.append(token.content + '\n')
         elif token.type == 'inline':
             words = _line(token.children)
-            box = _TASK.match(words) if before == ('list_item_open', 'paragraph_open') else None
+            task = before == ('list_item_open', 'paragraph_open') and _TASK.match(token.content)
+            box = _TASK.match(words) if task else None
             out.append(words[box.end():] if box else words)
         elif token.type in ('td_open', 'th_open') and before[1] != 'tr_open':
             out.append(' | ')

@@ -134,5 +134,20 @@
   {
     "markdown": "Run $<API_KEY> now, `$<API_KEY>` too",
     "words": "Run $<API_KEY> now, $<API_KEY> too"
+  },
+  {
+    "markdown": "Example:\n\n- `[x] literal`\n- \\[ ] escaped\n- **[ ] bold**\n- [\t] a task\n- [ ] **so** is this",
+    "words": "Example: [x] literal [ ] escaped [ ] bold a task so is this",
+    "picked": [
+      "[x] literal",
+      "[ ] escaped"
+    ]
+  },
+  {
+    "markdown": "See https://a.b/~anna/x_y~z*1*2 and **https://a.b/c_d_e**, [with ~tilde~](https://a.b/~x~), 见https://a.b/~q~（旧）",
+    "words": "See https://a.b/~anna/x_y~z*1*2 and https://a.b/c_d_e, with tilde, 见https://a.b/~q~（旧）",
+    "picked": [
+      "https://a.b/~anna/x_y~z*1*2 and"
+    ]
   }
 ]
