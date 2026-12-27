@@ -332,6 +332,21 @@ async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_o
     assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
 
 
+async def test_what_it_forgot_in_a_reset_is_not_its_own_to_change(talk, here, rung):  # noqa: F811
+    """A word it says there afterwards, asked from another chat, opens none of those before."""
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    engine, owner, wakes = talk
+    first, *_ = await _said(talk, here, rung)
+    assert end(engine, "turn_said")
+    assert (await SQLiteTranscriptStore(engine).reset_conversation(PERSON, notice="Reset"))["changed"]
+    _say(owner, create(owner, "main"), "Go on there", "go")
+    await step(engine, await begin(engine, wakes[-1], "turn_after"), "new", address=here, words="Four")
+    fourth = [row for row in page(owner, here)["messages"] if row["author"] == "agent"][-1]
+    assert fourth["text"] == "Four" and _call(engine, _ref(first, here), "late")["code"] == "superseded"
+    assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
+
+
 @pytest.mark.parametrize("before_him", [False, True])
 async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, here, waits, phone, before_him):  # noqa: F811
     """He reads a new message before it rings, and the partner changes it before that wait is over."""

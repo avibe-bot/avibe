@@ -135,7 +135,8 @@ _WALK = f'''SELECT * FROM ({_LATER}=? AND m.id>? ORDER BY m.id)
 
 
 def closed_by(conn: Connection, sid: str, target, cut) -> str | None:
-    """A person's word below it, or more rows than are looked at: 500, and row 501 only signals overflow."""
+    """A person's word below it, a reset, for forgotten words are not the partner's to change, or more rows than are looked
+    at: 500, and row 501 only signals overflow."""
     from storage.message_deliveries import TOPIC_INPUT
     from storage.messages_service import TRANSCRIPT_TYPES
 
@@ -147,6 +148,8 @@ def closed_by(conn: Connection, sid: str, target, cut) -> str | None:
                 continue
             if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
                 continue
+            if author == 'system' and json.loads(metadata or '{}').get('event') == 'conversation_reset':
+                return 'superseded'
             if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):
                 return 'frozen'
     return None
