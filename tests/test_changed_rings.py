@@ -178,6 +178,20 @@ async def test_what_is_changed_while_it_waits_to_ring_rings_with_the_last_words(
     assert clocked.rang() == [("Change 3", False), ("Change 5", True)]
 
 
+async def test_each_change_that_stands_before_him_has_the_full_time(talk, here, clocked):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, clocked)
+    for n in (1, 2, 3):
+        assert _call(engine, _ref(first, here), f"Change {n}")["unread"]
+        assert owner("POST", f"/api/sessions/{here}/mark-read", payload={"mark_read": False, "on_screen": [first["id"]]}).status_code == 200
+        await asyncio.sleep(1)
+        assert clocked.rang() == [], n
+        if n < 3:
+            _open(owner, here)
+    await asyncio.sleep(0.9)
+    assert clocked.rang() == [("Change 3", False)]
+
+
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
 async def test_a_second_change_that_overtakes_the_first_does_not_take_its_ring(talk, here, clocked, monkeypatch, order):  # noqa: F811
     """Two commands run side by side: both have changed it before the first one tells of it."""

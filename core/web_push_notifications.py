@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import literal_column, or_, select
+from sqlalchemy import func, literal_column, or_, select
 
 from storage.device_push_registry import linked_push_device
 from storage.web_push_cutover import may_dispatch
@@ -1702,8 +1702,13 @@ def _remote_access_enabled() -> bool:
         return True
 
 
-def _screen_key(session_id, message_id, owner):
-    return 'screen:' + hashlib.sha256(json.dumps([session_id, message_id, owner]).encode()).hexdigest()
+def _screen_key(session_id, message_id, owner, revision=None):
+    """One hint for these very words: a changed message has its own time before him."""
+    return 'screen:' + hashlib.sha256(json.dumps([session_id, message_id, owner, revision]).encode()).hexdigest()
+
+
+def _revision_shown(conn, message_id):
+    return conn.scalar(select(func.json_extract(messages.c.content_json, '$.revision')).where(messages.c.id == message_id))
 
 
 def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
@@ -1714,8 +1719,8 @@ def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
     # Evaluate eligibility in the projection so only the supplied IDs drive the lookup.
     eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
         *messages_service.unread_message_predicates(session_id))
-    rows = conn.execute(select(m.id, eligible).where(m.id.in_(ids)))
-    keys = [_screen_key(session_id, mid, who) for mid, unread in rows if unread for who in (owner, None)]
+    rows = conn.execute(select(m.id, eligible, func.json_extract(m.content_json, '$.revision')).where(m.id.in_(ids)))
+    keys = [_screen_key(session_id, mid, who, revision) for mid, unread, revision in rows if unread for who in (owner, None)]
     if not keys:
         return
     now = datetime.now(timezone.utc)
@@ -1733,7 +1738,8 @@ def _left_on_screen(engine, session_id, message_id) -> float:
     r = runtime_records.c
     try:
         with engine.connect() as conn:
-            until = conn.scalar(select(r.expires_at).where(r.id == _screen_key(session_id, message_id, None)))
+            until = conn.scalar(select(r.expires_at).where(
+                r.id == _screen_key(session_id, message_id, None, _revision_shown(conn, message_id))))
         return max(0.0, (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()) if until else 0.0
     except Exception:
         logger.warning('web push: screen hints unavailable')
@@ -1741,9 +1747,10 @@ def _left_on_screen(engine, session_id, message_id) -> float:
 
 
 def _on_screen(conn, session_id, message_id, owners, cutoff):
-    keys = {_screen_key(session_id, message_id, key): key for key in owners}
     r = runtime_records.c
     try:
+        revision = _revision_shown(conn, message_id)
+        keys = {_screen_key(session_id, message_id, key, revision): key for key in owners}
         return {keys[k] for k in conn.scalars(select(r.id).where(
             r.id.in_(list(keys)), r.created_at <= cutoff, r.expires_at > datetime.now(timezone.utc).isoformat()))}
     except Exception:
