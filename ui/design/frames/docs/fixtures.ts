@@ -215,13 +215,26 @@ export const docsIntelligenceFixtures: WorkbenchFixtures = workbenchFixtures(
       agent: {
         backend: 'vibey',
         mode: 'hub',
-        models: [OPUS, ASTRA, NEON],
-        model_labels: DOCS_MODEL_LABELS,
-        reasoning_options: {
-          [OPUS]: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value })),
-          [ASTRA]: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value })),
-          [NEON]: ['low', 'medium', 'high'].map((value) => ({ value, label: value })),
-        },
+        catalog_models: [
+          {
+            id: OPUS,
+            display_name: 'Claude Opus 5.6',
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+            routeable: true,
+          },
+          {
+            id: ASTRA,
+            display_name: 'GPT-6 Astra',
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+            routeable: true,
+          },
+          {
+            id: NEON,
+            display_name: 'Gemini 4 Neon',
+            reasoning_efforts: ['low', 'medium', 'high'],
+            routeable: true,
+          },
+        ],
       },
     },
   },
@@ -342,7 +355,7 @@ export function docsWaitRows(): HarnessWaitRow[] {
       health: 'healthy',
       consecutive_failures: 0,
       problem: false,
-      next_run_at: isoOffset(60 * 18),
+      next_run_at: '2026-11-02T09:00:00Z',
       waiting_since: null,
       finished_at: null,
       runtime: null,
@@ -356,7 +369,7 @@ export function docsWaitRows(): HarnessWaitRow[] {
       health: 'healthy',
       consecutive_failures: 0,
       problem: false,
-      next_run_at: isoOffset(90),
+      next_run_at: '2026-11-01T09:30:00Z',
       waiting_since: null,
       finished_at: null,
       runtime: null,
@@ -398,7 +411,7 @@ export function docsWaitRows(): HarnessWaitRow[] {
       health: 'healthy',
       consecutive_failures: 0,
       problem: false,
-      next_run_at: isoOffset(60 * 72),
+      next_run_at: '2026-11-06T09:00:00Z',
       waiting_since: null,
       finished_at: null,
       runtime: null,
@@ -439,14 +452,14 @@ export function docsOpenedTask(): HarnessTask {
     post_to: null,
     deliver_key: null,
     enabled: true,
-    created_at: isoAgo(60 * 24 * 14),
-    updated_at: isoAgo(60 * 24),
-    last_run_at: isoAgo(60 * 24 * 6),
+    created_at: '2026-10-05T09:00:00Z',
+    updated_at: '2026-10-26T09:02:00Z',
+    last_run_at: '2026-10-26T09:00:00Z',
     last_run_id: 'run_brief_1',
     last_error: null,
     lifecycle_state: 'waiting',
     lifecycle_detail: null,
-    next_run_at: isoOffset(60 * 18),
+    next_run_at: '2026-11-02T09:00:00Z',
     waiting_since: null,
     running_since: null,
     health: 'healthy',
@@ -519,7 +532,7 @@ export function docsOpenedWatch(): HarnessWatch {
 
 export function docsRuns(kind: 'task' | 'watch'): HarnessRun[] {
   if (kind === 'watch') return [];
-  const mk = (id: string, daysAgo: number): HarnessRun => ({
+  const mk = (id: string, startIso: string, endIso: string): HarnessRun => ({
     id,
     request_type: 'scheduled',
     run_type: 'scheduled',
@@ -568,14 +581,18 @@ export function docsRuns(kind: 'task' | 'watch'): HarnessRun[] {
     error: null,
     stdout: null,
     stderr: null,
-    created_at: isoAgo(daysAgo * 24 * 60),
-    started_at: isoAgo(daysAgo * 24 * 60),
-    completed_at: isoAgo(daysAgo * 24 * 60 - 2),
-    updated_at: isoAgo(daysAgo * 24 * 60 - 2),
+    created_at: startIso,
+    started_at: startIso,
+    completed_at: endIso,
+    updated_at: endIso,
     metadata: {},
     ok: true,
   });
-  return [mk('run_brief_1', 6), mk('run_brief_2', 13), mk('run_brief_3', 20)];
+  return [
+    mk('run_brief_1', '2026-10-26T09:00:00Z', '2026-10-26T09:02:00Z'),
+    mk('run_brief_2', '2026-10-19T09:00:00Z', '2026-10-19T09:02:00Z'),
+    mk('run_brief_3', '2026-10-12T09:00:00Z', '2026-10-12T09:02:00Z'),
+  ];
 }
 
 export const docsWaitsFixtures: WorkbenchFixtures = workbenchFixtures(
