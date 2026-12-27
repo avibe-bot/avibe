@@ -663,7 +663,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     rt.checkRefusal('letters', makeQuietError);
     if (!state.available) return { available: false, reason: state.reason ?? 'not_paired' };
     if (box === 'strangers' && !state.strangerLetters) return { available: false, reason: 'not_offered' };
-    const writer = like && (box === 'junk' ? state.quietLetters : state.strangerLetters)?.find((l) => l.id === like);
+    const writer = like ? [...(state.quietLetters ?? []), ...(state.strangerLetters ?? [])].find((l) => l.id === like) : undefined;
     if (like && !writer) throw makeQuietError(409, { error: 'changed' });
     const of = (letters: FakeQuietLetter[] | undefined, at: 'strangers' | 'junk') =>
       (letters ?? []).filter((l) => (!card || l.senderId === card) && (!writer || l.senderId === writer.senderId)).map((l) => ({
@@ -673,7 +673,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         state: null, reason: l.reason ?? 'blocked', uncertain: false,
       }));
     const letters = box === 'junk' ? of(state.quietLetters, 'junk') : of(state.strangerLetters, 'strangers');
-    return { letters: letters.sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1)), next: null };
+    return { letters: letters.sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1)), next: null, ...(writer ? { of: writer.address } : {}) };
   };
 
   const handOverQuietLetter = async (id: string): Promise<void> => {
