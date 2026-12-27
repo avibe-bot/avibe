@@ -390,7 +390,12 @@ def _register_browser_identity(
             raise MobileError(browser_publication.VERIFICATION_PENDING, 503) from None
         binding_id = confirmed.binding_id
     with config_file_lock(), device_channel_registry.settings_writer() as db:
-        require_current_scope(db=db)
+        try:
+            require_current_scope(db=db)
+        except MobileError:
+            if controller_generation is None and active.get("binding_id") != binding_id:
+                compare_and_clear(db)
+            raise
         if _read_key() != snapshot:
             raise _state_unavailable()
         if active.get("binding_id") == binding_id and active.get("scope") == list(expected):
