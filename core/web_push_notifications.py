@@ -832,12 +832,16 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
 _changed_lock = threading.Lock()
 #: The one wait each changed message is in. Whoever wakes and finds another one here has nothing left to do.
 _changed_waiting: dict[tuple[str, str], object] = {}
+#: How often each of them became unread again. What waits to ring for an earlier time, the first one too, rings no more.
+_unread_again: dict[str, int] = {}
 
 
 def ring_again(engine: Any, session_id: str, message_id: str) -> None:
     """A message that was read says something else now. It has the wait of every message (``_send_to_enabled_subscriptions``);
     who reads it meanwhile has it where it stood. Else it goes to the end and rings. A restart in between leaves it unread
     in its place."""
+    with _changed_lock:
+        _unread_again[message_id] = _unread_again.get(message_id, 0) + 1
     _wait_changed(_ring_again, engine, session_id, message_id)
 
 
@@ -1758,12 +1762,13 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None,
     deadline = time.monotonic() + _ON_SCREEN_DELAY
     cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
     deferred: set[str] = set()
+    time_unread = _unread_again.get(str(payload.get("message_id")), 0)
     if delay:
         time.sleep(delay)
 
     attempt = _new_delivery_attempt(payload)
     try:
-        _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending)
+        _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unread)
     except Exception as exc:
         if attempt["session_id"] != WORKSPACE_NOTICE_SESSION_ID:
             raise
@@ -1774,7 +1779,7 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None,
         # No connection or owner lock across the wait. Recheck all delivery gates.
         if deferred:
             time.sleep(max(0.0, deadline - time.monotonic()))
-            _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None)
+            _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None, None, time_unread)
     if attempt['disposition'] in (WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION, WEB_PUSH_DISPOSITION_MUTED) or (
         attempt['disposition'] == WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
         and attempt.get('reason') == 'workspace_device_unlinked'
@@ -1790,14 +1795,16 @@ def _record_workspace_skip(attempt, reason):
         entry.update(disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, reason=reason)
 
 
-def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None):
+def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None, time_unread=0):
     from config.json_time import utc_now_iso_z
     from core.web_push import is_native_relay_subscription, send_web_push, takes_quiet_words
     from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
     def outstanding(conn):
-        return folder_pending() if folder_pending is not None else _message_still_unread(conn, payload.get("message_id"))
+        if folder_pending is not None:
+            return folder_pending()
+        return _unread_again.get(str(payload.get("message_id")), 0) == time_unread and _message_still_unread(conn, payload.get("message_id"))
 
     with sqlite_engine_scope() as engine:
         with engine.connect() as conn:

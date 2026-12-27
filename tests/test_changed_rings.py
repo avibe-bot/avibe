@@ -14,6 +14,7 @@ from tests.test_rooms import PERSON, here, page  # noqa: F401
 from tests.two_rooms import begin, step
 
 WORDS = ("One", "Two", "Three")
+SENDS = push._send_to_enabled_subscriptions  # The fixtures put a list in its place.
 
 
 @pytest.fixture
@@ -218,6 +219,40 @@ async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_o
     fourth = [row for row in page(owner, here)["messages"] if row["author"] == "agent"][-1]
     assert _call(engine, _ref(first, here), "late")["code"] == "superseded"
     assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
+
+
+@pytest.mark.parametrize("before_him", [False, True])
+async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, here, monkeypatch, before_him):  # noqa: F811
+    """He reads a new message before it rings, and the partner changes it before that wait is over."""
+    from core import web_push
+    from storage import messages_service, web_push_service
+
+    engine, owner, wakes = talk
+    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.4)
+    monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 1.2)
+    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: rang.append((payload["body"], bool(payload.get("quiet")))))
+    rang = []
+    _say(owner, here, "How far are you?", "ask")
+    await step(engine, await begin(engine, wakes[-1], "turn_said"), "One", address=here, words="One")
+    row = next(row for row in page(owner, here)["messages"] if row["author"] == "agent")
+    monkeypatch.setattr(push, "_send_to_enabled_subscriptions", SENDS)
+    monkeypatch.setattr(push, "may_dispatch", lambda *_: True)
+    monkeypatch.setattr(push, "_metadata_user_keys", lambda _: ["local"])
+    with engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key="local", payload={
+            "endpoint": "https://push.example.test/local", "keys": {"p256dh": "key", "auth": "auth"}})
+        card = messages_service.get_inbox_session(conn, here)
+    first = asyncio.create_task(asyncio.to_thread(push._send_to_enabled_subscriptions, push._inbox_payload(row, card)))
+    await asyncio.sleep(0.1)
+    if before_him:  # It stands before him and he does not move: that ring waits longer.
+        with engine.begin() as conn:
+            push.record_on_screen(conn, here, "local", [row["id"]])
+        await asyncio.sleep(0.5)
+    _open(owner, here)
+    assert _call(engine, _ref(row, here), "One, corrected")["unread"]
+    assert not await first
+    await asyncio.sleep(1.5)
+    assert rang == [("One, corrected", False)]
 
 
 @pytest.mark.parametrize("newest", [True, False])
