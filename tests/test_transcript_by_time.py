@@ -71,6 +71,12 @@ async def test_the_table_itself_gives_the_same_rows_both_ways(ask, monkeypatch):
     ("SELECT m.id FROM messages m JOIN agent_sessions s ON s.id=m.session_id WHERE m.created_at >= '{0}' ORDER BY m.id", False),
     ("SELECT rowid FROM messages WHERE created_at >= '{0}' ORDER BY rowid", False), ("SELECT id FROM main.messages WHERE created_at >= '{0}' ORDER BY id", False),
     ("SELECT id FROM messages INDEXED BY ix_messages_created WHERE created_at >= '{0}' ORDER BY id", False), ("SELECT id FROM messages WHERE created_at >= '{0}' LIMIT 5", False),
+    # A second source, however it is joined, may ask what only a table can say, or read this one by its name itself.
+    ("SELECT messages.id FROM messages JOIN pragma_table_info('messages') p ON p.name='id' WHERE messages.created_at >= '{0}' ORDER BY messages.id", False),
+    ("SELECT m.id FROM messages JOIN transcript t USING (session_id) WHERE created_at >= '{0}' ORDER BY 1", False), ("SELECT m.id FROM messages m, agent_sessions s WHERE m.created_at >= '{0}' ORDER BY m.id", False),
+    ("SELECT id FROM messages WHERE created_at >= '{0}' AND turn IN (SELECT id FROM session_turns) ORDER BY id", False), ("WITH x AS (SELECT id FROM messages WHERE created_at >= '{0}') SELECT * FROM x ORDER BY id", False),
+    ("SELECT m.'rowid', m.id FROM messages m WHERE created_at >= '{0}' ORDER BY id", False), ('SELECT m."_rowid_", m.id FROM messages AS m WHERE created_at >= \'{0}\' ORDER BY id', False),
+    ('SELECT "id" FROM "messages" AS "m" WHERE "created_at" >= \'{0}\' ORDER BY "id"', True),
     # A function around it leaves no index to seek in.
     ("SELECT id FROM messages WHERE datetime(created_at) >= '{0}' ORDER BY id", False), ("SELECT id FROM messages WHERE created_at < '{0}' ORDER BY id", False),
 ])

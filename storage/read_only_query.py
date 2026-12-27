@@ -246,11 +246,14 @@ def _looks_for_a_time(statement: str, since: re.Pattern = _SINCE, addressed: re.
 #: The same of ``messages`` itself, which many ask out of habit. Its two times each stand in an index behind the Session.
 _WRITTEN = r"""(?:coalesce\s*\(\s*(?:\w+\s*\.\s*)?delivered_at\s*,\s*(?:\w+\s*\.\s*)?created_at\s*\)|\bcreated_at\b["`\]]?)"""
 _WRITTEN_SINCE = re.compile(rf"""{_WRITTEN}\s*(?:>=?|\bbetween\b)\s*('[^']*'|\S)|('[^']*')\s*<=?\s*(?:\w+\s*\.\s*)?{_WRITTEN}""", re.IGNORECASE)
-#: What finds its rows by an index of its own, and what only a table has.
-_NOT_FOR_A_VIEW = re.compile(
-    r"""\b(?:session_id|id|author|scope_id|native_message_id)["`\]]?\s*(?:==?|\bis\b|\bin\b\s*\()|\b_?(?:rowid|oid)_?\b|\bindexed\b|\b(?:main|temp)\s*\.""", re.IGNORECASE)
-
-
+#: A plain question to that one table: no second source, by a join, a comma or inside.
+_ONE_TABLE = re.compile(
+    r"""\s*select\b(?:(?!\b(?:from|join)\b).)*\bfrom\s+["`\[]?messages["`\]]?(?:\s+(?:as\s+)?["`\[]?\w+["`\]]?)?\s+where\b(?:(?!\b(?:from|join)\b).)*""",
+    re.IGNORECASE | re.DOTALL)
+#: What finds its rows by an index of its own.
+_HAS_AN_INDEX = re.compile(r"""\b(?:session_id|id|author|scope_id|native_message_id)["`\]]?\s*(?:==?|\bis\b|\bin\b\s*\()""", re.IGNORECASE)
+#: What only a table has, however it is quoted.
+_OF_A_TABLE = re.compile(r"\b_?(?:rowid|oid)_?\b|\bindexed\b", re.IGNORECASE)
 #: One index holds these four. A statement that needs no other column is answered out of it alone, whatever its time is.
 _IN_ONE_INDEX = {"author", "type", "created_at", "context_seq"}
 _NEEDS_THE_ROW = re.compile(rf"\b(?:{'|'.join(column for column in messages.c.keys() if column not in _IN_ONE_INDEX)})\b|\*", re.IGNORECASE)
@@ -258,8 +261,9 @@ _NEEDS_THE_ROW = re.compile(rf"\b(?:{'|'.join(column for column in messages.c.ke
 
 def _messages_by_time(statement: str) -> bool:
     """Whether a statement on ``messages`` alone is served better from Session to Session. A wrong answer costs time only."""
-    return (_NEEDS_THE_ROW.search(re.sub(r"'[^']*'|\(\s*\*\s*\)", "''", statement)) is not None and {table.lower() for table, _ in _TABLE_REFERENCE.findall(statement)} == {"messages"}
-            and _looks_for_a_time(statement, _WRITTEN_SINCE, _NOT_FOR_A_VIEW))
+    bare = re.sub(r"'[^']*'|\(\s*\*\s*\)", "''", statement)
+    return bool(_ONE_TABLE.fullmatch(bare) and _NEEDS_THE_ROW.search(bare) and not _OF_A_TABLE.search(statement)
+                and _looks_for_a_time(statement, _WRITTEN_SINCE, _HAS_AN_INDEX))
 
 
 def _words_are_ready(conn: sqlite3.Connection) -> bool:
