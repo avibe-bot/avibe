@@ -1648,6 +1648,12 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
             environ_base=_remote_peer(),
         )
         assert events.status_code == 404
+        denied = client.post(
+            f"/p/{share_id}/__show/events", base_url="https://alex.avibe.bot", environ_base=_remote_peer(),
+            headers=_public_show_write_headers(share_id),
+            content=json.dumps({"type": "human.annotation.created", "annotation": {"comment": "no\ud83d"}}),
+        )
+        assert denied.status_code == 404
 
         # A non-member recipient can install this exact limited route; metadata
         # has the same admission boundary as its content, never a management gate.
@@ -6687,6 +6693,44 @@ def test_private_show_page_rejects_other_session_write_token(monkeypatch, tmp_pa
 
     assert response.status_code == 403
     assert response.get_json()["code"] == "show_event_write_forbidden"
+
+
+@pytest.mark.parametrize("visibility", ["private", "public"])
+def test_show_annotation_words_and_selection_survive_replay(monkeypatch, tmp_path, visibility):
+    """SHOW-LIVE-035: escaped lone halves in a comment or its selection must not lose the event."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path)
+    _create_agent_session("ses123")
+    share = _create_show_page("ses123", visibility)
+    client = app.test_client()
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, _active_org_cookie(config), domain="alex.avibe.bot")
+    origin = "https://alex.avibe.bot"
+    if visibility == "public":
+        url = f"/p/{share}/__show/events"
+        headers = _public_show_write_headers(share)
+    else:
+        url = "/show/ses123/__show/events"
+        headers = {"Origin": origin, "Content-Type": "application/json", "X-Vibe-Show-Token": show_event_write_token("ses123")}
+
+    def post(comment, quote):
+        note = {"comment": comment, "anchor": {"kind": "text-range", "textQuote": quote}, "dispatch": False}
+        event = {"id": "show_evt_cut", "type": "human.annotation.created", "annotation": note}
+        return client.post(url, base_url=origin, environ_base=_remote_peer(), headers=headers, content=json.dumps(event))
+
+    response = post("a\ud83db 😀", "page\ude00")
+    assert response.status_code == 201
+    event = response.get_json()["event"]
+    assert event["payload"]["comment"] == "a�b 😀"
+    assert event["anchor"]["textQuote"] == "page�"
+    if visibility == "private":
+        assert event["message"]["content"]["annotation"]["quote"] == "page�"
+        assert post("a�b 😀", "page�").get_json()["event"]["message_id"] == event["message_id"]
+        assert post("different", "page�").status_code == 409
+    else:
+        assert event["payload"]["author"] == {"kind": "user"}
+        assert "message_id" not in event
+    listed = client.get(url, base_url=origin, environ_base=_remote_peer()).get_json()["events"]
+    assert [row["payload"]["comment"] for row in listed] == ["a�b 😀"]
 
 
 def test_private_show_page_records_remote_oauth_author(monkeypatch, tmp_path):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import uuid
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.v2_config import V2Config
+from core.agent_core.ai.wire_json import utf8
 from core.services import sessions as workbench_sessions_service
 from storage import messages_service
 from storage import message_deliveries, project_access_service, rooms
@@ -230,6 +232,19 @@ class ShowSessionEventStore:
         actor = _actor_for_event(event_type)
         records_author = actor == "human" or (event_type == "assistant.mark.resolved" and author is not None)
         event_id = _event_id(payload, {})
+        if event_type in ANNOTATION_EVENT_TYPES:
+            payload = deepcopy(payload)
+            note = _normalize_json_object(payload.get("annotation") or payload.get("payload") or payload)
+            items = _json_object_list(_normalize_json_object(note.get("screenshot")).get("items"))
+            anchors = [payload.get("anchor"), note.get("anchor")]
+            anchors += _json_object_list(note.get("anchors")) + _json_object_list(note.get("matchedElements"))
+            fields = [(note, ("text", "comment"))]
+            fields.extend((item, ("text", "comment", "body")) for item in items)
+            fields.extend((anchor, ANCHOR_HUMAN_COPY_KEYS) for anchor in anchors if isinstance(anchor, dict))
+            for obj, keys in fields:
+                for key in keys:
+                    if isinstance(obj.get(key), str):
+                        obj[key] = utf8(obj[key]).decode()
         request_fingerprint = _event_request_fingerprint(event_type, payload)
         created_at = _utc_now_iso()
 

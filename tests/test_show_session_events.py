@@ -276,6 +276,44 @@ def test_show_event_store_records_human_annotation_with_anchor_context(isolated_
     assert json.loads(message_row["metadata_json"])["author"] == {"kind": "local"}
 
 
+def test_annotation_preserves_selection_copies_and_item_comments(isolated_state):
+    _seed_session()
+    annotation = {
+        "text": "reply\ud800", "anchor": {"text": "x\ud800"},
+        "anchors": [{"textQuote": "a\ud800"}, {"textQuote": "b\ud83d\ude00"}],
+        "matchedElements": [{"text": "\udc80y"}],
+        "screenshot": {"items": [{"body": "\ud800one"}, {"comment": "two\ud800"}]},
+    }
+    store = ShowSessionEventStore()
+    try:
+        event = store.append("ses_mark", {"type": "human.annotation.created", "payload": annotation})
+        assert event["transcript_text"] == "reply�"
+        assert event["anchor"]["text"] == "x�"
+        assert event["payload"]["anchors"] == [{"textQuote": "a�"}, {"textQuote": "b😀"}]
+        assert event["payload"]["matchedElements"] == [{"text": "�y"}]
+        assert event["payload"]["screenshot"]["items"] == [{"body": "�one"}, {"comment": "two�"}]
+        assert annotation["text"] == "reply\ud800"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("kind, data", [
+    ("human.annotation.created", {"anchor": {"selector": "#bad\ud800"}}),
+    ("human.annotation.created", {"screenshot": {"attachmentId": "bad\ud800"}}),
+    ("human.annotation.created", {"id": "bad\ud800"}),
+    ("human.intent.submitted", {"value": "bad\ud800"}),
+    ("assistant.page.updated", {"text": "bad\ud800"}),
+])
+def test_annotation_repair_does_not_rewrite_other_event_data(isolated_state, kind, data):
+    _seed_session()
+    store = ShowSessionEventStore()
+    try:
+        with pytest.raises(UnicodeEncodeError):
+            store.append("ses_mark", {"type": kind, "payload": data})
+    finally:
+        store.close()
+
+
 def test_show_event_store_records_remote_human_author_in_event_and_message(isolated_state):
     _seed_session()
 
