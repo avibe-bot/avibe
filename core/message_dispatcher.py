@@ -33,6 +33,7 @@ from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
+from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
 from core.backend_failure import dispatcher_owns_failure, harness_failure_origin_run_id
@@ -3230,6 +3231,7 @@ class ConsolidatedMessageDispatcher:
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
                                  and (current_runtime_turn or output_semantics.detached))
         kept = for_a_script = None
+        last_words = False
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
@@ -3246,6 +3248,7 @@ class ConsolidatedMessageDispatcher:
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and await asyncio.to_thread(self._a_script_reads_it, context):
                     for_a_script = text
+                last_words = speech_end and not for_a_script
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
@@ -3403,6 +3406,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
+                        **({LAST_WORDS: True} if last_words else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },

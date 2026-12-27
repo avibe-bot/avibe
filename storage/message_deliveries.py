@@ -916,6 +916,8 @@ def list_queued(
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
             continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
+        if include_steering and str(row["dedupe_key"] or "").startswith("closing_net:"):
+            continue  # A line for the Agent alone (``core.closing_slip.ask_again``).
         if payload is not None:
             result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
     return result
@@ -2898,6 +2900,14 @@ def terminalize_turn(
                 carried["quota_effect"] = effect
         if quota_owner:
             carried["quota_owner"] = quota_owner
+        from core import closing_slip
+
+        if outcome == "completed" and evidence.get(closing_slip.LAST_WORDS):
+            try:
+                with optional_step(conn):
+                    closing_slip.ask_again(conn, settled)
+            except StepFailed:
+                logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
 
 

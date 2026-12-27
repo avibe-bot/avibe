@@ -11,6 +11,7 @@ from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import TURN, send_room
 from storage import message_deliveries as store, projects_service, turn_speech
+from storage.background import run_update_event_transaction
 from tests.test_partner_topic_talk import accept, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
@@ -93,6 +94,7 @@ def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
         spec = {'agent_session_id': chat.sid, 'vibe_agent_backend': chat.backend, **({'speaks_by_send': True} if speaks else {})}
         assert caller_env_for_platform_payload(spec).get(AVIBE_SPEECH_CALL_ENV) == (TURN if speaks else None)
         prompt = build_system_prompt_injection(backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific=spec), names_topics=True)
+        assert ('text you output is displayed to the user. In Avibe it is not' in prompt) is (speaks and chat.backend == 'claude')
         assert ('You speak only with `vibe send`' in prompt) is speaks and ('## Silent replies' in prompt) is not speaks
         assert prompt.count(chat.sid) == build_system_prompt_injection(
             backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific={**spec, 'speaks_by_send': False})).count(chat.sid)
@@ -124,7 +126,8 @@ async def test_its_final_message_and_what_stands_beside_its_work_are_steps_howev
     from core.message_output import terminal_turn_output
     from tests.test_vibey_agent import _context, _Harness
 
-    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    h, ends = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid), []
+    h.controller.session_turns.on_terminal_result = lambda _context, *, terminal_evidence, **_: ends.append(terminal_evidence)
     for tid, speaks in (('turn_one', True), ('turn_two', False)):
         begin(chat, tid, tid)
         context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
@@ -135,6 +138,7 @@ async def test_its_final_message_and_what_stands_beside_its_work_are_steps_howev
         beside, final = (f'{what} {tid}. ' + 'It goes on and on. ' * 40 for what in ('Beside', 'Done with'))
         await h.controller.emit_agent_message(context, 'assistant', beside)
         await h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
+        assert ends[-1].get('last_words') is (True if speaks else None)
         kept = [(kind, row['content_text'].strip()) for kind in ('assistant', 'interim', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
         shown = [('interim', beside.strip()), ('result', final.strip())]
         assert kept == [('assistant', beside.strip()), *([('assistant', final.strip())] if speaks else shown)]
@@ -190,6 +194,66 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
             assert spoken(conn, tid) == []
     finally:
         speech_call.reset(token)
+
+
+def ends_with_words(chat, tid, outcome='completed'):
+    """Its program ends the Turn with a last message. What waits for the Session after that, first one first."""
+    from core.closing_slip import LAST_WORDS
+
+    with run_update_event_transaction(chat.engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result', evidence={'result_text': '', LAST_WORDS: True})['changed']
+        return [store.get_delivery(conn, row['id']) for row in store.list_queued(conn, chat.sid)]
+
+
+def test_an_answer_that_was_only_written_comes_back_once(chat):
+    from tests.test_quotes_both_ways import _read
+
+    tid = begin(chat)
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    with chat.engine.begin() as conn:
+        waits = chat.wakes[-1]['id']
+        store.cas_delivery(conn, waits, expected_version=store.get_delivery(conn, waits)['version'], expected_states=('reserved',), values={'state': 'queued'})
+    before = said(chat)
+    number = next(row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'What is left?')
+    line, his = ends_with_words(chat, tid)
+    assert his['id'] == waits  # The line is about the Turn before, so it comes first.
+    assert f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]' in _read(chat.engine, [line], 'turn_back')
+    page = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()
+    assert said(chat) == before and 'Nobody reads' not in str(page)
+    with chat.engine.begin() as conn:
+        assert line['id'] not in [row['id'] for row in store.list_queued(conn, chat.sid, include_steering=True)]
+        store.claim_start_batch(conn, turn_id='turn_back', session_id=chat.sid, backend=chat.backend, deliveries=[line], dispatch_text=line['dispatch_text'])
+        assert accept(conn, 'turn_back') and turn_speech.marked(conn, 'turn_back')
+    assert said(chat) == before
+    assert [row['id'] for row in ends_with_words(chat, 'turn_back')] == [waits]  # Once: it may have had nothing to say.
+
+
+@pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page'])
+@pytest.mark.asyncio
+async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeypatch, why):  # noqa: F811
+    if why == 'nobody asked':  # A Watch that found nothing may end in silence.
+        with chat.engine.begin() as conn:
+            row = store.insert_delivery(conn, delivery_id='dlv_watch', session_id=chat.sid, priority='p3', state='queued', dispatch_text='Look again', snapshot=store.message_snapshot(
+                scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='harness', message_type='harness', text='Look again'))
+            store.claim_start_batch(conn, turn_id='turn_other', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='Look again')
+            assert accept(conn, 'turn_other')
+    else:
+        begin(chat)
+    if why == 'a word was sent':
+        assert (await submit(asks(chat.sid)))['ok']
+    if why == 'it has an answer on a page':
+        monkeypatch.setattr('core.closing_slip.reached_nobody', lambda *_, **__: False)
+    assert ends_with_words(chat, 'turn_other', 'failed' if why == 'it failed' else 'completed') == []
+
+
+def test_what_its_program_found_by_itself_is_his_too(chat):
+    with chat.engine.begin() as conn:
+        row = store.insert_delivery(conn, delivery_id='dlv_own', session_id=chat.sid, priority='p3', state='queued', dispatch_text='The tests are through', snapshot=store.message_snapshot(
+            scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='agent_initiated', message_type='agent_initiated', text='The tests are through'))
+        store.claim_start_batch(conn, turn_id='turn_own', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='')
+        assert accept(conn, 'turn_own')
+    line, = ends_with_words(chat, 'turn_own')
+    assert line['dispatch_text'] == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}]'
 
 
 def test_it_is_asked_for_no_slip(chat):
