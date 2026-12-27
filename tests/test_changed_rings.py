@@ -347,6 +347,42 @@ async def test_what_it_forgot_in_a_reset_is_not_its_own_to_change(talk, here, ru
     assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
 
 
+@pytest.mark.parametrize("between", ["word", "reset"])
+async def test_a_return_to_a_point_leaves_it_what_it_knew_there(talk, rung, between):  # noqa: F811
+    """In a topic what was said after the point stays, forgotten. A reset after the point is undone with it."""
+    from core.handlers import restore_points as handler
+    from storage import context_return, restore_points
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    engine, owner, wakes = talk
+    there, other = create(owner, "main"), create(owner, "main")
+    turns = iter(range(9))
+
+    async def says(words, asked_in):
+        n = next(turns)
+        _say(owner, asked_in, f"Go on, {n}", f"go{n}")
+        await step(engine, await begin(engine, wakes[-1], f"turn_{n}"), words, address=there, words=words)
+        return n, [row for row in page(owner, there)["messages"] if row["author"] == "agent"][-1]
+
+    n, known = await says("One", there)
+    assert end(engine, f"turn_{n}")
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind="manual", label=None)
+    if between == "word":
+        n, after = await says("Two", other)
+        assert end(engine, f"turn_{n}")
+    else:
+        assert (await SQLiteTranscriptStore(engine).reset_conversation(PERSON, notice="Reset"))["changed"]
+    context_return.switch(engine, PERSON, point, save_present=False)
+    lines = [row["metadata"].get("event") for row in page(owner, there)["messages"] if row["author"] == "system"]
+    assert lines == (["context_returned"] if between == "word" else [])
+    _, new = await says("Three", other)
+    if between == "word":
+        assert _call(engine, _ref(after, there), "late")["code"] == "superseded"
+    assert _call(engine, _ref(known, there), "One, corrected")["ok"] and _call(engine, _ref(new, there), "Three, corrected")["ok"]
+
+
 @pytest.mark.parametrize("before_him", [False, True])
 async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, here, waits, phone, before_him):  # noqa: F811
     """He reads a new message before it rings, and the partner changes it before that wait is over."""

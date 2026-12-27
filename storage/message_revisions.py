@@ -135,10 +135,10 @@ _WALK = f'''SELECT * FROM ({_LATER}=? AND m.id>? ORDER BY m.id)
 
 
 def closed_by(conn: Connection, sid: str, target, cut) -> str | None:
-    """A person's word below it, a reset, for forgotten words are not the partner's to change, or more rows than are looked
-    at: 500, and row 501 only signals overflow."""
+    """A person's word below it, a line that says the partner forgot it, for such words are not its own to change, or more
+    rows than are looked at: 500, and row 501 only signals overflow."""
     from storage.message_deliveries import TOPIC_INPUT
-    from storage.messages_service import TRANSCRIPT_TYPES
+    from storage.messages_service import TRANSCRIPT_TYPES, canonical_message_timestamp
 
     with conn.exec_driver_sql(_WALK, (sid, target.displayed_at, target.id, sid, target.displayed_at)) as rows:
         for n, (kind, author, name, metadata, seq, epoch, mid) in enumerate(rows):
@@ -148,8 +148,12 @@ def closed_by(conn: Connection, sid: str, target, cut) -> str | None:
                 continue
             if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
                 continue
-            if author == 'system' and json.loads(metadata or '{}').get('event') == 'conversation_reset':
-                return 'superseded'
+            if author == 'system' and kind == 'notify':  # Once the partner remembers again, the line is of another kind.
+                facts = json.loads(metadata or '{}')
+                if facts.get('event') == 'conversation_reset' or (
+                        facts.get('event') == 'context_returned'
+                        and canonical_message_timestamp(facts['point_at']) < target.displayed_at):
+                    return 'superseded'
             if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):
                 return 'frozen'
     return None
