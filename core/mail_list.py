@@ -69,11 +69,20 @@ def _newest_first(sources, bot):
         yield each.c, query.where(side == bot) if bot else query
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, strangers=True) -> dict:
+def _like(conn, scope, box, uid):
+    """Of one of the two boxes only what the writer of this letter wrote: an address has no card there."""
+    condition = dict(junk=mail_quiet._JUNK, strangers=mail_quiet._STRANGERS).get(box)
+    peer = None if condition is None else conn.scalar(mail_quiet._current(scope, letters.c.peer_instance_id, box=condition).where(letters.c.id == uid))
+    if not peer:
+        raise MailError("changed")
+    return "writer", peer
+
+
+def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
     c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     scope = book.scope
-    whose = _whose(conn, scope, card) if card else None
+    whose = _whose(conn, scope, card) if card else _like(conn, scope, box, like) if like else None
     sources = list(_sources(scope, box, whose, bot, strangers))
     # One card or one box is little, and is found by its own index.
     queries = _newest_first(sources, bot) if box == "all" and not whose else ((c, query) for _, query in sources)

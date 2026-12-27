@@ -402,8 +402,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
         outsideFriends={outsideFriends}
         blocked={blocked}
         waitsRow={waitsRow}
-        strangersRow={{ value: '4', onOpen: () => {} }}
-        quietRow={{ value: '3', onOpen: () => {} }}
+        mailRow={{ onOpen: () => {} }}
         selectedHandle={null}
         selectedOutsideKey={desktop ? 'friend:fr_harbor' : null}
         detailOpen={false}
@@ -625,7 +624,7 @@ export function OutsideLetterScene({ kind }: { kind: OutsideLetterKind }) {
         onHandOver={noopAsync}
         onAddPerson={noopAsync}
         onBlockStranger={noopAsync}
-        onOpenOlderLetter={() => {}}
+        onOpenSame={() => {}}
         onOpenQuietBox={() => {}}
         onBack={() => {}}
       />

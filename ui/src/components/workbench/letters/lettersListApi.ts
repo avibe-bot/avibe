@@ -24,6 +24,8 @@ export interface LettersQuery {
   /** A card: only letters with that friend, person or blocked sender. */
   card: string | null;
   bot: string | null;
+  /** A letter in one of the two boxes: only what its writer wrote there. */
+  like: string | null;
 }
 
 export interface LettersPage {
@@ -77,8 +79,8 @@ export function parseLettersPage(raw: unknown): LettersPage | null {
     : null;
 }
 
-export async function getLetters({ tab, card, bot }: LettersQuery, before: string | null, signal?: AbortSignal): Promise<LettersPage> {
-  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(bot ? { bot } : {}), ...(before ? { before } : {}) });
+export async function getLetters({ tab, card, bot, like }: LettersQuery, before: string | null, signal?: AbortSignal): Promise<LettersPage> {
+  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(before ? { before } : {}) });
   const makeError = (status: number, refusal: ReturnType<typeof parseFriendsRefusal>, message?: string, noServerAnswer = false) =>
     new FriendsApiError(status, refusal, message, noServerAnswer);
   const { status, body } = await fetchLettersJson(`/api/mail/letters?${query}`, signal ? { signal } : undefined, makeError, parseFriendsRefusal);

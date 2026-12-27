@@ -1,18 +1,20 @@
 // A partner's card (props only): who it is, what it is doing, what may interrupt it (when supported),
 // what it waits on, and running Sessions it started.
 // ui/design: abilities/contacts/partner-card
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import type { BotCardWait } from '@/lib/apiClient/types';
 
 import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
+  CARD_MENU_ITEM,
   ContactsActionLink,
   ContactsGroup,
   ContactsMoreRow,
@@ -81,6 +83,8 @@ export function PartnerCardView({
   newTopicHref = null,
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
+  // Whose menu is open: another partner's card begins with its menu closed.
+  const [menuOpenFor, setMenuOpenFor] = useState<string | null>(null);
 
   if (notFound || !model) {
     return (
@@ -142,6 +146,41 @@ export function PartnerCardView({
             <span className="text-sm leading-relaxed text-muted md:text-xs">{model.role}</span>
           ) : null}
         </div>
+        {model.settingsHref ? (
+          // The rare act: behind ⋯ at the right end of the head, as on a friend's card. Under the head stands
+          // what one does often.
+          <Popover
+            open={menuOpenFor === model.handle}
+            onOpenChange={(next) => setMenuOpenFor(next ? model.handle : null)}
+          >
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-partner-menu=""
+                aria-label={t('contacts.mailFriends.card.moreActions')}
+                className="size-8 shrink-0 text-muted"
+              >
+                <Ellipsis aria-hidden="true" className="size-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-[200px] p-1">
+              <div role="group" aria-label={t('contacts.mailFriends.card.moreActions')} className="flex flex-col">
+                <Button variant="ghost" size="sm" className={`${CARD_MENU_ITEM} text-foreground hover:bg-wash`} asChild>
+                  <ContactsActionLink
+                    href={model.settingsHref}
+                    onNavigate={onNavigate}
+                    onClick={() => setMenuOpenFor(null)}
+                  >
+                    <SlidersHorizontal aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
+                    {t('contacts.card.settings')}
+                  </ContactsActionLink>
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        ) : null}
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -163,14 +202,6 @@ export function PartnerCardView({
           <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
             <Mail aria-hidden="true" />
             {t('contacts.mail.title')}
-          </Button>
-        ) : null}
-        {model.settingsHref ? (
-          <Button variant="secondary" size="sm" className={CARD_BUTTON} asChild>
-            <ContactsActionLink href={model.settingsHref} onNavigate={onNavigate}>
-              <SlidersHorizontal aria-hidden="true" />
-              {t('contacts.card.settings')}
-            </ContactsActionLink>
           </Button>
         ) : null}
       </div>

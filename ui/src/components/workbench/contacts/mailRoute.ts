@@ -11,6 +11,8 @@ export interface MailSelection {
   tab: LettersTab;
   card: string | null;
   bot: string | null;
+  /** Narrowed to whoever wrote this letter of the tab. Strangers have no card to narrow it by. */
+  like?: string | null;
   open: OpenLetter | null;
 }
 
@@ -21,12 +23,14 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
   const junk = get('letter');
   if (view === 'mail') {
     const tab = get('tab');
+    const like = get('like');
     const card = get('of');
     const bot = get('by');
     return {
       tab: tab === 'strangers' || tab === 'junk' ? tab : 'all',
       card: get('friend'),
       bot: get('with'),
+      ...(like && (tab === 'strangers' || tab === 'junk') ? { like } : {}),
       open: stranger
         ? { box: 'strangers', id: stranger }
         : junk
@@ -48,11 +52,12 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
     : null;
 }
 
-export function mailPath({ tab, card, bot, open }: MailSelection): string {
+export function mailPath({ tab, card, bot, like, open }: MailSelection): string {
   const query = new URLSearchParams({ view: 'mail' });
   if (tab !== 'all') query.set('tab', tab);
   if (card) query.set('friend', card);
   if (bot) query.set('with', bot);
+  if (like) query.set('like', like);
   if (open?.box === 'strangers') query.set('stranger', open.id);
   if (open?.box === 'junk') query.set('letter', open.id);
   if (open?.box === 'letters') {

@@ -314,7 +314,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.getByRole('button', { name: '拉黑' })).toBeTruthy();
   });
 
-  it('walks 3 kept letters via older (c), redirects to list when older is gone, omits title on subjectless letters (a), handles 502 HTML & broken 200 (#1) + re-check (#4), and updates newest on handover (#12)', async () => {
+  it('leads from a letter to all of the same address (c), shows the whole box again when that letter is gone, omits title on subjectless letters (a), handles 502 HTML & broken 200 (#1) + re-check (#4), and updates newest on handover (#12)', async () => {
     const friendsServer = createFakeFriendsServer({
       initial: {
         blocked: [
@@ -396,13 +396,13 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(screen.queryByText('（没有标题）')).toBeNull();
     expect(screen.getByRole('button', { name: '同一个地址还有 2 封。' })).toBeTruthy();
 
-    // Tap 「同一个地址还有 2 封。」 -> opens ql_2 (middle, 1 older remaining).
+    // Tap 「同一个地址还有 2 封。」 -> the list, only that address; the oldest has NO `more` line.
+    const path = () => screen.getByTestId('location-spy').getAttribute('data-path');
     fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 2 封。' }));
-    expect(await screen.findByText('Middle letter body.')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '同一个地址还有 1 封。' })).toBeTruthy();
-
-    // Tap 「同一个地址还有 1 封。」 -> opens ql_1 (oldest, NO `more` line!).
-    fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
+    await waitFor(() => expect(document.querySelectorAll('[data-letter]')).toHaveLength(3));
+    expect(path()).toBe('/contacts?view=mail&tab=junk&like=ql_3');
+    expect(screen.getByText('仅看：ops@cedar')).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-letter="ql_1"]')!);
     expect(await screen.findByText('Oldest letter body.')).toBeTruthy();
     expect(screen.queryByText(/同一个地址还有/)).toBeNull();
 
@@ -423,18 +423,22 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect((screen.getByRole('button', { name: '交给奶酪包' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/什么都不做/)).toBeNull();
 
-    // Back arrow from oldest letter leads directly to the list!
-    fireEvent.click(screen.getByRole('button', { name: /^(邮件|垃圾箱)$/ }));
-    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
+    // Back leads to that list, not to a letter.
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(path()).toBe('/contacts?view=mail&tab=junk&like=ql_3'));
 
-    // Reopen newest (ql_3, older = ql_2), remove ql_2 on another device before tapping 「同一个地址还有 1 封。」 -> returns straight to list with NO error page!
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }));
+    await waitFor(() => expect(path()).toBe('/contacts?view=mail&tab=junk'));
+    await waitFor(() => expect(document.querySelector('[data-letter="ql_3"]')).toBeTruthy());
+
+    // The letter itself is gone on another device before he taps 「同一个地址还有 1 封。」 -> the whole box, NO error page!
     fireEvent.click(document.querySelector('[data-letter="ql_3"]')!);
     expect(await screen.findByRole('button', { name: '同一个地址还有 1 封。' })).toBeTruthy();
     friendsServer.setState({
-      quietLetters: friendsServer.getState().quietLetters!.filter((l) => l.id !== 'ql_2'),
+      quietLetters: friendsServer.getState().quietLetters!.filter((l) => l.id !== 'ql_3'),
     });
     fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
-    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
+    await waitFor(() => expect(path()).toBe('/contacts?view=mail&tab=junk'));
     expect(screen.queryByText('这封信已经不在了。')).toBeNull();
   });
 
@@ -657,7 +661,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     const heldLetter = guardServer.pauseNext('letter');
     fireEvent.click(document.querySelector('[data-letter="ql_plain"]')!);
     await heldLetter.entered;
-    fireEvent.click(screen.getByRole('button', { name: '垃圾箱' }));
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=quiet'));
     await act(async () => {
       heldLetter.release();

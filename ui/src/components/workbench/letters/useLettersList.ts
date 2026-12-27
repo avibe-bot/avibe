@@ -14,7 +14,7 @@ const AGAIN_MS = 15_000;
 type Shown = LettersPage & { pages: number; cardGone?: boolean };
 
 /** Mount one per `query` (`key`): what one card or tab shows is never drawn under another. */
-export function useLettersList({ tab, card, bot }: LettersQuery) {
+export function useLettersList({ tab, card, bot, like }: LettersQuery) {
   const [wanted, setWanted] = useState(1);
   const wantedRef = useRef(wanted);
   const reading = useRef(0);
@@ -26,7 +26,7 @@ export function useLettersList({ tab, card, bot }: LettersQuery) {
       reading.current += 1;
       try {
         do {
-          const answer: LettersPage = await getLetters({ tab, card, bot }, next, signal);
+          const answer: LettersPage = await getLetters({ tab, card, bot, like }, next, signal);
           if (!answer.available) return { ...answer, pages };
           letters.push(...answer.letters);
           next = answer.next;
@@ -34,7 +34,7 @@ export function useLettersList({ tab, card, bot }: LettersQuery) {
         } while (next && pages < wantedRef.current);
         return { available: true, letters, next, pages };
       } catch (err) {
-        if (card && err instanceof FriendsApiError && err.refusal.error === 'changed') {
+        if ((card || like) && err instanceof FriendsApiError && err.refusal.error === 'changed') {
           return { available: true, letters: [], next: null, pages, cardGone: true };
         }
         throw err;
@@ -42,7 +42,7 @@ export function useLettersList({ tab, card, bot }: LettersQuery) {
         reading.current -= 1;
       }
     },
-    [bot, card, tab],
+    [bot, card, like, tab],
   );
   const resource = useLettersResource<Shown, FriendsRefusal>({ read, event: 'friends' });
   const { refresh, refreshError, snapshot } = resource;
@@ -71,7 +71,7 @@ export function useLettersList({ tab, card, bot }: LettersQuery) {
     loadError: resource.loadError,
     refreshError,
     refresh,
-    /** The card this list was narrowed to is no more. */
+    /** The card, or the letter, this list was narrowed by is no more. */
     cardGone: snapshot?.cardGone === true,
     /** This Avibe has no such box, or no letters at all. */
     reason: resource.reason,

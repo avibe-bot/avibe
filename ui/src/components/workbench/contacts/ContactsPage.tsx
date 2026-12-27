@@ -1047,7 +1047,7 @@ export function ContactsPage({
     <div ref={rootRef}>
       {activeMail ? (
         <ContactsMail
-          key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.bot])}
+          key={JSON.stringify([activeMail.tab, activeMail.card, activeMail.bot, activeMail.like])}
           selection={activeMail}
           home={mailHome}
           now={now}

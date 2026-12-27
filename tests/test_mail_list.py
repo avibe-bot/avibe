@@ -157,6 +157,28 @@ def test_narrowed_to_a_card_a_partner_or_both(homes, post):  # noqa: F811
     assert (row["reason"], row["who"]["kind"], row["who"]["id"], row["who"]["name"]) == ("blocked", "friend", "entry", "Desk")
 
 
+def test_narrowed_to_whoever_wrote_one_letter(homes, post):  # noqa: F811
+    """A stranger has no card. What his letters count as the same address, and as the same key, stands in this list."""
+    _mixed(homes, post)
+    for address in ("Someone@else.example", "someone+shop@else.example", "other@else.example"):
+        post(**{"from": address})
+        homes.relay.advance(1)
+    boxes = {box: _all(homes, box=box) for box in ("strangers", "junk")}
+    for box, rows in boxes.items():
+        for row in rows:
+            letter = _opened(homes, row["id"], box, None, None)
+            same = _all(homes, box=box, like=row["id"])
+            assert row in same and [r for r in rows if r in same] == same
+            assert len(same) - 1 - [r["id"] for r in same].index(row["id"]) == letter["more"]
+    someone = next(r["id"] for r in boxes["strangers"] if r["who"]["address"] == "someone@else.example")
+    assert [r["who"]["address"] for r in _all(homes, box="strangers", like=someone)] == ["someone+shop@else.example", "Someone@else.example", "someone@else.example"]
+    assert _all(homes, box="strangers", like=someone, bot="nobody") == []
+    junk, friend = boxes["junk"][0]["id"], next(r["id"] for r in _all(homes) if r["box"] == "letters")
+    for box, uid in (("strangers", junk), ("junk", someone), ("all", someone), ("strangers", friend), ("strangers", "nothing")):
+        assert _api(homes, "Two", "letters", 409, box=box, like=uid) == dict(error="changed")
+    assert _api(homes, "Two", "letters", 422, box="strangers", like=someone, card="x") == dict(error="invalid_request")
+
+
 def test_a_blocked_strange_avibe_has_a_card_and_its_junk(homes):  # noqa: F811
     _open(homes)
     _send(homes)
