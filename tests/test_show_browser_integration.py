@@ -456,6 +456,51 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
+    # 11. Page with its own client route opened directly with query parameters,
+    # trailing slash, reload, and fetched by the page itself with a parameter.
+    route_dir, _ = record("own_routes", "sesrte11")
+    (route_dir / "src/pages/point.tsx").write_text(
+        textwrap.dedent(
+            """\
+            import { useEffect, useState } from "react"
+            import type { PageProps } from "../router"
+
+            export default function PointPage({ query }: PageProps) {
+              const form = query.get("form") ?? ""
+              const view = query.get("view") ?? ""
+              const doFetch = query.get("doFetch") === "1"
+              const [fetchStatus, setFetchStatus] = useState("idle")
+
+              useEffect(() => {
+                if (!doFetch) return
+                let cancelled = false
+                const base = window.location.pathname.match(/^\\/(?:show|p)\\/[^/]+\\//)?.[0] ?? "./"
+                fetch(`${base}point?form=${encodeURIComponent(form || "b")}`)
+                  .then(async (res) => {
+                    const text = await res.text()
+                    if (!cancelled) {
+                      const ok = res.status === 200 && text.includes('<div id="root">')
+                      setFetchStatus(ok ? `fetched:200:${form || "b"}` : `fetched:${res.status}`)
+                    }
+                  })
+                  .catch(() => { if (!cancelled) setFetchStatus("fetched:error") })
+                return () => { cancelled = true }
+              }, [doFetch, form])
+
+              return (
+                <main>
+                  <h1 id="route-heading">Own Route Point</h1>
+                  <p id="route-form">form={form}</p>
+                  <p id="route-view">view={view}</p>
+                  <p id="route-fetch">{fetchStatus}</p>
+                </main>
+              )
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+
     return pages
 
 
