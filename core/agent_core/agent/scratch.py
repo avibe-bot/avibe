@@ -49,6 +49,8 @@ class ScratchRoot:
 
     def __init__(self, fd: int) -> None:
         self._fd = fd
+        self.staging = False
+        self.staged: dict[str, str] = {}
 
     @classmethod
     def open(cls, path: str) -> Optional["ScratchRoot"]:
@@ -65,7 +67,21 @@ class ScratchRoot:
             return None
         return cls(fd)
 
+    def publish_step(self) -> None:
+        """Refresh the working copies only after the complete step is durable.
+
+        Interrupted publication is harmless: restart seeds from the journal, not these copies.
+        """
+        for name, tmp in tuple(self.staged.items()):
+            if self._replaceable(name):
+                raise OSError(errno.EEXIST, name)
+            os.replace(tmp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+            del self.staged[name]
+
     def close(self) -> None:
+        for tmp in self.staged.values():
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=self._fd)
         with contextlib.suppress(OSError):
             os.close(self._fd)
 
@@ -149,7 +165,7 @@ class ScratchRoot:
     def _read(self, name: str) -> tuple[Optional[bytes], Optional[tuple[int, int, int]]]:
         """The bytes of a regular file, never through a symlink, and its identity; None for anything else."""
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._fd)
+            fd = os.open(self.staged.get(name, name), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP:  # the name is a symlink: never followed
                 return None, None
@@ -178,11 +194,17 @@ class ScratchRoot:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            previous = self.staged.get(name)
             if expected is not None:
-                info = self._lstat(name)
+                info = self._lstat(previous or name)
                 if info is None or (info.st_ino, info.st_size, info.st_mtime_ns) != expected:
                     raise _Changed()
-            os.replace(tmp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+            if self.staging:
+                if previous:
+                    os.unlink(previous, dir_fd=self._fd)
+                self.staged[name] = tmp
+            else:
+                os.replace(tmp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=self._fd)

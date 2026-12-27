@@ -11,6 +11,7 @@ import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessag
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isRetryDoneFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { isUnshownInput } from '../../lib/chatTrigger';
+import { canBeQuoted } from '../../lib/messageQuotes';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
@@ -237,8 +238,9 @@ interface TranscriptProps {
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
   onQuoteSelection: (text: string, message?: WorkbenchMessage) => void;
-  /** Answer a whole message. */
+  /** Answer a whole message, or put an emoji on it. */
   onQuoteMessage?: (message: WorkbenchMessage) => void;
+  onReact?: (message: WorkbenchMessage, emoji: string) => void;
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -363,6 +365,7 @@ export const Transcript = memo(function Transcript({
   onVaultRequestResolved,
   onQuoteSelection,
   onQuoteMessage,
+  onReact,
   onAskInNewSession,
   readOnly,
   showHarnessMessages = true,
@@ -437,6 +440,9 @@ export const Transcript = memo(function Transcript({
     }
   }, [fileViewer, navigate, launchApp]);
   const selectionActions = transcriptSelectionActions(session, readOnly);
+  // Whoever may write here may also put an emoji on a message.
+  const react = !readOnly && selectionActions.quote ? onReact : undefined;
+  const [pickEmojiFor, setPickEmojiFor] = useState<string | null>(null);
   const latestRetryBoundary = useMemo(
     () => messages.reduce((last, message, index) =>
       message.type === 'user' || message.type === 'harness' || isRetryableFailureNotice(message)
@@ -1059,6 +1065,7 @@ export const Transcript = memo(function Transcript({
           pending={pendingIds.has(message.id)}
           quoteShown={quotesShown.has(message.id)}
           onOpenQuote={quoteJump.open}
+          onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
           enterClassName={rowHandover}
           onDepart={motion.depart}
@@ -2172,14 +2179,20 @@ export const Transcript = memo(function Transcript({
           containerRef={scrollRef}
           // Both write actions are omitted rather than offered just to fail —
           // see transcriptSelectionActions. Copy (and Select all, inside a bubble) stay.
+          onReact={react ? (from, emoji) => {
+            const message = messageById.get(from);
+            if (!canBeQuoted(message)) return;
+            if (emoji) react(message, emoji);
+            else setPickEmojiFor(from);
+          } : undefined}
           onQuote={selectionActions.quote ? (text, from) => onQuoteSelection(text, from ? messageById.get(from) : undefined) : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).
           onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
           newTopic={Boolean(conversationBot)}
         />
       )}
-      {!readOnly && selectionActions.quote && onQuoteMessage && (
-        <MessageActions scrollRef={scrollRef} messageById={messageById} onQuote={onQuoteMessage} />
+      {react && onQuoteMessage && (
+        <MessageActions scrollRef={scrollRef} messageById={messageById} pickFor={pickEmojiFor} onPickFor={setPickEmojiFor} onQuote={onQuoteMessage} onReact={react} />
       )}
       <div
         ref={setScrollNode}

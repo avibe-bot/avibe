@@ -57,11 +57,14 @@ import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
 import { sameQuote } from '../../lib/draftWithQuote';
+import { nativeHapticImpact } from '../../lib/native';
+import { ReactionTaps } from '../../lib/reactions';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
 import {
   applyMessageUpdateById,
+  withStanding,
   createVisitRevisionTracker,
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
@@ -1576,6 +1579,11 @@ export const ChatPage: React.FC = () => {
   // before a render is in what that render shows unless it was dropped.
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
+  const reactionTapsRef = useRef(new ReactionTaps());
+  const [tappedReactions, setTappedReactions] = useState<ReadonlyMap<string, WorkbenchMessage['reactions']>>(new Map());
+  const shownRows = useMemo(() => (
+    tappedReactions.size ? transcriptRows.map((row) => (tappedReactions.has(row.id) ? { ...row, reactions: tappedReactions.get(row.id) } : row)) : transcriptRows
+  ), [tappedReactions, transcriptRows]);
   // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
   // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
   const liveRevisionsRef = useRef(new Map<string, number>());
@@ -4953,6 +4961,26 @@ export const ChatPage: React.FC = () => {
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
   const handleEnableActivity = useCallback(() => setAgentActivityVisibility(true), [setAgentActivityVisibility]);
   const handleDisableActivity = useCallback(() => setAgentActivityVisibility(false), [setAgentActivityVisibility]);
+  const reactToMessage = useCallback((message: WorkbenchMessage, emoji: string) => {
+    if (!sessionId) return;
+    const sid = sessionId;
+    void nativeHapticImpact('light');
+    reactionTapsRef.current.put(message, emoji, {
+      send: (mine) => api.reactToMessage(sid, message.id, mine, revisionOf(message)),
+      show: (reactions) => setTappedReactions((held) => {
+        const next = new Map(held);
+        if (reactions) next.set(message.id, reactions);
+        else next.delete(message.id);
+        return next;
+      }),
+      saved: (stands) => setMessages((rows) => rows.map((row) => (row.id === message.id ? withStanding(row, stands) : row))),
+      failed: (error) => {
+        if (sessionIdRef.current !== sid) return;
+        if ((error as Error).message !== 'message_changed') showToast(t('chat.react.failed'), 'error');
+        else showToast(t('chat.react.changed'));
+      },
+    });
+  }, [api, sessionId, showToast, t]);
   const handleComposerSend = useCallback(
     (
       text: string,
@@ -5435,7 +5463,7 @@ export const ChatPage: React.FC = () => {
             externalScrollRef={transcriptScrollRef}
           find={transcriptFind}
           findOverlay={transcriptFindOverlay}
-          messages={transcriptRows}
+          messages={shownRows}
           isLiveMessage={isLiveMessage}
           onGoToMessage={goToMessage}
           isLiveRevision={isLiveRevision}
@@ -5478,6 +5506,7 @@ export const ChatPage: React.FC = () => {
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
           onQuoteMessage={quoteMessage}
+          onReact={reactToMessage}
           onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!writable}
           followingTailRef={followingTailRef}

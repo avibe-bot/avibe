@@ -22,7 +22,7 @@ def test_upgrade_leaves_old_messages_and_writers_intact_and_no_history_is_querya
     engine = get_cached_sqlite_engine()
     before = '20261221_0136'
     command.downgrade(cfg, before)
-    ddl = "SELECT name,sql FROM sqlite_master WHERE tbl_name='messages' ORDER BY name"
+    ddl = "SELECT name,sql FROM sqlite_master WHERE tbl_name='messages' AND name NOT LIKE 'message_search_words%' ORDER BY name"
     insert = """INSERT INTO messages(id,platform,author,type,content_json,metadata_json,created_at,updated_at)
                 VALUES(?, 'avibe','agent','result','{"text":"old"}','{}','t','t')"""
     with engine.begin() as conn:

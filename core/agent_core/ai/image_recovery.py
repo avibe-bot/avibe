@@ -1,4 +1,4 @@
-"""Diagnose only a refused wire request; remember original snapshot bytes, not their fitted encoding."""
+"""Diagnose only a refused wire request. A rejected optimization is not a rejected snapshot."""
 
 from __future__ import annotations
 
@@ -103,6 +103,9 @@ class ImageTrial:
     recent: set[str] = field(default_factory=set)
     skipped: set[str] = field(default_factory=set)
     records: Callable | None = None
+    ordinary: bool = False
+    copies: set[tuple[str, bytes]] = field(default_factory=set)
+    switch: set[str] = field(default_factory=set)
 
     async def confirm(self, identity: str | None, images: set[str]) -> None:
         # Keep confirmed omissions for later tool steps even if the optional record cannot be written.
@@ -117,18 +120,25 @@ class ImageTrial:
             logging.getLogger(__name__).warning("Image refusal cache unavailable")
             return set()  # optional evidence must not lose a request or an answer
 
-    def fit(self, block, raw, mime, deadline, known, recent):
-        # A corrected MIME declaration makes the same bytes a different input to the provider.
+    def fit(self, block, raw, mime, deadline, known, recent, rendition=None):
+        # Count and omission identities always refer to the original, even across a switch.
         digest = f"{mime}:{hashlib.sha256(raw).hexdigest()}"
         if digest in self.confirmed or digest in known:
             return unreadable(block)
         if digest in self.omitted:
             self.skipped.add(digest)
             return unreadable(block)
-        image = fit_image(raw, mime, deadline)
+        use_copy = rendition and not self.ordinary and f"copy:{digest}" not in known and f"copy:{digest}" not in self.confirmed
+        if use_copy:
+            data, note = rendition
+            image = LoadedImage(base64.b64encode(data).decode("ascii"), "image/webp", note)
+        else:
+            image = fit_image(raw, mime, deadline)
         if image.data is not None:
-            key = hashlib.sha256(image.data.encode()).digest()
-            self.sent.setdefault((image.mime_type, key), set()).add(digest)
+            key = image.mime_type, hashlib.sha256(image.data.encode()).digest()
+            self.sent.setdefault(key, set()).add(digest)
+            if use_copy:
+                self.copies.add(key)
             if recent:
                 self.recent.add(digest)
         return image
@@ -147,9 +157,12 @@ class ImageTrial:
         places = {normalize(p) for p in paths if isinstance(p, str)} if isinstance(paths, list) else set()
         location = _PATH.search(normalize(f"{error.get('param')} {detail}"))
         content = json.loads(wire)
-        images, explicit = {}, set()
+        images, explicit, copies = {}, set(), set()
         for path, mime, data in _pictures(content):
-            for digest in self.sent.get((mime, hashlib.sha256(data.encode()).digest()), ()):
+            key = mime, hashlib.sha256(data.encode()).digest()
+            for digest in self.sent.get(key, ()):
+                if key in self.copies:
+                    copies.add(digest)
                 images.pop(digest, None)  # for count limits, order duplicates by their newest occurrence
                 images[digest] = data, mime
                 if path in places:
@@ -164,6 +177,13 @@ class ImageTrial:
             oldest = frozenset(list(images)[: len(images) - keep])
             self.confirmed.update(oldest)  # this run only; never add these to the persistent record
             return oldest
+        # Revert the entire optimization before spending either of the ordinary omission retries.
+        # Only a copy on this wire (not merely in history) can justify that extra request.
+        named = explicit or self.named
+        if copies and (not named or copies.intersection(named)):
+            self.switch = copies
+            self.named.clear()  # the provider has said nothing about the original
+            return frozenset(copies)
         if explicit:
             self.named = explicit  # structured paths are exhaustive and outrank both text and local checks
             return frozenset(explicit)
