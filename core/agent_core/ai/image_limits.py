@@ -106,7 +106,7 @@ def fit_image(raw: bytes, mime_type: str, jpeg_deadline: float | None = None) ->
 
 
 def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
-    """Optional model-only rendition at snapshot creation. Never change fit_image's replay cache."""
+    """Optional model-only rendition before the first send. Never replace fit_image's replay result."""
     if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
         return None
     try:

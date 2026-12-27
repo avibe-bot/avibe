@@ -2600,13 +2600,15 @@ async def load_images(
             loaded[token] = unreadable(block)
             continue
         copy = getattr(media_loader, "png_model_copy", None) if mime_type == "image/png" else None
-        rendition = await _await_injected(copy(token), cancel) if copy else None
-        if rendition:
-            raw, mime_type = rendition[0], "image/webp"
-        task = (asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent)
-                if trial else asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline))
+        rendition = await _await_injected(copy(token, raw), cancel) if copy else None
+        if trial:
+            task = asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent, rendition)
+        elif rendition:
+            task = asyncio.to_thread(fit_image, rendition[0], "image/webp", jpeg_deadline)
+        else:
+            task = asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline)
         image = await _await_injected(task, cancel)
-        loaded[token] = image._replace(note=rendition[1]) if rendition and image.data else image
+        loaded[token] = image._replace(note=rendition[1]) if not trial and rendition and image.data else image
     return loaded
 
 

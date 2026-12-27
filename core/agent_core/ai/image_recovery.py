@@ -1,4 +1,4 @@
-"""Diagnose only a refused wire request; remember original snapshot bytes, not their fitted encoding."""
+"""Diagnose only a refused wire request. A stored model copy and its original have distinct identities."""
 
 from __future__ import annotations
 
@@ -117,15 +117,35 @@ class ImageTrial:
             logging.getLogger(__name__).warning("Image refusal cache unavailable")
             return set()  # optional evidence must not lose a request or an answer
 
-    def fit(self, block, raw, mime, deadline, known, recent):
-        # A corrected MIME declaration makes the same bytes a different input to the provider.
-        digest = f"{mime}:{hashlib.sha256(raw).hexdigest()}"
+    def _skip(self, digest: str, known: set[str]) -> bool:
         if digest in self.confirmed or digest in known:
-            return unreadable(block)
+            return True
         if digest in self.omitted:
             self.skipped.add(digest)
+            return True
+        return False
+
+    def fit(self, block, raw, mime, deadline, known, recent, rendition=None):
+        # Try the old PNG before omitting a refused new WebP. A count limit is different:
+        # changing the encoding cannot make the request hold fewer pictures.
+        if rendition:
+            data, note = rendition
+            digest = f"image/webp:{hashlib.sha256(data).hexdigest()}"
+            if f"count:{digest}" in self.confirmed:
+                return unreadable(block)
+            if not self._skip(digest, known):
+                image = LoadedImage(base64.b64encode(data).decode("ascii"), "image/webp", note)
+                return self._record(digest, image, recent)
+        # A corrected MIME declaration makes the same bytes a different input to the provider.
+        digest = f"{mime}:{hashlib.sha256(raw).hexdigest()}"
+        if self._skip(digest, known):
             return unreadable(block)
         image = fit_image(raw, mime, deadline)
+        if rendition and image.mime_type != "image/png":
+            return unreadable(block)
+        return self._record(digest, image, recent)
+
+    def _record(self, digest, image, recent):
         if image.data is not None:
             key = hashlib.sha256(image.data.encode()).digest()
             self.sent.setdefault((image.mime_type, key), set()).add(digest)
@@ -163,6 +183,7 @@ class ImageTrial:
             keep = min(limits[0] if limits else len(images) // 2, len(images) - 1)
             oldest = frozenset(list(images)[: len(images) - keep])
             self.confirmed.update(oldest)  # this run only; never add these to the persistent record
+            self.confirmed.update(f"count:{key}" for key in oldest if key.startswith("image/webp:"))
             return oldest
         if explicit:
             self.named = explicit  # structured paths are exhaustive and outrank both text and local checks
