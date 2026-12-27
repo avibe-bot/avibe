@@ -39,7 +39,7 @@ const friend = {
   added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: '2026-12-26T01:00:00Z',
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
-const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true };
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, more: 0 };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 function serve(path: string): Response {
@@ -65,7 +65,7 @@ function serve(path: string): Response {
     const strange = route.endsWith('stranger');
     return answer({
       id: get.get('id'), address: 'li@acme', name: null, to: { bot: 'release', name: '发布负责人' }, at: '2026-12-26T01:00:00Z', reason: strange ? 'avibe' : 'scam',
-      friend: false, verified: true, first: true, subject: '', text: `whole text of ${get.get('id')}`, more: 0, older: null, gone_at: null, gone_on: '2027-01-25',
+      friend: false, verified: true, first: true, subject: '', text: `whole text of ${get.get('id')}`, more: state.more, older: state.more ? 'older' : null, gone_at: null, gone_on: '2027-01-25',
     });
   }
   return answer({ error: 'changed' }, 409);
@@ -113,7 +113,7 @@ function open(entry: string) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { pages: {}, asked: [], strangers: true });
+  Object.assign(state, { pages: {}, asked: [], strangers: true, more: 0 });
   desktop.is = false;
   apiFetchMock.mockImplementation(async (path) => serve(path));
   await i18n.changeLanguage('zh');
@@ -253,6 +253,48 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(where()).toBe('/contacts?view=mail'));
   });
 
+  it('leads from a letter to all of the same address, and back step by step', async () => {
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.more = 1;
+    state.pages['box=all'] = { letters: [strange('s'), row('a'), strange('older')], next: null };
+    state.pages['box=strangers&like=s'] = { letters: [strange('s'), strange('older')], next: null };
+    open('/contacts?view=mail');
+    fireEvent.click(await letterRow('s'));
+    // Back names the list, whichever box the letter lies in.
+    expect((await screen.findByRole('button', { name: '邮件' })).textContent).toBe('邮件');
+    expect(screen.queryByText('陌生人的来信')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+    await letterRow('older');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
+    expect(screen.getByText('仅看：li@acme')).toBeTruthy();
+    expect(document.querySelector('[data-letters-tab]')).toBeNull();
+    fireEvent.click(await letterRow('older'));
+    expect(await screen.findByText('whole text of older')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&stranger=older');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s'));
+    systemBack();
+    expect(await screen.findByText('whole text of s')).toBeTruthy();
+    systemBack();
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail'));
+  });
+
+  it('shows the whole tab again when the letter it was narrowed by is gone, or when he clears it', async () => {
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.pages['box=strangers'] = { letters: [strange('s')], next: null };
+    state.pages['box=strangers&like=s'] = { letters: [strange('s')], next: null };
+    apiFetchMock.mockImplementation(async (path) => (path.includes('like=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
+    open('/contacts?view=mail&tab=strangers&like=gone');
+    await letterRow('s');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers');
+    cleanup();
+    open('/contacts?view=mail&tab=strangers&like=s');
+    fireEvent.click(await screen.findByRole('button', { name: '清除筛选' }));
+    await element('[data-letters-tab="strangers"]');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers');
+  });
+
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
     state.pages['box=all'] = {
       letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release' } })], next: null,
@@ -280,6 +322,11 @@ describe('addresses of 「邮件」', () => {
     const selection = read(old)!;
     expect(mailPath(selection)).toBe(now);
     expect(read(now.split('?')[1])).toEqual(selection);
+  });
+
+  it('narrows by a letter only where there is no card', () => {
+    expect(mailPath(read('?view=mail&tab=junk&like=L&letter=M')!)).toBe('/contacts?view=mail&tab=junk&like=L&letter=M');
+    expect(mailPath(read('?view=mail&like=L')!)).toBe('/contacts?view=mail');
   });
 
   it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {

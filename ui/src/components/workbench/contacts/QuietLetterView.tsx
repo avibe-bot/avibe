@@ -36,7 +36,6 @@ export interface QuietLetterViewProps {
   /** Optional already-loaded letter (used by design frames; bypasses live fetch when provided). */
   initialLetter?: QuietLetter | null;
   /** True when opened by tapping 「同一个地址还有 N 封」: if the older letter is gone, return to the list cleanly. */
-  redirectToListOnGone?: boolean;
   now: number;
   /** Whether the local partner roster has loaded (used to pre-disable removed recipients). */
   botsListed: boolean;
@@ -51,7 +50,10 @@ export interface QuietLetterViewProps {
   onAddPerson?: (address: string) => Promise<FriendsActionResult<unknown>>;
   onBlockStranger?: (letterId: string) => Promise<FriendsActionResult<void>>;
   onOpenSender?: (address: string) => void;
-  onOpenOlderLetter?: (olderId: string) => void;
+  /** All that the same address wrote, as a list. */
+  onOpenSame?: () => void;
+  /** Where Back leads, when that is not the box the letter lies in. */
+  backLabel?: string;
   onOpenQuietBox?: () => void;
   onBack?: () => void;
 }
@@ -66,7 +68,6 @@ export function QuietLetterView({
   box = 'quiet',
   letterId,
   initialLetter,
-  redirectToListOnGone = false,
   now,
   botsListed,
   isPartnerActive,
@@ -78,7 +79,8 @@ export function QuietLetterView({
   onAddPerson,
   onBlockStranger,
   onOpenSender,
-  onOpenOlderLetter,
+  onOpenSame,
+  backLabel,
   onOpenQuietBox,
   onBack,
 }: QuietLetterViewProps) {
@@ -101,13 +103,9 @@ export function QuietLetterView({
   const recheckAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const onLoadRef = useRef(onLoadLetter);
-  const onOpenQuietBoxRef = useRef(onOpenQuietBox);
-  const redirectOnGoneRef = useRef(redirectToListOnGone);
   useEffect(() => {
     onLoadRef.current = onLoadLetter;
-    onOpenQuietBoxRef.current = onOpenQuietBox;
-    redirectOnGoneRef.current = redirectToListOnGone;
-  }, [onLoadLetter, onOpenQuietBox, redirectToListOnGone]);
+  }, [onLoadLetter]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -142,10 +140,6 @@ export function QuietLetterView({
             return;
           }
           if (res.refusal.error === 'changed') {
-            if (redirectOnGoneRef.current && onOpenQuietBoxRef.current) {
-              onOpenQuietBoxRef.current();
-              return;
-            }
             setState({ id: letterId, letter: null, status: 'gone' });
             return;
           }
@@ -187,7 +181,7 @@ export function QuietLetterView({
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t(box === 'quiet' ? 'contacts.mailFriends.quiet.letter.backToQuiet' : 'contacts.mailFriends.strangers.title')}</span>
+      <span>{backLabel ?? t(box === 'quiet' ? 'contacts.mailFriends.quiet.letter.backToQuiet' : 'contacts.mailFriends.strangers.title')}</span>
     </button>
   ) : null;
 
@@ -533,7 +527,7 @@ export function QuietLetterView({
         text={letter.text}
         attachments={outside}
         more={letter.more}
-        onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
+        onOpenMore={onOpenSame ?? onOpenQuietBox}
         actions={actions}
       />
 

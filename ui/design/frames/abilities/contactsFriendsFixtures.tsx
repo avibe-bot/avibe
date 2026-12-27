@@ -620,7 +620,7 @@ export function OutsideLetterScene({ kind }: { kind: OutsideLetterKind }) {
         onHandOver={noopAsync}
         onAddPerson={noopAsync}
         onBlockStranger={noopAsync}
-        onOpenOlderLetter={() => {}}
+        onOpenSame={() => {}}
         onOpenQuietBox={() => {}}
         onBack={() => {}}
       />
