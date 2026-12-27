@@ -228,6 +228,29 @@ def test_list_inbox_sessions_defers_display_subqueries_past_limit(
         engine.dispose()
 
 
+def test_admission_reads_message_table_only_in_detail_rooms(isolated_state):
+    # An index SEARCH alone does not show whether SQLite then loads a table
+    # page per chat. Inspect the shared admission seek, not the page hydration.
+    engine = create_sqlite_engine()
+    try:
+        with engine.connect() as conn:
+            stamp = messages_service._latest_message_value(agent_sessions.c.id, 'avibe')
+            stmt = select(stamp).select_from(agent_sessions)
+            sql = str(stmt.compile(engine, compile_kwargs={'literal_binds': True}))
+            plan = [r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql)]
+            assert any('SEARCH detail_rooms USING COVERING INDEX ix_messages_unread_' in step
+                       and '(platform=? AND type=?)' in step for step in plan)
+            assert any('ix_messages_inbox_agent_reply' in step for step in plan)
+            # The IN miss jumps over every Column on the messages table.
+            root = conn.exec_driver_sql("SELECT rootpage FROM sqlite_master WHERE name='messages'").scalar_one()
+            ops = conn.exec_driver_sql('EXPLAIN ' + sql).all()
+            table = next(op[2] for op in ops if op[1] == 'OpenRead' and op[3] == root)
+            reads = [op[0] for op in ops if op[1] == 'Column' and op[2] == table]
+            assert reads and any(op[1] == 'NotFound' and op[0] < min(reads) <= max(reads) < op[3] for op in ops)
+    finally:
+        engine.dispose()
+
+
 def test_inbox_summary_uses_one_name_lookup_for_the_page(isolated_state):
     from vibe.authorization import instance_owner_context
 

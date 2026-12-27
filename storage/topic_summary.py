@@ -250,7 +250,7 @@ def message_lines(words: str, kind: str, body: dict) -> list[tuple[str, str]]:
         if first.get('kind') == 'image':
             return [('image', '')]
         name = first.get('name')
-        if isinstance(name, str) and name:
+        if isinstance(name, str) and name.strip():
             return [('file', name)]
     return []
 

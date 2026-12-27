@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import logging
 import json
-import time
 from typing import Any, Iterable
 
 from sqlalchemy import select
@@ -104,7 +103,7 @@ def resolve_sender_labels(
         return {}
     auth = remote_access_authorizations.c
     provenance = () if owner_subjects is None else (
-        auth.scope_kind, auth.authorization_state, auth.expires_at, auth.claims_json,
+        auth.scope_kind, auth.claims_json,
     )
     try:
         rows = list(
@@ -128,15 +127,14 @@ def resolve_sender_labels(
     freshest: dict[str, Any] = {}
     for row in rows:
         # Older messages had a subject but no authority snapshot. For list
-        # display only, a current instance grant can identify the local Owner.
-        if (owner_subjects is not None and row['scope_kind'] == 'instance'
-                and row['authorization_state'] == 'current'
-                and (row['expires_at'] is None or row['expires_at'] > time.time())):
+        # display only, an instance grant can identify the local Owner even
+        # after the login expired or was revoked. This never grants access.
+        if owner_subjects is not None and row['scope_kind'] == 'instance':
             try:
                 claims = json.loads(row['claims_json'])
             except (TypeError, ValueError):
                 claims = None
-            if isinstance(claims, dict) and claims.get('vibe_instance_access_source', claims.get('instance_access_source')) == 'owner':
+            if isinstance(claims, dict) and (claims.get('vibe_instance_access_source') or claims.get('instance_access_source')) == 'owner':
                 owner_subjects.add(row['subject'])
         # Only a row that yields a label competes: a scope grant written
         # without an email says nothing about who the person is, so it must

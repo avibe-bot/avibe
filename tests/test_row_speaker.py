@@ -118,6 +118,32 @@ def test_broken_card_is_dropped_not_a_stream_failure(isolated_state, monkeypatch
                                                    json.dumps({'data': data})) is None
 
 
+def test_live_base_event_survives_failed_list_projection(isolated_state, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError('list unavailable')
+
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        sid = _chat(conn)
+        _answer(conn, sid, 'Before')
+        _send(conn, sid, 'My words')
+        raw = service.get_inbox_session(conn, sid)
+    monkeypatch.setattr(topic_list, 'activity_fields', unavailable)
+    activity = {'session_id': sid, 'event': 'archived'}
+    assert _event('session.activity', activity) == activity
+    card = _event('inbox.session.updated', raw)
+    assert card['summary'] == {'text': 'My words', 'speaker': {'kind': 'you'}}
+    assert 'sentence' not in card and 'sorted_at' not in card
+
+
+def test_blank_filename_has_no_summary(isolated_state):
+    with get_cached_sqlite_engine().begin() as conn:
+        sid = _chat(conn)
+        _answer(conn, sid, 'Before')
+        _send(conn, sid, '', content={'attachments': [{'kind': 'file', 'name': '   '}]})
+        assert service.get_inbox_session(conn, sid)['summary'] is None
+
+
 def test_user_only_activity_has_a_sentence_not_an_inbox_card(isolated_state):
     with get_cached_sqlite_engine().begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
@@ -163,7 +189,8 @@ def test_one_label_batch_and_two_readers_of_the_same_event(isolated_state, insta
         assert not any(key in json.dumps(event) for key in ('remote:', 'example.org', 'author_id'))
 
 
-def test_legacy_remote_owner_uses_paired_grant_without_snapshot(isolated_state):
+@pytest.mark.parametrize('state,expiry', [('current', None), ('current', 1), ('revoked', None)])
+def test_legacy_remote_owner_uses_paired_grant_without_snapshot(isolated_state, state, expiry):
     from config.v2_settings import SettingsStore
     from storage.remote_access_authorization_service import upsert_scoped
     from tests.test_org_sender_identity import INSTANCE_ID
@@ -172,9 +199,12 @@ def test_legacy_remote_owner_uses_paired_grant_without_snapshot(isolated_state):
     _save_config(isolated_state, paired=True, instance_kind='personal')
     SettingsStore.reset_instance()
     upsert_scoped(reference=None, instance_id=INSTANCE_ID, subject='account', email='Pat@example.org',
-                  scope_kind='instance', scope_ref=INSTANCE_ID, authorization_state='current',
-                  claims={'vibe_instance_access_source': 'owner'}, last_checked_at=1, updated_at=1)
+                  scope_kind='instance', scope_ref=INSTANCE_ID, authorization_state=state,
+                  claims={'vibe_instance_access_source': None, 'instance_access_source': 'owner'}, last_checked_at=1, updated_at=1)
     db = get_cached_sqlite_engine()
+    if expiry:
+        with db.begin() as conn:
+            conn.exec_driver_sql('UPDATE remote_access_authorizations SET expires_at=? WHERE subject=?', (expiry, 'account'))
     phone = AuthorizationContext(is_remote=True, subject='account', instance_role='owner', instance_access_source='owner')
     member = AuthorizationContext(is_remote=True, subject='member', instance_role='member')
     with db.begin() as conn:

@@ -2580,7 +2580,11 @@ _VISIBLE_INPUT_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)['render'
 
 
 def _inbox_message(msg, session_id, platform):
-    where = and_(msg.c.session_id == session_id, _in_chat(msg),
+    from storage.message_deliveries import TOPIC_INPUT
+
+    # Every caller restricts type to catalog sets excluding topic_removed.
+    # Repeating that test here would fault in each message's table page.
+    where = and_(msg.c.session_id == session_id, msg.c.id.not_like(TOPIC_INPUT + '%'),
                  msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), msg.c.id.not_like('stop:%'))
     return where if platform is None else and_(where, msg.c.platform == platform)
 
@@ -2596,9 +2600,16 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None):
         msg.c.type.in_(bindparam('type', types, expanding=True, literal_execute=True, unique=True)),
     ).order_by(stamp.desc(), msg.c.id.desc()).limit(1).correlate(session_id.table)
     if column_name is None:
-        # Admission and sort clock: retain the partial-index predicate but
-        # skip harness details. The full preview id seek stays unfiltered.
-        query = query.where(msg.c.type.not_in(DETAIL_TYPES))
+        # The reply index stores stamp and id but not type. Build the rare
+        # exceptions once from the covering unread index. CASE is lazy: only
+        # those Sessions need to read a table row to distinguish a detail.
+        details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
+        if details:
+            other = messages.alias('detail_rooms')
+            rooms = select(other.c.session_id).where(other.c.type.in_(details))
+            if platform is not None:
+                rooms = rooms.where(other.c.platform == platform)
+            query = query.where(case((session_id.in_(rooms), msg.c.type.not_in(details)), else_=True))
     if at is not None:
         # Stamp is fixed. Ordering by it again makes SQLite sort ties in a temp tree.
         query = query.where(stamp == at, msg.c.type.in_(_VISIBLE_REPLY_TYPES + _VISIBLE_INPUT_TYPES))

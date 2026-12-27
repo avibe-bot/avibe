@@ -158,7 +158,7 @@ def test_inbox_preview_types_match_current_query() -> None:
     # Keep both index predicates and the full preview. Harness details
     # cannot win admission, time or wording. Only inputs and notices need metadata.
     assert current_query_sets == {
-        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'),
+        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'), ('vault',),
         ('output', 'result', 'notify', 'error', 'user', 'annotation'), ('user', 'annotation', 'notify'),
     }
 

@@ -17316,6 +17316,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                  and topic_list_setting.events_enabled(_projects_engine()))
     if not live_rows:
         return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = None
+    card = None
     try:
         with _projects_engine().connect() as conn:
             projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
@@ -17329,8 +17331,12 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                 archived=data.get('event') == 'archived',
             )
     except Exception:
-        logger.warning('Dropping unprojectable list event', exc_info=True)
-        return None
+        logger.warning('List projection unavailable', exc_info=True)
+        # Placement is optional; a failed list read must not swallow a
+        # lifecycle event or the independently projected Inbox card.
+        if not projected:
+            return _workbench_event_payload_for_context(context, event_type, payload) if event_type == 'session.activity' else None
+        fields = {}
     if card is not None:
         data.pop('sentence')
     elif not fields:
