@@ -3,7 +3,6 @@ from functools import cached_property
 import logging
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic
 from vibe.authorization import manages
 
 

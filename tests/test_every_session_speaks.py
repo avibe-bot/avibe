@@ -34,6 +34,16 @@ def rows(engine, sid):
             "SELECT id, author, type, content_text AS text, scope_id FROM messages WHERE session_id=? ORDER BY created_at, id", (sid,)).mappings()]
 
 
+def _react(engine, sid, ref):
+    """``vibe send --react 👍 REF``, as the Session ``sid``."""
+    from types import SimpleNamespace
+
+    from core.handlers.room_reactions import room_reaction
+
+    return room_reaction(SimpleNamespace(emoji='👍', ref=ref),
+                         SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
+
+
 @pytest.mark.asyncio
 async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_nobody(chat):
     engine, owner, wakes, sid = chat
@@ -53,6 +63,28 @@ async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_n
     question, answer = (next(row for row in rows(engine, sid) if row['text'] == text) for text in ('What is left?', 'Two things.'))
     assert answer['scope_id'] == question['scope_id'] and answer['scope_id'].startswith('avibe::project::')
     assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
+    """``ses_vibey`` on the owner's Mac is an ordinary chat of the Agent vibey: no partner has that name."""
+    from tests.test_room_revisions import _call
+    from tests.test_vibey_agent import _insert_session
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+        turn_speech.set_every_session(conn, False)
+        assert turn_speech.snapshot(conn, 'ses_vibey', 'vibey') == '{}' != turn_speech.snapshot(conn, 'ses_main', 'vibey')
+    for sid, speaks in (('ses_vibey', False), ('ses_main', True)):
+        send(owner, sid, 'What is left?')
+        tid = await begin(engine, wakes[-1], tid=f"turn_{sid}")
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid) is speaks
+            assert bool(room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])) is speaks
+        if not speaks:  # Nor can it change a message or put an emoji on one.
+            assert _call(engine, 'vibey/1', 'Changed', session=sid)['code'] == 'not_partner' and _react(engine, sid, 'vibey/1')['code'] == 'no_numbers'
 
 
 @pytest.mark.asyncio
@@ -275,10 +307,6 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
 
 @pytest.mark.asyncio
 async def test_it_can_put_an_emoji_on_his_message(chat):
-    from types import SimpleNamespace
-
-    from core.handlers.room_reactions import room_reaction
-
     engine, owner, wakes, sid = chat
     send(owner, sid, 'Good work')
     tid = await begin(engine, wakes[-1])
@@ -286,16 +314,13 @@ async def test_it_can_put_an_emoji_on_his_message(chat):
     with engine.connect() as conn:
         number = room_numbers.number_for(conn, sid, his)
 
-    def react(ref, who=sid):
-        return room_reaction(SimpleNamespace(emoji='👍', ref=ref), SimpleNamespace(caller_env={'AVIBE_SESSION_ID': who}, stores=SimpleNamespace(session_engine=engine)))
-
     await step(engine, tid, 'a', person=sid)
-    assert react(f'{sid}/{number}')['changed'] and react(f'sesk8m4q2p7x/{number}')['code'] == 'not_his'
+    assert _react(engine, sid, f'{sid}/{number}')['changed'] and _react(engine, sid, f'sesk8m4q2p7x/{number}')['code'] == 'not_his'
     [message] = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
     assert [each['emoji'] for each in message['reactions']] == ['👍']
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, False)
-    assert react(f'{sid}/{number}')['code'] == 'no_numbers'
+    assert _react(engine, sid, f'{sid}/{number}')['code'] == 'no_numbers'
 
 
 @pytest.mark.parametrize('agent', [None, 'agt_first'])
