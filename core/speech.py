@@ -213,8 +213,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     handle = rooms.address_of(source)
     sid = rooms.spoken_in(source, address)
     main = sid == source
-    agent, name = (visible_bot_session_agent_id(conn, source), None) if is_bot_session_id(source) else _agent_of(conn, source, ran)
-    if not sid or (is_bot_session_id(source) and not agent):
+    agent, name = _agent_of(conn, source, ran)
+    if not sid:
         raise RoomRefused('room_not_found', address=address)
     if not main:
         binding = conn.exec_driver_sql('''SELECT status, json_extract(metadata_json,'$.partner_agent_id') AS partner

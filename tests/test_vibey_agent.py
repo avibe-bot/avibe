@@ -78,6 +78,7 @@ from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
 from modules.im import MessageContext
+from storage import topic_list_setting
 from storage import message_deliveries, messages_service
 from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
@@ -3802,7 +3803,7 @@ def speech_partner(engine, session):
 
     with engine.begin() as conn:
         _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+        conn.execute(state_meta.insert().values(key='experimental.topic-list',
                                                 value_json='{"enabled":true}', updated_at=NOW))
 
 
@@ -3825,7 +3826,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     from storage.models import state_meta
 
     continuation_policy(initial_delay_s=0)
-    key = state_meta.c.key == 'experimental.speaks_by_send.ses_main'
+    key = state_meta.c.key == 'experimental.topic-list'
     with engine.begin() as conn:
         if mark is None:
             conn.execute(state_meta.delete().where(key))
@@ -3838,7 +3839,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     with engine.begin() as conn:
         conn.execute(state_meta.delete().where(key))
         if not mark:
-            conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+            conn.execute(state_meta.insert().values(key='experimental.topic-list',
                                                    value_json='{"enabled":true}', updated_at=NOW))
         assert turn_speech.marked(conn, tid) is bool(mark)
     await harness.agent.handle_message(request)
@@ -3882,7 +3883,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
         _insert_session(conn, sid, _SCOPES['avibe'])
         messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
                                 author='agent', message_type='result', text='earlier visible answer')
-        turn_speech.set_enabled(conn, sid, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
     _wire_recovery_metadata(h, engine)
     trigger = 'watch' if watch_steer else 'scheduled'
@@ -3953,9 +3954,8 @@ def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, mi
         assert json.loads(turn_speech.snapshot(conn, 'ses_main', 'vibey'))['speaks_by_send']
         monkeypatch.delattr(missing)
         assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
-        turn_speech.set_enabled(conn, 'ses_main', False)
         with pytest.raises(ValueError, match='invalid speech setting'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
+            turn_speech.set_every_session(conn, True)
 
 
 def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
@@ -3982,6 +3982,8 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     ], 41):
         from storage.models import agent_messages
         with engine.begin() as conn:
+            if mid:  # Numbered when it was said.
+                conn.execute(agent_messages.delete().where(agent_messages.c.room_message_id == mid))
             conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
                 room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
     assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']

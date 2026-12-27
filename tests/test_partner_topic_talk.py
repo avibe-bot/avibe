@@ -331,7 +331,7 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
     engine, owner, wakes = talk
     main = 'ses_main'
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, main, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
         letter = store.insert_delivery(conn, delivery_id='letter', session_id=main, priority='p3', state='queued',
             dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
                 author='harness', source='harness', message_type='harness', text='letter'))
@@ -345,7 +345,7 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
             metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': tid, 'failure_id': 'turn:' + tid})
     assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, main, False)
+        topic_list_setting.update_settings(conn, {'enabled': False})
         carried = store.get_delivery(conn, 'letter~carry')
         binding = store.failure_retry_binding(carried)
         assert binding['carry_wake'] and binding['retry_owner_only']

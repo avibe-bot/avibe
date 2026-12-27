@@ -56,6 +56,25 @@ async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_n
 
 
 @pytest.mark.asyncio
+async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
+    """``ses_vibey`` on the owner's Mac is an ordinary chat of the Agent vibey: no partner has that name."""
+    from tests.test_vibey_agent import _insert_session
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+        turn_speech.set_every_session(conn, False)
+        assert turn_speech.snapshot(conn, 'ses_vibey', 'vibey') == '{}' != turn_speech.snapshot(conn, 'ses_main', 'vibey')
+    for sid, speaks in (('ses_vibey', False), ('ses_main', True)):
+        send(owner, sid, 'What is left?')
+        tid = await begin(engine, wakes[-1], tid=f"turn_{sid}")
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid) is speaks
+            assert bool(room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])) is speaks
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
@@ -108,13 +127,29 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert end(engine, tid)
     tid, _, told = await turn('second')
     assert not told and end(engine, tid)
-    # Nobody hears it twice, also not when the key was off in between.
+    # Where the final message was shown again for a while, it is news again.
     switch(False)
     tid, _, told = await turn('off')
     assert not told and end(engine, tid)
     switch(True)
     tid, _, told = await turn('on')
-    assert not told and end(engine, tid)
+    assert told and end(engine, tid)
+
+
+@pytest.mark.asyncio
+async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'One', key='one')
+    tid = await begin(engine, wakes[-1], 'turn_one')
+    await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
+    assert end(engine, tid)
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    send(owner, sid, 'Two', key='two')
+    assert end(engine, await begin(engine, wakes[-1], 'turn_two'))
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+        assert 'pending' not in turn_speech.snapshot(conn, sid, 'vibey')
 
 
 @pytest.mark.parametrize('how', ['refused', 'stopped'])
@@ -252,9 +287,9 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
     after = await begin(engine, wakes[-1], 'turn_after')
     assert [(row['author'], row['text']) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']] == [
         ('user', 'What is left?'), ('agent', 'Two things.'), ('user', 'And now?')]
-    with engine.connect() as conn:  # The next one is a Turn as before, and what is said there has no number.
+    with engine.connect() as conn:  # The next one is a Turn as before, and with the key what is said there loses its number.
         assert not turn_speech.marked(conn, after)
-        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
+        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
 
 
 def test_the_internal_door(chat):

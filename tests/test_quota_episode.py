@@ -13,6 +13,7 @@ from core.bots import BotService
 from core.handlers.model_hub.provenance import QuotaCutFacts
 from core.agent_core.messages import TextBlock, UserMessage
 from core.session_turns import DeliveryRequest, SessionTurnManager
+from storage import topic_list_setting
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage import message_deliveries as store, messages_service, quota_continuations as quota
 from storage.agent_session_rows import is_bot_session
@@ -413,7 +414,7 @@ async def test_partner_quota_note_uses_the_claim_policy(episode, marked, joined)
         context, _ = await _accept(gate, sid, 'work' if not step else 'later')
         await _fail(gate, context, step, wrote=not step)
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, sid, marked)
+        topic_list_setting.update_settings(conn, {'enabled': marked})
     _, trial = await _accept(gate, sid)
     with engine.connect() as conn:
         note = store.get_turn(conn, trial)['dispatch_text']
