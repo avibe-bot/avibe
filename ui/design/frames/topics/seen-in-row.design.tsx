@@ -122,12 +122,12 @@ const heard = (
 const SEEN_CHAT = 'ses_pm';
 const conversations: InboxSession[] = [
   heard(SEEN_CHAT, null, '', '好，记下了', 1),
-  heard('ses_in_pricing', null, '定价页：先出三版', '三版明早给你，都用真实的套餐数据', 12, 3, { partner: 'pm', agent_backend: 'vibey' }),
+  heard('ses_cso', null, '', 'avault 依赖里发现 2 个高危漏洞…', 12, 1),
   heard('ses_in_pr', 'avibe', 'PR #3073 交付', 'CI 失败：unit-tests (2/8)…', 26, 2, { agent_backend: 'codex' }),
-  heard('ses_cso', null, '', 'avault 依赖里发现 2 个高危漏洞…', 52, 1),
+  heard('ses_in_pricing', null, '定价页：先出三版', '三版明早给你，都用真实的套餐数据', 52, 0, { partner: 'pm', agent_backend: 'vibey' }),
   heard('ses_in_refunds', null, '把上个季度每个渠道的退款原因按周汇总成一张表，周五前给财务看', '按周汇总好了，一共十三周…', 2 * HOUR, 0, { partner: 'cso', agent_backend: 'vibey' }),
   heard('ses_in_weekly', null, '周报草稿', '三段都写好了，数字等你确认', 3 * HOUR, 0, { agent_backend: 'vibey' }),
-  heard('ses_main', null, '', '要现在就发给财务吗？', 4 * HOUR),
+  heard('ses_main', null, '', '要现在就发给财务吗？', 4 * HOUR, 2),
   heard('ses_in_logs', null, '谁能读生产日志', '现在是四个人，我建议收到两个', 3 * DAY, 0, { agent_backend: 'codex' }),
 ];
 const inbox = workbenchFixtures(anyLanguage, {
@@ -175,17 +175,16 @@ const designFrames = frames([
   ...pair('phone', '话题列表 · 手机 · 伙伴看到了、还没回：眼睛站在未读数的位置', { width: 390, height: 844, route: '/projects', fixtures: topics }, workbenchTab, { [SEEN]: 16 }),
   ...pair('inbox', '收件箱 · 手机 · 同一种行：眼睛、薄荷色的数、静音的灰数', { width: 390, height: 844, route: '/inbox', fixtures: inbox }, inboxTab, { [SEEN_CHAT]: 16 }),
   ...pair('side', '桌面侧边栏 · 一行的话题：眼睛站在数的那一列', { width: 248, height: 720, fixtures: topics }, sidebar, { [SEEN]: 14 }),
-  // For choosing the size against the count: three sizes on three quiet rows, a count above and below.
+  // For choosing size and weight against the count: 16 as proposed, 16 at full weight on dark, and 14.
   {
     name: 'sizes',
-    title: '挑大小用：14、16、18 各一行，上下都有数',
+    title: '挑大小和轻重用：16、16（深色不退）、14 各一行，上下都有数',
     width: 390,
     height: 844,
     status: 'proposed',
-    themes: ['light'],
     route: '/projects',
     fixtures: topics,
-    render: () => <EyesInRows eyes={{ [SEEN]: 14, ses_eye_refunds: 16, ses_eye_weekly: 18 }}>{workbenchTab()}</EyesInRows>,
+    render: () => <EyesInRows eyes={{ [SEEN]: 16, ses_eye_refunds: -16, ses_eye_weekly: 14 }}>{workbenchTab()}</EyesInRows>,
   },
 ]);
 

@@ -16,7 +16,12 @@ function endOf(row: HTMLElement): HTMLElement | null {
   return row.querySelector<HTMLElement>('[data-topic-rest-end]') ?? row.querySelector<HTMLElement>(':scope > button');
 }
 
-/** `eyes`: the rows that carry them, by Session id, and the size they are drawn at. */
+/** White eyes on a dark row are the brightest thing in it: there they stand back a little, so that a count still
+ *  catches the eye first. On a light row they are quiet as they are. */
+const WEIGHT = '[[data-theme=dark]_&]:opacity-80';
+
+/** `eyes`: the rows that carry them, by Session id, and the size they are drawn at (a negative size: at full
+ *  weight on dark too, for comparing). */
 export function EyesInRows({ eyes, children }: { eyes: Record<string, number>; children: ReactNode }) {
   const root = useRef<HTMLDivElement>(null);
   const [slots, setSlots] = useState<{ el: HTMLElement; size: number }[]>([]);
@@ -53,8 +58,8 @@ export function EyesInRows({ eyes, children }: { eyes: Record<string, number>; c
       {slots.map(({ el, size }) =>
         createPortal(
           // The chat turns the eyes to the words on their right; in a row the words are on their left.
-          <span data-seen-eyes="" aria-hidden="true" className="grid -scale-x-100 place-items-center">
-            <Drawing emoji={SEEN_EYES} size={size} />
+          <span data-seen-eyes="" aria-hidden="true" className={`grid -scale-x-100 place-items-center ${size > 0 ? WEIGHT : ''}`}>
+            <Drawing emoji={SEEN_EYES} size={Math.abs(size)} />
           </span>,
           el,
         ),
