@@ -52,7 +52,7 @@ def test_only_the_owner_reads_writes_and_clears_the_stored_draft(chat, managemen
     for base in ({}, {'expected_updated_at': None}, {'expected_updated_at': stored['updated_at']}):
         for text in ('mine', ''):
             kept = other('PUT', url + '/draft', payload={'text': text, **base})
-            assert (kept.status_code, kept.get_json()) == (200, {'ok': True, 'draft': EMPTY})
+            assert (kept.status_code, kept.get_json()) == (200, {'ok': True, 'stored': False, 'draft': EMPTY})
     for _ in range(2):  # the second is a repeated send
         sent = other('POST', url + '/messages', payload={'text': 'A question', 'metadata': {'client_message_id': 'one'}})
         assert sent.status_code in (200, 202) and sent.get_json()['draft'] == EMPTY, sent.text

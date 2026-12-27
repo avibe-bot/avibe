@@ -7338,7 +7338,8 @@
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
-      "back": "Back to where you were"
+      "back": "Back to where you were",
+      "drop": "Remove the quote"
     },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",

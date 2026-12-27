@@ -1782,6 +1782,20 @@ pre,
   border-left: 3px solid var(--border-strong);
   color: var(--muted);
 }
+/* A sentence of this chat that an answer quotes: a line one can tap, no bar at its side. */
+.vr-markdown .vr-quoted-sentence {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.375rem;
+  margin: 0 0 0.35em;
+  padding: 0;
+  border: none;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  cursor: pointer;
+}
+.vr-markdown :not(.vr-quoted-sentence) + .vr-quoted-sentence { margin-top: 1em; }
+.vr-markdown .vr-quoted-sentence p { display: inline; margin: 0; }
 .vr-markdown hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
 /* Tables are wrapped in a .vr-table-scroll div (see markdown.tsx) that is the
    horizontal scroll viewport. The table sizes to its own content width — columns
