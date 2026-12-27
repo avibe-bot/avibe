@@ -428,7 +428,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
         request = SimpleNamespace(input_metadata=AgentInputMetadata(source="web"))
         await MessageHandler._attach_backend_handoff(handler, ctx, "codex", request)
         rendered = BaseAgent.render_input(adapter, "Next", request.input_metadata)
-        assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Source: web]\nNext"
+        assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Input: web]\nNext"
         with db.begin() as conn:
             if step == "accept":
                 if case == "cleanup":

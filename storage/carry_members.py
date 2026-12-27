@@ -337,7 +337,8 @@ def surviving_input(
     transition = SPEAKING_TRANSITION_LINE in header.splitlines()
     first = next((line for line in header.splitlines() if line.startswith("[Harness: ")), "")
     timed = _TIME_IN_LINE.search(first)
-    if timed or first == harness_line([(r["source"], r["hint"]) for r in records], ""):
+    explained = {f"[{r['hint']}]" for r in records if r["hint"]} & set(header.splitlines())  # Only older headers have these.
+    if timed or (not explained and first == harness_line([(r["source"], r["hint"]) for r in records], "")):
         # One line of facts, built again for the letters that are left. The sentences below it explain, and stay.
         named = harness_line([(s["source"], s["hint"]) for s in survivors], timed[1] if timed else "")
         kept = HOW_SENTENCES
