@@ -8,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session, is_bot_session_id
-from storage.models import agent_runs, agent_sessions, messages, session_turns, state_meta
+from storage.models import agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import _enabled, enabled_switches
 
 
@@ -88,19 +88,21 @@ def in_web_chat(conn, session_id) -> bool:
 
 def _learnt_the_old_way(conn, session_id) -> bool:
     """Whether its memory holds final messages that were shown and no word yet that this has changed. Told once for good:
-    the first marked Turn that began says it, and a fork remembers what its source was told before it left."""
+    the first marked Turn that began says it, and a fork remembers it if it took the input along that it was said with."""
     from storage.agent_transcript import fork_link
 
-    t, s = session_turns.c, agent_sessions.c
+    t, d, m = session_turns.c, message_deliveries.c, messages.c
     shown, until = False, None
     for _ in range(20):  # A fork of a fork of a fork.
         turns = select(t.id).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted', func.json_extract(t.terminal_evidence_json, '$.speaks_by_send') == 1)
-        if conn.scalar((turns if until is None else turns.where(t.created_at < until)).order_by(t.created_at.desc()).limit(1)):
+        if until is not None:
+            turns = turns.where(select(m.id).where(d.id == t.initial_delivery_id, m.id == d.message_id, m.context_seq <= until).exists())
+        if conn.scalar(turns.order_by(t.created_at.desc()).limit(1)):
             return False
         shown = shown or _showed_finals(conn, session_id)
         if not (link := fork_link(conn, session_id)):
             break
-        until, session_id = conn.scalar(select(s.created_at).where(s.id == session_id)), link[0]
+        session_id, until = link
     return shown
 
 

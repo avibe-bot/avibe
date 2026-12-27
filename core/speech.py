@@ -80,8 +80,12 @@ def stopped(conn, turn):
     return stop_requested(conn, turn)
 
 
-def _agent_of(conn, sid):
-    return conn.exec_driver_sql('SELECT agent_id FROM agent_sessions WHERE id=?', (sid,)).scalar()
+def _agent_of(conn, sid, name):
+    """Whose Turn this is, by the name its response stands under: the Session can have been given another Agent meanwhile."""
+    of = conn.exec_driver_sql('SELECT agent_id, agent_name FROM agent_sessions WHERE id=?', (sid,)).first()
+    if of is None or not name or name == of.agent_name:
+        return tuple(of or (None, None))
+    return conn.exec_driver_sql('SELECT id FROM agents WHERE name=? LIMIT 1', (name,)).scalar(), name
 
 
 def _live(conn, turn_id, call):
@@ -96,7 +100,7 @@ def _live(conn, turn_id, call):
     raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
 
-def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
+def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=None):
     """The word of a Session, as a row of the room it is said in."""
     from core.message_mirror import _session_row
     from core.workbench_media import rewrite_agent_media
@@ -107,7 +111,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn):
     body = parsed.text if not parsed.files else rewrite_agent_media(
         conn, scope_id=session['scope_id'] if sid == person else None, session_id=sid, text=parsed.text, prepared=prepared)
     metadata = {'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn}
-    author_id, name = assistant_history.mirror_author(conn, agent, session['agent_name'], session['agent_backend'])
+    author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
     content = {'kind': 'result'}
     if parsed.buttons:
         content['quick_replies'] = [b.text for b in parsed.buttons]
@@ -203,13 +207,13 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
         return saved
-    turn = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.turn_id') FROM messages
+    turn, ran = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.turn_id'), author_name FROM messages
         WHERE id=? AND session_id=? AND context_seq=? AND author='agent' ''',
-        (caller.response_id, source, caller.response_seq)).scalar()
+        (caller.response_id, source, caller.response_seq)).first() or (None, None)
     handle = rooms.address_of(source)
     sid = rooms.spoken_in(source, address)
     main = sid == source
-    agent = visible_bot_session_agent_id(conn, source) if is_bot_session_id(source) else _agent_of(conn, source)
+    agent, name = (visible_bot_session_agent_id(conn, source), None) if is_bot_session_id(source) else _agent_of(conn, source, ran)
     if not sid or (is_bot_session_id(source) and not agent):
         raise RoomRefused('room_not_found', address=address)
     if not main:
@@ -248,7 +252,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')
     seq = caller.response_seq
-    row = _say(conn, sid, source, agent, parsed, room_message_id(seq), prepared, parent, turn)
+    row = _say(conn, sid, source, agent, parsed, room_message_id(seq), prepared, parent, turn, name)
     if not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
     if parsed.files:

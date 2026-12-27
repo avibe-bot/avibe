@@ -146,11 +146,12 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
 
     engine, owner, wakes, sid = chat
 
-    def fork(name, source, created_at):
+    def fork(name, source, upto):
+        """``upto``: the last place in the memory of its source that it took along."""
         with engine.begin() as conn:
             row = dict(conn.exec_driver_sql('SELECT * FROM agent_sessions WHERE id=?', (sid,)).mappings().one())
-            row.update(id=name, session_anchor=name, native_session_id=name, created_at=created_at,
-                       metadata_json=json.dumps({'fork_source_session_id': source, 'fork_source_context_seq': 1}))
+            row.update(id=name, session_anchor=name, native_session_id=name,
+                       metadata_json=json.dumps({'fork_source_session_id': source, 'fork_source_context_seq': upto}))
             conn.exec_driver_sql(f"INSERT INTO agent_sessions ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
         return name
 
@@ -159,15 +160,50 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
             return json.loads(turn_speech.snapshot(conn, session, 'vibey')).get('pending')
 
     assert pending(sid) is None  # A new chat has nothing to unlearn, nor has its fork.
-    assert pending(fork('sesfork0', sid, '2026-12-27T00:00:00Z')) is None
+    assert pending(fork('sesfork0', sid, 0)) is None
     with engine.begin() as conn:
         messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
-    early = fork('sesfork1', sid, '2000-01-01T00:00:00Z')
-    assert pending(early) and pending(fork('sesfork2', early, '2026-12-27T00:00:00Z'))
+    early = fork('sesfork1', sid, 0)
+    assert pending(early) and pending(fork('sesfork2', early, 0))
     send(owner, sid, 'Now by send')
     await begin(engine, wakes[-1])
-    # What the source heard before the fork left it, the fork has heard too.
-    assert pending(early) and pending(fork('sesfork3', sid, '2099-01-01T00:00:00Z')) is None
+    with engine.connect() as conn:
+        heard = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text='Now by send'", (sid,)).scalar()
+    # What the source heard counts for a fork only where the fork took it along: one that left while that Turn still ran
+    # did not, whenever it was made.
+    assert pending(early) and pending(fork('sesfork3', sid, heard - 1))
+    late = fork('sesfork4', sid, heard)
+    assert pending(late) is None and pending(fork('sesfork5', late, 0)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_word_stands_under_the_agent_that_said_it(chat, monkeypatch):
+    """The Agent of a chat can be changed while a Turn runs: what that Turn still says is not the new one's."""
+    from functools import partialmethod
+
+    from tests import two_rooms
+
+    # The loop writes under the Agent it was asked with.
+    monkeypatch.setattr(two_rooms.SQLiteTranscriptStore, 'append_response', partialmethod(two_rooms.SQLiteTranscriptStore.append_response, agent_name='first'))
+    engine, owner, wakes, sid = chat
+    agents = [{'id': f'agt_{name}', 'name': name, 'normalized_name': name, 'backend': 'vibey', 'enabled': 1, 'source': 'test', 'metadata_json': '{}',
+               'created_at': 'n', 'updated_at': 'n'} for name in ('first', 'second')]
+    with engine.begin() as conn:
+        for agent in agents:
+            conn.exec_driver_sql(f"INSERT INTO agents ({','.join(agent)}) VALUES ({','.join('?' * len(agent))})", tuple(agent.values()))
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_first', agent_name='first' WHERE id=?", (sid,))
+    send(owner, sid, 'Who are you?')
+    tid = await begin(engine, wakes[-1])
+
+    async def says(name, words):
+        await step(engine, tid, name, address=sid, words=words, person=sid)
+        with engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT json_extract(metadata_json,'$.author_agent_id') FROM messages WHERE session_id=? AND content_text=?", (sid, words)).scalar()
+
+    assert await says('a', 'One') == 'agt_first'
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_second', agent_name='second' WHERE id=?", (sid,))
+    assert await says('b', 'Two') == 'agt_first'
 
 
 @pytest.mark.parametrize('held', ['key', 'topics', 'chat app', 'backend'])
