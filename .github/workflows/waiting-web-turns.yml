@@ -1,0 +1,33 @@
+name: Waiting Web messages across wheel updates
+on:
+  push:
+    branches: [diag/row10-waiting-across-versions]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  waiting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Fetch the trial from run 52067001000
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17958703020/zip" > "$RUNNER_TEMP/trial.zip"
+      - name: Verify both wheels and exercise one isolated installation
+        env:
+          DIAGNOSTIC_RUNNER: ${{ runner.environment }}
+        run: python -u .github/waiting/stage.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: waiting-web-turns
+          path: ${{ runner.temp }}/waiting.jsonl
+          if-no-files-found: error
+          retention-days: 7
