@@ -103,7 +103,7 @@ def _learnt_the_old_way(conn, session_id) -> bool:
         shown = shown or _showed_finals(conn, session_id, until)
         if not (link := fork_link(conn, session_id)):
             break
-        session_id, until = link
+        session_id, until = link[0], link[1] if until is None else min(until, link[1])
     return shown
 
 
