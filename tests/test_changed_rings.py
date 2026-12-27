@@ -27,7 +27,7 @@ def rung(monkeypatch):
 
     def over():
         while waiting:
-            push._ring_again(*waiting.pop(0))
+            push._ring_again(*waiting.pop(0), lambda: True)
         calls = [(call.args[0]["message_id"], call.args[0]["body"]) for call in sent.call_args_list]
         sent.reset_mock()
         return calls
@@ -92,7 +92,7 @@ async def test_an_unread_one_changes_where_it_stands_and_is_silent(talk, here, r
     assert "unread" not in _call(engine, _ref(first, here), "One, corrected")
     assert not rung.waiting and _texts(owner, here) == ["One, corrected", "Two", "Three"]
     assert [what[1:] for what in rung.quiet] == [(here, first["id"])]
-    push._new_words(*rung.quiet[0])
+    push._new_words(*rung.quiet[0], lambda: True)
     (sent,), kept = rung.sent.call_args.args, rung.sent.call_args.kwargs
     assert (sent["message_id"], sent["body"], sent["quiet"], kept) == (first["id"], "One, corrected", True, {"delay": 0.0})
     with engine.connect() as conn:
@@ -133,6 +133,64 @@ async def test_every_word_since_his_last_may_be_changed_and_none_before(talk, he
     assert _texts(owner, here) == ["1", "2 again", "3"]
     _say(owner, here, "Thanks", "thanks")
     assert [_call(engine, _ref(row, here), "late")["code"] for row in rows] == ["frozen"] * 3
+
+
+@pytest.fixture
+def clocked(monkeypatch):
+    """The real waits, only shorter: 0.4 seconds before it rings, 1.5 while it stands before somebody."""
+    sent = Mock()
+    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.4)
+    monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 1.5)
+    monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
+    monkeypatch.setattr(revision_events, "_emit", lambda *_: None)
+    sent.sent = sent
+    sent.rang = lambda: [(call.args[0]["body"], bool(call.args[0].get("quiet"))) for call in sent.call_args_list]
+    yield sent
+    assert not push._changed_waiting
+
+
+async def test_each_change_waits_for_itself_and_rings_once(talk, here, clocked):  # noqa: F811
+    """He reads the first change within its wait, and the partner changes it again: that one has a wait of its own."""
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, clocked)
+    for n in (1, 2, 3):
+        assert _call(engine, _ref(first, here), f"Change {n}")["unread"]
+        await asyncio.sleep(0.25)
+        assert clocked.rang() == []
+        if n < 3:
+            _open(owner, here)
+    await asyncio.sleep(0.6)
+    assert clocked.rang() == [("Change 3", False)] and _texts(owner, here)[-1] == "Change 3"
+
+
+async def test_what_is_changed_while_it_waits_to_ring_rings_with_the_last_words(talk, here, clocked):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, clocked)
+    assert _call(engine, _ref(first, here), "Change 1")["unread"]
+    for n in (2, 3):
+        assert "unread" not in _call(engine, _ref(first, here), f"Change {n}")
+    await asyncio.sleep(1)
+    assert clocked.rang() == [("Change 3", False)]
+    for n in (4, 5):
+        _call(engine, _ref(first, here), f"Change {n}")
+    await asyncio.sleep(1)
+    assert clocked.rang() == [("Change 3", False), ("Change 5", True)]
+
+
+@pytest.mark.parametrize("reads", [True, False])
+async def test_one_that_stands_before_him_does_not_jump_away(talk, here, clocked, reads):  # noqa: F811
+    """The chat is open and he does not touch it: the page says so, and the push waits for a sign of life."""
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, clocked)
+    assert _call(engine, _ref(first, here), "One, corrected")["unread"]
+    assert owner("POST", f"/api/sessions/{here}/mark-read", payload={"mark_read": False, "on_screen": [first["id"]]}).status_code == 200
+    await asyncio.sleep(0.9)
+    assert _texts(owner, here)[0] == "One, corrected" and clocked.rang() == []
+    if reads:
+        _open(owner, here)
+    await asyncio.sleep(1.2)
+    assert clocked.rang() == ([] if reads else [("One, corrected", False)])
+    assert _texts(owner, here).index("One, corrected") == (0 if reads else 2)
 
 
 @pytest.mark.parametrize("newest", [True, False])

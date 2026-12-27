@@ -297,7 +297,7 @@ def takes_quiet_words(subscription: dict[str, Any], newest: bool) -> bool:
     """
     if is_native_relay_subscription(subscription):
         return True
-    return newest and (urllib.parse.urlsplit(str(subscription.get("endpoint") or "")).hostname or "") != "web.push.apple.com"
+    return newest and not (urllib.parse.urlsplit(str(subscription.get("endpoint") or "")).hostname or "").endswith("push.apple.com")
 
 
 def _relay_headers(subscription: dict[str, Any], payload: dict[str, Any] | None) -> dict[str, str]:

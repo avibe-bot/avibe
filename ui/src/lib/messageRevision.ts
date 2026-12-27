@@ -149,6 +149,11 @@ const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
     ? held.quote
     : next.quote
 );
+const transcriptTimeMs = (row: WorkbenchMessage) => parseIsoTimeMs(row.delivered_at || row.created_at);
+/** A partner's message only ever moves down: one that was read and says something else goes to the end. */
+const placeAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
+  held.author === 'agent' && held.delivered_at && transcriptTimeMs(held) > transcriptTimeMs(next) ? held.delivered_at : next.delivered_at
+);
 /** The emojis by the later of two copies. */
 const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
   const { reactions, reactions_count } = (next.reactions_count ?? 0) < (held.reactions_count ?? 0) ? held : next;
@@ -158,12 +163,16 @@ const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
  *  was made stays: words that were taken back, emojis. */
 export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => {
   const emojis = reactionsAfter(held, next);
-  if (quoteAfter(held, next) === next.quote && emojis.reactions_count === next.reactions_count) return next;
-  return { ...next, quote: quoteAfter(held, next), ...emojis };
+  const delivered_at = placeAfter(held, next);
+  if (quoteAfter(held, next) === next.quote && emojis.reactions_count === next.reactions_count && delivered_at === next.delivered_at) return next;
+  return { ...next, quote: quoteAfter(held, next), ...emojis, delivered_at };
 };
 /** The instance's answer to a tap, unless the row has heard of a later change already. */
 export const withStanding = (held: WorkbenchMessage, stands: Pick<WorkbenchMessage, 'reactions' | 'reactions_count'>): WorkbenchMessage => (
   { ...held, ...reactionsAfter(held, { ...held, ...stands }) }
+);
+const movedDown = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  held.author === 'agent' && Boolean(read.delivered_at) && transcriptTimeMs(read) > transcriptTimeMs(held)
 );
 const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(reactionsAfter(held, read)) !== JSON.stringify(reactionsAfter(held, held))
@@ -232,6 +241,7 @@ export function patchReadProvenance(
     (existing.seen_at == null && incoming.seen_at != null) ||
     quoteChanged(existing, incoming) ||
     reactionsChanged(existing, incoming) ||
+    movedDown(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -256,6 +266,7 @@ export function patchReadProvenance(
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
       ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming) : {}),
+      ...(movedDown(existing, incoming) ? { delivered_at: incoming.delivered_at } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }
@@ -393,6 +404,7 @@ export function fenceWindowAgainstHeld(
   if (!guarded) return incoming;
 
   let changed = false;
+  let moved = false;
   const fenced = incoming.map((row) => {
     const heldRow = guarded!.get(row.id);
     if (!heldRow) return row;
@@ -401,8 +413,10 @@ export function fenceWindowAgainstHeld(
       preserveOnReplace: preserveProvenanceOnReplacement,
     });
     if (merged !== row) changed = true;
+    if (merged.author === 'agent' && transcriptTimeMs(merged) !== transcriptTimeMs(row)) moved = true;
     return merged;
   });
+  if (moved) fenced.sort((a, b) => transcriptTimeMs(a) - transcriptTimeMs(b) || (a.id < b.id ? -1 : 1));
   return changed ? fenced : incoming;
 }
 

@@ -829,20 +829,53 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     return True  # Handed over, not a device receipt.
 
 
+_changed_lock = threading.Lock()
+#: The one wait each changed message is in. Whoever wakes and finds another one here has nothing left to do.
+_changed_waiting: dict[tuple[str, str], object] = {}
+
+
 def ring_again(engine: Any, session_id: str, message_id: str) -> None:
     """A message that was read says something else now. It has the wait of every message (``_send_to_enabled_subscriptions``);
     who reads it meanwhile has it where it stood. Else it goes to the end and rings. A restart in between leaves it unread
     in its place."""
-    threading.Thread(target=_ring_again, args=(engine, session_id, message_id), name="ring-again", daemon=True).start()
+    _wait_changed(_ring_again, engine, session_id, message_id)
 
 
-def _ring_again(engine: Any, session_id: str, message_id: str) -> None:
+def new_words(engine: Any, session_id: str, message_id: str) -> None:
+    """An unread message says something else: a notification that shows it takes the new words, without a sound.
+    After the wait of the first, so it never overtakes it. The words are read when it goes out, so one is enough for
+    several changes, and none is needed while it waits to ring."""
+    _wait_changed(_new_words, engine, session_id, message_id, unless_one_waits=True)
+
+
+def _wait_changed(then: Any, engine: Any, session_id: str, message_id: str, *, unless_one_waits: bool = False) -> None:
+    mine = object()
+    with _changed_lock:
+        if unless_one_waits and (session_id, message_id) in _changed_waiting:
+            return
+        _changed_waiting[session_id, message_id] = mine
+
+    def over() -> bool:
+        with _changed_lock:
+            if _changed_waiting.get((session_id, message_id)) is not mine:
+                return False
+            del _changed_waiting[session_id, message_id]
+            return True
+
+    threading.Thread(target=then, args=(engine, session_id, message_id, over), name="changed-message", daemon=True).start()
+
+
+def _ring_again(engine: Any, session_id: str, message_id: str, over: Any) -> None:
     from core import revision_events
     from storage.agent_session_rows import reserve_write_lock
     from storage.background_turn_runs import run_update_event_transaction
     from storage.message_revisions import move_down
 
     time.sleep(max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS))
+    # Before somebody who does not move just now it stays for a while: it does not jump away under his eyes.
+    time.sleep(_left_on_screen(engine, session_id, message_id))
+    if not over():
+        return
     try:
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
@@ -859,26 +892,10 @@ def _ring_again(engine: Any, session_id: str, message_id: str) -> None:
         _send_to_enabled_subscriptions(_inbox_payload(message, card), delay=0.0)
 
 
-def new_words(engine: Any, session_id: str, message_id: str) -> None:
-    """An unread message says something else: a notification that shows it takes the new words, without a sound.
-    After the wait of the first, so it never overtakes it. The words are read when it goes out, so one is enough for
-    several changes."""
-    key = (session_id, message_id)
-    with _new_words_lock:
-        if key in _new_words_waiting:
-            return
-        _new_words_waiting.add(key)
-    threading.Thread(target=_new_words, args=(engine, *key), name="new-words", daemon=True).start()
-
-
-_new_words_lock = threading.Lock()
-_new_words_waiting: set[tuple[str, str]] = set()
-
-
-def _new_words(engine: Any, session_id: str, message_id: str) -> None:
+def _new_words(engine: Any, session_id: str, message_id: str, over: Any) -> None:
     time.sleep(max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS))
-    with _new_words_lock:
-        _new_words_waiting.discard((session_id, message_id))
+    if not over():
+        return
     try:
         with engine.connect() as conn:
             message = messages_service.get_message(conn, message_id, session_id=session_id)
@@ -1694,7 +1711,7 @@ def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
     eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
         *messages_service.unread_message_predicates(session_id))
     rows = conn.execute(select(m.id, eligible).where(m.id.in_(ids)))
-    keys = [_screen_key(session_id, mid, owner) for mid, unread in rows if unread]
+    keys = [_screen_key(session_id, mid, who) for mid, unread in rows if unread for who in (owner, None)]
     if not keys:
         return
     now = datetime.now(timezone.utc)
@@ -1705,6 +1722,18 @@ def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
     conn.execute(runtime_records.insert().prefix_with('OR IGNORE').values([
         dict(id=k, record_type='on_screen', record_key=k, payload_json='{}', created_at=stamp,
              updated_at=stamp, expires_at=expiry) for k in keys]))
+
+
+def _left_on_screen(engine, session_id, message_id) -> float:
+    """How long it still counts as standing before somebody, whoever it is."""
+    r = runtime_records.c
+    try:
+        with engine.connect() as conn:
+            until = conn.scalar(select(r.expires_at).where(r.id == _screen_key(session_id, message_id, None)))
+        return max(0.0, (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()) if until else 0.0
+    except Exception:
+        logger.warning('web push: screen hints unavailable')
+        return 0.0
 
 
 def _on_screen(conn, session_id, message_id, owners, cutoff):
