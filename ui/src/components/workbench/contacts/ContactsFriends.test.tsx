@@ -922,6 +922,12 @@ describe('ContactsPage Friends slice', () => {
     apiFetchMock.mockImplementation(async (path, init) => {
       const res = await server.handleRequest(path, init);
       if (res) return res;
+      if (path === '/api/mail/friends/read?id=fr_a&bot=product') {
+        return Response.json({
+          id: 'l1', mine: false, partner: { bot: 'product', name: null }, friend: { address: 'qa@harbor', name: 'Friend A' },
+          address: 'qa@harbor', at: '2026-12-24T14:00:00Z', subject: '', text: 'A letter', state: null, older: null, more: 0,
+        });
+      }
       if (path === "/api/mail/mailboxes") {
         return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
           status: 200,
@@ -975,7 +981,7 @@ describe('ContactsPage Friends slice', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // 4. #12 Phone history navigation:
-    // list (key L) -> partner card (depth 1) -> dealing friend (depth 2) -> `< 通讯录` jumps back 2 steps to key L!
+    // list (key L) -> partner card (depth 1) -> their letters (2) -> the friend's card (3) -> `< 通讯录` jumps back 3 steps to key L!
     cleanup();
     renderContacts({ initialEntry: '/contacts', letters: true, isDesktop: false });
     await waitFor(() => expect(screen.getByText('产品伙伴')).toBeTruthy());
@@ -983,6 +989,9 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('link', { name: /产品伙伴/ }));
     await waitFor(() => expect(screen.getByText('在和谁来往')).toBeTruthy());
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
+    expect(await screen.findByText('A letter')).toBeTruthy();
+    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a&with=product');
+    fireEvent.click(screen.getByRole('button', { name: 'qa@harbor' }));
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
 

@@ -292,3 +292,19 @@ async def test_ordinary_queue_and_transient_prewrite_failure_still_drain(manager
     await restarted.recover_durable_delivery_state("ses_fsm")
     assert len(starts) == 2
     assert starts[1][1] == starts[0][1]
+
+
+async def test_silent_folder_reports_its_name_and_keeps_input(managers, monkeypatch, tmp_path):
+    from core.folder_health import FolderTimeout, folder_message
+
+    cwd = str(tmp_path / "project")
+    agent, controller = _agent_fixture(monkeypatch, managers[2], language="zh", working_path=cwd)
+    controller.session_handler.get_or_create_claude_session.side_effect = FolderTimeout(cwd, started=True)
+    context = _context()
+    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    request = _request(context, "keep me", cwd)
+    await agent.handle_message(request)
+    assert controller.emit_agent_message.await_args_list[0].args[1:3] == ("notify", folder_message(cwd, "zh"))
+    controller.agent_auth_service.maybe_emit_auth_recovery_message.assert_not_awaited()
+    agent.record_model_hub_native_failure.assert_not_awaited()
+    assert request.message == "keep me"

@@ -36,6 +36,7 @@ from core.agent_core.agent.events import (
     ContextExhausted,
     ContextPart,
     ErrorOrigin,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     RunEndReason,
@@ -75,6 +76,8 @@ from core.agent_core.agent.outcome import OutcomeOwner
 from core.agent_core.agent.preview import ContextTransition, RequestPreview
 from core.agent_core.agent.state import HookStateError, state_representation
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools, portable_endpoint, search_history_endpoint
+from core.agent_core.ai import message_threads
+from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
     Done,
@@ -96,6 +99,7 @@ from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CHECKPOINT_LENGTH_COOLDOWN_S,
     CHECKPOINT_MAX_TOKENS,
+    CHECKPOINT_TRIM_NOTICE,
     CLEAR_SOFT_RATIO,
     DEFAULT_MAX_OUTPUT_TOKENS,
     INEFFECTIVE_RATIO,
@@ -153,6 +157,7 @@ from core.agent_core.harness.context import (
     output_tokens,
     request_facts,
     request_image_stats,
+    record_place,
     request_image_tokens,
     request_tokens,
     review_mind,
@@ -195,6 +200,7 @@ from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 
+_TRIM_NOTICE = UserMessage((text(CHECKPOINT_TRIM_NOTICE),))
 #: The result of a call a hook's ``end`` or ``skip_tools`` settled without running it (C-3 section 3).
 _SKIPPED = "[skipped by policy]"
 #: Safe model-visible result for a provider tool call whose arguments failed strict JSON validation.
@@ -273,6 +279,8 @@ class _Refusals:
     then kept (``unsaved`` until the loop persists it). A refusal of a kind already demoted stands as the error.
     """
 
+    image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
+    confirmed_images: dict[tuple, set[str]] = field(default_factory=dict)
     resolves: int = 0
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
@@ -283,6 +291,11 @@ class _Refusals:
 
     def answer(self, refusal: Refusal) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
+        if refusal.kind == "image":
+            if self.image_retries >= 2:
+                return None
+            self.image_retries += 1
+            return "same"
         if refusal.kind == "search_history":
             if refusal.source_identity in self.search_history:
                 return None
@@ -326,6 +339,10 @@ def _same_hop(fresh: ModelEndpoint, refused: ModelEndpoint) -> bool:
         refused.model_id,
         refused.hosted_tools,
     )
+
+
+def _hop(endpoint: ModelEndpoint) -> tuple[Optional[str], str]:
+    return endpoint.source_identity, endpoint.model_id
 
 
 def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None:
@@ -429,6 +446,7 @@ class Agent:
         self.jobs = jobs if isinstance(jobs, TrackingJobHost) else TrackingJobHost(jobs)
         self.hooks = tuple(hooks)
         self.cwd, self.env = cwd, dict(env or {})
+        self.defer_command_path = False
         self.system = system
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
@@ -454,6 +472,8 @@ class Agent:
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
         self._rows: list[ContextEntry] = []
+        #: The last row of the last request the model began to answer. Later inputs it has not read.
+        self.read_through: int | None = None
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -467,6 +487,8 @@ class Agent:
         # changes, so the answer holds for the Agent's life (C-9 section 7, the memo).
         self._typed: dict[str, Optional[str]] = {}
         self._typed_failure: Optional[Exception] = None
+        # The hops that rejected a request with an effort nobody states for their model.
+        self._refuses_effort: set[tuple[Optional[str], str]] = set()
         # The run's attempt ledger (C-9): every model attempt, in order.
         self._attempts: list[_Attempt] = []
         # Only until the normal transcript/audit owner records this attempt. A Stop may close
@@ -495,7 +517,7 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None, person: bool = False) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
@@ -504,7 +526,7 @@ class Agent:
             queued = deepcopy(input)
             if admit is not None and not await admit():
                 return False
-            self._steers.append(queued)
+            self._steers.append(replace(queued, person_at=time.monotonic()) if person else queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -793,6 +815,21 @@ class Agent:
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
 
+    def _inputs_unanswered(self) -> tuple[str, ...]:
+        """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
+        ids = []
+        cut: Mapping[str, Any] | None = None  # The latest checkpoint's: what it moved out does not go out any more.
+        for row in reversed(self._rows):
+            if row.kind == "response" or row.session_id != self.session_id:
+                break
+            if row.kind == "compaction" and cut is None:
+                cut = row.payload
+            elif row.kind == "input" and (
+                cut is None or row.context_seq >= cut["first_kept_seq"] or row.context_seq in cut["kept_inputs"]
+            ):
+                ids.append(row.row_id)
+        return tuple(reversed(ids))
+
     def _validate_response(self, message: AssistantMessage, *, after: Sequence[Message] = ()) -> None:
         """A response is valid after the committed rows and then ``after`` (a side turn's own messages)."""
         entries = list(self._rows)
@@ -1064,6 +1101,12 @@ class Agent:
         self._check_model_route(selected)
         capabilities = selected.capabilities
         effort = capabilities.effort_aliases.get(self.reasoning_effort or "", self.reasoning_effort)
+        # Where nobody states the levels, the chosen one goes out until the Source refuses it (``_model``).
+        takes = (
+            effort in capabilities.reasoning_efforts
+            if capabilities.reasoning_efforts
+            else _hop(selected.endpoint) not in self._refuses_effort
+        )
         tools = dict(self._run_tools if self._run_tools is not None else self._tools)
         request = ModelRequest(
             endpoint=clone_endpoint(selected.endpoint),
@@ -1071,10 +1114,7 @@ class Agent:
             messages=messages,
             tools=tuple(clone_tool_spec(tool.spec) for tool in tools.values()),
             max_tokens=output_tokens(capabilities, self.max_tokens) if max_tokens is None else max_tokens,
-            reasoning_effort=(
-                effort if capabilities.supports_reasoning is True and effort in capabilities.reasoning_efforts
-                else None
-            ),
+            reasoning_effort=(effort or None) if capabilities.supports_reasoning is not False and takes else None,
             supports_images=capabilities.supports_images is True,
             speaks_by_send=self._speaks_by_send,
         )
@@ -1089,6 +1129,7 @@ class Agent:
         *,
         compose: Optional[Callable[[ModelSelection], Awaitable[tuple[ModelRequest, dict[str, Tool], int | None]]]] = None,
         purpose: Literal["conversation", "side_turn"] = "conversation",
+        checkpoint: message_threads.CheckpointThread | None = None,
         after: Sequence[Message] = (),
         steerable: bool = False,
         transcript_resume: bool = False,
@@ -1128,6 +1169,7 @@ class Agent:
             # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
             # context (invariant 4). A second refusal is the Turn's answer.
             refusal_retried = False
+            omitted: dict[tuple, set[str]] = {}
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1169,6 +1211,7 @@ class Agent:
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,
+                        checkpoint=checkpoint,
                         ordinary_retry=len(self._attempts) > first,
                         carry_projection=self._carry_projection,
                         transcript_resume=transcript_resume,
@@ -1176,7 +1219,8 @@ class Agent:
                     request = replace(request, thread_observation=observation)
                     if cache is not None:
                         cache["thread_attempts"] = observation.attempts
-                    if purpose == "conversation":
+                    # A Stop during full replay must not erase the rejected thread send, even in a checkpoint.
+                    if purpose == "conversation" or checkpoint is not None:
 
                         async def settle_discard(wire_attempt: dict) -> None:
                             # A rejected send is a non-context attempt, not part of the replacement's context size.
@@ -1199,6 +1243,15 @@ class Agent:
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
+                trial = None
+                identity = request.endpoint.source_identity
+                if request.supports_images:
+                    ep = request.endpoint
+                    source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
+                    trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
+                    request = replace(request, image_trial=trial)
+                if purpose == "conversation" and (inputs := self._inputs_unanswered()):
+                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1212,6 +1265,8 @@ class Agent:
                                 terminal = event
                                 break
                             streamed = True
+                            if purpose == "conversation":
+                                self.read_through = self._rows[-1].context_seq
                             if isinstance(event, TextDelta):
                                 if event.delta and event.delta.strip():
                                     streamed_text = True
@@ -1258,16 +1313,36 @@ class Agent:
                             or (terminal.refusal.kind == "opaque_refused" and terminal.refusal.tool == "web_search")
                         )
                     )
+                    # A provider naming a sent part proves that rejection even on the final attempt.
+                    if (trial and trial.named and isinstance(terminal, ProviderError) and terminal.refusal is not None
+                            and terminal.refusal.kind == "image" and not streamed
+                            and (terminal.partial is None or not terminal.partial.content)):
+                        await trial.confirm(identity, trial.named)
                     rerender = (
                         self._refusals.answer(terminal.refusal)
                         if isinstance(terminal, ProviderError)
                         and terminal.refusal is not None
+                        and (terminal.refusal.kind != "image" or trial is not None)
                         and (
                             search_recovery
                             or (not streamed and (terminal.partial is None or not terminal.partial.content))
                         )
                         else None
                     )
+                    # The level may be what the Source rejects, and nobody said it takes one: the request goes out once
+                    # more without it, so an unknown level never costs the Turn. An overflow counts, before the history
+                    # is shrunk for it: a level can raise ``max_tokens`` past what a small model has.
+                    drop_effort = (
+                        isinstance(terminal, ProviderError)
+                        and terminal.kind in {"invalid_request", "overflow"}
+                        and rerender is None
+                        and not streamed
+                        and (terminal.partial is None or not terminal.partial.content)
+                        and request.reasoning_effort is not None
+                        and not route.capabilities.reasoning_efforts
+                        and _hop(route.endpoint) not in self._refuses_effort
+                    )
+                    relieve = relieve and not drop_effort
                     # Only a refusal that would end the Turn as a failure: no text shown and no pending input that
                     # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
                     # tool calls are never run before admission, so nothing of this request has reached the user.
@@ -1287,14 +1362,14 @@ class Agent:
                     # failed narration and consuming a separate transcript-continuation budget.
                     delay = (
                         self.retry.delay(terminal, retries=retries, streamed=streamed, elapsed_s=time.monotonic() - started)
-                        if isinstance(terminal, ProviderError) and not relieve and rerender is None
+                        if isinstance(terminal, ProviderError) and not relieve and rerender is None and not drop_effort
                         else None
                     )
                     if delay is not None and terminal.after_thinking:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    if delay is None and not relieve and rerender is None and not refusal_retry:
+                    if delay is None and not relieve and rerender is None and not refusal_retry and not drop_effort:
                         if refusal_retried:
                             outcome = (
                                 "failed"
@@ -1313,6 +1388,10 @@ class Agent:
                                 self._attempts[-1].request_facts = request_facts(request, measured_tokens=measured_tokens)
                                 if self._carry_projection:
                                     self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
+                        if (trial and trial.skipped and isinstance(terminal, Done)
+                                and terminal.message.stop_reason in ("stop", "tool_use", "length")
+                                and (has_reply(terminal.message) or terminal.message.tool_calls)):
+                            await trial.confirm(identity, trial.skipped)
                         yield terminal, tools
                         return
                 finally:
@@ -1337,9 +1416,21 @@ class Agent:
                     selected = route
                     continue
                 terminal = replace(terminal, partial=None)
+                if drop_effort:
+                    self._refuses_effort.add(_hop(route.endpoint))
+                    logger.info(
+                        "Request rejected; sending it without the reasoning effort nobody states for this model: "
+                        "session=%s model=%s effort=%s detail=%s",
+                        self.session_id, route.endpoint.model_id, request.reasoning_effort, terminal.message,
+                    )
+                    retries, started, retry_error = 0, time.monotonic(), None
+                    selected = route
+                    continue
                 if rerender is not None:
                     await self._save_refusals()
                 if rerender == "same":
+                    if terminal.refusal.kind == "image":
+                        trial.omitted.update(terminal.refusal.images)
                     selected = route
                     continue
                 if rerender == "portable":
@@ -1941,6 +2032,8 @@ class Agent:
             dict(self.env),
             self._ctx.cancel,
             on_progress=progress,
+            person_waiting_since=lambda: next((i.person_at for i in self._steers if i.person_at is not None), None),
+            defer_command_path=self.defer_command_path,
         )
         async def execute():
             from core.speech_route import ENV, shell_call
@@ -2043,14 +2136,16 @@ class Agent:
         reset = view.reset
         if (history and isinstance(history[0], UserMessage) and reset is not None
                 and reset.session_id == self.session_id and not view.reset_answered):
-            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
-            example = example_query(self.session_id, reset.context_seq)
+            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc)
+            example = example_query(  # Only a partner is reset.
+                self.session_id, reset.context_seq, partner=True, until=instant.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            )
             example_hint = f" For example:\n{example}" if example is not None else ""
             line = (
-                f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
+                f"[Harness: conversation reset by the user at {format_harness_time(instant.astimezone())}. "
                 "Nothing said before this point is in your context. Your memory directory still holds what you wrote "
-                "down. The earlier messages of this conversation are stored in Avibe's messages table, "
-                f"session_id = '{self.session_id}'; read them with `vibe data query`.{example_hint}\n"
+                f"down. The earlier messages of this conversation are stored in {record_place(self.session_id, partner=True)}; "
+                f"read them with `vibe data query`.{example_hint}\n"
                 "Read what you need for the message below, and no more than that.]"
             )
             first = history[0]
@@ -2568,12 +2663,17 @@ class Agent:
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
         # Select history against the ordinary reserve, not the bonus space an empty view would offer.
         room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
+        # Keep the earliest whole batch that fits, even mid-Turn. Only a response without a
+        # preceding checkpoint needs room for a user message before it.
+        reserve = message_tokens(_TRIM_NOTICE, extra=fixed.extra)
         start = len(view.units)
-        while start > skip:
-            room -= unit_tokens(view.units[start - 1], extra=fixed.extra)
+        for i in range(len(view.units) - 1, skip - 1, -1):
+            unit = view.units[i]
+            room -= unit_tokens(unit, extra=fixed.extra)
             if room < 0:
                 break
-            start -= 1
+            if view.checkpoint is not None or unit.lead.kind == "input" or room >= reserve:
+                start = i
         return replace(turn, skip_units=start) if start < cut else None
 
     def _checkpoint_turn(
@@ -2849,7 +2949,14 @@ class Agent:
         if not candidates:
             return ()
         names = [name for name, _ in candidates]
-        rendered = await self._scope.call(lambda: asyncio.to_thread(host.skill_contents, self.session_id, names))
+        from core.folder_health import FolderTimeout, read_folder
+
+        try:
+            rendered = await self._scope.call(lambda: read_folder(
+                self.cwd or ".", lambda: host.skill_contents(self.session_id, names),
+            ))
+        except FolderTimeout:
+            return ()
         return carry_skills(candidates, rendered.get, window)
 
     # --- C-10 side turn (agent-core-contracts/fork.md section 7) ----------------
@@ -2918,6 +3025,7 @@ class Agent:
             # Off the event loop, joined like any scratch call: the root closes only after it is done.
             return await self._scope.call(lambda: to_thread_joined(gate.read, list(turn.files)), interruptible=False)
 
+        checkpoint = message_threads.CheckpointThread()
         try:
             try:
                 if turn.files and turn.refused is None:
@@ -2929,7 +3037,8 @@ class Agent:
                 while turn.refused is None:
                     try:
                         async with self._model(
-                            system, _silent, selection, compose=compose, purpose="side_turn", after=(turn.prompt, *so_far)
+                            system, _silent, selection, compose=compose, purpose="side_turn",
+                            checkpoint=checkpoint, after=(turn.prompt, *so_far)
                         ) as (terminal, tools):
                             selection = None
                     except _SideTurnTooLarge:
@@ -3031,6 +3140,7 @@ class Agent:
                 finished["error"] = f"{type(failure).__name__}: {failure}"  # a failed fold, or a failed compose
             raise
         finally:
+            message_threads.forget_checkpoint(checkpoint)
             if not aborted:
                 if turn.length_key:
                     if finished["outcome"] == "completed":
@@ -3078,6 +3188,8 @@ class Agent:
             view = replace(view, units=view.units[turn.skip_units:], pinned=0)
             anchor = None
         base = view.prefix(len(view.units) if turn.units is None else turn.units)
+        if turn.skip_units and base and not isinstance(base[0], UserMessage):
+            base = (_TRIM_NOTICE, *base)
         transcript = (*base, turn.prompt, *so_far)
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)

@@ -68,7 +68,7 @@ def _run(snippet: str, tmp_path: Path) -> tuple[list[str], str]:
 def _check(snippet: str, expected: str, tmp_path: Path) -> None:
     args, stdin = _run(snippet, tmp_path)
     assert stdin == expected
-    assert args[:1] == ["send"] or "--message-file" in args or "-" in args
+    assert args[:1] == ["send"] or args[:2] == ["topic", "new"] or "--message-file" in args or "-" in args
     assert "MSG_END" not in stdin.splitlines()
 
 

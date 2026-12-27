@@ -76,6 +76,7 @@ from storage.agent_session_rows import (
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
 from core.scheduled_restart import scheduled_clock_hold
 from core import failure_notices
+from core.folder_health import read_folder
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
 from core.command_runner import (
@@ -2925,12 +2926,12 @@ class ScheduledTaskService:
         model, _, _ = session_model_settings(selection, fallback_model=agent.model)
         return agent.backend, model
 
-    def _defer_failure_notice(self, run_id: str) -> None:
+    def _defer_request(self, run_id: str, delay: float = _FAILURE_NOTICE_RECHECK_SECONDS) -> None:
         now = time.monotonic()
         self._failure_notice_rechecks = {
             key: deadline for key, deadline in self._failure_notice_rechecks.items() if deadline > now
-        } | {run_id: now + _FAILURE_NOTICE_RECHECK_SECONDS}
-        self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _FAILURE_NOTICE_RECHECK_SECONDS)
+        } | {run_id: now + delay}
+        self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, delay)
 
     @staticmethod
     def _notice_needs_recovery_gate(pending: TaskExecutionRequest) -> bool:
@@ -2989,6 +2990,19 @@ class ScheduledTaskService:
                 mark_restart_holds(conn, ids)
         return True
 
+    async def _folder_wait(self, pending):
+        monitor = getattr(self.controller, 'folder_monitor', None)
+        if not monitor or pending.request_type not in {'scheduled', 'task_run'} or not pending.task_id:
+            return False
+        task = self.store.get_task(pending.task_id)
+        if not task:
+            return False
+        from core.folder_monitor import target_path
+
+        scope = None if task.has_command else task.metadata.get('session_scope_id') or task.deliver_key or task.session_key
+        path = task.cwd or await self._run_runtime_sync(target_path, task.session_id, scope)
+        return await monitor.blocked(path or self._runtime_default_workdir())
+
     async def _process_pending_request(
         self,
         pending: TaskExecutionRequest,
@@ -3015,7 +3029,10 @@ class ScheduledTaskService:
             ):
                 # Keep the durable Run queued. The next scan advances past it
                 # without making later requests take this Session's backoff.
-                self._defer_failure_notice(pending.id)
+                self._defer_request(pending.id)
+                return True
+            if await self._folder_wait(pending):
+                self._defer_request(pending.id, 1)
                 return True
             if not self._transport_ready_for_request(pending):
                 await self._run_runtime_sync(
@@ -3150,6 +3167,8 @@ class ScheduledTaskService:
             ):
                 continue
             if _clock_fire(pending) and await self._run_runtime_sync(self._hold_clock_fires, [pending]):
+                continue
+            if await self._folder_wait(pending):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -6450,8 +6469,7 @@ class ScheduledTaskService:
         run a user's command. ``runtime.default_cwd`` is where this install's Agent turns
         already run, so it is the same answer the escalation Session would get.
 
-        Validated here rather than trusted: an unset or deleted ``default_cwd`` must fall
-        through to the fallback below, not fail the fire with ``workdirMissing``.
+        The caller validates the path through the bounded reader, never on the loop.
         """
 
         config = getattr(self.controller, "config", None)
@@ -6459,7 +6477,7 @@ class ScheduledTaskService:
         if not isinstance(candidate, str) or not candidate.strip():
             return None
         resolved = os.path.abspath(os.path.expanduser(candidate.strip()))
-        return resolved if os.path.isdir(resolved) else None
+        return resolved
 
     def _bound_session_workdir(self, task: ScheduledTask) -> Optional[str]:
         """Where a command with no stored ``cwd`` should run: its binding's directory.
@@ -6579,7 +6597,8 @@ class ScheduledTaskService:
             stable_cwd.mkdir(parents=True, exist_ok=True)
             spawn_cwd = str(stable_cwd)
 
-        if not os.path.isdir(spawn_cwd):
+        monitor = getattr(self.controller, 'folder_monitor', None)
+        if not await read_folder(spawn_cwd, lambda: os.path.isdir(spawn_cwd)):
             # Do NOT spawn: ``create_subprocess_exec`` would raise a bare
             # ``NotADirectoryError``/``FileNotFoundError`` whose text does not name the
             # directory the user configured.
@@ -6590,6 +6609,7 @@ class ScheduledTaskService:
                 if task.timeout_seconds is not None
                 else COMMAND_TASK_DEFAULT_TIMEOUT_SECONDS
             )
+            check = asyncio.get_running_loop().call_later(3, monitor.probe, spawn_cwd) if monitor else None
             try:
                 result = await run_supervised_command(
                     command=task.command,
@@ -6623,6 +6643,8 @@ class ScheduledTaskService:
                 )
             else:
                 exit_code = result.exit_code
+                if monitor and (result.timed_out or exit_code in (4, 126) or 'EINTR' in result.stderr):
+                    monitor.stall()
                 # THE WORKER'S OWN FAILURES ARRIVE HERE, not only through
                 # ``SupervisedCommandStartupError``: that is raised solely when the
                 # stdin handshake breaks, so a worker that accepted the spec and THEN
@@ -6685,6 +6707,8 @@ class ScheduledTaskService:
                 # stop raises: by the time control is here the runner has reaped
                 # the tree, so the stored identity now names a dead pid that the
                 # OS is free to hand to something else.
+                if check:
+                    check.cancel()
                 await self._store_step(self._clear_command_worker, execution_id)
 
         # THE ESCALATION IS COMPOSED BEFORE THE STAMP AND QUEUED BY IT. A definition

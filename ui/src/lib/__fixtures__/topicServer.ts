@@ -178,7 +178,7 @@ export function topicServer({ projects }: { projects: string[] }) {
       const chat = structuredClone(chats.get(id)!);
       return () => tell((to) => to.onInboxSessionUpdated?.({
         session_id: id, scope_id: chat.place && `avibe::project::${chat.place}`, project_id: chat.place, project_name: null,
-        title: chat.title, last_activity_at: chat.at, last_message_author: 'agent', replied: false,
+        title: chat.title, last_activity_at: chat.at, last_message_author: 'agent',
         preview_text: chat.sentence?.text ?? '', preview_at: chat.sentence?.at ?? null,
         unread_count: chat.unread, unread: chat.unread > 0, sentence: chat.sentence, sorted_at: chat.at,
       }));

@@ -10006,7 +10006,11 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
                     manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
                 manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
                 result = await send_now(reply)
-                assert result.admission == "steered"
+                if case in {"other-account", "wrong-instance"}:  # Another person's words do not join this Turn at all.
+                    assert (result.state, result.reason) == ("refused", "ordering_fence")
+                    manager._steer.assert_not_awaited()
+                else:
+                    assert result.admission == "steered"
                 if case == "batch":
                     assert _row(engine, second_reply)["state"] == "accepted"
 
@@ -10763,7 +10767,7 @@ async def test_terminal_commit_publishes_replyless_inbox_settlement(
     updates = [payload for event, payload in published if event == "inbox.session.updated"]
     assert updates
     assert updates[-1]["session_id"] == "ses_fsm"
-    assert updates[-1]["replied"] is False
+    assert updates[-1]["preview_text"] == "prior answer"
     with engine.connect() as conn:
         assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
 

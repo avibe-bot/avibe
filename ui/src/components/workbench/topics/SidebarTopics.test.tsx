@@ -13,6 +13,7 @@ import {
   type WorkbenchProjectsActions,
   type WorkbenchProjectsTree,
 } from '@/context/WorkbenchProjectsContext';
+import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
 import { TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
@@ -402,6 +403,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
     });
     expect(onTopicMenu).toHaveBeenCalledTimes(3);
     expect(onTopicMenu).toHaveBeenLastCalledWith(topic, row, 'sheet');
+    expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
 
     fireEvent.contextMenu(row);
     expect(onTopicMenu).toHaveBeenCalledTimes(3);

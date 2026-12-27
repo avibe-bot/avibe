@@ -63,6 +63,7 @@ SERVICE_PHASE_RUNNING = "running"
 #: knows. The service records it just before exiting; whoever started it, and
 #: ``vibe status``, report this sentence instead of "the process exited".
 SERVICE_START_FAILURE_DATABASE_DISK_FULL = "database_disk_full"
+SERVICE_START_FAILURE_INTERRUPTED_FIRST_START = "interrupted_first_start"
 #: ``vibe status`` while the service backs up, migrates or validates the database.
 DATABASE_MIGRATING_DETAIL = (
     "Updating the Avibe database. This can take a few minutes on a large database; don't stop Avibe."
@@ -76,6 +77,10 @@ DATABASE_DISK_FULL_DETAIL = (
 DATABASE_DISK_FULL_UNCONFIRMED_DETAIL = (
     "Avibe couldn't update its database because the disk is full. "
     "Free some space on the disk that holds your Avibe data, then start Avibe again."
+)
+INTERRUPTED_FIRST_START_DETAIL_TEMPLATE = (
+    "The first start was cut off. The database is still empty, so nothing is lost. "
+    "Move this file somewhere else, then start Avibe again: {path}"
 )
 
 
@@ -270,7 +275,13 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
+def record_service_start_failure(
+    code: str,
+    *,
+    rollback_confirmed: bool | None = None,
+    startup_refusal: dict | None = None,
+    path: str | None = None,
+) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
@@ -279,6 +290,7 @@ def record_service_start_failure(code: str, *, rollback_confirmed: bool | None =
             "code": code,
             **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
             **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
+            **({"path": path} if path is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -325,6 +337,15 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
         return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+    if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
+        path = record.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        return {
+            **record,
+            "detail": INTERRUPTED_FIRST_START_DETAIL_TEMPLATE.format(path=path),
+            "receipt_reason": "runtime_not_ready",
+        }
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True

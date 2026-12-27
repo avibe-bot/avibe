@@ -1,7 +1,7 @@
 // Blocked entry card (`spec-contacts.md` scene 拉黑 #1–4):
 // - Blocked stranger (`was !== "friend"`): displays verified address (`deals@bulk`), never self-claimed name,
-//   and omits quiet letters & reply note (strangers' letters do not arrive).
-// - Blocked friend (`was === "friend"`): displays its name/address, optional row 「它的信，在不提醒的信里 · N」
+//   the row of its letters in 「垃圾箱」 where there are any, and no reply note.
+// - Blocked friend (`was === "friend"`): displays its name/address, optional row 「它的信，在垃圾箱里 · N」
 //   when quiet letters are kept, reply-also-quiet sentence, and 「取消拉黑」 (restoring friend + kept letters).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -155,7 +155,7 @@ export function BlockedCardView({
         </div>
       </ContactsGroup>
 
-      {isBlockedFriend && effectiveQuietCount > 0 && onOpenQuietBox ? (
+      {effectiveQuietCount > 0 && onOpenQuietBox ? (
         <ContactsGroup>
           <ContactsValueRow
             label={t('contacts.mailFriends.blocked.quietRow')}

@@ -409,7 +409,6 @@ def reserve_retry(
     notice_id: str,
     envelope: InputEnvelope,
     language: str = "en",
-    allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
     authorization=None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
@@ -418,24 +417,16 @@ def reserve_retry(
     is admitted through the input admission entry with its binding as the event.
     """
     notice = _notice(conn, session_id, notice_id)
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     private = _private_retry(conn, notice)
-    if private and not partner_topic_owner(authorization):
+    if private and not manages(authorization):
         raise RetryUnavailable('retry_not_available')
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
-        if allow_retained_input is not None:
-            binding = retry_binding(existing) or {}
-            for delivery_id in binding.get("delivery_ids") or [existing["id"]]:
-                row = deliveries.get_delivery(conn, delivery_id)
-                if row is None or not allow_retained_input(row):
-                    raise RetryUnavailable("retry_not_available")
         return existing
 
     original, carried = _retry_inputs(conn, session_id, str(notice["metadata"]["turn_id"]))
-    if allow_retained_input is not None and any(not allow_retained_input(row) for row in original):
-        raise RetryUnavailable("retry_not_available")
     turn = _validate_boundary(conn, notice, exclude_ids={row["id"] for row in original})
     if carried:
         delivery_id = original[0]["id"]

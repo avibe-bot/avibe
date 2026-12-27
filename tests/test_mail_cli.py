@@ -329,9 +329,13 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same."
         ),
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
+        Outcome.RATE_LIMITED: (
+            "Not sent: avibe.bot takes no more letters for now from this Avibe to other, which is no friend. "
+            "Write again later; each try counts."
+        ),
         Outcome.NO_MAILBOX: (
             "Not sent: other has no mailbox for this Avibe. "
-            "None is open there, or it no longer lets this one in; which of the two is not told."
+            "None is open there, or it does not let this one in; which of the two is not told."
         ),
         Outcome.KEY_CHANGED: (
             "Not sent: other has a new key. "
@@ -591,7 +595,7 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
 
     # First contact: One -> Two accepted; Two reads the numbered letter.
     rc, out = invoke("One", "ses_alice", ["send", "bob@two"], stdin="first\n")
-    assert rc == 0 and out == "Sent as bob@two/1. It waits at avibe.bot for that Avibe, for up to 14 days.\n"
+    assert rc == 0 and out == "Sent as bob@two/1. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n"
     assert homes.tick("Two").value == "ready"
     rc, read_out = invoke("Two", "ses_bob", ["inbox", "read"])
     assert rc == 0 and read_out.startswith("[alice@one/1, ") and "> first\n" in read_out
@@ -603,14 +607,14 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
     homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
     rc, reply_out = invoke("Two", "ses_bob", ["send", "alice@one/1"], stdin="still you\n")
     assert rc == 0 and reply_out == (
-        "Sent as alice@one-renamed/2, answering 1. It waits at avibe.bot for that Avibe, for up to 14 days.\n"
+        "Sent as alice@one-renamed/2, answering 1. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n"
     )
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
 
     # 2. The old address still means the friend, found by its instance id: One, never Three.
     rc, old_out = invoke("Two", "ses_bob", ["send", "alice@one"], stdin="secret\n")
     assert rc == 0 and old_out == (
-        "Sent as alice@one-renamed/3. It waits at avibe.bot for that Avibe, for up to 14 days.\n"
+        "Sent as alice@one-renamed/3. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n"
     )
     assert {row.to for row in homes.relay.rows.values()} == {"One"}
 

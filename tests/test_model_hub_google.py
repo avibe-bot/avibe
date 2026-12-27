@@ -84,7 +84,7 @@ async def _server(handler):
         ("models/gemini-4-hydrogen", True, ["low", "high", "xhigh"], None, "xhigh"),
         ("models/gemini-4-carbon", True, ["low", "high"], {"xhigh": "high"}, "high"),
         ("models/gemini-helium", True, ["low", "high", "xhigh"], None, "xhigh"),
-        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, None),
+        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, "xhigh"),
     ],
 )
 async def test_public_key_inherited_effort_survives_projection_and_launch(
@@ -131,7 +131,7 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(
             [(path, body)] = captured
             assert path.endswith(f"/{target}:streamGenerateContent")
             thinking = body["generationConfig"]["thinkingConfig"]
-            assert thinking == ({"includeThoughts": True, "thinkingLevel": level} if level else {"includeThoughts": True})
+            assert thinking == {"includeThoughts": True, "thinkingLevel": level}
     finally:
         await gateway.close()
 
@@ -500,8 +500,8 @@ async def test_google_discovery_gives_a_thinking_model_its_levels_so_the_engine_
     from core.handlers.model_hub.reasoning_tiers import resolve_reasoning_tiers
 
     listing = {"models": [
-        {"name": "models/gemini-helium", "thinking": True},
-        {"name": "models/gemini-4-carbon", "thinking": True},
+        {"name": "models/gemini-helium", "thinking": True, "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536},
+        {"name": "models/gemini-4-carbon", "thinking": True, "inputTokenLimit": "1048576"},
         {"name": "models/gemini-2.5-flash", "thinking": True},
         {"name": "models/gemini-2.0-flash", "thinking": False},
         {"name": "models/gemini-legacy"},
@@ -519,6 +519,7 @@ async def test_google_discovery_gives_a_thinking_model_its_levels_so_the_engine_
         )
         for model in models
     }
+    assert {model.id: model.context_window for model in models if model.context_window} == {"gemini-helium": 1_048_576}
     assert {model.id: model.supported_parameters for model in models} == {
         "gemini-helium": ("reasoning",), "gemini-4-carbon": ("reasoning",), "gemini-2.5-flash": ("reasoning",),
         "gemini-2.0-flash": None, "gemini-legacy": None, "gemini-odd": None,

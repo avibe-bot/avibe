@@ -3,7 +3,7 @@ import { Check, Compass, Loader2, Plus, Star } from 'lucide-react';
 import { GithubIcon } from '@/components/visual/GithubIcon';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
-import { useApi } from '../../../context/ApiContext';
+import { ApiError, useApi } from '../../../context/ApiContext';
 import type { SkillScope, SkillSearchItem } from '../../../context/ApiContext';
 import { useToast } from '../../../context/ToastContext';
 import { AiScoreBadge } from './QualityMeter';
@@ -69,7 +69,7 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
         showToast(res.error?.message ?? t('skills.addSkill'), 'error');
       }
     } catch (err) {
-      showToast(errorMessage(err) ?? String(err), 'error');
+      if (!(err instanceof ApiError)) showToast(errorMessage(err) ?? String(err), 'error');
     } finally {
       setInstalling(null);
     }

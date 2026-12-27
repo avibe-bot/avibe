@@ -8,6 +8,7 @@ import pytest
 from core.control_requests import failure, result
 from vibe import cli, internal_client
 from vibe.cli_box import cmd_box
+from vibe.cli_send import cmd_send
 
 
 def _at(iso: str) -> str:
@@ -21,7 +22,7 @@ def invoke(monkeypatch, capsys):
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
 
     def run(*argv):
-        code = cmd_box(parser.parse_args(list(argv)))
+        code = (cmd_send if argv[0] == "send" else cmd_box)(parser.parse_args(list(argv)))
         out, err = capsys.readouterr()
         assert not (out if code else err)
         return code, (err if code else out)
@@ -298,17 +299,7 @@ def test_outbox_list_columns_empty_and_withdrawn_without_text(invoke):
 def test_outbox_withdraw_words_and_fallbacks(invoke, payload, expected_rc, expected):
     run, submit, _ = invoke
     submit.return_value = result(payload)
-    assert run("outbox", "withdraw", "50415") == (expected_rc, expected)
-    submit.assert_called_once()
-    req = submit.call_args.args[0]
-    assert req["operation"] == "outbox.withdraw"
-    assert req["arguments"] == {"number": 50415}
-
-
-def test_outbox_withdraw_accepts_address_slash_number(invoke):
-    run, submit, _ = invoke
-    submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
-    assert run("outbox", "withdraw", "product/50415") == (0, "Withdrawn: 50415 to product. It was not read.\n")
+    assert run("send", "--withdraw", "product/50415") == (expected_rc, expected)
     submit.assert_called_once()
     req = submit.call_args.args[0]
     assert req["operation"] == "outbox.withdraw"
@@ -339,7 +330,7 @@ def test_box_refusals_and_unknown_code_fallbacks(invoke, argv, payload, expected
     (("inbox",), "The Avibe service is not running.\n"),
     (("outbox",), "The Avibe service is not running.\n"),
     (("inbox", "read"), "The Avibe service is not running.\n"),
-    (("outbox", "withdraw", "50415"), "Not withdrawn: the Avibe service is not running.\n"),
+    (("send", "--withdraw", "product/50415"), "Not withdrawn: the Avibe service is not running.\n"),
 ])
 def test_service_unavailable_exception_words(invoke, argv, expected):
     run, submit, _ = invoke
@@ -352,7 +343,7 @@ def test_service_unavailable_exception_words(invoke, argv, expected):
     (("inbox",), "No answer from the Avibe service. Try again.\n"),
     (("outbox",), "No answer from the Avibe service. Try again.\n"),
     (("inbox", "read"), "Not certain: no clear answer came from the service. `vibe inbox read` and `vibe inbox --all` show what became of it.\n"),
-    (("outbox", "withdraw", "50415"), "Not certain: no clear answer came from the service. `vibe outbox --all` shows what became of it.\n"),
+    (("send", "--withdraw", "product/50415"), "Not certain: no clear answer came from the service. `vibe outbox --all` shows what became of it.\n"),
 ])
 @pytest.mark.parametrize("mode", ["timeout", "execution_unknown", "malformed"])
 def test_lost_and_unclear_answers_never_retry(invoke, argv, expected, mode):
@@ -393,15 +384,10 @@ def test_box_registration_floor_dispatch_and_help(invoke, monkeypatch, capsys):
             "  ADDRESS    filter by receiver (Bot, Session id, or pattern with *)\n"
             "  --q WORDS  finds messages with any of the words (sent in the last 30 days)\n"
             "  --all      list all sent messages from the last 30 days\n"
-            "  withdraw   take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER\n"
+            "To take one back that the other one does not have yet: vibe send --withdraw ADDRESS/NUMBER\n"
             "example: vibe outbox --all\n"
         ),
-        ("outbox", "withdraw", "--help"): (
-            "usage: vibe outbox withdraw NUMBER\n"
-            "Take back a message the other one has not received yet.\n"
-            "  NUMBER  NUMBER or ADDRESS/NUMBER shown by `vibe send` or `vibe outbox`\n"
-            "example: vibe outbox withdraw product/50415\n"
-        ),
+        ("outbox", "withdraw", "--help"): "This is now `vibe send --withdraw ADDRESS/NUMBER`.\n",
     }
     for argv, expected in expected_helps.items():
         with pytest.raises(SystemExit) as help_exit:
@@ -415,9 +401,6 @@ def test_box_registration_floor_dispatch_and_help(invoke, monkeypatch, capsys):
         (["inbox", "--bogus"], ". See `vibe inbox --help`.\n"),
         (["inbox", "read", "--bogus"], ". See `vibe inbox read --help`.\n"),
         (["outbox", "--bogus"], ". See `vibe outbox --help`.\n"),
-        (["outbox", "withdraw"], ". See `vibe outbox withdraw --help`.\n"),
-        (["outbox", "withdraw", "notanumber"], ". See `vibe outbox withdraw --help`.\n"),
-        (["outbox", "withdraw", "50415", "--bogus"], ". See `vibe outbox withdraw --help`.\n"),
     ):
         with pytest.raises(SystemExit) as err_exit:
             parser.parse_args(bad_argv)
@@ -426,8 +409,6 @@ def test_box_registration_floor_dispatch_and_help(invoke, monkeypatch, capsys):
         assert out == ""
         assert err.endswith(expected_tail)
         assert len(err.splitlines()) == 1 and not err.lstrip().startswith("{")
-        if bad_argv[:2] == ["outbox", "withdraw"]:
-            assert err.startswith("Not withdrawn: ")
 
     called = Mock(return_value=0)
     monkeypatch.setattr("vibe.cli_box.cmd_box", called)

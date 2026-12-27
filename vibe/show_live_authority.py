@@ -14,6 +14,7 @@ from sqlalchemy import select
 from config import paths
 from config.v2_config import V2Config
 from storage.db import get_cached_sqlite_engine
+from core.show_pages import topic_page_shut
 from storage.models import show_pages
 from storage.remote_access_authorization_service import live_authority_rows
 from vibe import remote_access as remote
@@ -147,7 +148,7 @@ class ShowFence:
             )
         ).first()
         return bool(
-            row and row.offline_at is None and row.access_mode in {"private", "limited", "public"}
+            row and row.offline_at is None and not topic_page_shut(conn, self.session_id) and row.access_mode in {"private", "limited", "public"}
             and (self.share_id is None or (row.access_mode == "public" and row.share_id == self.share_id))
         )
 
@@ -264,8 +265,8 @@ class ShowFence:
 
     @staticmethod
     def _context(result):
-        # Refresh timing is not a different principal or capability projection.
-        return replace(context_from_session_payload(result.payload), claims_issued_at=None)
+        # A new instance-wide revision requires a recheck, not a reconnect for an unchanged grant.
+        return replace(context_from_session_payload(result.payload), claims_issued_at=None, authorization_revision=None)
 
     def _deadline(self, inputs):
         return self.resolution.live_deadline(self.config, self.identity, inputs.record, now=self.decided_at)

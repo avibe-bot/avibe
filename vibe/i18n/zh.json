@@ -189,6 +189,11 @@
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。"
+    }
+  },
   "mcp": {
     "configure_owned_only": "仅 Avibe 管理的服务器支持配置。",
     "discovery_failed": "MCP 发现失败；请检查服务器配置后重试。"
@@ -464,7 +469,6 @@
       "failureClass": "失败类型:{failureClass}",
       "lastSucceeded": "上次成功时间:{when}",
       "origin": "创建位置:{origin}",
-      "originLink": "打开创建它的那条消息:{url}",
       "originChannel": "{platform} 频道 {channel}",
       "originChannelThread": "{platform} 频道 {channel}(话题 {thread})",
       "originDirect": "{platform} 上与 {user} 的私聊",
@@ -891,7 +895,13 @@
     "opencodeHistoryDowngrade": "该会话包含较新的 OpenCode 2.x 历史记录，OpenCode 1.x 无法完整读取。请切换回 OpenCode 2.x 打开该会话，或新建一个会话。",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x 尚未完成会话历史迁移。请稍后重试或检查 OpenCode 服务日志。",
     "opencodeHistoryContinuityError": "无法验证该 OpenCode 会话的历史连续性。请使用保存有最新历史记录的 OpenCode 版本打开，或新建一个会话。",
-    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。"
+    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。",
+    "folder_silent": "现在读不到这个文件夹。",
+    "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+    "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+    "folderSilent": "Avibe 现在读不到「{folder}」。",
+    "folderMacQuestion": "请到 Mac 屏幕上看看，是不是有系统提问没回答。",
+    "folderResend": "这条消息没有处理，文件夹恢复后请再发一次。"
   },
   "success": {
     "settingsUpdated": "设置更新成功！",
@@ -2409,7 +2419,11 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
+  "contextReturned": {
+    "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
+  },
   "partnerTopic": {
+    "opened": "开了新话题",
     "notSent": "话题里有消息没有发出。",
     "startFailed": "没能启动，话题里有消息没有发出。"
   },

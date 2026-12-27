@@ -758,6 +758,20 @@ describe('ContactsPage', () => {
     expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
   });
 
+  it('shows a Member the role of a partner and the way to its settings', async () => {
+    const [partner] = [{ handle: 'cso', display_name: 'Audit', avatar: { kind: 'mascot' }, role: 'Looks after releases', agent_name: 'cso',
+      session_id: 'ses_cso', builtin: false }] as unknown as Bot[];
+    renderContacts({
+      initialEntries: ['/contacts/cso'],
+      bots: [partner],
+      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false },
+      getBotCard: async () => ({ handle: 'cso', session_id: 'ses_cso', when: null }),
+    });
+    await screen.findByRole('heading', { name: 'Audit' });
+    expect(screen.getByText('它的设置')).toBeTruthy();
+    expect(screen.getAllByText('Looks after releases').length).toBeGreaterThan(0);
+  });
+
   it('clears the header state line while preserving the waits row count when a re-read fails', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;

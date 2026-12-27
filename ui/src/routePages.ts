@@ -16,7 +16,6 @@ import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { isDesktopViewport } from './lib/useIsDesktop';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
-import { DeferredInboxPreview } from './components/workbench/deferredInboxPreview';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
@@ -76,9 +75,6 @@ export const LazyVaultHandoffReturn = preloadableLazy(() =>
 );
 export const LazyAccessBlocked = preloadableLazy(() =>
   import('./components/AccessBlocked').then((m) => m.AccessBlocked),
-);
-export const LazyMemberHome = preloadableLazy(() =>
-  import('./components/home/MemberHome').then((m) => m.MemberHome),
 );
 export const LazyHomeGuide = preloadableLazy(() =>
   import('./components/home/HomeGuide').then((m) => m.HomeGuide),
@@ -233,7 +229,6 @@ const PREFETCH_ORDER = [
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
-  DeferredInboxPreview,
   DeferredMarkdown,
   InboxPage,
   ProjectsPage,

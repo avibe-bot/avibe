@@ -13,6 +13,7 @@ import httpx
 
 from core.agent_core.ai._common import WireRequest, endpoint_origin, prepare_messages
 from core.agent_core.ai.provider import MediaLoader, ModelRequest, ProviderError
+from core.agent_core.ai.wire_json import build_request
 from core.agent_core.cancel import CancelToken
 
 
@@ -70,5 +71,5 @@ async def preview_wire_request(
         ).wire
     # AsyncClient.build_request delegates JSON serialization to Request, too.
     # No client construction (or environment/proxy/credential lookup) is needed.
-    body = httpx.Request("POST", wire.url, headers=wire.headers, json=wire.body).content
+    body = build_request(httpx.Request, "POST", wire.url, headers=wire.headers, json=wire.body).content
     return WirePreview(wire, body, hashlib.sha256(body).hexdigest())

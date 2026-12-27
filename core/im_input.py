@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_input import im_dispatch_text, im_name
 from core.input_admission import AdmittedInput, InputEnvelope, InputProvenance, InputSender, admit_input
-from core.input_source import IM_PLATFORMS, ROOM_PLATFORMS
+from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
 from modules.im import MessageContext
 from storage import message_deliveries
@@ -137,23 +137,20 @@ def admit_bot_im_input(
 def admit_room_input(
     conn: Connection, session_id: str, origin: dict, native_id: str, text: str, delivery_id: str,
     attachments: list[dict[str, Any]] | None = None,
-    *, owner_topic: bool = False, voice: bool = False,
 ) -> AdmittedInput:
-    """The adapter and Web edge supply trusted facts, never an execution route."""
-    if origin["platform"] not in ROOM_PLATFORMS:
+    """The adapter supplies trusted facts, never an execution route."""
+    if origin["platform"] not in IM_PLATFORMS:
         raise ValueError("Invalid room platform")
     envelope = InputEnvelope(
         session_id=session_id,
         scope_id=None,
         sender=InputSender(kind="harness"),
         kind="harness",
-        provenance=InputProvenance(source="owner_topic" if owner_topic else "im", origin="harness",
-                                   native_message_id=native_id),
+        provenance=InputProvenance(source="im", origin="harness", native_message_id=native_id),
         text=text,
         dispatch_text=im_dispatch_text(origin, text),
         content={"attachments": attachments} if attachments else None,
-        metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}},
-                  **({"input": "voice"} if voice else {})},
+        metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}}},
         to_bot=True,
     )
     return admit_input(

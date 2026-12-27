@@ -386,6 +386,22 @@ def _parse_queue_timestamp(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _answered_message_id(payload: Mapping[str, Any]) -> str:
+    """The message in its chat app that this input is. A person's words that run again after a Stop are still that one."""
+    said = (payload.get("metadata") or {}).get("carried_native_message_id") if payload.get("author") == "user" else None
+    return str(payload.get("native_message_id") or said or "").strip()
+
+
+def _answers_elsewhere(conn: Connection, delivery: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
+    """Words that wait for the next Turn, whatever they ask for.
+
+    A Turn from before topics came on answers with its end, in the main chat: a topic's words do not join it. And its
+    commands run with the rights of the person it began for: nobody else's words join it either.
+    """
+    return (delivery["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(conn, str(turn["id"]))
+            or not delivery_store.for_same_person(conn, delivery, turn))
+
+
 def _scheduled_provenance(row: dict[str, Any]) -> Optional[dict[str, Any]]:
     return delivery_store.scheduled_delivery_provenance(row)
 
@@ -988,8 +1004,6 @@ class SessionTurnManager:
         self._end_queue_holders: dict[str, _EndQueueHold] = {}
         self._end_tasks: set[asyncio.Task] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        # A busy cut can be retried after its own Stop has finished.
-        self._reset_stopped_turns: dict[str, str] = {}
         self._draining_backends: set[str] = set()
         self._deferred_restart_sessions: dict[str, set[str]] = {}
         # Each owner and waiter holds its lock across acquisition and drain.
@@ -3858,7 +3872,7 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             payload = delivery_store.execution_delivery_payload(conn, delivery)
         context.platform = str(payload.get("platform") or context.platform or "avibe")
-        native_message_id = str(payload.get("native_message_id") or "").strip()
+        native_message_id = _answered_message_id(payload)
         context.message_id = (
             native_message_id
             if context.platform != "avibe" and native_message_id
@@ -3976,6 +3990,9 @@ class SessionTurnManager:
             raise RuntimeError("a durable Turn has no initial Delivery batch")
         first = self._hydrate_delivery_context(context, deliveries[0])
         payloads = [delivery_store.delivery_payload(row) for row in deliveries]
+        if topic_of(deliveries[0]):
+            # Before topics took the main chat's road, their words came in a chat app's envelope. They are a person's.
+            first, *payloads = ({**payload, "source": "user"} for payload in (first, *payloads))
         # One merged user input can own several independent witnesses. Supply
         # them before native dispatch; the accepted Message keeps the same order.
         from storage import revision_replies
@@ -4004,9 +4021,6 @@ class SessionTurnManager:
         harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
             first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
         )
-        if topic_of(deliveries[0]):
-            # Before topics took the main chat's road, their words came in a chat app's envelope. They are a person's.
-            harness_sources = []
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         room_input = None
@@ -5081,7 +5095,19 @@ class SessionTurnManager:
                             and identity is not None
                             and identity[0] == observed_id
                         )
-                        if same_active:
+                        if current is not None and _answers_elsewhere(conn, tx_delivery, current):
+                            waits = delivery_store.cas_delivery(
+                                conn,
+                                str(tx_delivery["id"]),
+                                expected_version=int(tx_delivery["version"]),
+                                expected_states=("reserved",),
+                                values={"priority": "p3", "state": "queued"},
+                                history_event={"kind": "admission", "turn_id": str(current["id"]), "outcome": "waits_for_next_turn"},
+                            )
+                            if waits is None:
+                                raise RuntimeError("Topic input lost after writer reservation")
+                            tx_delivery = waits
+                        elif same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
                             inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
@@ -5613,10 +5639,7 @@ class SessionTurnManager:
                             else:
                                 tx_claimed_rows = claimed["deliveries"]
                                 claimed_new_turn = True
-                        elif delivery_rows[0]["id"].startswith(delivery_store.TOPIC_INPUT) and not delivery_store.turn_speech.marked(
-                            conn, str(current_turn["id"]),
-                        ):
-                            # This Turn answers with its end, in the main chat. A topic's words wait for the next.
+                        elif _answers_elsewhere(conn, delivery_rows[0], current_turn):
                             return (
                                 DeliveryResult(delivery_id, None, "refused", reason="ordering_fence"),
                                 [],
@@ -6889,8 +6912,6 @@ class SessionTurnManager:
                 )
             if stopped:
                 self._unknown_interrupts.discard(logical_turn_id)
-                if conversation_reset and not early:
-                    self._reset_stopped_turns[session_id] = logical_turn_id
             reason = unknown or unavailable or ""
             if not stopped and not reason:
                 reason = str((stop_context.platform_specific or {}).get("stop_failure_reason") or "")
@@ -7546,9 +7567,7 @@ class SessionTurnManager:
                     }
                 )
         else:
-            native_message_id = str(
-                delivery_payload.get("native_message_id") or ""
-            ).strip()
+            native_message_id = _answered_message_id(delivery_payload)
             resolved.message_id = (
                 native_message_id
                 if resolved.platform != "avibe" and native_message_id
@@ -14260,6 +14279,8 @@ class SessionTurnManager:
                         rearm_caught_cancellation()
                     return
             task = asyncio.create_task(_runner(), name="internal-dispatch-async")
+            if monitor := getattr(self.controller, 'folder_monitor', None):
+                monitor.check_later(task, session_id)
             self.in_flight[session_id] = Turn(
                 task=task,
                 context=context,
@@ -15868,7 +15889,6 @@ class SessionTurnManager:
         from core.bots import BOT_BACKEND
         from modules.agents.vibey.agent import VibeyAgent
         from storage.agent_session_rows import is_bot_session
-        from storage.models import session_turns
 
         def failure(code: str) -> dict[str, Any]:
             return {"ok": False, "session_id": session_id, "code": code}
@@ -15884,14 +15904,6 @@ class SessionTurnManager:
         def active() -> dict[str, Any] | None:
             with self._sqlite_engine().connect() as conn:
                 return delivery_store.active_turn(conn, session_id)
-
-        def most_recent_turn_id() -> str | None:
-            # This only validates a known reset-owned Stop; never use recency to
-            # infer who stopped a Turn. A later Turn invalidates a pending retry.
-            with self._sqlite_engine().connect() as conn:
-                return conn.execute(select(session_turns.c.id).where(
-                    session_turns.c.session_id == session_id,
-                ).order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc()).limit(1)).scalar_one_or_none()
 
         backend = await self._run_off_loop(target)
         if backend is None:
@@ -15933,14 +15945,9 @@ class SessionTurnManager:
                         return failure("session_reset_stop_failed")
             except TimeoutError:
                 return failure("session_reset_stop_failed")
-            stopped_turn_id = self._reset_stopped_turns.get(session_id)
-            if stopped_turn_id is not None and stopped_turn_id != await self._run_off_loop(most_recent_turn_id):
-                self._reset_stopped_turns.pop(session_id, None)
-                stopped_turn_id = None
-            result = await adapter.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            result = await adapter.reset_conversation(session_id, notice=notice)
             if not result.get("ok"):
                 return failure(result["code"])
-            self._reset_stopped_turns.pop(session_id, None)
             from core.inbox_events import bus
 
             message = result["message"]
@@ -16667,6 +16674,8 @@ class SessionTurnManager:
             # roll the sink back so it doesn't leak, and skip FSM registration.
             self.pop_turn_sink(session_key, done)
             return False
+        if monitor := getattr(self.controller, 'folder_monitor', None):
+            monitor.check_later(task, session_id)
         self.in_flight[session_id] = Turn(
             task=task,
             context=context,

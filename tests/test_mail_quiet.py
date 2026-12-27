@@ -195,7 +195,7 @@ def test_unblock_preserves_explicit_reads_and_notifies_once_only_for_unread(home
         reason="blocked", newest=kept[-1].id)])
     view = _api(homes, "Two", "letter", id=kept[0].id)
     assert view == dict(id=kept[0].id, address="alice@one", name="Desk", to=partner, at=kept[0].date, verified=True,
-                        first=True, subject="subject", text="private message", more=0, older=None,
+                        reason="blocked", friend=True, first=True, subject="subject", text="private message", more=0, older=None,
                         gone_at=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).isoformat(),
                         gone_on=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).date().isoformat())
     assert not _api(homes, "Two", "letter", id=kept[-1].id)["first"]

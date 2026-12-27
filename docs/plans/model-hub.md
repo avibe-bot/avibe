@@ -275,8 +275,8 @@ The Source workflow is complete at both entry points:
   「型号列表更新于…」 from `last_discovered_at`. It carries no latency or “last checked”
   field or copy.
 - **Background inventory refresh.** While the runtime is enabled, the controller-owned
-  service lists every Hub-channel Source, API-key and OAuth alike, in the background;
-  native CLI Sources and credentials waiting on the user (`oauth_expired`,
+  service lists every Source in the background, API-key and OAuth alike, a native one
+  by asking its own CLI; credentials waiting on the user (`oauth_expired`,
   `credential_revoked`, `account_banned`) are skipped. Each Source is due about every
   6 hours, at a stable per-Source period within ±20% so Sources listed together drift
   apart. The first pass runs one 5-minute tick after startup, never at boot, and catches up
@@ -288,6 +288,8 @@ The Source workflow is complete at both entry points:
   `needs_action`, `error`, and live recovery stay, because a listing is not inference
   evidence, and no recovery event is recorded. An unchanged listing writes neither
   config nor the engine projection; it advances only the process-local schedule. A
+  native listing is saved with its date, and puts the names it lists on that CLI's own
+  menu, except those a person removed; a stored row alone never does. A
   failure changes nothing persisted and records no event: it logs one redacted warning
   and retries after 15 minutes, doubling up to 6 hours, until any later successful
   listing, background or manual, resets the backoff. Discovery runs outside the mutation

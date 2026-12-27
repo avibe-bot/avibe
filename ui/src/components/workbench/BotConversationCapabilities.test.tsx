@@ -301,8 +301,8 @@ function setupCapability(level: 'viewer' | 'member' | 'owner', running = false) 
   const caps = capabilitiesFor(level);
   mocks.capabilities = caps;
   mocks.auth = { capabilities: caps };
-  mocks.canManageBots = caps.is_instance_owner;
-  mocks.bots = caps.is_instance_owner ? [ownerMainBot, ownerCsoBot] : [mainBot, csoBot];
+  mocks.canManageBots = caps.can_manage_instance;
+  mocks.bots = mocks.canManageBots ? [ownerMainBot, ownerCsoBot] : [mainBot, csoBot];
   mocks.botsState = {
     enabled: true,
     canManage: mocks.canManageBots,
@@ -329,8 +329,8 @@ function setupCapability(level: 'viewer' | 'member' | 'owner', running = false) 
   mocks.api.getSessionBootstrap.mockResolvedValue({
     session,
     capabilities: { can_chat: caps.can_chat },
-    agents: caps.is_instance_owner ? [csoAgent] : [],
-    default_agent_name: caps.is_instance_owner ? 'vibey' : null,
+    agents: mocks.canManageBots ? [csoAgent] : [],
+    default_agent_name: mocks.canManageBots ? 'vibey' : null,
     config: { ui: { show_agent_activity: false, show_tool_calls: true } },
     messages: transcript,
     queued: [],
@@ -405,7 +405,7 @@ afterEach(() => {
   cleanup();
 });
 
-describe('Bot conversation capabilities (reads only, reads and chats, owner)', () => {
+describe('Bot conversation capabilities (who reads, who manages)', () => {
   it('reads only: opens via deep link, reuses read-only Project Session state (no composer, no management actions, no raw agent label, mention chip links, no queue fetch)', async () => {
     setupCapability('viewer');
     renderBotChat();
@@ -441,31 +441,8 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     expect(mocks.api.listSessionQueue).not.toHaveBeenCalled();
   });
 
-  it('reads and chats: renders composer with @ Bot candidates, hides route picker, Stop, and Bot management actions', async () => {
-    setupCapability('member', true);
-    renderBotChat();
-
-    await screen.findByText('依赖审计已完成，无高危项。');
-    const composer = screen.getByTestId('composer');
-    expect(composer).toBeTruthy();
-    // PATCH route is owner-only for Bot sessions.
-    expect(screen.queryByTestId('route-picker')).toBeNull();
-
-    // Header keeps Find only — no Edit profile, Hide details, Reset, or Stop.
-    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
-    expect(await screen.findByText('chat.find.menuAction')).toBeTruthy();
-    expect(screen.queryByText('bots.conversation.editProfile')).toBeNull();
-    expect(screen.queryByText('bots.conversation.hideDetails')).toBeNull();
-    expect(screen.queryByText('bots.conversation.reset')).toBeNull();
-    expect(screen.queryByText('chat.stopNow')).toBeNull();
-
-    // @ candidates include visible Bots from the readable roster.
-    const candidates = await mocks.composer!.onSearchAgents!('');
-    expect(candidates.map((item) => (item.kind === 'bot' ? item.handle : item.name))).toEqual(['main', 'cso']);
-  });
-
-  it('owner: retains full composer, route picker, Stop, and Bot management menu (Edit profile, Hide details, Reset)', async () => {
-    setupCapability('owner', true);
+  it.each(['owner', 'member'] as const)('%s: has the full composer, route picker, Stop, and Bot management menu (Edit profile, Hide details, Reset)', async (role) => {
+    setupCapability(role, true);
     renderBotChat();
 
     await screen.findByText('依赖审计已完成，无高危项。');
@@ -479,5 +456,9 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     // Last of all, below its own line.
     const entries = screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button');
     expect(entries[entries.length - 1].textContent).toBe('chat.stopNow');
+
+    // @ candidates include visible Bots from the readable roster.
+    const candidates = await mocks.composer!.onSearchAgents!('');
+    expect(candidates.map((item) => (item.kind === 'bot' ? item.handle : item.name))).toEqual(['main', 'cso']);
   });
 });

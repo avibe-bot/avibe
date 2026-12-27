@@ -1492,8 +1492,7 @@ def _insert_msg(
 
 def test_list_inbox_sessions_per_session_feed(isolated_state):
     """One card per session, sorted by last activity (any author) desc, preview =
-    latest agent reply, replied = awaiting the agent (the user's latest message is
-    newer than the agent's latest reply), with unread counts."""
+    latest agent reply, with unread counts and the Session backend."""
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1501,8 +1500,7 @@ def test_list_inbox_sessions_per_session_feed(isolated_state):
         _seed_titled_session(conn, scope_id, "ses_a", "Alpha")
         _seed_titled_session(conn, scope_id, "ses_b", "Beta")
         _seed_titled_session(conn, scope_id, "ses_c", "Gamma")
-        # ses_a: agent reply (read), then a newer user message → awaiting the
-        # agent (replied=True), no unread.
+        # ses_a: a newer user message moves the card but leaves the read preview.
         _insert_msg(conn, scope_id, "ses_a", "agent", "A1", "2026-05-30T10:00:00Z")
         _insert_msg(conn, scope_id, "ses_a", "user", "AU", "2026-05-30T10:05:00Z")
         # ses_b: two result replies, the second unread → most recent activity, unread=1.
@@ -1527,10 +1525,10 @@ def test_list_inbox_sessions_per_session_feed(isolated_state):
     b, a = rows[0], rows[1]
     assert b["title"] == "Beta" and b["project_name"] == "My Project" and b["project_id"] == "proj_test"
     assert b["preview_text"] == "B2" and b["unread_count"] == 1 and b["unread"] is True
-    assert b["replied"] is False  # agent replied last → not awaiting
+    assert (b["agent_backend"], b["partner"]) == ("claude", None)
+    assert "replied" not in b
     # ses_a: preview is the latest AGENT reply (A1), not the user's last message.
     assert a["preview_text"] == "A1" and a["unread_count"] == 0
-    assert a["replied"] is True  # user's message is newer than the agent's reply → awaiting
 
     # Unread filter drops the fully-read ses_a.
     with engine.connect() as conn:
@@ -1634,53 +1632,9 @@ def test_list_inbox_sessions_includes_notify_only_failed_turn(isolated_state):
     row = rows[0]
     # Preview is the failure notify so the user sees WHY the turn ended.
     assert row["preview_text"] == "❌ Claude error: boom"
-    # The agent's notify reply (10:00:05) is newer than the user's message
-    # (10:00:00) → the agent has responded, so the session is not awaiting.
-    assert row["replied"] is False
 
 
-def test_list_inbox_sessions_awaiting_reply_persists_through_agent_stream(isolated_state):
-    """``replied`` is the persistent "awaiting the agent" flag: it stays True for
-    the whole agent turn — even after the agent starts streaming intermediate
-    ``assistant`` / ``tool_call`` rows — and clears only when an agent *reply*
-    (result / notify) lands after the user's latest message. A "who literally
-    spoke last" check would wrongly flip to False the instant streaming begins."""
-    engine = create_sqlite_engine()
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        _seed_titled_session(conn, scope_id, "ses_wait", "Waiting")
-        # turn 1: user asks, agent replies (read).
-        _insert_msg(conn, scope_id, "ses_wait", "user", "first", "2026-05-30T10:00:00Z")
-        _insert_msg(conn, scope_id, "ses_wait", "agent", "R1", "2026-05-30T10:01:00Z")
-        # turn 2: user follows up; the agent is mid-stream (assistant chunk) but
-        # has NOT produced a new result yet.
-        _insert_msg(conn, scope_id, "ses_wait", "user", "second", "2026-05-30T10:05:00Z")
-        _insert_msg(
-            conn, scope_id, "ses_wait", "agent", "thinking…", "2026-05-30T10:06:00Z",
-            read=False, msg_type="assistant",
-        )
-
-    with engine.connect() as conn:
-        row = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
-
-    # Awaiting the agent: the user's latest message (10:05) is newer than the
-    # agent's latest *reply* (R1 @10:01) — the streaming chunk doesn't count.
-    assert row["replied"] is True
-    # …even though the agent's streaming row is literally the last message,
-    assert row["last_message_author"] == "agent"
-    # …and the preview is still the last completed reply, not the stream chunk.
-    assert row["preview_text"] == "R1"
-
-    # Once the agent's new result lands after the user's message, it clears.
-    with engine.begin() as conn:
-        _insert_msg(conn, scope_id, "ses_wait", "agent", "R2", "2026-05-30T10:07:00Z", read=False)
-    with engine.connect() as conn:
-        row2 = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
-    assert row2["replied"] is False
-    assert row2["preview_text"] == "R2"
-
-
-def test_detached_completion_does_not_settle_current_inbox_reply(isolated_state):
+def test_detached_completion_is_an_unread_inbox_preview(isolated_state):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1703,11 +1657,10 @@ def test_detached_completion_does_not_settle_current_inbox_reply(isolated_state)
 
     assert row["preview_text"] == "background completed"
     assert row["unread_count"] == 1
-    assert row["replied"] is True
 
 
-def test_list_inbox_sessions_silent_completion_clears_awaiting(isolated_state):
-    """A terminal Turn snapshot settles Inbox state without a pseudo Message."""
+def test_list_inbox_sessions_silent_completion_keeps_last_visible_preview(isolated_state):
+    """A silent Turn does not replace the previous reply."""
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1763,11 +1716,10 @@ def test_list_inbox_sessions_silent_completion_clears_awaiting(isolated_state):
 
     with engine.connect() as conn:
         row = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
-    assert row["replied"] is False  # the silent completion answered the follow-up
     assert row["preview_text"] == "R1"  # preview stays the last VISIBLE reply
 
 
-def test_list_inbox_sessions_counts_harness_prompt_as_pending_input(isolated_state):
+def test_list_inbox_sessions_harness_prompt_moves_activity_not_preview(isolated_state):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1786,7 +1738,6 @@ def test_list_inbox_sessions_counts_harness_prompt_as_pending_input(isolated_sta
     with engine.connect() as conn:
         pending = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
 
-    assert pending["replied"] is True
     assert pending["last_message_author"] == "harness"
     assert pending["preview_text"] == "R1"
 
@@ -1795,11 +1746,10 @@ def test_list_inbox_sessions_counts_harness_prompt_as_pending_input(isolated_sta
     with engine.connect() as conn:
         completed = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
 
-    assert completed["replied"] is False
     assert completed["preview_text"] == "R2"
 
 
-def test_list_inbox_sessions_counts_dispatching_annotation_as_pending_input(
+def test_list_inbox_sessions_counts_dispatching_annotation_as_harness_activity(
     isolated_state,
 ):
     engine = create_sqlite_engine()
@@ -1830,46 +1780,13 @@ def test_list_inbox_sessions_counts_dispatching_annotation_as_pending_input(
             platform="avibe",
         )["sessions"][0]
 
-    assert pending["replied"] is True
     assert pending["last_message_author"] == "harness"
 
 
-def test_list_inbox_sessions_same_second_followup_uses_id_tiebreaker(isolated_state):
-    """``created_at`` is second-resolution, so a follow-up sent in the SAME second
-    as the prior agent reply ties on time; the time-sortable message id breaks the
-    tie (real ids carry a microsecond-clock prefix). A later user id ⇒ still
-    awaiting the agent; a later agent-reply id ⇒ already replied. A plain
-    timestamp ``>`` would miss the awaiting case."""
-    engine = create_sqlite_engine()
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        # ses_wait_tie: agent reply, then the user's same-second follow-up (later id).
-        _seed_titled_session(conn, scope_id, "ses_wait_tie", "WaitTie")
-        _insert_msg(conn, scope_id, "ses_wait_tie", "agent", "R", "2026-05-30T10:00:00Z", msg_id="msg_00000001")
-        _insert_msg(conn, scope_id, "ses_wait_tie", "user", "again", "2026-05-30T10:00:00Z", msg_id="msg_00000002")
-        # ses_done_tie: user asks, then the agent's same-second reply (later id).
-        _seed_titled_session(conn, scope_id, "ses_done_tie", "DoneTie")
-        _insert_msg(conn, scope_id, "ses_done_tie", "user", "ask", "2026-05-30T10:00:00Z", msg_id="msg_00000003")
-        _insert_msg(conn, scope_id, "ses_done_tie", "agent", "R", "2026-05-30T10:00:00Z", msg_id="msg_00000004")
-
-    with engine.connect() as conn:
-        rows = {
-            r["session_id"]: r
-            for r in messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"]
-        }
-
-    # Same second, user's message has the later id → still awaiting the agent.
-    assert rows["ses_wait_tie"]["replied"] is True
-    # Same second, the agent reply has the later id → already replied.
-    assert rows["ses_done_tie"]["replied"] is False
-
-
 def test_list_inbox_sessions_uses_transcript_acceptance_order(isolated_state):
-    """Inbox activity and awaiting state follow the visible transcript order.
+    """Inbox activity follows the visible transcript order.
 
-    A queued input can be authored before a reply but accepted after it. Its
-    acceptance is then the newest visible activity and the Session is awaiting
-    another reply even though ``created_at`` alone says the opposite.
+    A queued input accepted after a reply counts as newer even if written earlier.
     """
     engine = create_sqlite_engine()
     with engine.begin() as conn:
@@ -1900,7 +1817,6 @@ def test_list_inbox_sessions_uses_transcript_acceptance_order(isolated_state):
 
     assert row["last_activity_at"] == "2026-08-04T00:00:04.000000Z"
     assert row["last_message_author"] == "user"
-    assert row["replied"] is True
 
 
 def test_mark_session_read_uses_transcript_acceptance_boundary(isolated_state):
@@ -2327,155 +2243,6 @@ def test_inbox_ignores_draft_and_queued_delivery_activity(isolated_state):
     # Activity clock = the agent reply, NOT the later draft/queued rows.
     assert row["last_activity_at"] == "2026-05-30T10:00:01Z"
     assert row["last_message_author"] == "agent"
-    assert row["replied"] is False
-
-
-def test_inbox_ignores_not_written_successor_as_terminal_evidence(isolated_state):
-    engine = create_sqlite_engine()
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        _seed_titled_session(
-            conn,
-            scope_id,
-            "ses_not_written_inbox",
-            "Not written",
-        )
-        _insert_msg(
-            conn,
-            scope_id,
-            "ses_not_written_inbox",
-            "agent",
-            "previous reply",
-            "2026-05-30T10:00:00Z",
-        )
-        _insert_msg(
-            conn,
-            scope_id,
-            "ses_not_written_inbox",
-            "user",
-            "still running",
-            "2026-05-30T10:01:00Z",
-        )
-        successor = message_deliveries.insert_delivery(
-            conn,
-            delivery_id="msg_not_written_inbox",
-            session_id="ses_not_written_inbox",
-            priority="p0",
-            state="reserved",
-            snapshot=message_deliveries.message_snapshot(
-                scope_id=scope_id,
-                session_id="ses_not_written_inbox",
-                platform="avibe",
-                author="user",
-                source="user",
-                message_type="user",
-                text="refused replacement",
-            ),
-            dispatch_text="refused replacement",
-            now="2026-05-30T10:02:00Z",
-        )
-        message_deliveries.insert_turn(
-            conn,
-            turn_id="trn_not_written_inbox",
-            session_id="ses_not_written_inbox",
-            initial_delivery_id="msg_not_written_inbox",
-            state="waiting",
-            backend="codex",
-            now="2026-05-30T10:02:00Z",
-        )
-        assert message_deliveries.cas_delivery(
-            conn,
-            successor["id"],
-            expected_version=int(successor["version"]),
-            expected_states=("reserved",),
-            values={
-                "state": "interrupt_waiting",
-                "turn_id": "trn_not_written_inbox",
-                "turn_role": "initial",
-                "turn_position": 0,
-            },
-        ) is not None
-        message_deliveries.terminalize_turn(
-            conn,
-            "trn_not_written_inbox",
-            outcome="not_written",
-            settled_by="interrupt_refused",
-            evidence_kind="definitive_stop_receipt",
-        )
-
-    with engine.connect() as conn:
-        rows = messages_service.list_inbox_sessions(conn, platform="avibe")[
-            "sessions"
-        ]
-
-    assert len(rows) == 1
-    assert rows[0]["session_id"] == "ses_not_written_inbox"
-    assert rows[0]["replied"] is True
-
-
-def test_inbox_awaiting_uses_active_accepted_turn_not_submission_order(isolated_state):
-    engine = create_sqlite_engine()
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        _seed_titled_session(conn, scope_id, "ses_delayed_accept", "Delayed acceptance")
-        _insert_msg(
-            conn,
-            scope_id,
-            "ses_delayed_accept",
-            "agent",
-            "previous reply",
-            "2026-05-30T10:02:00Z",
-        )
-        delivery_id = "msg_delayed_accept"
-        turn_id = "trn_delayed_accept"
-        attempt_id = "atm_delayed_accept"
-        delivery = message_deliveries.insert_delivery(
-            conn,
-            delivery_id=delivery_id,
-            session_id="ses_delayed_accept",
-            priority="p3",
-            state="reserved",
-            snapshot=message_deliveries.message_snapshot(
-                scope_id=scope_id,
-                session_id="ses_delayed_accept",
-                platform="avibe",
-                author="user",
-                source="user",
-                text="submitted before the previous turn completed",
-            ),
-            dispatch_text="submitted before the previous turn completed",
-            now="2026-05-30T10:01:00Z",
-        )
-        claimed = message_deliveries.claim_start_batch(
-            conn,
-            turn_id=turn_id,
-            session_id="ses_delayed_accept",
-            backend="codex",
-            deliveries=[delivery],
-            dispatch_text="submitted before the previous turn completed",
-            attempt_id=attempt_id,
-        )
-        assert message_deliveries.bind_native_start(
-            conn,
-            turn_id,
-            expected_version=int(claimed["turn"]["version"]),
-            runtime_key="delayed-runtime",
-            runtime_turn_id="delayed-runtime-turn",
-            native_turn_id="delayed-native-turn",
-        ) is not None
-        assert message_deliveries.materialize_start_acceptance(
-            conn,
-            turn_id=turn_id,
-            evidence={"kind": "delayed_start_acceptance"},
-        )
-
-    with engine.connect() as conn:
-        row = messages_service.list_inbox_sessions(
-            conn,
-            platform="avibe",
-        )["sessions"][0]
-
-    assert row["replied"] is True
 
 
 def test_list_session_messages_tail_returns_recent_window(isolated_state):
@@ -2718,118 +2485,6 @@ def test_quick_reply_choice_recorded_on_agent_message_once(isolated_state):
         assert messages_service.get_quick_reply_chosen(conn, "sess_qr", "does-not-exist") is None
 
 
-def _session_with_accepted_turn(conn, scope_id: str, session_id: str, *, terminal: bool) -> None:
-    """A session whose latest input started a Turn, still running or already terminal."""
-
-    _seed_titled_session(conn, scope_id, session_id, session_id)
-    _insert_msg(conn, scope_id, session_id, "agent", "previous reply", "2026-05-30T10:00:00Z")
-    delivery = message_deliveries.insert_delivery(
-        conn,
-        delivery_id=f"msg_{session_id}_input",
-        session_id=session_id,
-        priority="p3",
-        state="reserved",
-        snapshot=message_deliveries.message_snapshot(
-            scope_id=scope_id,
-            session_id=session_id,
-            platform="avibe",
-            author="user",
-            source="user",
-            text="next request",
-        ),
-        dispatch_text="next request",
-        now="2026-05-30T10:01:00Z",
-    )
-    turn_id = f"trn_{session_id}"
-    claimed = message_deliveries.claim_start_batch(
-        conn,
-        turn_id=turn_id,
-        session_id=session_id,
-        backend="claude",
-        deliveries=[delivery],
-        dispatch_text="next request",
-        attempt_id=f"atm_{session_id}",
-    )
-    assert message_deliveries.bind_native_start(
-        conn,
-        turn_id,
-        expected_version=int(claimed["turn"]["version"]),
-        runtime_key=f"runtime-{session_id}",
-        runtime_turn_id=f"runtime-turn-{session_id}",
-        native_turn_id=f"native-turn-{session_id}",
-    ) is not None
-    assert message_deliveries.materialize_start_acceptance(
-        conn,
-        turn_id=turn_id,
-        evidence={"kind": "native_start"},
-    )
-    if terminal:
-        message_deliveries.terminalize_turn(
-            conn,
-            turn_id,
-            outcome="completed",
-            settled_by="terminal_result",
-            evidence_kind="result",
-        )
-
-
-@pytest.mark.parametrize("latest_input", ["running", "settled"])
-def test_each_inbox_row_awaits_only_its_own_sessions_turn(isolated_state, latest_input):
-    # Whichever session took the platform's latest input, the other's row must
-    # not borrow that input's Turn state.
-    engine = create_sqlite_engine()
-    order = ["ses_settled", "ses_running"] if latest_input == "running" else ["ses_running", "ses_settled"]
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        for session_id in order:
-            _session_with_accepted_turn(conn, scope_id, session_id, terminal=session_id == "ses_settled")
-
-    with engine.connect() as conn:
-        listed = {
-            row["session_id"]: row["replied"]
-            for row in messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"]
-        }
-        single = {
-            session_id: messages_service.get_inbox_session(conn, session_id)["replied"]
-            for session_id in ("ses_running", "ses_settled")
-        }
-
-    assert listed == {"ses_running": True, "ses_settled": False}
-    assert single == listed
-
-
-def test_inbox_consults_historical_terminal_time_only_for_unlinked_input(isolated_state):
-    """EXPLAIN includes the legacy sort even when the linked-input branch skips it."""
-    engine = create_sqlite_engine()
-    session_id = "ses_inbox_clock"
-    with engine.begin() as conn:
-        scope_id = _seed_scope(conn)
-        _session_with_accepted_turn(conn, scope_id, session_id, terminal=True)
-        # Mixed precision: lexical comparison would put the whole second later.
-        stamp = "2099-01-01T00:00:00.250Z"
-        conn.exec_driver_sql("UPDATE session_turns SET terminal_at=? WHERE session_id=?", (stamp, session_id))
-        real_day = conn.exec_driver_sql("SELECT julianday(?)", (stamp,)).scalar_one()
-        visited = []
-
-        def observe_day(value):
-            visited.append(value)
-            assert value == stamp
-            return real_day
-
-        conn.connection.driver_connection.create_function("julianday", 1, observe_day)
-        try:
-            row = messages_service.get_inbox_session(conn, session_id)
-            assert row["replied"] is False
-            assert visited == [], "linked input unnecessarily sorted terminal history"
-            _insert_msg(conn, scope_id, session_id, "user", "mirrored", "2099-01-01T00:00:00Z")
-            row = messages_service.get_inbox_session(conn, session_id)
-            assert row["replied"] is False and row["preview_text"] == "previous reply"
-            assert visited == [stamp]
-        finally:
-            conn.connection.driver_connection.create_function("julianday", 1, None)
-    engine.dispose()
-
-
 @pytest.mark.parametrize("reader", ["single", "feed", "session_counts", "scope_counts"])
 def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_state, reader):
     from sqlalchemy import event
@@ -2887,9 +2542,9 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
         assert len(queries) == 1, queries
         assert "session_id=?" in catalog and "session_id>?" not in catalog, catalog
         assert not [step for step in plan if "session_id>?" in step], plan
-        for ordered in ("ix_messages_inbox_activity", "ix_messages_inbox_agent_reply", "ix_messages_inbox_user_send"):
+        for ordered in ("ix_messages_inbox_activity", "ix_messages_inbox_agent_reply"):
             assert any(f"{ordered} (platform=? AND session_id=?)" in step for step in plan), plan
-        assert any("ix_message_deliveries_message (message_id=?)" in step for step in plan), plan
+        assert not any("ix_message_deliveries_message" in step for step in plan), plan
     elif reader == "feed":
         assert "session_id=?" in catalog, catalog
     elif reader == "scope_counts":

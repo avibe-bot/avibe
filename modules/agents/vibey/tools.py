@@ -62,7 +62,7 @@ class ToolSuite:
     prune: Optional[Callable[[CallSettled, PrunePass], Awaitable[list[str]]]] = None
     #: ``(call, job_id, stop)``: a surviving job settled as its live call would, from its launch, or until
     #: ``stop``: its status and Watch (``settle_in_foreground``); ``None`` hands a running job over at once.
-    wait_recovered: Optional[Callable[[Any, str, asyncio.Event], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
+    wait_recovered: Optional[Callable[[Any, str, asyncio.Event, float | None], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
     #: The shell commands run in, as the environment block names it (C-7 tools.md section 8).
     shell: str = field(default_factory=lambda: default_shell().describe())
     #: Only the post-readiness recovery worker may enumerate the old job layout.
@@ -108,10 +108,10 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
         return create_coding_tools(jobs, image_sink=image_sink, shell=host.shell)
 
     async def render(call: Any, job_id: str, status: Any, watch_id: Optional[str]) -> Any:
-        return await recovered_result(host, job_id, status, watch_id)
+        return await recovered_result(host, job_id, status, watch_id, explicit_watch=(call.arguments or {}).get('watch') is True)
 
-    async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event) -> tuple[JobStatus, Optional[str]]:
-        return await settle_in_foreground(host, call, job_id, stop=stop)
+    async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event, person_at: float | None):
+        return await settle_in_foreground(host, call, job_id, stop=stop, person_at=person_at)
 
     async def prune(call_settled: CallSettled, report: PrunePass) -> list[str]:
         # Discover a worklist only once per rotation, in bounded off-loop pages. If discovery does

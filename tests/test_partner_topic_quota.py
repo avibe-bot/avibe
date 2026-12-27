@@ -140,8 +140,9 @@ def test_retry_or_quota_trial_keeps_the_private_sender_and_retry_boundary(talk, 
         assert messages_service.session_unread_summary(conn, main)['unread_count'] == before + 1
         assert notice['metadata']['retry_owner_only'] is True
         assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
-    denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})
-    assert denied.status_code == 409
+    retry = {'retry_for': notice['id']}
+    assert management_http('viewer')('POST', f'/api/sessions/{main}/messages', payload=retry).status_code == 403
+    assert management_http('member')('POST', f'/api/sessions/{main}/messages', payload=retry).status_code == 202
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):

@@ -1,3 +1,4 @@
+import type { MentionReference } from '../../mentions';
 import type { InboxCategory } from '../../notificationPreferences';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
@@ -293,11 +294,29 @@ export type WorkbenchEventHandlers = {
   onError?: (err: Event) => void;
 };
 
+/** The message another one points at, as this reader may see it now. */
+export type MessageQuote = {
+  message_id: string;
+  number: number | null;
+  author: 'user' | 'agent' | string;
+  author_name: string | null;
+  at: string;
+  state: 'ok' | 'withdrawn';
+  text?: string;
+  kind?: 'image' | 'file';
+  name?: string | null;
+  /** The partner named the message it answers; nobody chose to show it. Worth showing when something stands between. */
+  answers?: boolean;
+};
+
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {
   id: string;
+  quote?: MessageQuote;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  seen_at?: string;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;
@@ -403,6 +422,15 @@ export type MessageSearchSession = {
   matches: MessageSearchMatch[];
 };
 
+/** The wordings a partner gave one message, oldest first; `total` counts also those before the first sent. */
+export type MessageVersion = {
+  revision: number;
+  at: string;
+  text: string;
+  content: { quick_replies?: string[]; references?: MentionReference[] };
+};
+export type MessageVersions = { message_id: string; total: number; versions: MessageVersion[] };
+
 export type MessageSearchResult = {
   sessions: MessageSearchSession[];
   total: number;
@@ -475,6 +503,10 @@ export type WorkbenchSessionBootstrap = {
     [key: string]: unknown;
   } | null;
   messages: WorkbenchMessage[];
+  /** ``messages`` leaves out what woke the partner (``isDetailMessage``). */
+  details_hidden?: boolean;
+  /** When the last one left out came: what failed before it can no longer be tried again. */
+  last_detail_at?: string | null;
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];
@@ -507,7 +539,13 @@ export type InboxSession = {
   title: string | null;
   last_activity_at: string;
   last_message_author: string | null;
-  replied: boolean;
+  /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
+  partner?: string | null;
+  agent_backend?: string | null;
+  /** Short first-sentence summary computed by the server; absent on older servers. */
+  summary?: { text: string; kind?: 'image' } | null;
+  /** Preview message id for bounded `until_message_id` mark-read writes. */
+  preview_message_id?: string | null;
   preview_text: string;
   preview_at: string | null;
   unread_count: number;

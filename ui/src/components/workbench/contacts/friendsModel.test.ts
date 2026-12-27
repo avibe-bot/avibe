@@ -59,7 +59,7 @@ describe('friendsModel', () => {
       makeFriend({ name: '歪比', same_owner: true, same_owner_claim: true }),
       t,
       NOW,
-      (h) => h,
+      () => '',
     );
     expect(own.aside).toBe('我的另一台');
 
@@ -67,7 +67,7 @@ describe('friendsModel', () => {
       makeFriend({ name: '歪比', avibe: 'studio2', same_owner: null, same_owner_claim: true }),
       t,
       NOW,
-      (h) => h,
+      () => '',
     );
     expect(unknownOwner.aside).toBe('studio2');
     expect(unknownOwner.aside).not.toBe('我的另一台');
@@ -84,7 +84,7 @@ describe('friendsModel', () => {
       }),
       t,
       NOW,
-      (h) => h,
+      () => '',
     );
     expect(withDealings.line).toContain('和已移除伙伴来往');
 
@@ -92,7 +92,7 @@ describe('friendsModel', () => {
       makeFriend({ since: '2026-12-24T14:59:30Z', with: [] }),
       t,
       NOW,
-      (h) => h,
+      () => '',
     );
     expect(justAgreed.line).toContain('成为好友 · ');
 
@@ -101,14 +101,14 @@ describe('friendsModel', () => {
       makeFriend({ since: '2026-12-24T15:00:20Z', with: [] }),
       t,
       NOW,
-      (h) => h,
+      () => '',
     );
     expect(justAgreedSameMinute.line).toContain('成为好友 · ');
 
-    const none = buildOutsideFriendRow(makeFriend({ with: [] }), t, NOW, (h) => h);
+    const none = buildOutsideFriendRow(makeFriend({ with: [] }), t, NOW, () => '');
     expect(none.line).toBe('还没有来往');
 
-    const stopped = buildOutsideFriendRow(makeFriend({ state: 'stopped' }), t, NOW, (h) => h);
+    const stopped = buildOutsideFriendRow(makeFriend({ state: 'stopped' }), t, NOW, () => '');
     expect(stopped.line).toBe('它换了钥匙，信停了');
     expect(stopped.tone).toBe('warning');
   });
@@ -147,8 +147,11 @@ describe('friendsModel', () => {
     const [named] = buildPartnerDealings('main', [makeFriend({ name: 'QA', with: [own] })], t, NOW);
     expect(named.line).toBe('qa@harbor · 3 封信 · 1 小时前');
 
-    const roster = (handle: string) => (handle === 'main' ? '歪比' : handle);
+    const names: Record<string, string> = { main: '歪比', ops: 'ops' };
+    const roster = (handle: string) => names[handle] ?? '';
     expect(resolvePartnerDisplayName('main', 'main', roster)).toBe('歪比');
+    // Renamed to its own handle, while the friends were read before that.
+    expect(resolvePartnerDisplayName('ops', '运维', roster)).toBe('ops');
     // A partner that is gone from the list keeps the name the server still knows.
     expect(resolvePartnerDisplayName('old', '旧伙伴', roster)).toBe('旧伙伴');
     expect(resolvePartnerDisplayName('old', null, roster)).toBe('old');
@@ -179,7 +182,7 @@ describe('friendsModel', () => {
         state: 'no_answer',
       },
     ];
-    const rows = buildFriendAndSentRows([], sent, t, NOW, (h) => h);
+    const rows = buildFriendAndSentRows([], sent, t, NOW, () => '');
     expect(rows[0]).toMatchObject({ title: 'Atlas 客服', mono: false, aside: 'atlas', line: '等对方同意' });
     expect(rows[1]).toMatchObject({ title: 'hi@meadow', mono: true, line: '30 天没有回应' });
 

@@ -456,7 +456,7 @@ def resolve_mentions_in_conn(
     config: V2Config | None = None,
 ) -> ResolvedMentions:
     """Batch-resolve openable Sessions, active Bots, and enabled Agents."""
-    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip() and not is_partner_topic(sid)))
+    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip()))
     unique_bots = list(dict.fromkeys(str(h).strip() for h in bot_handles if str(h or "").strip()))
     unique_agents = list(dict.fromkeys(str(a).strip() for a in agent_names if str(a or "").strip()))
     if not unique_sessions and not unique_bots and not unique_agents:
@@ -527,8 +527,12 @@ def resolve_mentions_in_conn(
                 ):
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
-                if bot_handle is not None and is_bot_session(conn, sid):
-                    if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
+                if is_partner_topic(sid):
+                    # Its title is the owner's. Without a known reader (a chat app, a log) it stays a marker.
+                    if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
+                        continue
+                elif bot_handle is not None and is_bot_session(conn, sid):
+                    if not can_manage or bot_handle not in bots_by_handle:
                         continue
                 elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
@@ -813,54 +817,22 @@ def render_plain_mentions_in_conn(
 
 
 def enrich_inbox_previews_in_conn(
-    conn: Connection,
+    conn: Connection | None,
     inbox_rows: Sequence[dict[str, Any]],
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
 ) -> None:
-    """Batch-replace resolved mentions in ``preview_text`` on Inbox rows in place."""
-    if not inbox_rows:
-        return
-    all_sessions: list[str] = []
-    all_bots: list[str] = []
-    all_agents: list[str] = []
-    candidate_rows: list[dict[str, Any]] = []
-    for row in inbox_rows:
-        preview = row.get("preview_text")
-        if not isinstance(preview, str) or not preview:
-            continue
-        if not _might_contain_mentions(preview, include_bare_sessions=True):
-            continue
-        sids, handles, agents_list = extract_mention_candidates(
-            preview, include_bare_sessions=True, unwrap_mention_code_spans=True
-        )
-        if not sids and not handles and not agents_list:
-            continue
-        candidate_rows.append(row)
-        all_sessions.extend(sids)
-        all_bots.extend(handles)
-        all_agents.extend(agents_list)
-    if not candidate_rows:
-        return
-    resolved = resolve_mentions_in_conn(
-        conn,
-        session_ids=all_sessions,
-        bot_handles=all_bots,
-        agent_names=all_agents,
-        authorization_context=authorization_context,
-        language=language,
-    )
-    if resolved.is_empty():
-        return
-    for row in candidate_rows:
-        row["preview_text"] = render_mentions_as_text(
-            row["preview_text"],
-            resolved,
-            include_bare_sessions=True,
-            link_session_url=None,
-            unwrap_mention_code_spans=True,
-        )
+    """Render the preview and its short form from the same raw words and reader lookups."""
+    from storage import topic_summary
+
+    previews = [row["preview_text"] if isinstance(row.get("preview_text"), str) else "" for row in inbox_rows]
+    lines = [topic_summary.first_lines(text[:row.get("_summary_end")]) for row, text in zip(inbox_rows, previews)]
+    known = topic_summary.resolve_names(conn, lines, authorization_context, previews=previews, language=language)
+    for row, text, candidates in zip(inbox_rows, previews, lines):
+        row["summary"] = topic_summary.for_reader(candidates, known)
+        if text and not known.is_empty():
+            row["preview_text"] = render_mentions_as_text(text, known)
 
 
 def enrich_message_rows_in_conn(
@@ -997,6 +969,9 @@ def enrich_message_rows_in_conn(
                 if kind == "session" and ref.get("session_id"):
                     sid = str(ref["session_id"]).strip()
                     session = resolved.sessions.get(sid)
+                    changed = True
+                    if session is None and is_partner_topic(sid):
+                        continue  # Not even its id: the topic is private to its owner.
                     if session is not None:
                         updated = {**ref, "title": session.title, "openable": True}
                     else:

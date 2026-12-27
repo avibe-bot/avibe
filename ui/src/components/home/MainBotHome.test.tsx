@@ -107,14 +107,14 @@ vi.mock('./HomeGreeting', () => ({
   HomeGreeting: () => <div data-testid="home-greeting" />,
 }));
 
-vi.mock('./useMainBot', () => ({
-  useMainBotRoute: () => ({
+vi.mock('./useNoModel', () => ({ useNoModel: () => false }));
+vi.mock('../workbench/bots/usePartnerRoute', () => ({
+  usePartnerRoute: () => ({
     agent: null,
     session: null,
     saving: false,
     change: vi.fn(),
   }),
-  useNoModel: () => false,
 }));
 
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';

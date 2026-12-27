@@ -142,9 +142,14 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
+    # Only to an Avibe that is no friend: a friend's letter waits for the next slot.
+    "rate_limited": (
+        "Not sent: avibe.bot takes no more letters for now from this Avibe to {avibe}, which is no friend. "
+        "Write again later; each try counts."
+    ),
     "no_mailbox": (
         "Not sent: {avibe} has no mailbox for this Avibe. "
-        "None is open there, or it no longer lets this one in; which of the two is not told."
+        "None is open there, or it does not let this one in; which of the two is not told."
     ),
     "key_changed": _KEY_CHANGED,
     "held": _KEY_CHANGED,
@@ -168,11 +173,17 @@ OUTCOME_SENTENCES: dict[str, str] = {
     # A state or reason of a version this one does not know.
     "unknown": _UNKNOWN,
 }
+# To an Avibe that is no friend. It never sends anything back.
+_STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
+    "accepted": "Left at avibe.bot for {to_addr}. {avibe} is no friend, so whether it came is never told.",
+    "key_changed": "Not sent: {avibe} has a new key now, so somebody else may read there. A new letter, without a number, can go to it.",
+}
 _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
     "key_changed": _OWNER_KEY_CHANGED,
     "held": _OWNER_KEY_CHANGED,
     "blocked": "Not sent: you have blocked {avibe} since its key changed.",
 }
+_NO_NAME = "There is no such address here. This letter came without a notice and is deleted 30 days after it came."
 QUIET = (
     "Your user has blocked {avibe}; {avibe} is not told. "
     "This letter came without a notice and is deleted 30 days after it came."
@@ -246,7 +257,8 @@ def _quote_subject(subject: str) -> str:
     return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
 
 
-def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None, owner: bool = False) -> str:
+def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None, owner: bool = False,
+                     stranger: bool = False) -> str:
     """Return the factual sentence for one cross-instance outcome.
 
     ``attempted_at`` is set while an earlier try may have arrived. "Not sent
@@ -254,6 +266,8 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
     """
     if outcome == "waiting" and attempted_at:
         template = WAITING_UNCONFIRMED
+    elif stranger and outcome in _STRANGER_OUTCOME_SENTENCES:
+        template = _STRANGER_OUTCOME_SENTENCES[outcome]
     elif owner and outcome in _OWNER_OUTCOME_SENTENCES:
         template = _OWNER_OUTCOME_SENTENCES[outcome]
     else:
@@ -327,11 +341,15 @@ def render_response(args: Any, payload: dict) -> bool:
                 outgoing = letter.get("outgoing")
                 code = outgoing_outcome(outgoing)
                 attempted_at = outgoing.get("attempted_at") if isinstance(outgoing, dict) else None
+                stranger = isinstance(outgoing, dict) and outgoing.get("stranger") is True
                 letters.append({
                     **letter,
                     "outcome": code,
-                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at, owner=True),
+                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at, owner=True,
+                                               stranger=stranger),
                 })
+            elif letter.get("quiet") == "no_name":
+                letters.append({**letter, "status": _NO_NAME})
             elif letter.get("quiet"):
                 letters.append({**letter, "status": _quiet_sentence(_OWNER_QUIET, letter["from_addr"])})
             else:

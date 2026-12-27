@@ -43,6 +43,7 @@ class VibeyStream:
     """One gateway POST, shared by every re-rendered hop, never sent upstream."""
 
     patient: bool = False
+    last_source: str | None = None  # A single portable thread recovery; never a Source health change.
     early_cut: bool = False
     # Only a previously cut (Source, model) gets full patience on re-entry.
     cut_hops: set[tuple[str, str]] = field(default_factory=set)
@@ -150,6 +151,7 @@ def _plain_history(value: Any, *, vibey_input: bool = False) -> Any:
             for field in ("summary", "content")
             for part in (value.get(field) if isinstance(value.get(field), list) else [])
             if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]
+            and not (vibey_input and part.get("type") == "reasoning_text")
         ]
         return {"role": "assistant", "content": texts} if texts else None
     plain = {key: item for key, item in value.items() if key not in _OPAQUE_FIELDS}

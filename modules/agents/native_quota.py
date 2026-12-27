@@ -38,19 +38,18 @@ def _digest(identity, salt: str) -> str:
 
 
 async def claude_account(client):
-    from core.handlers.direct_inventory_identity import claude_auth_overridden, claude_picker_environment
+    from core.handlers.direct_inventory_identity import (
+        claude_auth_overridden, claude_picker_environment, claude_subscription,
+    )
 
     try:
-        account = ((await client.get_server_info()) or {}).get("account") or {}
-        email, org, plan = (account.get(k) for k in ("email", "organization", "subscriptionType"))
-        if (account.get("apiProvider") == "firstParty" and all(isinstance(v, str) and v.strip() for v in (email, org, plan))
-                and plan.strip() != "Claude API" and "tokenSource" not in account and "apiKeySource" not in account):
+        if subscription := claude_subscription(((await client.get_server_info()) or {}).get("account") or {}):
             launch = getattr(getattr(client, "options", None), "env", None) or {}
             if launch.get("ANTHROPIC_API_KEY") or claude_auth_overridden({}, launch):
                 return None
             file, env = await asyncio.to_thread(claude_picker_environment, None, launch_env=launch)
             if not claude_auth_overridden(file, env) and not env.get("ANTHROPIC_API_KEY"):
-                return email, org
+                return subscription
     except Exception:
         return UNAVAILABLE
     return None

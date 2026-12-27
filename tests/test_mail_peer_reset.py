@@ -1,6 +1,6 @@
 """The sealed reset retires exchange state while retaining the local mailbox."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from sqlalchemy import select
@@ -12,7 +12,7 @@ from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_letters, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_known, mail_letters, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_mail import _history, _read_letters, _unread
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
@@ -61,6 +61,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         mail_names.edit(conn, "add", {"bot": "main", "name": "side"})
         mail_names.edit(conn, "close", {"bot": "main", "name": "side"})
         _friend(conn, OTHER)
+        conn.execute(mail_known.insert().values(**asdict(BINDING), bot="main", who="three", key_id="k", since="now"))
         main = next(bot for bot in list_bots_in(conn) if bot.handle == "main")
         ensure_bot_session(conn, session_id=main.session_id, agent={"id": main.agent.id, "name": main.agent.name},
                            workdir=str(directory), title="Main")
@@ -121,6 +122,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
+        conn.execute(state_meta.insert().values(key="letters.outside_word", value_json='"open"', updated_at="t"))
         # A quiet letter is local history, but its pairing reference is not.
         then = mail._now()
         conn.execute(mail_letters.update().filter_by(id=stored.row_id).values(quiet="blocked"))
@@ -152,7 +154,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert not slot.exists()
     with engine.connect() as conn:
         assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
-        assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
+        assert not conn.execute(select(state_meta).where(state_meta.c.key.in_(("mail.exchange", "letters.outside_word")))).first()
         assert not conn.execute(select(mail_decisions)).first()
         remaining, = conn.execute(select(mail_friend_work)).all()
         assert (remaining.kind, remaining.slot, remaining.backend_origin, remaining.local_instance_id) == (

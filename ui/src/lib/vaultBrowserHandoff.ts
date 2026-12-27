@@ -78,6 +78,7 @@ const CANCELLED = new Set([
 const NOT_WHERE_IT_RUNS = new Set([
   'sandbox_integrity_failed', 'sandbox_unreachable', 'sandbox_offline', 'sandbox_build_mismatch', 'sandbox_capability_mismatch', 'build_hash_mismatch',
   'passkey_not_configured', 'passkey_multiple_not_supported', 'parent_value_seal_disabled',
+  'passkey_wrong_credential', 'passkey_uv_missing', 'passkey_prf_mismatch',
   'policy_downgrade_unavailable', 'protected_hd_unavailable', 'standard_upgrade_unavailable', 'passkey_rotate_unavailable', 'sandbox_curve_unsupported',
   'standard_upgrade_verify_failed', 'standard_upgrade_authorization_failed',
   'sandbox_not_visible',

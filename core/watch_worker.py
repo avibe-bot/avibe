@@ -596,6 +596,11 @@ def _run_watch_worker() -> int:
     # every descendant in the kill-on-close job.
     _job_handle = _install_windows_kill_on_close_job()
     command, shell_command = _read_watch_worker_spec()
+    if cwd := os.environ.pop('AVIBE_SUPERVISOR_CWD', None):
+        try:
+            os.chdir(cwd)
+        except OSError as exc:
+            raise _CommandSpawnError(exc) from exc
     child_env = dict(os.environ)
     child_env.pop(PROCESS_IDENTITY_ENV, None)
     hide_console = child_env.pop(HIDE_CONSOLE_ENV, None) == "1"

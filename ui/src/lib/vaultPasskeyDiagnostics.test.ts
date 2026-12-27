@@ -1,0 +1,244 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import * as apiFetchModule from './apiFetch';
+import {
+  reportVaultPasskeyHandoff,
+  reportVaultPasskeyUnlockFailure,
+  type VaultPasskeyUnlockDiagnosticCode,
+} from './vaultPasskeyDiagnostics';
+
+const CLOSED_KEYS = [
+  'browser_family',
+  'browser_version',
+  'device_class',
+  'os_version',
+  'outcome_code',
+  'source_surface',
+];
+
+function stubNavigator(overrides: { userAgent?: string; platform?: string; maxTouchPoints?: number }) {
+  if ('userAgent' in overrides) {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: overrides.userAgent ?? '' });
+  }
+  if ('platform' in overrides) {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: overrides.platform ?? '' });
+  }
+  if ('maxTouchPoints' in overrides) {
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: overrides.maxTouchPoints ?? 0 });
+  }
+}
+
+describe('reportVaultPasskeyHandoff', () => {
+  let apiFetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    apiFetchSpy = vi.spyOn(apiFetchModule, 'apiFetch').mockResolvedValue(new Response(null, { status: 204 }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    'passkey_wrong_credential',
+    'passkey_uv_missing',
+    'passkey_prf_mismatch',
+  ])('forwards %s verbatim and does not downgrade it to "other"', (code) => {
+    reportVaultPasskeyHandoff('unlock', 'reply', code);
+    expect(apiFetchSpy).toHaveBeenCalledExactlyOnceWith(
+      '/api/vault/desktop-passkey-handoff',
+      expect.objectContaining({
+        method: 'POST',
+        keepalive: true,
+        body: JSON.stringify({ operation: 'unlock', stage: 'reply', code }),
+      }),
+    );
+  });
+
+  it('downgrades unrecognized codes to "other"', () => {
+    reportVaultPasskeyHandoff('unlock', 'reply', 'arbitrary_sandbox_text');
+    expect(apiFetchSpy).toHaveBeenCalledExactlyOnceWith(
+      '/api/vault/desktop-passkey-handoff',
+      expect.objectContaining({
+        body: JSON.stringify({ operation: 'unlock', stage: 'reply', code: 'other' }),
+      }),
+    );
+  });
+});
+
+describe('reportVaultPasskeyUnlockFailure', () => {
+  let apiFetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    apiFetchSpy = vi.spyOn(apiFetchModule, 'apiFetch').mockResolvedValue(new Response(null, { status: 204 }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    Reflect.deleteProperty(navigator, 'userAgent');
+    Reflect.deleteProperty(navigator, 'platform');
+    Reflect.deleteProperty(navigator, 'maxTouchPoints');
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_VERSION__');
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_DEVICE__');
+    Reflect.deleteProperty(window, 'avibeNative');
+    Reflect.deleteProperty(window, 'avibeMobile');
+  });
+
+  it.each<VaultPasskeyUnlockDiagnosticCode>([
+    'passkey_wrong_credential',
+    'passkey_uv_missing',
+    'passkey_prf_mismatch',
+    'passkey_cancelled',
+    'passkey_prf_unavailable',
+    'unlock_failed',
+  ])('reports closed web diagnostic payload for %s with os_version="unknown"', (code) => {
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.6834.110 Safari/537.36',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+    });
+
+    reportVaultPasskeyUnlockFailure(code);
+
+    expect(apiFetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = apiFetchSpy.mock.calls[0];
+    expect(url).toBe('/api/vault/passkey-diagnostics');
+    expect(init?.method).toBe('POST');
+    expect(init?.keepalive).toBe(true);
+    const body = JSON.parse(String(init?.body));
+    expect(Object.keys(body).sort()).toEqual(CLOSED_KEYS);
+    expect(body).toEqual({
+      outcome_code: code,
+      device_class: 'macos',
+      source_surface: 'web',
+      browser_family: 'chrome',
+      os_version: 'unknown',
+      browser_version: '132.0',
+    });
+  });
+
+  it('detects ipados on web via Macintosh + maxTouchPoints > 1 and keeps os_version="unknown"', () => {
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    });
+
+    reportVaultPasskeyUnlockFailure('passkey_prf_mismatch');
+
+    const body = JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      outcome_code: 'passkey_prf_mismatch',
+      device_class: 'ipados',
+      source_surface: 'web',
+      browser_family: 'safari',
+      os_version: 'unknown',
+      browser_version: '18.3.1',
+    });
+  });
+
+  it('parses Edge and Firefox browser families cleanly on web', () => {
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36 Edg/132.0.2957.115',
+      platform: 'Win32',
+      maxTouchPoints: 0,
+    });
+    reportVaultPasskeyUnlockFailure('passkey_uv_missing');
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toEqual({
+      outcome_code: 'passkey_uv_missing',
+      device_class: 'windows',
+      source_surface: 'web',
+      browser_family: 'edge',
+      os_version: 'unknown',
+      browser_version: '132.0',
+    });
+
+    apiFetchSpy.mockClear();
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0.1',
+      platform: 'Linux x86_64',
+      maxTouchPoints: 0,
+    });
+    reportVaultPasskeyUnlockFailure('passkey_wrong_credential');
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toEqual({
+      outcome_code: 'passkey_wrong_credential',
+      device_class: 'linux',
+      source_surface: 'web',
+      browser_family: 'firefox',
+      os_version: 'unknown',
+      browser_version: '135.0.1',
+    });
+  });
+
+  it('reports desktop_app surface with numeric OS and app versions when provided by the shell', () => {
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { configurable: true, value: '3.2.15-rc.1' });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_DEVICE__', {
+      configurable: true,
+      value: { kind: 'desktop_app', system_version: 'macOS 26.6.2', app_version: '3.2.15' },
+    });
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+    });
+
+    reportVaultPasskeyUnlockFailure('passkey_prf_mismatch');
+
+    const body = JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      outcome_code: 'passkey_prf_mismatch',
+      device_class: 'macos',
+      source_surface: 'desktop_app',
+      browser_family: 'desktop_app',
+      os_version: '26.6.2',
+      browser_version: '3.2.15',
+    });
+  });
+
+  it('reports ios_app surface with native device.describe OS version and shellVersion', async () => {
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      value: {
+        contract: 1,
+        platform: 'ios',
+        shellVersion: '2.0 (100)',
+        capabilities: { device: 1 },
+        call: vi.fn().mockResolvedValue({ system_version: 'iOS 26.1', app_version: '2.0 (100)' }),
+        on: vi.fn(() => () => undefined),
+      },
+    });
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_1 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+
+    reportVaultPasskeyUnlockFailure('passkey_uv_missing');
+
+    await vi.waitFor(() => expect(apiFetchSpy).toHaveBeenCalledTimes(1));
+    const body = JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      outcome_code: 'passkey_uv_missing',
+      device_class: 'ios',
+      source_surface: 'ios_app',
+      browser_family: 'ios_app',
+      os_version: '26.1',
+      browser_version: '2.0',
+    });
+  });
+
+  it('ignores codes outside the closed 6-code set and swallows fetch errors', async () => {
+    apiFetchSpy.mockRejectedValueOnce(new Error('network down'));
+    reportVaultPasskeyUnlockFailure('sandbox_integrity_failed');
+    reportVaultPasskeyUnlockFailure(undefined);
+    expect(apiFetchSpy).not.toHaveBeenCalled();
+
+    expect(() => reportVaultPasskeyUnlockFailure('unlock_failed')).not.toThrow();
+    expect(apiFetchSpy).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+  });
+});

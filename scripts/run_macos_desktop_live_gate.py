@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse, json, os, platform, plistlib, re, shutil, sqlite3, subprocess, sys, threading, time
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,23 +100,73 @@ def _is_pid_running(pid: int, proc: subprocess.Popen[bytes] | None = None) -> bo
     return base.pid_alive(pid)
 
 
-def _local_request(method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+_IPC_DEPENDENCIES = "/api/dependencies?id=avault&id=model-hub-engine"
+_IPC_SETUP_PATHS = {
+    _IPC_DEPENDENCIES, "/api/csrf-token", "/api/models/sources", "/api/models/agents/vibey/sources",
+    "/api/models/agents/vibey/models", "/api/models/agents/vibey/models/candidates",
+}
+
+
+def _ipc_setup_error(method: str, path: str, status: int | None, reason: str) -> GateError:
+    # Only known routes may appear in the artifact. Never include a payload, cookie or exception text.
+    return GateError("ipc_source_setup", "product_failure", {
+        "method": method if method in ("GET", "POST", "PUT") else "unknown",
+        "path": path.partition("?")[0] if path in _IPC_SETUP_PATHS else "unknown",
+        "status": status, "reason": reason,
+    })
+
+
+def _wait_ipc_dependencies(request: Callable) -> None:
+    # Desktop reconciles these in the background *after* serving requests. Poll status, never replay creation.
+    deadline = time.monotonic() + 180
+    while True:
+        status, body = request("GET", _IPC_DEPENDENCIES)
+        rows = body.get("deps")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise _ipc_setup_error("GET", _IPC_DEPENDENCIES, status, "invalid_dependencies")
+        ready = {row.get("id") for row in rows if row.get("installed") is True and row.get("status") == "ready"
+                 and isinstance(row.get("id"), str)}
+        if {"avault", "model-hub-engine"} <= ready:
+            return
+        if time.monotonic() >= deadline:
+            reason = "helper_not_ready" if "avault" not in ready else "engine_not_ready"
+            raise _ipc_setup_error("GET", _IPC_DEPENDENCIES, status, reason)
+        time.sleep(2)
+
+
+def _local_request(
+    method: str, path: str, payload: dict[str, Any] | None = None, *, ipc_setup: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    if ipc_setup and (path not in _IPC_SETUP_PATHS or method not in ("GET", "POST", "PUT")):
+        raise _ipc_setup_error(method, path, None, "unexpected_route")
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json", "Host": f"127.0.0.1:{PORT}", "Origin": f"http://127.0.0.1:{PORT}"}
     if method.upper() != "GET":
-        st_c, csrf = _local_request("GET", "/api/csrf-token")
+        st_c, csrf = _local_request("GET", "/api/csrf-token", ipc_setup=ipc_setup)
         if st_c == 200 and isinstance(csrf.get("csrf_token"), str) and csrf["csrf_token"]:
             headers.update({"Cookie": f"vibe_csrf_token={csrf['csrf_token']}", "X-Vibe-CSRF-Token": csrf["csrf_token"]})
+        elif ipc_setup:
+            raise _ipc_setup_error("GET", "/api/csrf-token", st_c, "missing_csrf")
     if body is not None:
         headers["Content-Type"] = "application/json"
-    conn = HTTPConnection("127.0.0.1", PORT, timeout=10.0)
+    # Cold source discovery and engine startup can outlast a sentinel lookup.
+    conn = HTTPConnection("127.0.0.1", PORT, timeout=60.0 if ipc_setup else 10.0)
+    status = None
     try:
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
+        status = resp.status
+        if ipc_setup and not 200 <= status < 300:
+            raise _ipc_setup_error(method, path, status, "http")
         raw = resp.read(2 * 1024 * 1024)
         parsed = json.loads(raw) if raw else {}
-        return resp.status, parsed if isinstance(parsed, dict) else {"data": parsed}
-    except (OSError, HTTPException, ValueError):
+        if ipc_setup and not isinstance(parsed, dict):
+            raise _ipc_setup_error(method, path, status, "invalid_object")
+        return status, parsed if isinstance(parsed, dict) else {"data": parsed}
+    except (OSError, HTTPException, ValueError) as exc:
+        if ipc_setup:
+            reason = "timeout" if isinstance(exc, TimeoutError) else "invalid_json" if isinstance(exc, ValueError) else "transport"
+            raise _ipc_setup_error(method, path, status, reason) from None
         return 0, {}
     finally:
         conn.close()
@@ -505,11 +556,12 @@ def evaluate_single_runtime(rows: list[dict[str, Any]], expected_slot_prefix: st
     return {"app": app_pids[0], "service": svc_pids[0], "ui": ui_pids[0], "slots": slots}
 
 
-def _prepare_env(case_root: Path) -> tuple[Path, Path, dict[str, str]]:
+def _prepare_env(case_root: Path, *, seed_workbench: bool = True) -> tuple[Path, Path, dict[str, str]]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, _, _, _, desktop_env = base._isolated_envs(case_root)
     case_d._seed_disable_auto_update(home)
-    rc8._seed_workbench_config(avibe_home)
+    if seed_workbench:
+        rc8._seed_workbench_config(avibe_home)
     return home, avibe_home, desktop_env
 
 
@@ -1126,23 +1178,27 @@ def _trigger_self_update_install(
 def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
     plan = plan_self_update(previous_tag, target_tag)
     prev_spec, target_spec = plan["previous"], plan["target"]
-    home, avibe_home, desktop_env = _prepare_env(case_root)
+    with_ipc = os.environ.get("MACOS_GATE_IPC_CONTINUITY") == "true"
+    home, avibe_home, desktop_env = _prepare_env(case_root, seed_workbench=not with_ipc)
     ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
     orig = _extract_signed_app(prev_spec, dl_dir, case_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     ipc, extra = None, {}
     try:
-        if os.environ.get("MACOS_GATE_IPC_CONTINUITY") == "true":
+        if with_ipc:
             wheel = base.verified_wheel(prev_spec.tag, prev_spec.package_version, dl_dir, token=token)
             desktop_env.update(AVAULT_STORE="file", AVAULT_HOME=str(home / "ipc-vault"))
             ipc = witness.Row(home, desktop_env, prev_spec.package_version)
             ipc.install(wheel)
+            ipc.command(ipc.bin / "python", "-IB", REPO_ROOT / "scripts/ipc_row/seed.py", str(PORT))
         proc = _launch_and_hydrate(orig, desktop_env, case_root, owned_pids, "_predecessor")
         ps_before = evaluate_single_runtime(_ps_case(case_root), orig["slot_prefix"], proc.pid)
         owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
         sentinel = _create_sentinel(avibe_home, prev_spec.tag)
         if ipc:
-            ipc.start(ps_before["service"], _local_request)
+            setup_request = partial(_local_request, ipc_setup=True)
+            _wait_ipc_dependencies(setup_request)
+            ipc.start(ps_before["service"], setup_request)
         click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
         deadline, new_pid = time.monotonic() + 360.0, None
         while time.monotonic() < deadline:
@@ -1174,6 +1230,9 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
         if sum(1 for n in rc8._wait_for_workbench_ax(new_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError("updated_workbench_not_hydrated", "product_failure")
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=False)
+        post_status = _read_json(status_path)
+        if not isinstance(post_status, dict) or post_status.get("current") != target_spec.desktop_version:
+            raise GateError("update_status_current_mismatch", "product_failure", {"expected": target_spec.desktop_version, "actual": post_status.get("current") if isinstance(post_status, dict) else post_status})
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         if ipc:
             extra["ipc_continuity"] = {"wheel_sha256": base.sha256_file(wheel), **ipc.finish(ps_after["service"], target_spec.package_version)}

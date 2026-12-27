@@ -395,10 +395,10 @@ class VibeArgumentParser(argparse.ArgumentParser):
             self.plain_error = "{message}. See `vibe inbox read --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
             self.plain_error = "{message}. See `vibe inbox --help`."
-        elif self.prog == "vibe" and parsed_args[:2] == ["outbox", "withdraw"]:
-            self.plain_error = "Not withdrawn: {message}. See `vibe outbox withdraw --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["outbox"]:
             self.plain_error = "{message}. See `vibe outbox --help`."
+        elif self.prog == "vibe" and parsed_args[:1] == ["topic"]:
+            self.plain_error = "{message}. See `vibe topic --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:
@@ -612,7 +612,11 @@ def _avault_cli_error(exc: Exception, message: str, *, code: str = "avault_faile
 
 
 def _print_task_error(exc: Exception, *, help_command: str | None = None) -> None:
-    print(_json_text(_task_error_payload(exc, help_command=help_command), stream=sys.stderr), file=sys.stderr)
+    payload = _task_error_payload(exc, help_command=help_command)
+    if payload["code"] == "approval_required" and "hint" not in payload and (asked := (payload.get("details") or {}).get("request_id")):
+        if stands := _card_stands(asked):
+            payload["hint"] = stands
+    print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
 
 
 def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> dict:
@@ -832,6 +836,7 @@ def cmd_skill(args) -> int:
 
     from core.managed_skills import (
         catalog_page,
+        find_skill,
         load_skill,
         render_skill_content,
         resolve_skills,
@@ -889,7 +894,7 @@ def cmd_skill(args) -> int:
             skill = None
             observation_error = "internal_error"
             try:
-                skill = next((entry for entry in allowed if entry.name == name), None)
+                skill = find_skill(name, allowed)
                 if skill is None:
                     observation_error = "not_found"
                     missing.append(name)
@@ -1254,11 +1259,11 @@ MODEL_HUB_TOOL_NAMES = ("web_search", "x_search", "web_fetch", "image_generate")
 
 
 def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
-    parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
+    parser.add_argument("--page", type=int, help="Page number (default 1).")
     parser.add_argument(
         "--limit",
         type=int,
-        help=f"Rows per page. Defaults to {limit_default}; values above {MAX_PAGE_LIMIT} read {MAX_PAGE_LIMIT}.",
+        help=f"Rows per page (default {limit_default}, at most {MAX_PAGE_LIMIT}).",
     )
     parser.error_help_command = help_command
 
@@ -1437,21 +1442,6 @@ class _ServiceInvocation(NamedTuple):
 def _control_arguments(operation: str, args) -> dict[str, Any]:
     """Parsed arguments plus the inputs only this process can read."""
 
-    if operation == "room.rewrite":
-        from vibe.room_cli import prepare_rewrite_text
-
-        return {
-            "command": "room",
-            "room_command": "rewrite",
-            "ref": args.ref,
-            "text": prepare_rewrite_text(args.text_file, ref=args.ref),
-        }
-    if operation == "room.withdraw":
-        return {
-            "command": "room",
-            "room_command": "withdraw",
-            "ref": args.ref,
-        }
     arguments = {
         key: (repr(value) if isinstance(value, float) and not math.isfinite(value) else value)
         for key, value in vars(args).items()
@@ -1494,14 +1484,6 @@ def _control_command(operation: str, args) -> int:
     except TaskCliError as exc:
         _print_task_error(exc, help_command=f"vibe {operation.replace('.', ' ')} --help")
         return 1
-    except Exception as exc:
-        if operation == "room.rewrite":
-            from vibe.room_cli import RoomRefusalError
-
-            if isinstance(exc, RoomRefusalError):
-                print(_json_text(exc.payload, stream=sys.stderr), file=sys.stderr)
-                return 1
-        raise
     request = new_request(operation, arguments)
     wait = OPERATION_WAIT_SECONDS.get(operation, 0.0)
     # No response read bound where only the service knows how long its answer
@@ -1517,18 +1499,6 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
-    if operation.startswith("room."):
-        from vibe.room_cli import format_response
-
-        payload, exit_code = format_response(args.room_command, response, ref=args.ref)
-        stream = sys.stdout if exit_code == 0 else sys.stderr
-        print(_json_text(payload, stream=stream), file=stream)
-        return exit_code
-    if operation.startswith("topic."):
-        from vibe.topic_cli import render_response
-
-        if render_response(args, response["payload"]):
-            return response["exit_code"]
     if operation.startswith("mail."):
         from vibe.mail_cli import render_response
 
@@ -1542,11 +1512,10 @@ def _control_command(operation: str, args) -> int:
 
 
 _BOT_SPEAKING_REFUSALS = {
-    "owner_only": "Refused: only the instance owner can see or change this setting.",
+    "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
     "not_found": 'Refused: there is no partner "{handle}".',
     "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
-    "legacy_topics_enabled": "Refused: turn off experimental.topics before enabling this for {handle}.",
     "not_ready": "Refused: this Avibe cannot do it yet.",
     "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
     "service_unavailable": "Refused: the Avibe service is not running.",
@@ -5255,6 +5224,7 @@ def _new_session_model_overrides(
     reasoning_effort: Optional[str],
     help_command: str,
     inherited_reasoning_effort: Optional[str] = None,
+    inherited_model: Optional[str] = None,
     speed: Optional[str] = None,
     hub_agent_reader=None,
 ) -> tuple[dict, dict]:
@@ -5267,6 +5237,7 @@ def _new_session_model_overrides(
         reasoning_effort=reasoning_effort,
         help_command=help_command,
         inherited_reasoning_effort=inherited_reasoning_effort,
+        inherited_model=inherited_model,
         speed=speed,
         hub_agent_reader=hub_agent_reader,
     )
@@ -6414,12 +6385,78 @@ def _vault_cli_session_id(args, *, caller_env=None) -> str | None:
     return _default_session_id_from_caller(context)
 
 
+def _add_show_page_owner_arg(parser) -> None:
+    owner = parser.add_mutually_exclusive_group()
+    owner.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    owner.add_argument("--topic", metavar="TOPIC", help="The Show Page of this topic of yours (top...) instead of your main chat's")
+
+
+def _add_vault_topic_arg(parser) -> None:
+    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...), not where the user spoke to you last")
+
+
+def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]) -> dict[str, str]:
+    """The topic a partner's card stands in: the one it named, else the one its Owner spoke in last in this Turn.
+
+    ``caller`` is who runs the command. Another Session, or a person in a terminal, knows nothing of that Turn.
+    """
+    from storage import rooms
+    from storage.resource_access_service import resolve_resource_access_context
+
+    reader = resolve_resource_access_context()
+    if not named:
+        own = session_id and caller.get("session_id") == session_id
+        topic = rooms.card_topic_unnamed(conn, reader, session_id, caller.get("message_id")) if own else None
+    elif (topic := rooms.card_topic(conn, reader, session_id, named)) is None:  # Before anybody is asked.
+        raise TaskCliError(f"{named} is not an open topic of this Session", code="room_not_found")
+    return {"topic": topic} if topic else {}
+
+
+def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
+    from storage.agent_session_rows import is_bot_session_id
+
+    named = (getattr(args, "topic", None) or "").strip()
+    if not named and not is_bot_session_id(session_id):
+        return {}
+    engine = _open_vault_engine(read_only=True)
+    try:
+        with engine.connect() as conn:
+            return _card_topic(conn, session_id, named, _vault_caller_metadata())
+    finally:
+        engine.dispose()
+
+
+def _card_stands(request_id: str) -> str:
+    """Where the user finds the card, told to a partner. Empty where there is nothing to tell."""
+    from storage import vault_service
+
+    try:
+        engine = _open_vault_engine(read_only=True)
+        try:
+            with engine.connect() as conn:
+                return _stands_in(vault_service.request_stands_in(conn, request_id))
+        finally:
+            engine.dispose()
+    except Exception:  # The request stands. What goes wrong here never says otherwise.
+        logger.debug("could not look up where a vault card stands", exc_info=True)
+        return ""
+
+
+def _stands_in(room: object) -> str:
+    return f"The card stands in {room}." if room and isinstance(room, str) else ""
+
+
+def _and_where(request_id: str, message: str) -> str:
+    return f"{_card_stands(request_id)} {message}".strip()
+
+
 def _vault_cli_requester(args) -> dict:
     requester = {"source": "agent-cli", "pid": os.getpid()}
     requester.update(_vault_caller_metadata())
     session_id = _vault_cli_session_id(args)
     if session_id:
         requester["session_id"] = session_id
+    requester.update(_vault_card_topic(args, session_id))
     skill = (getattr(args, "skill", None) or "").strip()
     if skill:
         requester["skill"] = skill
@@ -7057,7 +7094,7 @@ def cmd_vault_remove(args):
         )
         _print_cli_payload(
             "vault_delete_request", request_id=request["id"], request=request,
-            message=f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}",
+            message=_and_where(request["id"], f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}"),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -7304,7 +7341,8 @@ def cmd_vault_access(args):
             "vault_access_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies it"),
+            message=_and_where(request["id"], _vault_request_followup_message(
+                args, request["id"], resolved_verb="approves or denies it")),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -7396,6 +7434,7 @@ def _vault_cli_delivery_context(args, *, mode: str, **extra) -> tuple[dict, dict
     if session_id:
         requester["session_id"] = session_id
         delivery["session_id"] = session_id
+    requester.update(_vault_card_topic(args, session_id))
     reason = (getattr(args, "reason", None) or "").strip()
     if reason:
         requester["reason"] = reason
@@ -9109,10 +9148,10 @@ def _approval_wait_timeout_hint(args, request_id: str, *, caller_env=None) -> st
     return f"Check the request later with: vibe vault await {request_id}"
 
 
-def _print_vault_approval_wait_notice(request_id: str, *, timeout: float, operation: str) -> None:
+def _print_vault_approval_wait_notice(request_id: str, *, timeout: float, operation: str, stands: str = "") -> None:
     print(
         f"Waiting for Vault approval in the browser for {operation} "
-        f"(request {request_id}, timeout {timeout:g}s)...",
+        f"(request {request_id}, timeout {timeout:g}s)... {stands}".rstrip(),
         file=sys.stderr,
         flush=True,
     )
@@ -9191,7 +9230,7 @@ def _wait_for_vault_delivery_approval(args, exc: TaskCliError, *, timeout: float
         except vault_service.ContinuationClaimedError:
             raise _vault_approval_handed_off_error(args, request_id, help_command=help_command)
         terminal = False
-        _print_vault_approval_wait_notice(request_id, timeout=timeout, operation=operation)
+        _print_vault_approval_wait_notice(request_id, timeout=timeout, operation=operation, stands=_card_stands(request_id))
         waited = _wait_for_vault_request(request_id, timeout=timeout, require_delivery_ready=True)
         if waited is None:
             try:
@@ -9307,6 +9346,8 @@ def cmd_vault_request(args):
             return 0
         wait_seconds = getattr(args, "wait", None)
         if wait_seconds:
+            if stands := _card_stands(req["id"]):
+                print(stands, file=sys.stderr, flush=True)
             waited = _wait_for_provision(req["id"], timeout=float(wait_seconds))
             if waited:
                 # The wait delivered a terminal outcome synchronously, so suppress the
@@ -9376,12 +9417,12 @@ def cmd_vault_request(args):
             secret_name=name,
             status="pending",
             request=req,
-            message=_vault_request_pending_message(
+            message=_and_where(req["id"], _vault_request_pending_message(
                 name,
                 req,
                 has_spec=bool(spec),
                 callback_enabled=not _vault_callback_disabled(args) and bool(_vault_cli_session_id(args)),
-            ),
+            )),
         )
         return 0
     except TaskCliError as exc:
@@ -9497,7 +9538,8 @@ def cmd_vault_sign(args):
             "vault_sign_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies the signature"),
+            message=_and_where(request["id"], _vault_request_followup_message(
+                args, request["id"], resolved_verb="approves or denies the signature")),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -9942,7 +9984,8 @@ def _vault_control_request(operation: str, arguments: dict, *, timeout: float) -
 def _wait_for_vault_fetch_approval(args, approval: dict) -> dict:
     from core.control_requests import ADMISSION_SECONDS
 
-    _print_vault_approval_wait_notice(approval["request_id"], timeout=approval["timeout"], operation="vault fetch")
+    _print_vault_approval_wait_notice(approval["request_id"], timeout=approval["timeout"], operation="vault fetch",
+                                      stands=_stands_in(approval.get("stands_in")))
     return _vault_control_request(
         "vault.fetch.await",
         {"request_id": approval["request_id"], "timeout": approval["timeout"],
@@ -9964,6 +10007,7 @@ def _fetch_replacement_approval(response: dict, *, prior_approval: dict) -> dict
         "auth": prior_approval["auth"],
         "request_id": request_id,
         "timeout": prior_approval["timeout"],
+        "stands_in": details.get("stands_in"),
     }
     if "provision_request_id" in prior_approval:
         replacement["provision_request_id"] = prior_approval["provision_request_id"]
@@ -9983,9 +10027,10 @@ def cmd_vault_fetch(args):
     )}
     if getattr(args, "provision_request_id", None) is not None:
         arguments["provision_request_id"] = args.provision_request_id
-    raw_reason = getattr(args, "reason", None)
-    if isinstance(raw_reason, str) and raw_reason.strip():
-        arguments["reason"] = raw_reason.strip()
+    for key in ("reason", "topic"):
+        raw = getattr(args, key, None)
+        if isinstance(raw, str) and raw.strip():
+            arguments[key] = raw.strip()
     arguments.update(caller_pid=os.getpid(), no_approval_wait=original_no_approval_wait)
     output = getattr(args, "output", None)
     try:
@@ -10010,7 +10055,9 @@ def cmd_vault_fetch(args):
         and response["execution"] == "not_executed"
         and response["payload"].get("code") == "approval_required"
     ):
-        waited_replacement = bool((response["payload"].get("details") or {}).get("replacement"))
+        details = response["payload"].get("details") or {}
+        waited_replacement = bool(details.get("replacement"))
+        approval["stands_in"] = details.get("stands_in")
         while approval is not None:
             response = _wait_for_vault_fetch_approval(args, approval)
             if not (
@@ -13663,6 +13710,12 @@ def cmd_start(
                     emit_receipt("failed", "runtime_claim_refused")
                 elif failure and desktop_receipt_version >= 3 and (refusal := failure.get("startup_refusal")):
                     emit_receipt("failed", refusal["kind"], schema_version=3, startup_refusal=refusal)
+                elif (
+                    failure
+                    and desktop_receipt_version >= 4
+                    and failure.get("code") == runtime.SERVICE_START_FAILURE_INTERRUPTED_FIRST_START
+                ):
+                    emit_receipt("failed", failure["code"], schema_version=4, path=failure.get("path"))
                 elif failure is not None:
                     # Older hosts get a reason they understand.
                     emit_receipt("failed", failure["receipt_reason"])
@@ -13690,7 +13743,10 @@ def cmd_start(
                 file=sys.stderr,
             )
             return 1
-        if not startup_committed and failure and failure.get("startup_refusal"):
+        if not startup_committed and failure and (
+            failure.get("startup_refusal")
+            or failure.get("code") == runtime.SERVICE_START_FAILURE_INTERRUPTED_FIRST_START
+        ):
             print(failure["detail"], file=sys.stderr)
             return 1
         raise
@@ -16422,9 +16478,8 @@ def build_parser(*, account_browser: bool = False):
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
-    from vibe.cli_send import add_send_parser
+    from vibe.cli_send import add_retired_room_parser, add_send_parser
     from vibe.mail_cli import add_mail_parser
-    from vibe.room_cli import add_room_parser
     from vibe.topic_cli import add_topic_parser
 
     add_send_parser(subparsers)
@@ -16432,7 +16487,7 @@ def build_parser(*, account_browser: bool = False):
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
-    add_room_parser(subparsers)
+    add_retired_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -17884,6 +17939,7 @@ def build_parser(*, account_browser: bool = False):
         "--no-callback", action="store_true",
         help="Don't auto-resume this Session after the decision; check it with 'vibe vault await'",
     )
+    _add_vault_topic_arg(vault_remove_parser)
     _add_json_noop(vault_remove_parser)
 
     vault_generate_parser = vault_subparsers.add_parser(
@@ -17979,6 +18035,7 @@ def build_parser(*, account_browser: bool = False):
     vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_grant_id_arg(vault_run_parser)
     _add_vault_approval_wait_args(vault_run_parser)
+    _add_vault_topic_arg(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
 
@@ -18007,6 +18064,7 @@ def build_parser(*, account_browser: bool = False):
     vault_fetch_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_grant_id_arg(vault_fetch_parser)
     _add_vault_approval_wait_args(vault_fetch_parser)
+    _add_vault_topic_arg(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
     vault_access_parser = vault_subparsers.add_parser(
@@ -18031,6 +18089,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="Don't auto-resume this Session when the request resolves (you'll re-check it yourself)",
     )
+    _add_vault_topic_arg(vault_access_parser)
     _add_json_noop(vault_access_parser)
 
     vault_sign_parser = vault_subparsers.add_parser(
@@ -18091,6 +18150,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="No auto-resume; use 'vault await'",
     )
+    _add_vault_topic_arg(vault_sign_parser)
     _add_json_noop(vault_sign_parser)
 
     vault_await_parser = vault_subparsers.add_parser(
@@ -18184,6 +18244,7 @@ def build_parser(*, account_browser: bool = False):
     _add_vault_grant_id_arg(vault_totp_parser)
     vault_totp_parser.add_argument("--approval-wait", type=float, default=None, metavar="SECS", help="Seconds to wait for approval if required")
     vault_totp_parser.add_argument("--no-approval-wait", action="store_true", help="Return approval_required immediately instead of waiting")
+    _add_vault_topic_arg(vault_totp_parser)
     _add_json_noop(vault_totp_parser)
 
     vault_key_parser = vault_subparsers.add_parser(
@@ -18260,6 +18321,7 @@ def build_parser(*, account_browser: bool = False):
         action="store_true",
         help="Don't auto-resume this Session when the secret is provided (you'll re-check it yourself)",
     )
+    _add_vault_topic_arg(vault_request_parser)
     _add_json_noop(vault_request_parser)
 
     show_parser = subparsers.add_parser(
@@ -18341,13 +18403,14 @@ def build_parser(*, account_browser: bool = False):
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one guarded read-only SQL query against local SQLite state.",
+        description="Run one read-only SQL query on local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
+            "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, role, kind, text, turn_id, message_id, number)   role: user, agent, harness; number: 50431 in product/50431\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431 or top.../50431\n"
+            "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
             "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
@@ -18356,7 +18419,7 @@ def build_parser(*, account_browser: bool = False):
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover schema before guessing:\n"
+            "Discover the schema first:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
             f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
             "Tasks and Watches are rows of run_definitions."
@@ -18365,8 +18428,8 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe data query --help",
     )
     sql_group = data_query_parser.add_mutually_exclusive_group(required=True)
-    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA to run.")
-    sql_group.add_argument("--sql-file", help="Read SQL from a UTF-8 file, or '-' for stdin.")
+    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA.")
+    sql_group.add_argument("--sql-file", help="UTF-8 file with SQL, or '-' for stdin.")
     data_query_parser.add_argument(
         "--format",
         choices=("json", "text"),
@@ -18465,7 +18528,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show path --help",
         error_hint="Pass --session-id, or run from an Avibe Agent shell where AVIBE_SESSION_ID is injected.",
     )
-    show_path_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_path_parser)
     _add_json_noop(show_path_parser)
 
     show_status_parser = show_subparsers.add_parser(
@@ -18477,7 +18540,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show status --help",
         error_hint="Pass --session-id, or run from an Avibe Agent shell where AVIBE_SESSION_ID is injected.",
     )
-    show_status_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_status_parser)
     _add_brief_arg(show_status_parser, list_command="vibe show list")
     _add_json_noop(show_status_parser)
 
@@ -18493,7 +18556,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show update --help",
         error_hint="Pass --visibility private|public|offline, --share-id SLUG, or --rotate-share.",
     )
-    show_update_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_update_parser)
     show_update_action = show_update_parser.add_mutually_exclusive_group(required=True)
     show_update_action.add_argument(
         "--visibility",
@@ -18525,7 +18588,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show mark --help",
         error_hint="Pass target and --message or --message-file. Pass --session-id outside an Avibe Agent shell.",
     )
-    show_mark_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_mark_parser)
     show_mark_parser.add_argument("--scope", default="default", help='Mark scope. Defaults to "default".')
     show_mark_parser.add_argument("target", help="Target mark id or selector.")
     mark_body_group = show_mark_parser.add_mutually_exclusive_group(required=True)
@@ -18543,7 +18606,7 @@ def build_parser(*, account_browser: bool = False):
         error_hint="Pass the dispatched annotation event id and --message or --message-file.",
     )
     show_reply_parser.add_argument("show_event_id", help="Human annotation event id from the dispatched message.")
-    show_reply_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_reply_parser)
     reply_message_group = show_reply_parser.add_mutually_exclusive_group(required=True)
     _add_message_args(reply_message_group, "Reply body text")
     _add_json_noop(show_reply_parser)
@@ -18555,7 +18618,7 @@ def build_parser(*, account_browser: bool = False):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe show marks --help",
     )
-    show_marks_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_marks_parser)
     _add_pagination_args(show_marks_parser, help_command="vibe show marks --help")
     _add_json_noop(show_marks_parser)
 
@@ -18567,7 +18630,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show unmark --help",
     )
     show_unmark_parser.add_argument("identifiers", nargs="+", metavar="ID_OR_TARGET")
-    show_unmark_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_unmark_parser)
     _add_json_noop(show_unmark_parser)
 
     show_event_parser = show_subparsers.add_parser(
@@ -18579,7 +18642,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show event --help",
         error_hint="Pass either --event-json/--event-json-file or --type with JSON fields. Pass --session-id outside an Avibe Agent shell.",
     )
-    show_event_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_event_parser)
     show_event_parser.add_argument("--type", help="Show event type, for example human.annotation.created.")
     event_json_group = show_event_parser.add_mutually_exclusive_group(required=True)
     event_json_group.add_argument("--event-json", help="Inline JSON object, or @path to read JSON from a file.")
@@ -18600,7 +18663,7 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe show annotate --help",
         error_hint="Pass --on, --off, or --mode smart|screenshot.",
     )
-    show_annotate_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
+    _add_show_page_owner_arg(show_annotate_parser)
     annotate_toggle = show_annotate_parser.add_mutually_exclusive_group()
     annotate_toggle.add_argument("--on", dest="annotation_on", action="store_true", help="Enable annotation.")
     annotate_toggle.add_argument("--off", dest="annotation_off", action="store_true", help="Disable annotation.")
@@ -19363,24 +19426,18 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "import"): "member",
     ("agent", "default"): "member",
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
-    ("topic", "list"): "owner",
-    ("topic", "show"): "owner",
-    ("topic", "new"): "owner",
-    ("topic", "send"): "owner",
-    ("topic", "rename"): "owner",
-    ("topic", "archive"): "owner",
-    ("topic", "unarchive"): "owner",
-    ("topic", "read"): "owner",
+    # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
+    ("topic",): None,
+    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
-    ("room", "rewrite"): "owner",
-    ("room", "withdraw"): "owner",
-    ("bot", "list"): "owner",
-    ("bot", "show"): "owner",
-    ("bot", "create"): "owner",
-    ("bot", "set"): "owner",
-    ("bot", "update"): "owner",
-    ("bot", "remove"): "owner",
+    ("room",): None,
+    ("bot", "list"): "member",
+    ("bot", "show"): "member",
+    ("bot", "create"): "member",
+    ("bot", "set"): "member",
+    ("bot", "update"): "member",
+    ("bot", "remove"): "member",
     ("bot", "speaking"): None,
     # Harness: one instance-wide Member floor for reads and ordinary control.
     ("runs", "list"): "member",
@@ -19414,7 +19471,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "models"): "member",
     ("session", "update"): "member",
     ("session", "send-now"): "member",
-    ("session", "reset"): "owner",
+    ("session", "reset"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -19571,8 +19628,7 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
         require_instance_role(None, floor)
     except InstanceAuthorizationError as exc:
         if path and path[0] == 'room':
-            from core.room_texts import REFUSED
-            raise TaskCliError(REFUSED['not_owner'], code='not_owner') from exc
+            raise TaskCliError(str(exc), code='not_owner') from exc
         command = " ".join(("vibe", *path)).strip()
         raise TaskCliError(
             str(exc), code=exc.code,
@@ -19588,12 +19644,6 @@ def _require_internal_activation_admission(command: str) -> None:
     except InstanceAuthorizationError as exc:
         print(f"{command}: {exc}", file=sys.stderr)
         sys.exit(1)
-
-
-def _topic_operation(args, invocation: _ServiceInvocation):
-    from core.handlers.topics import topic_operation
-
-    return topic_operation(args, invocation)
 
 
 def _mail_operation(args, invocation: _ServiceInvocation):
@@ -19618,13 +19668,13 @@ def _room_operation(args, invocation: _ServiceInvocation):
 
 def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     from core.bots import bot_session_id
-    from storage import agent_session_rows as sessions, message_deliveries, rooms_setting, turn_speech
+    from storage import agent_session_rows as sessions, message_deliveries, turn_speech
     from storage.models import agent_sessions, agents
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
     from vibe.authorization import current_invocation_authority, instance_owner_context
 
     authority = current_invocation_authority() or instance_owner_context()
-    if not partner_topic_owner(authority):
+    if not manages(authority):
         return dict(ok=False, code='owner_only')
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
@@ -19652,7 +19702,7 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
             try:
                 turn_speech.set_enabled(conn, sid, args.value == 'on')
             except ValueError:
-                return dict(ok=False, code='legacy_topics_enabled' if rooms_setting.topics_enabled(conn) else 'not_ready')
+                return dict(ok=False, code='not_ready')
             enabled = turn_speech.chosen(conn, sid)  # Topics keep it on, whatever this partner's own switch says.
         turn = message_deliveries.active_turn(conn, sid)
         deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled
@@ -19667,7 +19717,6 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "bot.speaking": _bot_speaking_operation,
-    **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
     "mail.propose": _mail_operation,
@@ -19867,11 +19916,15 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
 
         sys.exit(cmd_box(args))
     if args.command == "topic":
-        sys.exit(_control_command(f"topic.{args.topic_command}", args))
+        from vibe.topic_cli import cmd_topic
+
+        sys.exit(cmd_topic(args))
     if args.command == "mail":
         sys.exit(_control_command(f"mail.{args.mail_command}", args))
     if args.command == "room":
-        sys.exit(_control_command(f"room.{args.room_command}", args))
+        from vibe.cli_send import cmd_retired_room
+
+        sys.exit(cmd_retired_room(args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))

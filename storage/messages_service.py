@@ -29,6 +29,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
     is_partner_topic,
+    visible_bot_backends,
     visible_bot_session_ids,
 )
 from core.agent_input import UNSHOWN_HARNESS_SOURCES
@@ -41,7 +42,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers
+from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers, seen_messages
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -59,8 +60,8 @@ from storage.pagination import PageRequest, PageResult, page_result_from_limit_p
 from storage.sender_identity import attach_sender_labels
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
-from vibe.message_identity import HARNESS_TYPE, INPUT_TURN_AUTHOR_TYPES, NOTIFY_TYPE, VAULT_TYPE
-from vibe.message_types import types_with
+from vibe.message_identity import HARNESS_TYPE, NOTIFY_TYPE, VAULT_TYPE
+from vibe.message_types import spec_for, types_with
 
 
 logger = logging.getLogger(__name__)
@@ -88,23 +89,13 @@ def canonical_message_timestamp(value: Any) -> str | None:
     )
 
 
-def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
-    text = str(value or "").strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        instant = datetime.fromisoformat(text)
-    except ValueError:
-        instant = datetime.min.replace(tzinfo=timezone.utc)
-    if instant.tzinfo is None:
-        instant = instant.replace(tzinfo=timezone.utc)
-    return instant.astimezone(timezone.utc), str(row_id or "")
-
-
 BOT_PROFILE_EVENT = "bot_profile_changed"
+TOPIC_OPENED_EVENT = "topic_opened"
 # Like stop: IDs, these transcript-only rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
+# The lines a partner's reset or return draws in its topics say something about the partner, never a word of it.
+ROOM_LINE_EVENTS = frozenset({"conversation_reset", "context_returned"})
 
 
 def _new_message_id() -> str:
@@ -450,28 +441,29 @@ def _attach_harness_provenance(
 
 def _marked_trigger(rows):
     # Probe the durable acceptance, not today's switch. A merged Delivery and
-    # a steer both resolve through ix_message_deliveries_message.
+    # a steer both resolve through ix_message_deliveries_message. In a topic every
+    # Turn speaks so, and a mark stands there on its own.
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), select(1).select_from(
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
         d.join(t, t.c.id == d.c.turn_id)
     ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists())
+            ).correlate(rows).exists()))
 
 
 def _search_visibility(rows, context):
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
-    if partner_topic_owner(context):
+    if manages(context):
         return ()
     return (~_marked_trigger(rows),)
 
 
 def project_triggers(conn, rows, context):
     """One projection for every history window and both live message frames."""
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
 
     candidates = [r for r in rows if r.get('type') in (HARNESS_TYPE, 'annotation')]
-    if not candidates or partner_topic_owner(context):
+    if not candidates or manages(context):
         return False
     ids = set(conn.scalars(select(messages.c.id).where(
         messages.c.id.in_([r.get('id') for r in candidates]), _marked_trigger(messages))))
@@ -514,6 +506,7 @@ def _attach_transcript_identity(
         conn, enriched, authorization_context=authorization_context
     )
     message_quotes.project(conn, enriched, authorization_context)
+    seen_messages.attach(conn, enriched)
     return assistant_history.present_message_authors(conn, enriched)
 
 
@@ -779,7 +772,7 @@ def search_messages(
     actually renders, so a clicked result is always jumpable). Archived SESSIONS
     are excluded unless ``include_archived=True`` opts them in (archive is
     terminal, so those transcripts are read-only — the flag only makes them
-    findable). Messages under an archived PROJECT are excluded
+    findable); a topic that was ended is always found. Messages under an archived PROJECT are excluded
     UNCONDITIONALLY, independent of ``include_archived``:
     ``projects_service.archive_project``
     disables a project by setting ``scope_settings.enabled = 0`` (its sessions
@@ -818,16 +811,14 @@ def search_messages(
     from storage import project_access_service, topic_list_setting
     context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
     visibility = project_access_service.history_visibility(context)
-    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
-        from storage.models import scopes
-        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
-        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
+    if context and not project_access_service.manages(context) and scope_ids is None:
+        visibility &= agent_sessions.c.visibility != 'topic'
     access = [
         visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
     ]
-    if not include_archived:
-        access.append(agent_sessions.c.status != "archived")
+    if not include_archived:  # An ended topic stays history that everybody who reads it finds.
+        access.append((agent_sessions.c.status != "archived") | (agent_sessions.c.visibility == "topic"))
     if readable_sessions is not None:
         access.append(readable_sessions)
     if hidden:
@@ -1091,6 +1082,43 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any], *, render_l
     return out
 
 
+def details_hidden(conn: Connection, session_id: str, context) -> bool:
+    """Whether this reader sees a partner's chat, main or topic, as a talk between two, without what woke the partner in between.
+
+    That is "Hide details" (docs/plans/bots.md D5): on unless who manages the instance turned it off, and always on for
+    who only reads. Any other chat shows everything.
+    """
+    from storage import rooms
+    from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
+    from storage.models import agents
+
+    topic = is_partner_topic(session_id)
+    person = rooms.person_of(conn, session_id) if topic else session_id
+    if (agent_id := visible_bot_session_agent_id(conn, person)) is None:
+        return topic  # Its partner was removed, and what was said there stays to read.
+    if context is None or not context.can_manage_instance:
+        return True
+    return conn.scalar(select(func.json_extract(agents.c.metadata_json, '$.bot.hide_details')).where(agents.c.id == agent_id)) != 0
+
+
+def shown_types(details_hidden: bool) -> tuple[str, ...]:
+    """What a transcript draws. A page is counted in these, or it shows less than a page."""
+    return tuple(t for t in TRANSCRIPT_TYPES if t not in DETAIL_TYPES) if details_hidden else TRANSCRIPT_TYPES
+
+
+def left_out(conn: Connection, session_id: str, message_type: str, context) -> bool:
+    return message_type in DETAIL_TYPES and details_hidden(conn, session_id, context)
+
+
+def counted(conn: Connection, session_id: str, details_hidden: bool, context) -> dict[str, Any]:
+    """What a page says of the rows it leaves out: that it does, and when the last of them came. Nothing older can be
+    retried."""
+    last = list_session_messages(
+        conn, session_id=session_id, limit=1, tail=True, types=DETAIL_TYPES, authorization_context=context,
+    )["messages"] if details_hidden else []
+    return {"details_hidden": details_hidden, "last_detail_at": last[0]["delivered_at"] or last[0]["created_at"] if last else None}
+
+
 def _is_searchable_transcript_row(
     row: Mapping[str, Any],
     metadata: Mapping[str, Any],
@@ -1098,7 +1126,7 @@ def _is_searchable_transcript_row(
     include_harness: bool,
 ) -> bool:
     msg_type = str(row.get("type") or "")
-    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
+    if not include_harness and msg_type in DETAIL_TYPES:
         return False
     if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
@@ -1108,7 +1136,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    return True
+    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") != TOPIC_OPENED_EVENT
 
 
 @context_visibility.masked
@@ -1344,7 +1373,10 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
-    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+    if author == "system" and resolved_type == NOTIFY_TYPE and (
+        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT)
+        or (row_metadata.get("event") in ROOM_LINE_EVENTS and is_partner_topic(session_id))
+    ):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:
@@ -1390,6 +1422,7 @@ def get_message(
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
     room_numbers.attach(conn, [row])
     message_quotes.project(conn, [row], authorization_context)
+    seen_messages.attach(conn, [row])
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1622,13 +1655,13 @@ def _history_streams(conn, session_id, allowed):
     return None
 
 
-def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
     # Split coalesce into disjoint ordered runs. SQLite can merge to LIMIT
     # instead of sorting the Session. Only equal non-null delivery timestamps
     # need a local id sort (created_at precedes id in the covering index).
     order, op = ("DESC", "<") if older else ("ASC", ">")
     from storage.message_deliveries import TOPIC_INPUT
-    params = {"sid": session_id, "limit": limit, "topic": TOPIC_INPUT + "%"}
+    params = {"sid": session_id, "limit": limit, "topic": "" if topics else TOPIC_INPUT + "%"}
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1646,13 +1679,13 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
     return conn.exec_driver_sql(sql, params).all()
 
 
-def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
     # Normally one batch. Imported prefixes may need more; only each batch's
     # best limit keys can enter the final page.
     best = []
     for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
         batch = streams[start:start + _HISTORY_STREAM_BATCH]
-        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id)
+        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id, topics)
         best = sorted(best + keys, reverse=older)[:limit] if best else keys
     return best
 
@@ -1708,19 +1741,22 @@ def _tail_page(conn, records, limit, include_private_metadata, include_local_err
     }
 
 
-def activity_message_filter(types, table=messages):
-    """Exclude private room mirrors before the shared summary/detail scan limit."""
+def activity_message_filter(types, table=messages, topics=False):
+    """Exclude private room mirrors before the shared summary/detail scan limit.
+
+    ``topics``: also what words from a topic began. The partner's steps stand in its main chat, for its Owner.
+    """
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
-    return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+    return and_(topics or _in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
                 c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
-def activity_rows(conn, session_id, types, limit, mask, projection=select):
+def activity_rows(conn, session_id, types, limit, mask, projection=select, topics=False):
     """Newest qualifying rows inside Activity's pinned read snapshot."""
     def project(table):
-        return projection(table).where(activity_message_filter(types, table))
+        return projection(table).where(activity_message_filter(types, table, topics))
 
     streams = _history_streams(conn, session_id, types) if mask is None else None
     if streams is None:
@@ -1734,7 +1770,7 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     while len(rows) < limit:
         # Advance by the last candidate, even if the entire batch was private.
         size = min(limit, max(32, limit - len(rows)))
-        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id)
+        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id, topics)
         rows.extend(_hydrate_history(conn, [key.id for key in keys], project))
         if len(keys) < size:
             break
@@ -1742,25 +1778,62 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select):
     return rows[:limit]
 
 
-def topic_activity_rows(conn, topic, person, turns, types, limit, projection=select):
-    """What stands in the topic, and the steps of the Turns that took words from it. Each half by its own index."""
-    c = messages.c
-    hidden = [kind for kind in types if kind not in TRANSCRIPT_TYPES]
-    newest = (transcript_order_value().desc(), c.id.desc())
-    shown = projection(messages).where(c.session_id == topic, c.type.in_(types)).order_by(*newest).limit(limit)
-    steps = projection(messages).where(literal_column(MESSAGE_TURN_ID_SQL).in_(turns), c.session_id == person,
-                                       c.type.in_(hidden), c.id.not_like('stop:%')).order_by(*newest).limit(limit)
-    rows = [*conn.execute(shown).mappings().all(), *(conn.execute(steps).mappings().all() if turns else ())]
-    return sorted(rows, key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
-
-
-def activity_tail(conn, session_id, types, limit, authorization_context, mask, topic_turns=None):
+def activity_tail(conn, session_id, types, limit, authorization_context, mask, topics=False):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
     limit = min(max(int(limit), 1), 500)
-    records = activity_rows(conn, session_id, types, limit + 1, mask) if topic_turns is None else (
-        topic_activity_rows(conn, session_id, *topic_turns, types, limit + 1))
+    records = activity_rows(conn, session_id, types, limit + 1, mask, topics=topics)
     return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
+
+
+def _history_membership(mask, *, context=False):
+    return (_in_chat(messages), *context_visibility.visible(mask, messages, context=context))
+
+
+@context_visibility.masked
+def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
+    """Read only the history behind a visible rewrite, never the partner's edit authority."""
+    row = conn.execute(select(messages).where(
+        messages.c.session_id == session_id, messages.c.id == message_id,
+        messages.c.type.in_(TRANSCRIPT_TYPES), *_history_membership(_mask),
+    )).mappings().first()
+    if row is None:
+        return None
+    projection = revision_display.Projection(conn, authorization_context)
+    current = _row_to_payload(row, conn=conn, revisions=projection)
+    number = current.get('revision', 0)
+    if number <= 1 or current.get('withdrawn') or current.get('revision_restored'):
+        return None
+
+    from core.mention_resolution import enrich_message_rows_in_conn
+    from storage import revision_replies
+
+    saved, total = revision_replies.wordings(conn, session_id, message_id, number, limit=50)
+    if total < 2:
+        return None
+
+    rows = []
+    for revision, at, display in reversed(saved):
+        # If a retry brought the latest wording back, keep its original time but the live revision.
+        if revision == saved[0].revision:
+            item = current
+        else:
+            item = _row_to_payload(
+                dict(id=message_id, session_id=session_id, author='agent', type='result', content_json=display),
+                revisions=projection,
+            )
+            if item.get('revision') != revision:
+                return None
+        # Resolve names afresh for this reader. Never serve a saved title or openable flag.
+        item['content'].pop('references', None)
+        item['at'] = at
+        rows.append(item)
+    enrich_message_rows_in_conn(conn, rows, authorization_context=authorization_context)
+    versions = []
+    for item in rows:
+        content = {k: item['content'][k] for k in ('quick_replies', 'references', 'citations') if k in item['content']}
+        versions.append(dict(revision=item['revision'], at=item['at'], text=item['text'], content=content))
+    return dict(message_id=message_id, versions=versions, total=total)
 
 
 @context_visibility.masked
@@ -1818,7 +1891,7 @@ def list_session_messages(
     allowed = list(types) if types is not None else None
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
-    membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
+    membership = _history_membership(_mask, context=context)
     anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)
@@ -2009,9 +2082,9 @@ INBOX_ACTIVITY_TYPES = types_with("inboxActivity")
 # message. Ordinary failure notices do not count as unread replies; new workspace
 # notices opt in at write time, leaving historical notices unchanged.
 TRANSCRIPT_TYPES = types_with("transcript")
+# What woke an Agent, drawn as its trigger: left out where a chat hides its details. The page reads the same catalog.
+DETAIL_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)["render"] == "harness")
 _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
-_INBOX_SETTLES_REPLY_TYPES = types_with("inboxSettlesReply")
-_DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
 _UNREAD_TYPES = types_with("unread")
 
 
@@ -2497,10 +2570,7 @@ def list_inbox_sessions(
     One row per session that has at least one agent reply. Sorted by the
     session's most recent message of *any* author (the activity clock),
     descending. The preview text is the session's latest *agent* reply
-    (distinct from the sort key). ``replied`` is True when the session is
-    *awaiting the agent* — the latest human or harness input is newer than the
-    agent's latest reply — so it stays set for the whole time the agent is
-    working and survives a reload, clearing only once the agent replies.
+    (distinct from the sort key).
 
     Keyset pagination via ``before`` (an opaque ``"<last_activity_at>|<session_id>"``
     cursor returned as ``next_cursor``, only when a further row exists).
@@ -2516,8 +2586,6 @@ def list_inbox_sessions(
         types: tuple[str, ...],
         *,
         session_id=agent_sessions.c.id,
-        input_only: bool = False,
-        settling_only: bool = False,
     ) -> Any:
         msg = messages.alias()
         order_value = transcript_order_value(msg)
@@ -2527,8 +2595,6 @@ def list_inbox_sessions(
             .where(msg.c.session_id == session_id, _in_chat(msg))
             .order_by(order_value.desc(), msg.c.id.desc())
             .limit(1)
-            # Nested inside another scalar lookup, do not bring the Session
-            # table into this FROM and take the latest across every Session.
             .correlate(session_id.table)
         )
         if platform is not None:
@@ -2541,22 +2607,6 @@ def list_inbox_sessions(
         query = query.where(msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"))
         if types == INBOX_ACTIVITY_TYPES:
             query = query.where(msg.c.id.not_like("stop:%"))
-        if input_only:
-            query = query.where(or_(*(
-                and_(
-                    msg.c.author == literal(author, literal_execute=True),
-                    msg.c.type == literal(input_type, literal_execute=True),
-                )
-                for author, input_type in INPUT_TURN_AUTHOR_TYPES
-            )))
-        if settling_only:
-            query = query.where(
-                msg.c.type.in_(_INBOX_SETTLES_REPLY_TYPES),
-                ~and_(
-                    msg.c.type.in_(_DETACHED_COMPLETION_TYPES),
-                    func.coalesce(func.json_extract(msg.c.metadata_json, "$.detached"), 0) == 1,
-                ),
-            )
         return query.scalar_subquery()
 
     def _unread_count_expr(session_id_column) -> Any:
@@ -2589,7 +2639,7 @@ def list_inbox_sessions(
     #
     # Stage 1 (candidates): probe only the small preview partial index (index-only,
     # zero messages-table lookups) so sessions without a preview are eliminated
-    # before touching the much larger activity index or per-row display/turn fields.
+    # before touching the much larger activity index or per-row display fields.
     filter_unread_in_sql = unread_only and unread_by_session is None
     candidate_columns: list[Any] = [
         agent_sessions.c.id.label("session_id"),
@@ -2675,94 +2725,26 @@ def list_inbox_sessions(
         )
     ranked_cte = _staged_cte(ranked_stmt, "inbox_ranked", materialized=use_materialized)
 
-    # Stage 3 (page enrichment): compute display/turn-state columns that require
-    # table reads (messages.author, scopes, last_input_id, unread_count) ONLY for
-    # the <= limit + 1 winning rows instead of every candidate session.
+    # Stage 3: only page winners need the Session's identity, scope, author and unread count.
+    page = ranked_cte.c
     page_category_expr = (
         literal(normalized_category)
         if normalized_category is not None
         else category_expression(ranked_cte.c.session_id)
     )
-    page_input_columns: list[Any] = [
-        ranked_cte.c.session_id,
-        ranked_cte.c.last_activity_at,
-        _latest_message_value(
-            "author", INBOX_ACTIVITY_TYPES, session_id=ranked_cte.c.session_id
-        ).label("last_author"),
-        ranked_cte.c.title,
-        ranked_cte.c.scope_id,
+    page_columns = [
+        ranked_cte,
+        _latest_message_value("author", INBOX_ACTIVITY_TYPES, session_id=page.session_id).label("last_author"),
         scopes.c.native_id.label("project_id"),
         scopes.c.display_name.label("project_name"),
         page_category_expr.label("category"),
-        ranked_cte.c.preview_id,
-        _latest_message_value(
-            "id", INBOX_ACTIVITY_TYPES, session_id=ranked_cte.c.session_id, input_only=True
-        ).label("last_input_id"),
+        agent_sessions.c.agent_backend,
+        case((agent_sessions.c.visibility == "topic", agent_sessions.c.metadata_json)).label("topic_metadata"),
     ]
-    if filter_unread_in_sql:
-        page_input_columns.append(ranked_cte.c.unread_count)
-    elif unread_by_session is None:
-        page_input_columns.append(_unread_count_expr(ranked_cte.c.session_id).label("unread_count"))
+    if not filter_unread_in_sql and unread_by_session is None:
+        page_columns.append(_unread_count_expr(page.session_id).label("unread_count"))
 
-    page_with_input_cte = _staged_cte(
-        select(*page_input_columns).select_from(
-            ranked_cte.outerjoin(scopes, scopes.c.id == ranked_cte.c.scope_id)
-        ),
-        "inbox_page_input",
-        materialized=use_materialized,
-    )
-
-    # Stage 4 (turn state): resolve the latest input's Turn state once per
-    # winning row, reusing last_input_id rather than re-running its subquery.
-    last_input_turn_state = case(
-        (
-            page_with_input_cte.c.last_input_id.is_not(None),
-            select(session_turns.c.state)
-            .select_from(
-                message_deliveries.join(
-                    session_turns,
-                    session_turns.c.id == message_deliveries.c.turn_id,
-                )
-            )
-            .where(message_deliveries.c.message_id == page_with_input_cte.c.last_input_id)
-            # Merged Deliveries may share a Message, but belong to the same Turn.
-            # Keep the Session fence as well as the indexed Message identity.
-            .where(message_deliveries.c.session_id == page_with_input_cte.c.session_id)
-            .correlate(page_with_input_cte)
-            .limit(1)
-            .scalar_subquery(),
-        )
-    )
-    limited_sessions = _staged_cte(
-        select(
-            page_with_input_cte,
-            last_input_turn_state.label("last_input_turn_state"),
-        ),
-        "inbox_page",
-        materialized=use_materialized,
-    )
     preview_msg = messages.alias()
-    input_msg = messages.alias()
-    terminal_msg = messages.alias()
-    terminal_turn = session_turns.alias()
-    page = limited_sessions.c
-    # A linked input's own Turn decides replied, including a successor already
-    # visible after commit. A Session without an input cannot await a reply.
-    # Only unlinked (e.g. mirrored) input needs historical terminal evidence;
-    # CASE is lazy in SQLite. Fetch each fallback winner once, by primary key.
-    needs_evidence = and_(page.last_input_id.is_not(None), page.last_input_turn_state.is_(None))
-    # Search the ordered preview subset when it covers every settlement type.
-    fallback_types = tuple(dict.fromkeys((*_INBOX_PREVIEW_TYPES, *_INBOX_SETTLES_REPLY_TYPES)))
-    fallback_id = _latest_message_value(
-        "id", fallback_types, session_id=page.session_id, settling_only=True,
-    )
-    fallback_turn_id = select(session_turns.c.id).where(
-        session_turns.c.session_id == page.session_id,
-        session_turns.c.state == "terminal",
-        session_turns.c.terminal_outcome != "not_written",
-    ).order_by(
-        func.julianday(session_turns.c.terminal_at).desc(), session_turns.c.id.desc(),
-    ).limit(1).correlate(limited_sessions).scalar_subquery()
     # Only a withdrawn winner needs a second index seek. LIMIT before the JSON
     # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
     older = messages.alias()
@@ -2772,7 +2754,7 @@ def list_inbox_sessions(
         older.c.session_id == page.session_id,
         older.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
         _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
-    ).correlate(limited_sessions)
+    ).correlate(ranked_cte)
     if platform is not None:
         candidates = candidates.where(older.c.platform == platform)
     prior = candidates.order_by(stamp.desc(), older.c.id.desc()).offset(1).limit(20).subquery()
@@ -2788,41 +2770,48 @@ def list_inbox_sessions(
                                                              func.coalesce(predecessor, '[]')))))
     query = (
         select(
-            limited_sessions,
+            *page_columns,
             fallback.label('previous_preview'),
             transcript_order_value(preview_msg).label("preview_at"),
-            transcript_order_value(input_msg).label("last_input_at"),
-            terminal_msg.c.id.label("last_terminal_id"),
-            transcript_order_value(terminal_msg).label("last_terminal_at"),
-            terminal_turn.c.id.label("last_turn_terminal_id"),
-            terminal_turn.c.terminal_at.label("last_turn_terminal_at"),
             preview_msg.c.type.label("preview_type"),
             preview_msg.c.content_text.label("preview_text"),
             preview_msg.c.content_json.label("preview_json"),
             case((preview_msg.c.type == NOTIFY_TYPE, preview_msg.c.metadata_json)).label("preview_meta"),
         )
         .select_from(
-            limited_sessions.join(preview_msg, preview_msg.c.id == page.preview_id)
-            .outerjoin(input_msg, input_msg.c.id == page.last_input_id)
-            .outerjoin(terminal_msg, terminal_msg.c.id == case((needs_evidence, fallback_id)))
-            .outerjoin(terminal_turn, terminal_turn.c.id == case((needs_evidence, fallback_turn_id)))
+            ranked_cte.join(preview_msg, preview_msg.c.id == page.preview_id)
+            .join(agent_sessions, agent_sessions.c.id == page.session_id)
+            .outerjoin(scopes, scopes.c.id == page.scope_id)
         )
-        .order_by(limited_sessions.c.last_activity_at.desc(), limited_sessions.c.session_id.desc())
+        .order_by(page.last_activity_at.desc(), page.session_id.desc())
     )
 
     rows = conn.execute(query).mappings().all()
     has_more = len(rows) > effective_limit
     sessions: list[dict[str, Any]] = []
     revisions = revision_display.Projection(conn, authorization_context)
-    for row in rows[:effective_limit]:
+    rows = rows[:effective_limit]
+    # Topics inherit their partner's backend, not the inert topic row's placeholder.
+    # Resolve only partners on this page, in batches, including for a single live card.
+    partners = {row['session_id']: _parse_json_dict(row['topic_metadata']) for row in rows if row['topic_metadata']}
+    handles, backends = {}, {}
+    if partners:
+        from storage.workbench_sessions_service import partner_handles
+
+        agent_ids = {agent for meta in partners.values() if isinstance(agent := meta.get('partner_agent_id'), str)}
+        handles = partner_handles(conn, agent_ids)
+        backends = visible_bot_backends(conn, agent_ids)
+    for row in rows:
         if row['previous_preview'] is not None:
             previous = json.loads(row['previous_preview']) or [None] * 6
             fields = ('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at', 'preview_meta')
             row = dict(row, **dict(zip(fields, previous)))
         preview = row["preview_text"]
+        raw_body = row['preview_json'] or ''
+        body = _parse_json_dict(raw_body) if not preview or '"result_footer"' in raw_body or '"revision"' in raw_body else {}
         coordinates = {}
-        if row['preview_type'] == 'result' and '"revision"' in (row['preview_json'] or ''):
-            coordinates = revisions.take(_parse_json_dict(row['preview_json']), row['session_id'], 'result')
+        if row['preview_type'] == 'result' and '"revision"' in raw_body:
+            coordinates = revisions.take(body, row['session_id'], 'result')
         if row["preview_type"] == NOTIFY_TYPE:
             from storage import quota_notices
 
@@ -2830,41 +2819,18 @@ def list_inbox_sessions(
             live = quota_notices.display_wait(conn, sid, timed=False)
             if live is not None:
                 preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
-        if not preview and row["preview_json"]:
-            try:
-                preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
-            except json.JSONDecodeError:
-                preview = ""
+        preview = preview or body.get("text") or ""
+        # Keep the full preview intact. An event needs only the footer boundary,
+        # not the message body or any stored reference labels, for re-projection.
+        words = _strip_find_result_footer(preview, body) if isinstance(preview, str) else preview
         unread = unread_by_session.get(row["session_id"], 0) if unread_by_session is not None else row["unread_count"]
-        # Awaiting the agent: the latest human or harness input is newer than the
-        # agent's latest reply. Persistent across a reload and stays set for the whole
-        # agent turn, unlike a literal "last author" check. The timestamp values
-        # here are the same acceptance-or-creation positions used by the transcript;
-        # id remains the stable tie-break for legacy second-resolution rows.
-        last_input_at = row["last_input_at"]
-        last_input_id = row["last_input_id"]
-        # Execution settlement belongs to SessionTurn. A visible result Message
-        # can be later (for example after delivery retries), so use the newest
-        # semantic terminal evidence without creating an invisible Message marker.
-        terminal_candidates = [
-            (row["last_terminal_at"], row["last_terminal_id"]),
-            (row["last_turn_terminal_at"], row["last_turn_terminal_id"]),
-        ]
-        terminal_at, terminal_id = max(
-            (candidate for candidate in terminal_candidates if candidate[0] is not None),
-            key=lambda candidate: _timestamp_key(candidate[0], candidate[1]),
-            default=(None, None),
-        )
-        accepted_turn_state = str(row["last_input_turn_state"] or "")
-        if accepted_turn_state:
-            awaiting_reply = accepted_turn_state in {"starting", "active"}
-        else:
-            awaiting_reply = bool(
-                last_input_at is not None
-                and terminal_at is not None
-                and _timestamp_key(last_input_at, last_input_id)
-                > _timestamp_key(terminal_at, terminal_id)
-            )
+        partner = None
+        backend = row['agent_backend']
+        if meta := partners.get(row['session_id']):
+            partner = meta.get('partner')
+            if isinstance(agent := meta.get('partner_agent_id'), str):
+                partner = handles.get(agent) or partner
+                backend = backends.get(agent, backend)
         sessions.append(
             {
                 "session_id": row["session_id"],
@@ -2874,9 +2840,12 @@ def list_inbox_sessions(
                 "title": row["title"],
                 "last_activity_at": row["last_activity_at"],
                 "last_message_author": row["last_author"],
-                "replied": awaiting_reply,
+                "partner": partner,
+                "agent_backend": backend,
                 **({'message_id': row['preview_id'], **coordinates} if coordinates else {}),
-                "preview_text": preview or "",
+                "preview_message_id": row["preview_id"],
+                "preview_text": preview,
+                **({"_summary_end": len(words)} if words != preview else {}),
                 "preview_at": row["preview_at"],
                 "unread_count": unread,
                 "unread": unread > 0,
@@ -2884,12 +2853,13 @@ def list_inbox_sessions(
             }
         )
 
-    if resolve_mentions or authorization_context is not None:
-        from core.mention_resolution import enrich_inbox_previews_in_conn
+    from core.mention_resolution import enrich_inbox_previews_in_conn
 
-        enrich_inbox_previews_in_conn(
-            conn, sessions, authorization_context=authorization_context
-        )
+    reader = resolve_mentions or authorization_context is not None
+    enrich_inbox_previews_in_conn(conn if reader else None, sessions, authorization_context=authorization_context)
+    if reader:
+        for card in sessions:
+            card.pop("_summary_end", None)
 
     next_cursor = None
     if has_more:

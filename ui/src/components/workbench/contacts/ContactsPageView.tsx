@@ -53,7 +53,9 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
-  /** Bottom "不提醒的信" row (owner with `letters` on and open mailbox or quiet letters). */
+  /** Bottom 「陌生人的来信」 row, where this Avibe takes strangers' letters. */
+  strangersRow?: ContactsPageViewProps['quietRow'];
+  /** Bottom 「垃圾箱」 row (owner with `letters` on and open mailbox or letters in it). */
   quietRow?: {
     value?: string;
     loading?: boolean;
@@ -89,6 +91,7 @@ export function ContactsPageView({
   partnersLoading = false,
   listError = null,
   waitsRow,
+  strangersRow = null,
   quietRow = null,
   selectedHandle,
   selectedOutsideKey = null,
@@ -298,7 +301,7 @@ export function ContactsPageView({
             </section>
           ) : null}
 
-          {waitsRow || quietRow ? (
+          {waitsRow || strangersRow || quietRow ? (
             <ContactsGroup>
               {waitsRow ? (
                 <ContactsValueRow
@@ -308,6 +311,16 @@ export function ContactsPageView({
                   loading={waitsRow.loading}
                   href={waitsRow.href}
                   onNavigate={onNavigate}
+                />
+              ) : null}
+              {strangersRow ? (
+                <ContactsValueRow
+                  dataDoor="strangers"
+                  label={t('contacts.mailFriends.strangers.title')}
+                  value={strangersRow.value}
+                  loading={strangersRow.loading}
+                  selected={strangersRow.selected}
+                  onClick={strangersRow.onOpen}
                 />
               ) : null}
               {quietRow ? (

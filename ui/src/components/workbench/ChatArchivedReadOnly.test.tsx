@@ -178,8 +178,8 @@ describe('read-only transcript withdraws session writes', () => {
       quote: true,
       askInNew: false,
     });
-    // A Bot's conversation is never forked from the Web (docs/plans/bots.md D5).
-    expect(transcriptSelectionActions(session({ id: 'ses_cso' }), false)).toEqual({ quote: true, askInNew: false });
+    // With a partner a new topic begins instead of a fork, so it needs no bound native.
+    expect(transcriptSelectionActions(session({ id: 'ses_cso', native_session_id: null }), false)).toEqual({ quote: true, askInNew: true });
     // Archived: Quote would land in a disabled composer, and the fork endpoint
     // refuses an archived source outright (archive is terminal — no fork out).
     expect(transcriptSelectionActions(session({ status: 'archived' }), true)).toEqual({
@@ -624,9 +624,9 @@ describe('archived conflicts converge whatever the verb', () => {
     // ``errors.session_archived`` (what handleApiError resolves) is Show-Page-worded
     // and wrong for a rename, so the PATCH path says so in its own words. Both keys
     // must exist and differ, or one of the two verbs reports the other's reason.
-    expect(en.chat.archived.editBlocked).toBeTruthy();
+    expect(en.chat.archived.editBlockedReversible).toBeTruthy();
     expect(en.chat.archived.sendBlocked).toBeTruthy();
-    expect(en.chat.archived.editBlocked).not.toBe(en.chat.archived.sendBlocked);
+    expect(en.chat.archived.editBlockedReversible).not.toBe(en.chat.archived.sendBlocked);
   });
 });
 

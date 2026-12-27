@@ -85,14 +85,12 @@ const archivedPageFixtures = workbenchFixtures(
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
     '/api/archived-chats?limit=30': { total: 90, rows: archivedRows, next: 'cur_page_2' },
   },
-  { archiveRestoreUi: true },
 );
 
 const listWithArchivedFixtures = workbenchFixtures(
   {
     '/api/archived-chats?limit=0': { total: 90, rows: [], next: null },
   },
-  { archiveRestoreUi: true },
 );
 
 const designFrames = frames([
@@ -112,7 +110,6 @@ const designFrames = frames([
           show_page_online: true,
         },
       },
-      { archiveRestoreUi: true },
     ),
     render: () => (
       <div className="relative h-full w-full bg-background">
@@ -142,7 +139,6 @@ const designFrames = frames([
           show_page_online: false,
         },
       },
-      { archiveRestoreUi: true },
     ),
     render: () => (
       <div className="relative h-full w-full bg-background">
@@ -213,7 +209,6 @@ const designFrames = frames([
         userSays('把导航栏的圆角收窄一点。', 90),
         agentSays('已经调到 12px，并同步到移动端和侧边栏。', 88),
       ],
-      extra: { archiveRestoreUi: true },
     }),
     render: chatPhone,
   },

@@ -104,9 +104,10 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
 
     # A newest-N window, not a page through the mailbox history.
     recent_commands = {("mail", "log")}
-    cursor_commands = {("topic", "list"), ("topic", "show")}
-    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands | cursor_commands
-    for path in recent_commands | cursor_commands:
+    # Lines, not JSON: the latest 30 topics, and `--all` for the rest.
+    line_commands = {("topic", "list")}
+    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands | line_commands
+    for path in recent_commands:
         leaf = _command_parser(path)
         flags = _parser_flags(leaf)
         assert "--limit" in flags and not {"--all", "--page"} & flags, path
@@ -133,7 +134,7 @@ def test_injected_and_builtin_skill_commands_only_use_parser_supported_flags() -
     prompt = build_system_prompt_injection(context=context)
     guidance = [prompt] + [
         (ROOT / "skills" / name / "SKILL.md").read_text()
-        for name in ("use-avibe", "use-avibe-harness", "use-avibe-vault", "use-show-pages", "choose-model")
+        for name in ("use-avibe", "use-avibe-harness", "use-avibe-vault", "use-show-pages", "delegate-work")
     ]
     commands = re.findall(r"`(vibe [^`\n]+)`", "\n".join(guidance))
     checked_commands = 0

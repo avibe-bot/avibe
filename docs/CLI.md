@@ -187,8 +187,8 @@ matters) — never latest replies, raw message history, or private topics.
 caller Session. Each Session row carries `backend`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
-says about itself. Like the other Bot commands, `vibe who` is available to the
-instance Owner.
+says about itself. Like the other Bot commands, `vibe who` is available to whoever
+manages the instance.
 
 For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
@@ -209,8 +209,8 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
   write offline or start the service. `execution: not_executed` means nothing
   was applied: `service_unavailable` when no service answered, and
   `unsupported_operation` from a running service too old for the command. Start
-  or update the service explicitly, then try again. `vibe send`, `vibe inbox`,
-  and `vibe outbox` print plain text instead.
+  or update the service explicitly, then try again. `vibe send`, `vibe topic`,
+  `vibe inbox`, and `vibe outbox` print plain text instead.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
@@ -518,7 +518,7 @@ views described below; they do not create database tables:
 | --- | --- | --- |
 | `digests` | `session_id`, `title`, `agent_name`, `last_active_at`, `parent_session_id`, `digest_at`, `mind`, `memo`, `now`, `text` | One row per Session that has something to say: what it is about and where it stands. For a Vibey Session that has written a checkpoint, the latest checkpoint's memory, written at `digest_at`: `mind` (for whom and why, goals, key decisions, lessons), `memo` (the user's own words it keeps), and `now` (progress and next steps); `text` holds all three. Otherwise `text` is the Session's first input and latest reply. |
 | `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. |
-| `transcript` | `session_id`, `at`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number` | Every message with text, in delivery time `at`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none. |
+| `transcript` | `session_id`, `at`, `topic`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number`, `context_seq` | Every message with text, in delivery time `at`. A Bot's `session_id` covers its main topic and all others; `topic` says where: `top...`, or its handle for the main one, and `NULL` in an ordinary Session. A topic's own id also works as `session_id`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none; `context_seq` is the place of an input or reply in the Session's context. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
 | `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
@@ -1190,6 +1190,8 @@ and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
 
+When reading a working directory hangs (for example, while macOS is waiting on a folder permission prompt), is interrupted (`EINTR`), or the drive is known to be disconnected, new Tasks wait and resume once the folder is readable again. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
+
 ### `vibe send`
 
 Send a numbered message to an existing Bot or Session of this Avibe. The message
@@ -1212,13 +1214,17 @@ vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
 vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send --withdraw product/50415
+vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
+The second draft is ready.
+MSG_END
 ```
 
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
-  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  to answer that letter) sends a sealed letter to a Bot on another Avibe;
   `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
@@ -1234,7 +1240,7 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `product's when: ...`. If older messages from your Session are still waiting
   at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
-  `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
+  `vibe send --withdraw ADDRESS/NUMBER`. Refusals (`Not sent: ...`) and uncertain
   outcomes (`Not certain: ...`, exit 1; inside a Session, points to
   `vibe outbox --all` before sending again) print one line on stderr.
 - The receiver sees `[Harness: message from product/50414]`,
@@ -1242,6 +1248,68 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   `[Harness: message from product/50414, answers your 50412]`, or
   `[Harness: message 50414 from the CLI]`; several messages merged into one Turn
   list their labels separated by `; `.
+
+- A Bot also speaks to its user with this command, in its main chat (`product`)
+  or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
+  message.
+- A topic that was ended takes nothing at first: the command says who ended it and
+  when, and sends nothing. An answer the user asked for still belongs in it: send it
+  again with `--reopen`, and the topic comes back to the user with it, unread.
+- `--edit ADDRESS/NUMBER` replaces the Bot's latest message to the user in place
+  with the text from standard input. The number stays and nobody is notified. It
+  works until the user writes below that message; messages with a file, a picture
+  or a card cannot be changed. A message to a Bot or a Session cannot be changed.
+  The earlier words stay readable behind the mark under the message; to remove
+  them, use `--withdraw`.
+- `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
+  one, on the same conditions; elsewhere one the receiver has not received yet,
+  whose stored text is erased. Repeated withdrawal reports it as withdrawn
+  already; refusals distinguish whether the receiver already has it, it is being
+  handed over now, or its delivery is not certain. A letter can be withdrawn only
+  until it leaves this Avibe.
+
+### `vibe topic`
+
+A Bot's topics with the user: rooms with a title and their own messages. Needs
+the running service, and topics turned on. A Bot opens and changes its own topics
+and reads those of the user's other Bots. A Turn that runs for somebody who may
+only read this Avibe is refused.
+
+```bash
+vibe topic
+vibe topic --archived
+vibe topic --bot research
+vibe topic read topk7m2x9qf4c
+vibe topic read topk7m2x9qf4c/50433
+vibe topic new --title 'Voice cards' <<'MSG_END'
+The first two drafts are ready.
+MSG_END
+vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic move topk7m2x9qf4c --project avibe
+vibe topic move topk7m2x9qf4c --no-project
+vibe topic archive topk7m2x9qf4c
+vibe topic restore topk7m2x9qf4c
+```
+
+- `vibe topic` lists the main topic and the latest 30 others (`--all` for more):
+  address, title, Project, who spoke last and when, and how many of the Bot's
+  messages the user has not seen yet. A title the user gave is marked.
+- `read` prints the last 20 messages, or those up to `NUMBER`, oldest first and
+  with their numbers, up to 16 KB; its last line names the command for the ones
+  before. It marks nothing as seen. A handle reads that Bot's main topic.
+- `new` opens a topic with its first words. They count as unread and notify like
+  any message, and one line in the Bot's main chat leads to the topic. Nothing is
+  opened when the words are refused. Without `--project` the topic stands outside
+  of every Project, for those who manage this Avibe; in a Project that other people can
+  read, they read the topic too, and the answer says so.
+- `archive` ends a topic: it leaves the list and keeps its messages; `restore`
+  brings it back. A Bot that writes to an ended topic, or links to one in a
+  message, is told who ended it and when.
+- `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
+- When a Bot asks for a secret, an approval or a browser tab, the card stands
+  where the user spoke to it last in the running Turn, or in its main chat.
+  `--topic ADDRESS` on the `vibe vault` command or on `vibe device tab request`
+  names another of its topics. The answer says where the card stands.
 
 ### `vibe inbox`
 
@@ -1255,6 +1323,7 @@ vibe inbox product --q 'build'
 vibe inbox read
 vibe inbox read 50414
 vibe inbox read product/50414
+vibe inbox wait '*@atlas.example'
 ```
 
 - Default `vibe inbox [ADDRESS]` prints unread counts by sender (`from whom, how
@@ -1280,20 +1349,34 @@ vibe inbox read product/50414
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
   in the same lists (including `blocked` for unread letters from a blocked
   friend, and `*@harbor` filters) and are printed marked and every line quoted
-  in `vibe inbox read`.
+  in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
+  their letters stand in the same lists as `a stranger`, wake nobody, come after
+  everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
+  line at the start of a Turn names only how many there are (`strangers 1`).
+- Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
+  `vibe inbox read` says first what is proven about its sender, then the name it
+  gives itself, its subject and its text, and last its files with the path of
+  each; nobody has checked them. A long text is shown to 16 KB, with the path of
+  the whole. `junk` in `--all` is a letter nobody was told about; reading it by
+  number says why. None can be written to such an address yet, and nobody outside is told
+  when a mail went to a name nobody has here.
+- `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
+  and at most an hour old, such as a code. Exit 0 and one line for each when
+  there is one, a stranger's or one in Junk included, never one of a blocked
+  sender; exit 75 while there is none, so it can stand in a Watch as it is. When
+  what came is not what it waits for, `--after NUMBER` waits on for what comes
+  after that letter. It prints ten at most, known senders first; if there are
+  more, it says so, and an `ADDRESS` narrows it.
 
 ### `vibe outbox`
 
-Inspect messages sent by the current Agent Session or take back a message the
-receiver has not received yet. Run from inside a Session; needs the running
-service.
+Inspect messages sent by the current Agent Session. Run from inside a Session;
+needs the running service.
 
 ```bash
 vibe outbox
 vibe outbox --all
 vibe outbox product --q 'report'
-vibe outbox withdraw 50415
-vibe outbox withdraw product/50415
 ```
 
 - Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
@@ -1303,13 +1386,11 @@ vibe outbox withdraw product/50415
   any of the words among what you sent in the last 30 days even without `--all`.
   Lists show up to the newest 50 rows and report omitted older rows on the last
   line.
-- `vibe outbox withdraw NUMBER` (accepting `NUMBER` or `ADDRESS/NUMBER`) takes
-  back a message the receiver has not received yet and erases its stored text.
-  Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
-  whether the receiver already has it, it is being handed over now, or its
-  delivery is not certain. For a Bot with letters, outgoing letters share the
-  same list (with an indented reason line under `not delivered` and
-  `not certain`), and can be withdrawn only until they leave this Avibe.
+- To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
+  letters, outgoing letters share the same list, with an indented reason line
+  under `not delivered` and `not certain`. A letter to an Avibe that is no friend
+  ends as `left` (at avibe.bot): whether it was taken is never told, and only an
+  answer shows it (`answered`).
 
 ### `vibe agent run`
 
@@ -1427,7 +1508,7 @@ with its own runtime lifecycle.
 
 Manage Bots: standing members with one permanent Session and a directory of
 their own. A Bot is an enabled Vibey Agent; its role is the Agent's
-description. Bots belong to the instance Owner.
+description. Whoever manages the instance manages its Bots.
 
 ```bash
 vibe bot list
@@ -1555,6 +1636,8 @@ user wants a managed background task with a guaranteed follow-up message.
 per-cycle timeout, while any positive value is persisted unchanged. A waiter exit
 listed in `--retry-exit-code` means "still waiting": the watch records it as
 `last_exit_code` and keeps `last_error` for real failures.
+
+When reading a working directory hangs, is interrupted (`EINTR`), or the drive is known to be disconnected, new Watch cycles wait and resume once the folder is readable again; exit `126` or `EINTR` from a Watch coinciding with that state does not count as a failure. If it stays blocked for 10 seconds, Avibe sends one alert to the Owner and does not send a recovery push. A permanently deleted or access-denied directory still fails as before without a folder alert.
 
 ### `vibe version`
 

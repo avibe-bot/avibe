@@ -21,7 +21,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
-from core.handlers.model_hub.member_declarations import route_metadata
+from core.handlers.model_hub.member_declarations import listed_context, route_metadata
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
@@ -131,6 +131,11 @@ _NETWORK_ERROR_RE = re.compile(
     r"(?:timed?\s*out|timeout|connection (?:failed|reset|refused)|network (?:error|unreachable))",
     re.IGNORECASE,
 )
+#: Vibey's own instructions and tools take some 10,000 tokens. A listed length smaller than this leaves no room for a
+#: message and an answer: if it is wrong it would stop a model that works, and if it is right nothing fits anyway.
+_LISTED_CONTEXT_MIN = 16_000
+
+
 @dataclass(frozen=True)
 class ModelHubLaunch:
     backend: BackendName
@@ -1419,6 +1424,18 @@ class ModelHubRuntimeRouter:
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
 
+    @staticmethod
+    async def _with_listed_context(launch: ModelHubLaunch, source: ModelHubSourceConfig) -> ModelHubLaunch:
+        """Vibey budgets the Turn itself: a row without a length takes the one its Source lists for the model.
+
+        A native CLI knows its models or keeps its own default. The Source is the one the Turn starts on; like a
+        row's own number, the length does not change when the gateway falls back within a request.
+        """
+        if launch.backend != "vibey" or launch.context_window is not None:
+            return launch
+        listed = await asyncio.to_thread(listed_context, source, launch.target_model)
+        return replace(launch, context_window=listed) if (listed or 0) >= _LISTED_CONTEXT_MIN else launch
+
     async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
 
@@ -1433,6 +1450,7 @@ class ModelHubRuntimeRouter:
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, resolution.source)
         frozen = await asyncio.to_thread(
             self.service.freeze_turn_hosted_tools, config,
             primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
@@ -1493,6 +1511,7 @@ class ModelHubRuntimeRouter:
         target_model = resolution.target_model
         source = resolution.source
         description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, source)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():

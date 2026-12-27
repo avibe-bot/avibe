@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 
 import type {
@@ -180,8 +180,10 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const BOT_SESSION = 'ses_pm';
+let room = testRoom('main', 'ses_pm');
+let BOT_SESSION = room.id;
 
 const idleTurnState: SessionRuntimeState = {
   in_flight: false,
@@ -218,6 +220,7 @@ function makeSession(id = BOT_SESSION): WorkbenchSession {
     updated_at: '2026-12-22T07:00:00Z',
     last_active_at: '2026-12-22T07:00:00Z',
     metadata: { kind: 'bot' },
+    ...room.fields,
   };
 }
 
@@ -331,7 +334,10 @@ function mountChat(route = `/chat/${BOT_SESSION}`) {
   );
 }
 
-describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => {
+describeInRooms('ChatPage revise-latest sends (held_revision + seen_revisions)', ['main', 'topic'], 'ses_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, (kind) => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.reviseLatest = true;
@@ -1304,7 +1310,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     },
   );
 
-  it('live revision_successor arriving in a running Turn keeps thinking dots and Stop, marks nothing read, and reflects later chosen lock', async () => {
+  it('live revision_successor arriving in a running Turn keeps the thinking dots of the main chat, marks nothing read, and reflects later chosen lock', async () => {
     const runningTurn: SessionRuntimeState = {
       ...idleTurnState,
       in_flight: true,
@@ -1343,14 +1349,15 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
     });
     const dotsBefore = view.container.querySelectorAll('.vr-typing-dot').length;
-    expect(dotsBefore).toBeGreaterThan(0);
+    // That its partner works is told in the main chat, not in a topic.
+    expect(dotsBefore > 0).toBe(kind === 'main');
 
     act(() => {
       mocks.events?.onMessageNew?.(successor);
     });
     await screen.findByText('Newer words');
     expect(view.container.querySelectorAll('.vr-typing-dot').length).toBe(dotsBefore);
-    expect(mocks.composer!.busy).toBe(true);
+    expect(mocks.composer!.busy).toBe(kind === 'main');
     expect(mocks.inbox.markRead).not.toHaveBeenCalled();
 
     // Chosen lock updated elsewhere keeps mint bubble and disables buttons.

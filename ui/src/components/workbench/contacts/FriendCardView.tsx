@@ -45,7 +45,8 @@ export interface FriendCardViewProps {
   now: number;
   resolveBotName: (handle: string) => string;
   botForHandle?: (handle: string) => Bot | undefined;
-  onSelectPartner?: (handle: string) => void;
+  /** Opens the letters between this friend and that partner. */
+  onOpenLetters?: (bot: string) => void;
   onEditFriend?: (input: {
     id: string;
     name?: string;
@@ -64,7 +65,7 @@ export function FriendCardView({
   now,
   resolveBotName,
   botForHandle,
-  onSelectPartner,
+  onOpenLetters,
   onEditFriend,
   onRemoveFriend,
   onBlockFriend,
@@ -120,10 +121,12 @@ export function FriendCardView({
   const blockConfirmTarget = cleanName ? `${cleanName} (${friend.address})` : friend.address;
   const monoTitle = !cleanName;
   const isOwnOtherAvibe = friend.same_owner === true;
+  const { outside } = friend;
 
   // 「我的另一台」 ONLY when `same_owner === true`; `null` never guesses ownership.
-  const kindLine =
-    friend.same_owner === true
+  const kindLine = outside
+    ? t('contacts.mailFriends.card.kindOutside')
+    : friend.same_owner === true
       ? t('contacts.mailFriends.card.kindOwn')
       : friend.same_owner === false
         ? t('contacts.mailFriends.card.kindOther', { avibe: friend.avibe })
@@ -142,7 +145,7 @@ export function FriendCardView({
     });
 
   const keySinceDate = formatShortLocalDate(friend.key_since, i18n.language, now);
-  const showKeyRow = friend.state === 'stopped' || Boolean(keySinceDate);
+  const showKeyRow = !outside && (friend.state === 'stopped' || Boolean(keySinceDate));
 
   const sinceDate = formatShortLocalDate(friend.since, i18n.language, now);
   let sinceLine: string;
@@ -291,10 +294,8 @@ export function FriendCardView({
                   }
                   title={partnerLabel}
                   line={line}
-                  onSelect={
-                    localBot && onSelectPartner ? () => onSelectPartner(localBot.handle) : undefined
-                  }
-                  hideChevron={!localBot || !onSelectPartner}
+                  onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
+                  hideChevron={!onOpenLetters}
                 />
               );
             })}
@@ -351,9 +352,25 @@ export function FriendCardView({
           </div>
         ) : null}
 
+        {outside ? (
+          <div className="flex items-center gap-3 px-3.5 py-2.5">
+            <span className="w-20 shrink-0 text-xs text-muted">{t('contacts.mailFriends.card.proofLabel')}</span>
+            <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
+              {t(
+                outside.proof === 'domain'
+                  ? 'contacts.mailFriends.card.proofDomain'
+                  : outside.proof === 'no_rule'
+                    ? 'contacts.mailFriends.card.proofNoRule'
+                    : 'contacts.mailFriends.card.proofNone',
+                { domain: friend.avibe },
+              )}
+            </span>
+          </div>
+        ) : null}
+
         <div className="flex items-center gap-3 px-3.5 py-2.5">
           <span className="w-20 shrink-0 text-xs text-muted">
-            {t('contacts.mailFriends.card.sinceLabel')}
+            {t(outside ? 'contacts.mailFriends.card.sinceOutsideLabel' : 'contacts.mailFriends.card.sinceLabel')}
           </span>
           <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
             {sinceLine}
@@ -435,7 +452,9 @@ export function FriendCardView({
               disabled={busy}
               onClick={() => void handleRemove()}
             >
-              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+              {isRemoving
+                ? t('contacts.mailFriends.card.removing')
+                : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
             </Button>
           ) : null}
           {canBlockFriend ? (

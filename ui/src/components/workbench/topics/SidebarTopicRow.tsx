@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useLatestRef } from '@/lib/useLatestRef';
@@ -182,6 +183,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     if (!isTouch) return;
     cancelLongPress();
     startRef.current = { x: event.clientX, y: event.clientY };
+    selectNothingWhileHeld(event);
 
     const onAnyScroll = () => cancelLongPress();
     window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });

@@ -198,7 +198,8 @@ def test_authorization_uses_exact_live_scope(engine, bot):
                  "slack::channel::A", "slack::channel::A::thread::T", "slack::user::B", "slack::user::C"):
         with pytest.raises(Refused, match="not_bound"):
             resolve(room)
-    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A"):
+    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A",
+                 "avibe::channel::top_" + "0" * 26):  # A room of the first topics, still in a partner's memory.
         with pytest.raises(Refused, match="invalid_room"):
             resolve(room)
     with engine.begin() as conn:

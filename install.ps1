@@ -319,17 +319,17 @@ function Get-UvPythonInstallMirror {
     if ((Test-Path Env:UV_PYTHON_INSTALL_MIRROR) -or (Test-Path Env:UV_PYTHON_DOWNLOADS_JSON_URL)) {
         return $null
     }
-    $version = try { (& uv --version 2>$null) -join " " } catch { "" }
-    if (-not ($version -match '^uv (\d+)\.(\d+)\.(\d+)') -or
+    $version = Invoke-NativeCommand -FilePath "uv" -Arguments @("--version")
+    if (-not $version.Success -or -not ($version.Stdout -match '^uv (\d+)\.(\d+)\.(\d+)') -or
         [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -ge [version]"0.10.8") {
         return $null
     }
 
     # uv resolves its own config files, so a Python source the user chose there
     # is kept. A config uv cannot load keeps uv's default too.
-    $settings = try { (& uv tool install --show-settings $PACKAGE_NAME 2>$null) -join "`n" } catch { "" }
-    if (-not $settings -or $LASTEXITCODE -ne 0 -or
-        $settings -match 'python_(install_mirror|downloads_json_url): Some\(') {
+    $settings = Invoke-NativeCommand -FilePath "uv" -Arguments @("tool", "install", "--show-settings", $PACKAGE_NAME)
+    if (-not $settings.Success -or -not $settings.Stdout -or
+        $settings.Stdout -match 'python_(install_mirror|downloads_json_url): Some\(') {
         return $null
     }
     return $ASTRAL_PYTHON_INSTALL_MIRROR
@@ -405,67 +405,36 @@ function Invoke-NativeCommand {
         }
     }
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-
+    # Windows PowerShell 5.1 turns redirected native stderr into ErrorRecords.
+    # Under Stop even a retention notice aborts an otherwise successful activation.
+    # Keep the call operator's argument boundaries and separate protocol stdout
+    # from diagnostics. Only the child exit code decides success.
+    $stdout = [System.Text.StringBuilder]::new()
+    $stderr = [System.Text.StringBuilder]::new()
+    $PSNativeCommandUseErrorActionPreference = $false
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 1  # A failed start must not reuse a previous zero.
     try {
-        # PowerShell's call operator preserves the argument vector. In
-        # contrast, Start-Process joins ArgumentList with spaces and loses the
-        # boundaries around paths containing whitespace.
-        & $FilePath @Arguments 1> $stdoutPath 2> $stderrPath
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                [void]$stderr.AppendLine($_.ToString())
+            } else {
+                [void]$stdout.AppendLine([string]$_)
+            }
+        }
         $exitCode = $LASTEXITCODE
-
-        $stdout = if (Test-Path $stdoutPath) { [System.IO.File]::ReadAllText($stdoutPath) } else { "" }
-        $stderr = if (Test-Path $stderrPath) { [System.IO.File]::ReadAllText($stderrPath) } else { "" }
-        $capturedOutput = @()
-
-        foreach ($streamOutput in @($stdout, $stderr)) {
-            $trimmedOutput = $streamOutput.Trim()
-            if ($trimmedOutput) {
-                $capturedOutput += $trimmedOutput
-            }
-        }
-
-        return @{
-            Success = ($exitCode -eq 0)
-            ExitCode = $exitCode
-            Stdout = $stdout.Trim()
-            Stderr = $stderr.Trim()
-            Output = ($capturedOutput -join [System.Environment]::NewLine).Trim()
-        }
     } catch {
-        $capturedOutput = @()
-        $stdout = ""
-        $stderr = ""
-
-        if (Test-Path $stdoutPath) {
-            $stdout = [System.IO.File]::ReadAllText($stdoutPath).Trim()
-            if ($stdout) { $capturedOutput += $stdout }
-        }
-        if (Test-Path $stderrPath) {
-            $stderr = [System.IO.File]::ReadAllText($stderrPath).Trim()
-            if ($stderr) { $capturedOutput += $stderr }
-        }
-
-        $errorText = ($_ | Out-String).Trim()
-        if ($errorText) {
-            $capturedOutput += $errorText
-        }
-        $capturedStderr = (($stderr, $errorText) | Where-Object { $_ }) -join [System.Environment]::NewLine
-
-        return @{
-            Success = $false
-            ExitCode = 1
-            Stdout = $stdout
-            Stderr = $capturedStderr
-            Output = ($capturedOutput -join [System.Environment]::NewLine).Trim()
-        }
-    } finally {
-        foreach ($path in @($stdoutPath, $stderrPath)) {
-            if (Test-Path $path) {
-                Remove-Item $path -Force -ErrorAction SilentlyContinue
-            }
-        }
+        [void]$stderr.AppendLine($_.ToString())
+        $exitCode = 1
+    }
+    $stdout = $stdout.ToString()
+    $stderr = $stderr.ToString()
+    return @{
+        Success = ($exitCode -eq 0)
+        ExitCode = $exitCode
+        Stdout = $stdout.Trim()
+        Stderr = $stderr.Trim()
+        Output = ($stdout + $stderr).Trim()
     }
 }
 
@@ -1366,7 +1335,8 @@ function Test-UvToolOwnsItsLaunchers {
 
 # Each live process that removal must wait for, as "pid command": one that runs
 # from, or names on its command line, a path about to be deleted. The
-# uninstaller's own process tree never counts.
+# uninstaller's own process tree never counts. Return the process record
+# instead of a match string when a possible worker's paths are unreadable.
 function Get-BlockingProcesses {
     param([string[]]$Paths)
 
@@ -1384,7 +1354,7 @@ function Get-BlockingProcesses {
     # CIM is the one source of command lines; without it nothing is removed.
     try {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
-            [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Text = "$($_.ExecutablePath) $($_.CommandLine)" }
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Row = $_ }
         })
     } catch {
         $processes = @()
@@ -1392,12 +1362,19 @@ function Get-BlockingProcesses {
     if ($processes.Count -eq 0) {
         throw "no process list is available"
     }
-    $parents = @{}
+    $byId = @{}
+    foreach ($process in $processes) { $byId[$process.Id] = $process }
+    # Windows recycles PIDs. A dead ancestor's PID may now belong to the
+    # very worker we must find. Break stale links before walking either way.
     foreach ($process in $processes) {
-        $parents[$process.Id] = $process.Parent
+        $parent = $byId[$process.Parent]
+        if ($parent -and (-not $parent.Row.CreationDate -or -not $process.Row.CreationDate -or
+            $parent.Row.CreationDate.ToUniversalTime() -gt $process.Row.CreationDate.ToUniversalTime())) {
+            $process.Parent = 0
+        }
     }
     $own = @{}
-    for ($id = $PID; $id -and -not $own.ContainsKey($id); $id = $parents[$id]) {
+    for ($id = $PID; $id -and $byId.ContainsKey($id) -and -not $own.ContainsKey($id); $id = $byId[$id].Parent) {
         $own[$id] = $true
     }
     $descendants = @{ $PID = $true }
@@ -1414,7 +1391,30 @@ function Get-BlockingProcesses {
         if ($own.ContainsKey($process.Id) -or $descendants.ContainsKey($process.Id)) {
             continue
         }
-        $text = $process.Text + " "
+        $row = $process.Row
+        $text = "$($row.ExecutablePath) $($row.CommandLine) "
+        if (-not $text.Trim()) {
+            # Protected system processes routinely omit both fields. Check
+            # ownership only for names that could be running the installation.
+            if ($row.Name -notmatch '^pythonw?[0-9.]*\.exe$' -and $row.Name -notin @(
+                'vibe.exe', 'vibe-remote.exe', 'avibe.exe', 'avibe-desktop.exe', 'avault.exe', 'uv.exe', 'uvx.exe',
+                'node.exe', 'esbuild.exe', 'opencode.exe', 'cloudflared.exe', 'claude.exe', 'codex.exe',
+                'cmd.exe', 'powershell.exe', 'pwsh.exe'
+            )) {
+                continue
+            }
+            try {
+                $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
+            } catch {
+                $owner = $null
+            }
+            # Only a known different owner rules the worker out.
+            if (-not $owner -or $owner.ReturnValue -ne 0 -or !$owner.Sid -or
+                $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                $process
+            }
+            continue
+        }
         foreach ($needle in $needles) {
             $at = $text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase)
             $found = $false
@@ -1423,7 +1423,7 @@ function Get-BlockingProcesses {
                 $at = $text.IndexOf($needle, $at + 1, [System.StringComparison]::OrdinalIgnoreCase)
             }
             if ($found) {
-                "$($process.Id) $($process.Text.Trim())"
+                "$($process.Id) $($text.Trim())"
                 break
             }
         }
@@ -1773,18 +1773,34 @@ function Uninstall-Avibe {
     if ($Purge -or (-not $stopped -and -not $desktopRunsHome)) {
         $doomed += @($runtimeHome) + @($unlinkedData)
     }
-    # Children of a stopped service can take a moment to exit.
-    for ($attempt = 1; $attempt -le 6; $attempt++) {
+    # Wait for children to exit. One incomplete snapshot must not authorize
+    # deletion, even when the first clear look is the last scheduled check.
+    $clear = $false
+    for ($attempt = 1; ; $attempt++) {
         try {
             $running = @(Get-BlockingProcesses -Paths $doomed)
         } catch {
             Write-Warning "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
             return 1
         }
-        if ($running.Count -eq 0 -or $attempt -eq 6) {
-            break
+        if ($running.Count -eq 0) {
+            if ($clear) { break }
+            $clear = $true
+        } else {
+            if ($attempt -ge 6) { break }
+            $clear = $false
         }
         Start-Sleep -Seconds 1
+    }
+    $unreadable = @($running | Where-Object { $_ -isnot [string] })
+    if ($unreadable.Count) {
+        Write-Warning "The uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
+        foreach ($item in $unreadable) { Write-Host "  pid $($item.Id) $($item.Row.Name)" }
+        $running = @($running | Where-Object { $_ -is [string] })
+        if (-not $running.Count) {
+            Write-Host "  Stop them, then run the uninstall again."
+            return 1
+        }
     }
     if ($running.Count -gt 0) {
         Write-Warning "These processes still use what the uninstall would delete, so nothing was removed:"

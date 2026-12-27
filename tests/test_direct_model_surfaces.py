@@ -100,7 +100,10 @@ def test_surfaces_follow_the_accounts_inventory_and_keep_removals(owner, monkeyp
     client, headers = owner
     monkeypatch.setattr(api, "codex_agents", lambda cwd: {"ok": True, "agents": []})
     account = {"id": None}
-    monkeypatch.setattr(direct_inventory_identity, "inventory_identity", lambda backend, config, cwd=None: account["id"])
+    monkeypatch.setattr(
+        direct_inventory_identity, "inventory_scope",
+        lambda backend, config, cwd=None: account["id"] and direct_inventory_identity.NativeScope(account["id"], "", "native"),
+    )
     db = paths.get_sqlite_state_path()
     publish_inventory(
         "codex",

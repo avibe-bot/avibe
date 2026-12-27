@@ -1,9 +1,11 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { isContextReturnedNotice, isConversationResetNotice } from './chatMessageTypes';
 import {
   mergeReadRow,
   patchReadProvenance,
   preserveProvenanceOnReplacement,
   revisionOf,
+  withoutReturnedWords,
 } from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
@@ -161,7 +163,7 @@ export const insertMessageOrdered = (
     const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
     if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
-    next[existingIndex] = msg;
+    next[existingIndex] = withoutReturnedWords(held, msg);
     next.sort(byCreatedThenId);
     return next;
   }
@@ -183,10 +185,18 @@ export const insertMessageOrdered = (
 export const reconcileWorkbenchClaimedDeliveries = (
   existing: WorkbenchMessage[],
   incoming: WorkbenchMessage[],
+  held: readonly WorkbenchMessage[] = [],
 ): WorkbenchMessage[] => {
   const incomingById = new Map(incoming.map((message) => [message.id, message]));
+  // A line about what the partner remembers goes when that is no longer true: also from a page that missed it.
+  // ``held`` is what the page showed when the read began. A line that came since is not in the read, and stays.
+  const mayBeGone = (message: WorkbenchMessage) => (
+    (isConversationResetNotice(message) || isContextReturnedNotice(message))
+    && held.some((row) => row.id === message.id)
+    && (incoming.length === 0 || byCreatedThenId(incoming[0], message) <= 0)
+  );
   const reconciled = existing.flatMap((message) => {
-    if (!isWorkbenchClaimedDelivery(message)) return [message];
+    if (!isWorkbenchClaimedDelivery(message) && !mayBeGone(message)) return [message];
     const replacement = incomingById.get(message.id);
     return replacement ? [replacement] : [];
   });

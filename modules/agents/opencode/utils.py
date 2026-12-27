@@ -534,40 +534,6 @@ _CLAUDE_OPUS_ALIASES = {"opus", "opus[1m]"}
 _CLAUDE_SONNET_ALIASES = {"sonnet", "sonnet[1m]"}
 
 
-def _supports_claude_xhigh_reasoning(target_model: Optional[str]) -> bool:
-    normalized_model = (target_model or "").strip().lower()
-    if not normalized_model:
-        return False
-    return (
-        normalized_model in _CLAUDE_OPUS_ALIASES
-        or normalized_model in _CLAUDE_SONNET_ALIASES
-        or normalized_model.startswith("claude-opus-5")
-        or normalized_model.startswith("claude-opus-4-7")
-        or normalized_model.startswith("claude-opus-4-8")
-        or normalized_model.startswith("claude-sonnet-5")
-        or normalized_model == "fable"
-        or normalized_model.startswith("claude-fable-5")
-    )
-
-
-def _supports_claude_max_reasoning(target_model: Optional[str]) -> bool:
-    normalized_model = (target_model or "").strip().lower()
-    if not normalized_model:
-        return False
-    return (
-        normalized_model in _CLAUDE_OPUS_ALIASES
-        or normalized_model in _CLAUDE_SONNET_ALIASES
-        or normalized_model.startswith("claude-opus-5")
-        or normalized_model.startswith("claude-opus-4-6")
-        or normalized_model.startswith("claude-opus-4-7")
-        or normalized_model.startswith("claude-opus-4-8")
-        or normalized_model.startswith("claude-sonnet-5")
-        or normalized_model.startswith("claude-sonnet-4-6")
-        or normalized_model == "fable"
-        or normalized_model.startswith("claude-fable-5")
-    )
-
-
 def supports_claude_1m_context(target_model: Optional[str]) -> bool:
     normalized_model = (target_model or "").strip().lower()
     if not normalized_model:
@@ -620,23 +586,10 @@ def build_codex_reasoning_options(reasoning_efforts: Optional[List[str]] = None)
     return options
 
 
-def build_claude_reasoning_options(
-    target_model: Optional[str],
-    reasoning_efforts: Optional[List[str]] = None,
-) -> List[Dict[str, str]]:
-    """Return the canonical Claude reasoning-effort option list for a model.
+def build_claude_reasoning_options(reasoning_efforts: Optional[List[str]] = None) -> List[Dict[str, str]]:
+    """The effort options of a Claude model that states ``reasoning_efforts``, or the ones every model has if none does."""
 
-    Claude currently supports `low` / `medium` / `high` broadly. Newer
-    Opus 4.7, Opus 4.8, Opus 5, and Sonnet 5 models add `xhigh`; those
-    models plus Opus 4.6 and Sonnet 4.6 also support `max`.
-    """
-
-    efforts = list(reasoning_efforts) if reasoning_efforts is not None else list(_CLAUDE_REASONING_EFFORTS)
-    if reasoning_efforts is None:
-        if _supports_claude_xhigh_reasoning(target_model):
-            efforts.append("xhigh")
-        if _supports_claude_max_reasoning(target_model):
-            efforts.append("max")
+    efforts = reasoning_efforts if reasoning_efforts is not None else _CLAUDE_REASONING_EFFORTS
 
     options: List[Dict[str, str]] = [{"value": "__default__", "label": "(Default)"}]
     seen: set[str] = set()
@@ -674,13 +627,15 @@ def resolve_model_reasoning_options(
 
 
 def normalize_claude_reasoning_effort(
-    target_model: Optional[str],
     effort: Optional[str],
     reasoning_efforts: Optional[List[str]] = None,
 ) -> Optional[str]:
-    """Return a Claude effort only when it is valid for the target model."""
+    """The effort a Claude launch sends: as chosen, unless the model is known not to offer it.
 
-    if not effort:
-        return None
-    allowed = {item["value"] for item in build_claude_reasoning_options(target_model, reasoning_efforts)}
+    Off is a declaration of the model's, never a guess.
+    """
+
+    if not effort or (reasoning_efforts is None and effort != "none"):
+        return effort or None
+    allowed = {item["value"] for item in build_claude_reasoning_options(reasoning_efforts)}
     return effort if effort in allowed else None

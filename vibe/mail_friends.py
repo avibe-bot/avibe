@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 from config.v2_config import V2Config
 from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
 from core.mail import MailError, MailStore
-from core.mail_friends import Friends
+from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
 from core.mail_pins import Binding
 from core.mail_relay import Failure, Relay, RelayError
@@ -122,12 +122,12 @@ def propose(store: MailStore, session_id: str, args) -> dict:
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        history = action in ("list", "quiet", "letter")
+        history = action in ("list", "quiet", "letter", "read", "strangers", "stranger")
         with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
             cloud, status = resolve_remote_access(config)
@@ -143,13 +143,21 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def run():
         with admitted() as (conn, book, scope, epoch):
-            if action in ("quiet", "letter"):
-                if action == "letter":
+            if action in ("quiet", "letter", "strangers", "stranger"):
+                if action in ("letter", "stranger"):
                     settings.validate(action, data)
-                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"))
+                strangers = action.startswith("stranger")
+                if strangers and not mail_names.strangers_released(conn):
+                    raise MailError("not_offered")
+                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"), strangers=strangers)
+            if action == "read":
+                settings.validate(action, data)
+                return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))
             if reading:
                 return settings.read(conn, book, count=action == "count")
             settings.validate(action, data)
+            if action == "find" and (ordinary := settings.find_outside(conn, book, data)):
+                return ordinary
             target = settings.target(conn, book, action, data)
             if action == "find":
                 if known := settings.find(conn, book, target.label):
@@ -170,8 +178,10 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("self")
             if action == "find":
                 with admitted(expected=scope) as (conn, book, _, _):
-                    return settings.find(conn, book, target.label, peer.instance_id) or dict(
-                        result="found", avibe=peer.label, same_owner=same_owner)
+                    if known := settings.find(conn, book, target.label, peer.instance_id):
+                        return known
+                    former = dict(former=True) if another(conn, book.scope, peer.label, peer.instance_id) else {}
+                    return dict(result="found", avibe=peer.label, same_owner=same_owner, **former)
 
         def apply():
             with admitted(write=True, expected=scope) as (conn, book, _, _):

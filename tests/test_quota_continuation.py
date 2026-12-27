@@ -792,7 +792,7 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
     def insert(conn, key, source, authority):
         snapshot = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author=source,
                                           source=source, message_type=source, text=key,
-                                          metadata={"resource_user_context": authority})
+                                          metadata={"resource_user_context": authority} if authority else {})
         return store.insert_delivery(conn, delivery_id=key, session_id=SID, priority="p3", state="queued",
                                      snapshot=snapshot, dispatch_text=key)
 

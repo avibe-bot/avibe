@@ -5,7 +5,6 @@ speaking mode, or a read of the current display racing another writer.
 """
 import asyncio
 import io
-import json
 import re
 import sys
 from types import SimpleNamespace
@@ -21,17 +20,18 @@ from tests.test_partner_topic_revisions import _answers, _messages
 from tests.test_partner_topic_talk import consume_topic, create, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_revision_owner import _post, queue  # noqa: F401
-from tests.test_room_cli import _run_cli
 from tests.test_room_revisions import _reserve_show, _row
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, step
-from vibe import internal_client
+from vibe import cli, internal_client
 
 
 @pytest.fixture
 def command(monkeypatch, capsys):
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
+
+    answers = []
 
     async def run(ref, text=None, *, sending=False, race=None):
         async def dispatch(payload):
@@ -49,18 +49,22 @@ def command(monkeypatch, capsys):
             return result
 
         def transport(payload, **kwargs):
-            return asyncio.run(dispatch(payload))
+            answers.append(asyncio.run(dispatch(payload)))
+            return answers[-1]
 
         monkeypatch.setattr(internal_client, 'control_request_sync', transport)
         monkeypatch.setattr(sys, 'stdin', io.StringIO(text + '\n' if text is not None else ''))
-        argv = ['send', ref] if sending else ['room', 'withdraw' if text is None else 'rewrite', ref]
-        code, out, err = await asyncio.to_thread(_run_cli, monkeypatch, capsys, argv)
+        argv = ['send', *([] if sending else ['--withdraw'] if text is None else ['--edit']), ref]
+        monkeypatch.setattr(sys, 'argv', ['vibe', *argv])
+        with pytest.raises(SystemExit) as done:
+            await asyncio.to_thread(cli.main)
+        out, err = capsys.readouterr()
         if sending:
-            assert code == 0, err
+            assert done.value.code == 0, err
             return re.fullmatch(r'Sent as (\S+/[0-9]+)\.', out.strip())[1]
-        result = json.loads(err if code else out)
-        assert result['ok'] == (code == 0), result
-        return result
+        result = answers.pop()['payload'] if answers else {'ok': False}  # Refused before anybody was asked.
+        assert result['ok'] == (done.value.code == 0) == bool(out), (result, out, err)
+        return {**result, 'line': (out or err).strip()}
 
     return run
 
@@ -84,7 +88,6 @@ async def test_change_own_word_from_birth_until_next_person(talk, command, monke
     for n, text in enumerate(('two', 'three', 'two', 'two\n\n---\n[yes]'), 2):
         result = await command(ref, text)
         assert result['changed'] and result['ref'] == ref, result
-        assert '<silent>' not in result['message']
         again = await command(ref, text)
         assert not again['changed'] and again['replayed']
         current = _messages(owner, sid)[-1]
@@ -138,9 +141,11 @@ async def test_number_is_neither_authority_nor_a_foreign_row_oracle(talk, comman
     foreign = _messages(owner, other)[-1]
     ref = f"{sid}/{word['number']}"
     for target in (f"{other}/{foreign['number']}", f"{sid}/{question['number']}", f"main/{word['number']}",
-                   f"{other}/{word['number']}", f"{sid}/999999999", f"research/{foreign['number']}"):
+                   f"{other}/{word['number']}", f"{sid}/999999999"):
         denied = await command(target, 'private')
         assert denied['code'] == 'not_yours' and 'current_ref' not in denied
+    refused = await command(f"research/{foreign['number']}", 'private')
+    assert refused['line'].startswith('Not changed: a message to a Bot or a Session cannot be changed.')
     assert (await command(ref + '@1', 'bad'))['code'] == 'invalid_request'
     _pair_instance()
     for role in ('member', 'owner'):

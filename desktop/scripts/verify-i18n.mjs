@@ -11,6 +11,7 @@ const expectedNoticeCodes = [
   'device_recovery_failed',
   'external_service_unavailable',
   'insufficient_disk_space',
+  'interrupted_first_start',
   'invalid_origin',
   'launcher_exited',
   'partial_cut_record_conflict',

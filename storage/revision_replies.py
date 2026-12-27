@@ -26,11 +26,9 @@ class ReservationFailed(RuntimeError):
 def admission(session_id: str, authority, held: object) -> Admission | None:
     if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
         return None
-    from vibe.authorization import InstanceAuthorizationError, require_room_owner
+    from vibe.authorization import manages
 
-    try:
-        require_room_owner(authority)
-    except InstanceAuthorizationError:
+    if not manages(authority):
         return None
     return Admission(session_id, held)
 
@@ -53,6 +51,29 @@ def _origin(display):
     # Restores always record the resolved origin, never a chain of references.
     ref = display.get('frozen_from')
     return int(ref.rsplit('@', 1)[1]) if ref else display['revision']
+
+
+def wordings(conn: Connection, sid: str, mid: str, revision: int, limit: int):
+    """Seek past the whole suffix of holds and retries, which are not partner edits."""
+    with message_revisions.optional(conn):
+        current = _snapshot(conn, sid, mid, revision)
+        if not current:
+            return [], 0
+        origin = _origin(current)
+        if not 1 < origin <= revision:
+            return [], 0
+        # A freeze precludes further edits. Seek from its resolved origin and use the small
+        # command receipts to exclude withdrawals without decoding old message bodies.
+        authored = ''' FROM message_revisions WHERE message_id=? AND author_session_id=? AND revision<=?
+            AND (revision=1 OR (op_key IS NOT NULL AND json_extract(receipt_json,'$.withdrawn')=0))'''
+        rows = conn.exec_driver_sql('SELECT revision, at, display_json' + authored + ' ORDER BY revision DESC LIMIT ?',
+                                    (mid, sid, origin, limit)).all()
+        if rows and rows[0].revision == origin:
+            earlier = 0
+            if len(rows) == limit and rows[-1].revision > 1:
+                earlier = conn.exec_driver_sql('SELECT count(*)' + authored, (mid, sid, rows[-1].revision - 1)).scalar_one()
+            return rows, len(rows) + earlier
+    return [], 0
 
 
 def _visible(conn, sid, mid, author, cut, *, pending=False):

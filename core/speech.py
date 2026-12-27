@@ -11,12 +11,14 @@ from sqlalchemy.engine import Connection
 
 from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
+from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
+from vibe.i18n import t
 
 #: Words said inside a write transaction, published once it committed.
 SPOKEN = 'spoken_words'
@@ -125,8 +127,16 @@ def publish(engine, row) -> None:
     """After commit: the word itself, the chat's place in the list, unread and push."""
     from core import message_mirror
 
+    if 'reopened' in row:
+        message_mirror._publish_event('session.activity', row['reopened'])
+        return
     sid = row['session_id']
     message_mirror._publish_session_message(row)
+    if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
+        # The line about a new topic. The topic's row in the list comes before its words.
+        topic = row['content']['references'][0]['session_id']
+        message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
+        return
     message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
     try:
         with engine.connect() as conn:
@@ -152,9 +162,39 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
     return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers)
 
 
+def opened(conn, caller, text, key) -> Spoken | None:
+    """The first words of a topic this very request opened before. Their address is found by the key alone."""
+    topic = conn.exec_driver_sql('SELECT receiver_session_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?',
+                                 (key, caller.session_id)).scalar()
+    return prior(conn, caller, topic, None, text, key) if topic else None
+
+
+def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: str | None, text: str, key: str, *,
+               language: str = 'en', **words) -> Spoken:
+    """A partner opens a topic with its first words. Whatever refuses the words leaves no topic behind."""
+    from storage.workbench_sessions_service import create_partner_topic
+
+    reserve_write_lock(conn)
+    if saved := opened(conn, caller, text, key):
+        return saved
+    sid = create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, caller.session_id), title=title,
+                               project_id=project_id, opened_from=None, title_source='agent')
+    # Its main chat says so in one quiet line. Which topic it is stands in the reference alone, which only who may
+    # read the topic is given: not everybody who reads that chat may.
+    line = messages_service.append(
+        conn, scope_id=None, session_id=caller.session_id, platform='avibe', author='system', message_type='notify',
+        text=t('partnerTopic.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
+        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT})
+    conn.info[SPOKEN].append(line)
+    return speak(conn, caller, sid, None, text, key, **words)
+
+
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
-          key: str, *, prepared=None, quick_replies=True) -> Spoken:
-    """Say something in one of the partner's rooms. Use run_update_event_transaction."""
+          key: str, *, prepared=None, quick_replies=True, reopen=False) -> Spoken:
+    """Say something in one of the partner's rooms. Use run_update_event_transaction.
+
+    An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
+    """
     reserve_write_lock(conn)
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
@@ -179,7 +219,15 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     _live(conn, turn, caller)
     if not main:
         if binding.status != 'active':
-            raise RoomRefused('room_archived', address=address)
+            from storage.topic_list import put_away_for
+            from storage.workbench_sessions_service import reopen_topic
+            from vibe.authorization import default_authorization_context
+
+            reader = default_authorization_context()
+            if not reopen or not (back := reopen_topic(conn, sid, reader)):
+                raise RoomRefused('room_archived', **(put_away_for(conn, reader, [sid]) or [{'address': address}])[0])
+            conn.info[SPOKEN].append({'reopened': {'session_id': sid, 'event': 'restored', **{
+                key: back[key] for key in ('scope_id', 'project_id', 'visibility')}}})
         if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
@@ -187,11 +235,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         raise RoomRefused('room_too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)
     if strip_silent_blocks(text) != text:
         raise RoomRefused('room_silent')
-    parsed = process_reply(text, keep_file_links=True, include_quick_replies=quick_replies)
+    parsed = process_reply(without_citation_markers(text), keep_file_links=True, include_quick_replies=quick_replies)
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     if not parsed.text.strip():
-        raise RoomRefused('empty_message')
+        raise RoomRefused('room_nothing_to_show')
     for link in parsed.files:
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')

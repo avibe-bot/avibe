@@ -75,6 +75,16 @@ describe('SearchPalette owner and presentation lifetime', () => {
     expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');
   });
 
+  it('calls a topic ended, and only a Session archived', async () => {
+    i18n.addResource('en', 'translation', 'archived.title', 'Ended'); // Its word while topics are on.
+    const [session] = results.sessions;
+    api.searchMessages.mockResolvedValue({ sessions: [{ ...session, session_id: 'topk7m2x9qf4c' }, session] });
+    render(view(true, true, vi.fn()));
+    fireEvent.change(queryInput(), { target: { value: '星河' } });
+    await screen.findByText('Ended');
+    expect(screen.getAllByText('Archived')).toHaveLength(1);
+  });
+
   it('retires a pending fetch with the presentation and ignores its late result', async () => {
     let release!: (value: typeof results) => void;
     api.searchMessages.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));

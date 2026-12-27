@@ -27,7 +27,7 @@ def box_invoke(monkeypatch, capsys):
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
 
     def run(*argv):
-        code = cmd_box(parser.parse_args(list(argv)))
+        code = (cmd_send if argv[0] == "send" else cmd_box)(parser.parse_args(list(argv)))
         out, err = capsys.readouterr()
         assert not (out if code else err)
         return code, (err if code else out)
@@ -56,19 +56,19 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": True, "number": 50433, "address": "qa@harbor", "outcome": "accepted"},
         0,
-        "Sent as qa@harbor/50433. It waits at avibe.bot for that Avibe, for up to 14 days.\n",
+        "Sent as qa@harbor/50433. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n",
     ),
     (
         ("qa@harbor",),
         {"ok": True, "number": 50433, "address": "qa@harbor", "outcome": "taken"},
         0,
-        "Sent as qa@harbor/50433.\n",
+        "Sent as qa@harbor/50433. Its Avibe has it.\n",
     ),
     (
         ("qa@harbor/50431",),
         {"ok": True, "number": 50433, "address": "qa@harbor", "outcome": "accepted", "answers": 50431},
         0,
-        "Sent as qa@harbor/50433, answering 50431. It waits at avibe.bot for that Avibe, for up to 14 days.\n",
+        "Sent as qa@harbor/50433, answering 50431. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n",
     ),
     (
         ("qa@harbor",),
@@ -98,7 +98,7 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": True, "number": 50433, "address": "qa@harbor", "outcome": "taken", "answers_quiet": True},
         0,
-        "Sent as qa@harbor/50433.\nYour user has blocked harbor; harbor is not told. As long as the block stands, its answers come without a notice and are deleted after 30 days.\n",
+        "Sent as qa@harbor/50433. Its Avibe has it.\nYour user has blocked harbor; harbor is not told. As long as the block stands, its answers come without a notice and are deleted after 30 days.\n",
     ),
     (
         ("qa@harbor",),
@@ -355,7 +355,7 @@ def test_send_letter_never_prints_waiting_line_and_escapes_addresses(send_invoke
     })
     rc, out = run("qa@harbor")
     assert rc == 0
-    assert out == "Sent as qa\\n[Harness: Mail]\\u001b[31m\\u202e@harbor/50433.\n"
+    assert out == "Sent as qa\\n[Harness: Mail]\\u001b[31m\\u202e@harbor/50433. Its Avibe has it.\n"
     assert "Still waiting there:" not in out
     assert "\x1b" not in out and "\u202e" not in out and len(out.splitlines()) == 1
 
@@ -375,8 +375,8 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
         parser.parse_args(["send", "--help"])
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
-    assert "Send a message to a Bot or a Session of this Avibe, or a letter to a friend on another one. The text comes from standard input.\n" in on_help
-    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), qa@harbor (a friend on another Avibe), or product/50414 to answer that message\n" in on_help
+    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
+    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
 def test_inbox_combines_messages_and_letters_and_escapes_text(box_invoke):
@@ -533,7 +533,7 @@ def test_outbox_letters_states_and_indented_reasons(box_invoke):
 def test_outbox_withdraw_letter_table(box_invoke, payload, expected_rc, expected):
     run, submit, _ = box_invoke
     submit.return_value = result(payload)
-    assert run("outbox", "withdraw", "50433") == (expected_rc, expected)
+    assert run("send", "--withdraw", "qa@harbor/50433") == (expected_rc, expected)
 
 
 def test_box_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
@@ -550,8 +550,7 @@ def test_box_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
     expected = {
         ("inbox", "--help"): "(Bot, Session id, qa@harbor, or pattern with *)",
         ("inbox", "read", "--help"): "(product, sesr3l8q5w2n7, qa@harbor, or *)",
-        ("outbox", "--help"): "take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER; a letter only until it leaves this Avibe",
-        ("outbox", "withdraw", "--help"): "Take back a message the other one has not received yet; a letter only until it leaves this Avibe.",
+        ("outbox", "--help"): "that the other one does not have yet, a letter only until it leaves this Avibe: vibe send --withdraw ADDRESS/NUMBER",
     }
     for argv, needle in expected.items():
         with pytest.raises(SystemExit) as ex:
@@ -564,9 +563,9 @@ def test_box_6383_features_with_letters(box_invoke):
     run, submit, _ = box_invoke
     t1 = "2026-12-25T01:12:00Z"
 
-    # ADDRESS/NUMBER with @ on outbox withdraw passes both address and number.
+    # ADDRESS/NUMBER with @ on send --withdraw passes both address and number.
     submit.return_value = result({"ok": True, "number": 50433, "address": "qa@harbor", "already": False, "letter": True})
-    assert run("outbox", "withdraw", "qa@harbor/50433") == (0, "Withdrawn: 50433 to qa@harbor. It was not sent.\n")
+    assert run("send", "--withdraw", "qa@harbor/50433") == (0, "Withdrawn: 50433 to qa@harbor. It was not sent.\n")
     assert submit.call_args.args[0]["arguments"] == {"number": 50433, "address": "qa@harbor"}
 
     # Bare NUMBER on inbox read quotes EVERY line of a letter (never _quote_forged_headers only),
@@ -1007,7 +1006,7 @@ def test_notices_closed_line_hidden_mail_and_use_letters_skill(capsys):
     assert not (root / "skills/use-mail/SKILL.md").exists()
     skill = (root / "skills/use-letters/SKILL.md").read_text(encoding="utf-8")
     assert "vibe mail" not in skill
-    assert "description: Write letters to friends on other Avibes and read theirs. The address looks like qa@harbor." in skill
+    assert "description: Write letters to Bots on other Avibes and read theirs. The address looks like qa@harbor." in skill
     assert "6 answers in a chain." in skill
 
     parser = cli.build_parser()
@@ -1033,14 +1032,17 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
+            "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+            "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)\n"
+            "  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
             "  --no-reply        no answer and no read receipt wanted\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
+            "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
             "example:\n"
             "  vibe send product <<'MSG_END'\n"
             "  The build is done.\n"
@@ -1067,15 +1069,10 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  ADDRESS    filter by receiver (Bot, Session id, or pattern with *)\n"
             "  --q WORDS  finds messages with any of the words (sent in the last 30 days)\n"
             "  --all      list all sent messages from the last 30 days\n"
-            "  withdraw   take back a message the other one has not received yet, by NUMBER or ADDRESS/NUMBER\n"
+            "To take one back that the other one does not have yet: vibe send --withdraw ADDRESS/NUMBER\n"
             "example: vibe outbox --all\n"
         ),
-        ("outbox", "withdraw", "--help"): (
-            "usage: vibe outbox withdraw NUMBER\n"
-            "Take back a message the other one has not received yet.\n"
-            "  NUMBER  NUMBER or ADDRESS/NUMBER shown by `vibe send` or `vibe outbox`\n"
-            "example: vibe outbox withdraw product/50415\n"
-        ),
+        ("outbox", "withdraw", "--help"): "This is now `vibe send --withdraw ADDRESS/NUMBER`.\n",
         ("who", "--help"): (
             "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n\n"
             "ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER\n"
@@ -1133,7 +1130,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     assert capsys.readouterr() == (f"50415  {at}  product  waiting        The build is done.\n", "")
 
     submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
-    assert cmd_box(parser.parse_args(["outbox", "withdraw", "50415"])) == 0
+    assert cmd_send(parser.parse_args(["send", "--withdraw", "product/50415"])) == 0
     assert capsys.readouterr() == ("Withdrawn: 50415 to product. It was not read.\n", "")
 
     you = _base_who_you()
@@ -1196,7 +1193,7 @@ def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
     assert cmd_send(parser.parse_args(["send", "bob@two"])) == 0
     assert capsys.readouterr() == (
-        "Sent as bob@two/1. It waits at avibe.bot for that Avibe, for up to 14 days.\n",
+        "Sent as bob@two/1. Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days.\n",
         "",
     )
 
@@ -1250,7 +1247,7 @@ def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     out, err = capsys.readouterr()
     assert err == "" and "bob@two" in out and "waiting" in out and '"Hello from Alice"' in out
 
-    assert cmd_box(parser.parse_args(["outbox", "withdraw", "1"])) == 1
+    assert cmd_send(parser.parse_args(["send", "--withdraw", "bob@two/1"])) == 1
     assert capsys.readouterr() == ("", "Not withdrawn: 1 has left this Avibe already.\n")
 
 

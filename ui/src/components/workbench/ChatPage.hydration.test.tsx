@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { BrowserRouter, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import type { TurnActivityGroupWire } from '../../lib/agentActivity';
 import type { ModelRecoveryState, SessionRuntimeState } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => ({
     listInbox: vi.fn(),
     markSessionRead: vi.fn(),
   },
+  // The same server for topics, while the tests run in one.
+  served: null as unknown,
   // The real Inbox provider, for the tests that hold ChatPage to its unread state.
   realInbox: false,
   events: null as null | {
@@ -60,10 +62,11 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../context/ApiContext', () => ({
-  useApi: () => mocks.api,
+  useApi: () => mocks.served ?? mocks.api,
 }));
 
-vi.mock('../../context/ToastContext', () => ({
+vi.mock('../../context/ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../context/ToastContext')>()),
   useToast: () => ({ showToast: vi.fn() }),
 }));
 
@@ -88,6 +91,18 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
 vi.mock('../../context/ComposerBridgeContext', () => ({
   useRegisterComposerTarget: vi.fn(),
 }));
+
+// The partner of a topic, with its details shown.
+vi.mock('../../context/BotsContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../context/BotsContext')>();
+  const cso = { handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: false };
+  return {
+    ...actual,
+    useBots: () => (mocks.served
+      ? { ...actual.useBots(), enabled: true, loaded: true, listed: true, canManage: true, bots: [cso], botForHandle: () => cso }
+      : actual.useBots()),
+  };
+});
 
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
@@ -142,6 +157,7 @@ vi.mock('./Composer', () => ({
 }));
 
 import { ChatPage } from './ChatPage';
+import { asTopics, describeInRooms } from './rooms.testkit';
 import { WorkbenchInboxProvider } from '../../context/WorkbenchInboxProvider';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import type { InboxSession, WorkbenchEventHandlers } from '../../context/ApiContext';
@@ -227,7 +243,25 @@ const SessionSwitcher = ({ sessionId = 'session-running', label = 'switch chat',
   return <button type="button" onClick={() => navigate({ pathname: `/chat/${sessionId}`, search })}>{label}</button>;
 };
 
-describe('ChatPage transcript hydration', () => {
+/** A topic says whom the first message is for. */
+let nothingYet = '';
+
+describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso', (room) => {
+  const topic = room.kind === 'topic';
+  mocks.served = topic ? asTopics(mocks.api) : null;
+  nothingYet = topic ? 'bots.conversation.emptyTitle' : 'chat.transcriptEmpty';
+}, (kind) => {
+  // That a partner works, and its steps, stand in its main chat alone: a topic offers to stop it and shows no more.
+  const itsWork = it.skipIf(kind === 'topic');
+  const itsWorks = describe.skipIf(kind === 'topic');
+  const atWork = () => {
+    if (kind !== 'topic') return mocks.composer?.busy;
+    expect(mocks.composer?.busy).toBe(false);
+    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+    const offered = screen.queryByRole('button', { name: 'chat.stopNow' }) !== null;
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    return offered;
+  };
   let sessionRow: Deferred<{ id: string }>;
   let bootstrap: Deferred<never>;
 
@@ -738,7 +772,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.queryByText('chat.queue.sendStatusUnknown')).toBeNull();
     expect(screen.queryByText('chat.queue.sendFailed')).toBeNull();
     expect(screen.getByText(queued.text)).toBeTruthy();
-    expect(mocks.composer?.busy).toBe(true);
+    expect(atWork()).toBe(true);
     const button = screen.getByRole('button', {
       name: newerSend ? 'chat.queue.sendingNow' : 'chat.queue.sendNow',
     }) as HTMLButtonElement;
@@ -824,7 +858,7 @@ describe('ChatPage transcript hydration', () => {
     }
     const retryButton = await screen.findByRole('button', { name: 'chat.queue.sendNow' });
     expect((retryButton as HTMLButtonElement).disabled).toBe(false);
-    expect(mocks.composer?.busy).toBe(failure === 'stop_failed' || state === 'superseded');
+    expect(atWork()).toBe(failure === 'stop_failed' || state === 'superseded');
     expect(mocks.api.sendQueuedNow).toHaveBeenCalledTimes(1);
     expect(mocks.api.cancelSession).not.toHaveBeenCalled();
   });
@@ -977,7 +1011,7 @@ describe('ChatPage transcript hydration', () => {
     await act(async () => sessionRow.resolve({ id: 'session-new' }));
 
     expect(screen.getByText('common.loading')).toBeTruthy();
-    expect(screen.queryByText('chat.transcriptEmpty')).toBeNull();
+    expect(screen.queryByText(nothingYet)).toBeNull();
   });
 
   // A notification can outlive its chat; its tap must not strand the reader on
@@ -1063,7 +1097,7 @@ describe('ChatPage transcript hydration', () => {
     await act(async () => staleBootstrap.resolve(bootstrapPayload('session-new')));
 
     expect(screen.getByText('common.loading')).toBeTruthy();
-    expect(screen.queryByText('chat.transcriptEmpty')).toBeNull();
+    expect(screen.queryByText(nothingYet)).toBeNull();
   });
 
   it('removes a retired claimed Delivery projection during reconnect recovery', async () => {
@@ -1150,7 +1184,7 @@ describe('ChatPage transcript hydration', () => {
       messages: [projected],
     }));
 
-    await waitFor(() => expect(screen.getByText('chat.transcriptEmpty')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(nothingYet)).toBeTruthy());
     expect(screen.queryByText(projected.text)).toBeNull();
   });
 
@@ -1174,7 +1208,8 @@ describe('ChatPage transcript hydration', () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.events).not.toBeNull());
+    // Only once it has loaded does a topic know whose queue is meant.
+    await waitFor(() => expect(screen.queryByText('common.loading')).toBeNull());
     act(() => {
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
@@ -1206,9 +1241,11 @@ describe('ChatPage transcript hydration', () => {
 
     await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledTimes(1));
     await act(async () => mocks.events?.onQueueUpdated({ session_id: 'session-new' }));
-    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(1);
+    // A topic learns from its row whose queue that was, and reads it then.
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(mocks.served ? 0 : 1);
 
     await act(async () => delayedBootstrap.resolve(bootstrapPayload('session-new')));
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(1);
     expect(screen.getByText(current.text)).toBeTruthy();
   });
 
@@ -1261,7 +1298,8 @@ describe('ChatPage transcript hydration', () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(mocks.events).not.toBeNull());
+    // Only once it has loaded does a topic know whose queue is meant.
+    await waitFor(() => expect(screen.queryByText('common.loading')).toBeNull());
     act(() => {
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
       mocks.events?.onQueueUpdated({ session_id: 'session-new' });
@@ -1273,7 +1311,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.getByText(current.text)).toBeTruthy();
   });
 
-  it.each([
+  itsWork.each([
     { kind: 'detached', type: 'result', metadata: { detached: true, activity_id: 'background-1' } },
     {
       kind: 'replayed restart', type: 'notify',
@@ -1331,7 +1369,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.getByText('second active step')).toBeTruthy();
   });
 
-  it('refreshes live interrupted searches from the same durable projection used on reload', async () => {
+  itsWork('refreshes live interrupted searches from the same durable projection used on reload', async () => {
     // SSE arrival itself is not retry evidence: only the read-side projection can add it.
     mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
     mocks.api.getSessionBootstrap.mockResolvedValue({
@@ -1360,7 +1398,7 @@ describe('ChatPage transcript hydration', () => {
     await waitFor(() => expect(screen.getByText(/chat.agentActivity.hosted.interruption.retried/)).toBeTruthy());
   });
 
-  describe.each([false, true])('restart notice with Activity enabled=%s', (activityEnabled) => {
+  itsWorks.each([false, true])('restart notice with Activity enabled=%s', (activityEnabled) => {
     it.each(['live', 'bootstrap'])('keeps newer work thinking after a %s notice', async (delivery) => {
       // MESSAGE-DELIVERY-030: cover both message.new and a persisted reload.
       const notice = {
@@ -1402,7 +1440,7 @@ describe('ChatPage transcript hydration', () => {
     });
   });
 
-  describe.each([false, true])('reply before the Turn ends with Activity enabled=%s', (activityEnabled) => {
+  itsWorks.each([false, true])('reply before the Turn ends with Activity enabled=%s', (activityEnabled) => {
     it('MESSAGE-DELIVERY-334 keeps the Turn thinking after a reply until turn.end', async () => {
       // A Turn may reply more than once (a steered input is answered in the same
       // Turn), so a reply is drawn as the Agent's answer and only turn.end settles.
@@ -1440,7 +1478,7 @@ describe('ChatPage transcript hydration', () => {
     });
   });
 
-  describe.each([false, true])('retried failure with Activity enabled=%s', (activityEnabled) => {
+  itsWorks.each([false, true])('retried failure with Activity enabled=%s', (activityEnabled) => {
     it.each(['live', 'bootstrap'])('keeps the retried work thinking after a %s retry admission', async (delivery) => {
       // Vibey's retry resumes the transcript and adds no row after the notice, so the
       // notice stays the last row while the retried work runs.
@@ -1476,7 +1514,7 @@ describe('ChatPage transcript hydration', () => {
     });
   });
 
-  describe.each([false, true])('Computer Use script notify with Activity enabled=%s', (activityEnabled) => {
+  itsWorks.each([false, true])('Computer Use script notify with Activity enabled=%s', (activityEnabled) => {
     it('MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs', async () => {
       // The notify lands mid-Turn over message.new; the owner must notice it,
       // so it is the Agent's bubble rather than a compact status pill.
@@ -1533,7 +1571,7 @@ describe('ChatPage transcript hydration', () => {
     });
   });
 
-  it('does not render an open activity group as interrupted before the switched chat turn state is known', async () => {
+  itsWork('does not render an open activity group as interrupted before the switched chat turn state is known', async () => {
     const openGroup = {
       id: 'open-turn',
       anchor_message_id: null,
@@ -1611,7 +1649,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.getByText('next live step')).toBeTruthy();
   });
 
-  it.each(['before summary', 'during detail'] as const)(
+  itsWork.each(['before summary', 'during detail'] as const)(
     'retains the full running history when live rows arrive %s on a session switch',
     async (arrival) => {
       const rows = Array.from({ length: 300 }, (_, index) => ({
@@ -1729,7 +1767,7 @@ describe('ChatPage transcript hydration', () => {
     await waitFor(() => expect(screen.getByText('hello in switched session')).toBeTruthy());
   });
 
-  it.each(['next turn', 'other session', 'same session again'] as const)(
+  itsWork.each(['next turn', 'other session', 'same session again'] as const)(
     'rejects old running history after entering the %s',
     async (transition) => {
       const openGroup: TurnActivityGroupWire = {
@@ -1787,7 +1825,7 @@ describe('ChatPage transcript hydration', () => {
     },
   );
 
-  it('recovers running history after a detail failure while live rows continue', async () => {
+  itsWork('recovers running history after a detail failure while live rows continue', async () => {
     const group: TurnActivityGroupWire = {
       id: 'history', anchor_message_id: null, anchor_position: 'after',
       open: true, status: 'interrupted', steps: 1, duration_ms: null,
@@ -1821,7 +1859,7 @@ describe('ChatPage transcript hydration', () => {
     expect(mocks.api.getSessionActivityGroup).toHaveBeenCalledTimes(2);
   });
 
-  it.each((['before summary', 'during detail', 'after hydration'] as const).flatMap((arrival) => (
+  itsWork.each((['before summary', 'during detail', 'after hydration'] as const).flatMap((arrival) => (
     (['live tail', 'search history', 'capped tail'] as const).map((view) => ({ arrival, view }))
   )))(
     'isolates Activity phases when output arrives $arrival in $view without ending the Turn',
@@ -1977,7 +2015,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.queryByText('chat.agentActivity.running')).toBeNull();
   });
 
-  it('uses the thinking dots and the Activity header as shortcuts for the global display setting', async () => {
+  itsWork('uses the thinking dots and the Activity header as shortcuts for the global display setting', async () => {
     const openGroup = {
       id: 'current-turn',
       anchor_message_id: null,
@@ -2032,7 +2070,7 @@ describe('ChatPage transcript hydration', () => {
     expect(screen.getByRole('button', { name: 'chat.agentActivity.enable' })).toBeTruthy();
   });
 
-  it('waits for a visibility write before bootstrapping a switched chat', async () => {
+  itsWork('waits for a visibility write before bootstrapping a switched chat', async () => {
     const activityWrite = deferred<{ ui: { show_agent_activity: boolean } }>();
     mocks.api.getSession.mockImplementation((id: string) => Promise.resolve({ id }));
     mocks.api.getSessionBootstrap
@@ -2074,7 +2112,7 @@ describe('ChatPage transcript hydration', () => {
     })).toBeNull());
   });
 
-  it('does not let an in-flight authorization bootstrap overwrite a newer visibility click', async () => {
+  itsWork('does not let an in-flight authorization bootstrap overwrite a newer visibility click', async () => {
     const authorizationBootstrap = deferred<ReturnType<typeof bootstrapPayload>>();
     mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
     mocks.api.getSessionBootstrap
@@ -2107,7 +2145,7 @@ describe('ChatPage transcript hydration', () => {
     })).toBeNull());
   });
 
-  it('restores the enable shortcut when the visibility write fails', async () => {
+  itsWork('restores the enable shortcut when the visibility write fails', async () => {
     mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
     mocks.api.getSessionBootstrap.mockResolvedValue({
       ...bootstrapPayload('session-new'),
@@ -2131,7 +2169,7 @@ describe('ChatPage transcript hydration', () => {
     })).toBeTruthy());
   });
 
-  it('restores the last confirmed visibility when the latest write fails', async () => {
+  itsWork('restores the last confirmed visibility when the latest write fails', async () => {
     const openGroup = {
       id: 'current-turn',
       anchor_message_id: null,
@@ -2180,7 +2218,7 @@ describe('ChatPage transcript hydration', () => {
     })).toBeTruthy());
   });
 
-  it('does not offer the global enable shortcut to a Viewer', async () => {
+  itsWork('does not offer the global enable shortcut to a Viewer', async () => {
     mocks.authorizationCapabilities.can_chat = false;
     mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
     mocks.api.getSessionBootstrap.mockResolvedValue({
@@ -2201,7 +2239,7 @@ describe('ChatPage transcript hydration', () => {
     expect(mocks.api.mutateConfig).not.toHaveBeenCalled();
   });
 
-  it('does not offer the global disable shortcut to a Viewer', async () => {
+  itsWork('does not offer the global disable shortcut to a Viewer', async () => {
     mocks.authorizationCapabilities.can_chat = false;
     const openGroup = {
       id: 'current-turn',
@@ -2242,7 +2280,7 @@ describe('ChatPage transcript hydration', () => {
     expect(mocks.api.mutateConfig).not.toHaveBeenCalled();
   });
 
-  describe('quiet model recovery in the existing progress slots', () => {
+  itsWorks('quiet model recovery in the existing progress slots', () => {
     const now = Date.parse('2026-09-09T04:00:10Z');
     const recovery = (overrides: Partial<ModelRecoveryState> = {}): ModelRecoveryState => ({
       request_id: 'pending-request',
@@ -2383,6 +2421,7 @@ describe('ChatPage transcript hydration', () => {
     it.each(['start', 'end'] as const)('does not let a delayed bootstrap revive recovery after turn %s', async (event) => {
       const stale = deferred<ReturnType<typeof bootstrapPayload>>();
       mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      if (event === 'start') mocks.api.getTurnState.mockResolvedValue({ ...running(), model_recovery: [] });
       mocks.api.getSessionBootstrap.mockReturnValue(stale.promise);
       render(
         <MemoryRouter initialEntries={['/chat/session-new']}>
@@ -3043,7 +3082,7 @@ describe('ChatPage transcript hydration', () => {
 
       // Case 1: missed turn.end — idle turn-state lands inside grace while working is still true.
       act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
-      expect(mocks.composer?.busy).toBe(true);
+      expect(atWork()).toBe(true);
       await act(async () => {
         vi.advanceTimersByTime(800);
         await Promise.resolve();
@@ -3052,7 +3091,7 @@ describe('ChatPage transcript hydration', () => {
       await flushPromises();
       expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
       // Still inside grace: Stop stays up until the grace re-check runs.
-      expect(mocks.composer?.busy).toBe(true);
+      expect(atWork()).toBe(true);
 
       await act(async () => {
         vi.advanceTimersByTime(3_300);
@@ -3060,7 +3099,7 @@ describe('ChatPage transcript hydration', () => {
         await Promise.resolve();
       });
       expect(mocks.api.getTurnState).toHaveBeenCalledTimes(2);
-      expect(mocks.composer?.busy).toBe(false);
+      expect(atWork()).toBe(false);
 
       // Case 2: a pending grace timer from Turn A is cancelled when Turn B starts.
       mocks.api.getTurnState.mockClear();
@@ -3179,5 +3218,41 @@ describe('ChatPage transcript hydration', () => {
       cache: false,
     });
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
+  });
+
+  it('goes to a quoted message, twice too, in a chat that a notification opened', async () => {
+    const reached: string[] = [];
+    Element.prototype.scrollIntoView = function reach(this: Element) {
+      reached.push(this.closest('[data-message-id]')?.getAttribute('data-message-id') ?? '');
+    };
+    const asked = projectedMessage('msg-asked', 'Which picture?', 'session-new');
+    const between = projectedMessage('msg-between', 'And the headings.', 'session-new');
+    const answer = {
+      ...projectedMessage('msg-answer', 'The third one.', 'session-new'),
+      author: 'agent', type: 'result', source: 'agent',
+      quote: { message_id: 'msg-asked', number: 7, author: 'user', author_name: null, at: asked.created_at, state: 'ok', text: 'Which picture?', answers: true },
+    };
+    const inOrder = [asked, between, answer].map((row, n) => ({ ...row, created_at: `2026-01-01T00:00:0${n}Z` }));
+    mocks.api.getSessionBootstrap.mockResolvedValue({ ...bootstrapPayload('session-new'), messages: inOrder.slice(2) });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: inOrder, next_before_id: null, next_after_id: null });
+    // The real address bar: the page reads it, and a notification's mark stays in it after the first jump.
+    window.history.replaceState(null, '', '/chat/session-new?msg=msg-answer&from=notification');
+    render(
+      <BrowserRouter>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </BrowserRouter>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Which picture?' }));
+    await screen.findByText('And the headings.');
+    await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(1));
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', { aroundId: 'msg-asked', cache: false });
+    // A jump lets go of its target two frames after it scrolled. A finger is slower than that.
+    await act(async () => { await new Promise((done) => { setTimeout(done, 100); }); });
+    fireEvent.click(screen.getByRole('button', { name: 'Which picture?' }));
+    await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(2));
+    cleanup();
+    window.history.replaceState(null, '', '/');
   });
 });

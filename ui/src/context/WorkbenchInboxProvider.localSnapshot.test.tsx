@@ -34,7 +34,7 @@ vi.mock('./ApiContext', async () => {
 const row = (sessionId: string, minutesAgo: number, unread = 0): InboxSession => ({
   session_id: sessionId, scope_id: null, project_id: null, project_name: null, title: sessionId,
   last_activity_at: new Date(Date.UTC(2026, 10, 1, 8, 0) - minutesAgo * 60_000).toISOString(),
-  last_message_author: 'agent', replied: false, preview_text: `Reply in ${sessionId}`, preview_at: null,
+  last_message_author: 'agent', preview_text: `Reply in ${sessionId}`, preview_at: null,
   unread_count: unread, unread: unread > 0,
 });
 

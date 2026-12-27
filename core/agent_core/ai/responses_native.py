@@ -20,6 +20,7 @@ from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_netwo
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
+from .wire_json import build_request
 
 
 @dataclass(repr=False)
@@ -214,7 +215,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             body = {**full, "input": full["input"][offset:]} if parent else full
             packet = await _await_network(
                 asyncio.to_thread(
-                    client.build_request,
+                    build_request, client.build_request,
                     "POST",
                     wire.url + "/native",
                     headers={**wire.headers, "x-avibe-responses-grant": ep.native_responses_grant},

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
@@ -10,7 +10,6 @@ import { InboxPage } from './InboxPage';
 
 const counters = vi.hoisted(() => ({
   relativeTimeCalls: 0,
-  sectionHeaderRenders: 0,
   pendingRequestsRenders: 0,
   refreshResolvers: [] as Array<() => void>,
 }));
@@ -21,17 +20,6 @@ vi.mock('../../lib/relativeTime', () => ({
     return iso;
   },
 }));
-
-vi.mock('./InboxSectionHeader', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./InboxSectionHeader')>();
-  return {
-    ...actual,
-    InboxSectionHeader: (props: Parameters<typeof actual.InboxSectionHeader>[0]) => {
-      counters.sectionHeaderRenders += 1;
-      return actual.InboxSectionHeader(props);
-    },
-  };
-});
 
 vi.mock('../ui/vault-pending-requests', () => ({
   VaultPendingRequests: () => {
@@ -50,6 +38,8 @@ const feed = vi.hoisted(() => ({
       }),
     loadMore: () => Promise.resolve(),
     markRead: () => Promise.resolve(true),
+    markAllRead: () => {},
+    commitMarkAllRead: () => {},
   },
 }));
 
@@ -60,7 +50,6 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     ...feed.actions,
     totalUnread: Object.values(feed.unreadBySession).reduce((a, b) => a + b, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    unreadByCategory: { bot: 1, session: 149 },
     nextCursor: 'cursor_next',
     feedStatus: 'loaded',
     loading: false,
@@ -119,7 +108,7 @@ const makeSession = (id: string, index: number): InboxSession => ({
   project_name: 'avibe',
   last_activity_at: new Date(Date.UTC(2026, 10, 6, 8, 0, 0) - index * 60_000).toISOString(),
   last_message_author: 'agent',
-  replied: false,
+  summary: { text: `Preview ${index}` },
   preview_text: `Preview ${index}`,
   preview_at: null,
   unread_count: 1,
@@ -145,7 +134,6 @@ beforeEach(() => {
   feed.inboxSessions = sessions;
   feed.unreadBySession = unread;
   counters.relativeTimeCalls = 0;
-  counters.sectionHeaderRenders = 0;
   counters.pendingRequestsRenders = 0;
   counters.refreshResolvers = [];
 });
@@ -156,39 +144,29 @@ afterEach(() => {
 });
 
 describe('InboxPage scale & render isolation', () => {
-  it('isolates notifications popover and refresh state from 150 inbox rows and updates O(1) cards on SSE upsert', async () => {
+  it('isolates notifications popover from 150 inbox rows and updates O(1) rows on SSE upsert', () => {
     const view = render(renderPage());
     expect(counters.relativeTimeCalls).toBe(150);
-    expect(counters.sectionHeaderRenders).toBe(2);
     expect(counters.pendingRequestsRenders).toBe(1);
 
-    // 1. Opening and closing notifications popover must not re-render any InboxCard or section.
+    // 1. Opening and closing notifications popover must not re-render any InboxRow.
     counters.relativeTimeCalls = 0;
-    counters.sectionHeaderRenders = 0;
     counters.pendingRequestsRenders = 0;
 
-    const notifButton = screen.getByRole('button', { name: 'workbench.notifications.button' });
+    const notifButton = screen.getByRole('button', { name: 'workbench.notifications.open' });
     fireEvent.click(notifButton);
     expect(screen.getByTestId('notif-menu')).toBeTruthy();
     fireEvent.click(notifButton);
 
     expect(counters.relativeTimeCalls).toBe(0);
-    expect(counters.sectionHeaderRenders).toBe(0);
     expect(counters.pendingRequestsRenders).toBe(0);
 
-    // 2. Refresh button toggling refreshing state must not re-render memoized feed sections or cards.
-    const refreshButtons = screen.getAllByRole('button', { name: 'workbench.inbox.refresh' });
-    fireEvent.click(refreshButtons[0]);
-    await act(async () => {
-      for (const resolve of counters.refreshResolvers.splice(0)) resolve();
-    });
-    expect(counters.relativeTimeCalls).toBe(0);
-    expect(counters.sectionHeaderRenders).toBe(0);
-    expect(counters.pendingRequestsRenders).toBe(0);
-
-    // 3. Updating 1 of 150 sessions re-renders only that 1 card, not the other 149.
-    const updated = [...feed.inboxSessions];
-    updated[50] = { ...updated[50], preview_text: 'Fresh agent reply', unread_count: 2 };
+    // 2. Updating 1 of 150 sessions (including new summary objects on unchanged rows) re-renders only that 1 row.
+    const updated = feed.inboxSessions.map((item) => ({
+      ...item,
+      summary: item.summary ? { ...item.summary } : item.summary,
+    }));
+    updated[50] = { ...updated[50], summary: { text: 'Fresh agent reply' }, preview_text: 'Fresh agent reply', unread_count: 2 };
     feed.inboxSessions = updated;
     feed.unreadBySession = { ...feed.unreadBySession, 'ses-50': 2 };
 

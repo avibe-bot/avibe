@@ -481,6 +481,7 @@ class Controller:
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
         from core.mail_exchange_work import ExchangeWork
+        from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
         from core.session_turns import SessionTurnManager
 
@@ -499,7 +500,7 @@ class Controller:
         self.runtime_work_supervisor = RuntimeWorkSupervisor(
             on_lease_lost=lambda: self.request_shutdown("service lease lost")
         )
-        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor)
+        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor, self._t)
         self._runtime_work_tokens = [
             self.runtime_work_supervisor.register(
                 RuntimeWorkLane.SESSION_DELIVERIES,
@@ -507,6 +508,7 @@ class Controller:
             ),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_NOTICES, MailNoticeHandler(self.session_turns)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -1549,6 +1551,10 @@ class Controller:
         if self.primary_platform == "avibe":
             workbench_platforms.add("")
         restore_started_at = time.monotonic()
+        if current_process_owns_service_instance() and not getattr(self, 'folder_monitor', None):
+            from core.folder_monitor import FolderMonitor
+
+            self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
         recovery_started_at = time.monotonic()
@@ -1954,6 +1960,7 @@ class Controller:
             base_session_id=base_session_id,
             source=source,
             create_session=create_session,
+            defer_workdir=True,
         )
 
     def _get_settings_key(self, context: MessageContext) -> str:
@@ -3789,6 +3796,9 @@ class Controller:
                     pass
             self.mcp_discovery_task = None
 
+        if monitor := getattr(self, 'folder_monitor', None):
+            monitor.task.cancel()
+
         async def _cancel_web_ui_watchdog_task() -> None:
             task = self.web_ui_watchdog_task
             if task and not task.done():
@@ -4309,6 +4319,13 @@ class Controller:
             repair_model_selections=repair_model_selections,
             rename_model_selections=rename_selections,
         )
+
+        async def ask_source_cli(backend: str, source_id: str) -> dict[str, tuple[str, ...] | None]:
+            from core.native_inventory_refresh import ask_source_cli as ask
+
+            return await ask(self, backend, source_id)
+
+        self.model_hub_service.ask_source_cli = ask_source_cli
         set_remote_catalog_refresh_completed(
             self._model_hub_snapshot_refresh_completed
         )

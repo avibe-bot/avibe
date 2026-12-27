@@ -1,4 +1,4 @@
-// Quiet-mail API client, wire types, and strict response parsing matching
+// The owner's two boxes: 「垃圾箱」 (letters that told nobody) and 「陌生人的来信」. API client, wire types, and strict response parsing matching
 // `pages-api.md` ("Block a friend, and the letters nobody is told about") and `core/mail_quiet.py`.
 // Code-only: zero user-facing copy.
 import {
@@ -9,25 +9,46 @@ import {
   nonEmptyStr,
   nullableStr,
   parseItems,
+  parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
   postLettersJson,
   strOrEmpty,
   wholeNonNegInt,
   type CommonLettersRefusalCode,
+  type LetterAttachments,
   type LettersUnavailableReason,
   type SimpleRefusal,
 } from './lettersWire';
 
-export type QuietSenderReason = 'blocked';
+export type QuietBoxKind = 'quiet' | 'strangers';
+
+/**
+ * Junk: `blocked`, `no_name`; of ordinary mail also `virus` and `spam` (judged on arrival), `advertising` and `scam` (a model).
+ * Strangers: `avibe` (no friend), `new_key` (a partner wrote there, under another key); of ordinary mail `outside` (nobody he
+ * knows), `outside_posing` and `outside_unchecked` (a known address, not proven or not checked), `outside_waits` (known, but
+ * its domain offers no proof and has woken the partner often enough today).
+ */
+const QUIET_REASONS = {
+  quiet: ['blocked', 'no_name', 'virus', 'spam', 'advertising', 'scam'],
+  strangers: ['avibe', 'new_key', 'outside', 'outside_posing', 'outside_unchecked', 'outside_waits'],
+} as const;
+export type QuietSenderReason = (typeof QUIET_REASONS)[QuietBoxKind][number];
+
+/** Of ordinary mail: whether it is proven that its domain sent it, and whether he knows the address. */
+export interface OutsideFacts {
+  proven: boolean;
+  known: boolean;
+}
 
 export interface QuietPartnerRef {
+  /** Empty for a name nobody here has; `name` is then the address as it was written. */
   bot: string;
   name: string;
 }
 
 export interface QuietSender {
-  /** Entry id of the blocked friend (also passed to `/api/mail/friends/unblock`). */
+  /** For `blocked` the entry id (also passed to `/api/mail/friends/unblock`), else the newest letter's. */
   id: string;
   avibe: string;
   address: string;
@@ -37,6 +58,7 @@ export interface QuietSender {
   last: string;
   reason: QuietSenderReason;
   newest: string;
+  outside?: OutsideFacts;
 }
 
 export interface QuietSnapshot {
@@ -52,6 +74,9 @@ export interface QuietLetter {
   name: string | null;
   to: QuietPartnerRef;
   at: string;
+  reason: QuietSenderReason;
+  /** True when the writer is a friend here. */
+  friend: boolean;
   verified: boolean;
   first: boolean;
   subject: string;
@@ -62,6 +87,8 @@ export interface QuietLetter {
   /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
   gone_at: string | null;
   gone_on: string;
+  /** `blockable` false: a block would also block somebody he knows, whose address this is but for its tag. */
+  outside?: OutsideFacts & LetterAttachments & { blockable?: boolean };
 }
 
 const QUIET_SIMPLE_REFUSAL_CODES = [
@@ -99,9 +126,17 @@ export function parseQuietPartnerRef(raw: unknown): QuietPartnerRef | null {
   }
   if (!isRecord(raw)) return null;
   const bot = nonEmptyStr(raw.bot);
-  if (!bot) return null;
-  const name = nonEmptyStr(raw.name) ?? bot;
-  return { bot, name };
+  const name = nonEmptyStr(raw.name);
+  if ((raw.bot === null || raw.bot === '') && name) return { bot: '', name };
+  return bot ? { bot, name: name ?? bot } : null;
+}
+
+function parseReason(raw: unknown): QuietSenderReason | null {
+  return [...QUIET_REASONS.quiet, ...QUIET_REASONS.strangers].find((reason) => reason === raw) ?? null;
+}
+
+function parseOutside(raw: unknown): OutsideFacts | null {
+  return isRecord(raw) ? { proven: raw.proof === 'domain', known: raw.known === true } : null;
 }
 
 export function parseQuietSender(raw: unknown): QuietSender | null {
@@ -111,13 +146,16 @@ export function parseQuietSender(raw: unknown): QuietSender | null {
   const address = nonEmptyStr(raw.address);
   const newest = nonEmptyStr(raw.newest);
   const letters = wholeNonNegInt(raw.letters);
+  const reason = parseReason(raw.reason);
   // Unknown reason is drawn as nothing (`pages-api.md` top rule).
-  if (!id || !avibe || !address || !newest || letters === null || letters <= 0 || raw.reason !== 'blocked') {
+  if (!id || !avibe || !address || !newest || letters === null || letters <= 0 || !reason) {
     return null;
   }
   const to = parseItems(raw.to, parseQuietPartnerRef);
   if (to.length === 0) return null;
+  const outside = parseOutside(raw.outside);
   return {
+    ...(outside ? { outside } : {}),
     id,
     avibe,
     address,
@@ -125,7 +163,7 @@ export function parseQuietSender(raw: unknown): QuietSender | null {
     to,
     letters,
     last: strOrEmpty(raw.last),
-    reason: 'blocked',
+    reason,
     newest,
   };
 }
@@ -158,13 +196,18 @@ export function parseQuietLetter(raw: unknown): QuietLetter | null {
   const to = parseQuietPartnerRef(raw.to);
   const more = wholeNonNegInt(raw.more);
   const goneOn = nonEmptyStr(raw.gone_on);
-  if (!id || !address || !to || more === null || !goneOn) return null;
+  const reason = parseReason(raw.reason);
+  if (!id || !address || !to || more === null || !goneOn || !reason) return null;
+  const outside = parseOutside(raw.outside);
   return {
+    ...(outside ? { outside: { ...outside, ...parseLetterAttachments(raw), blockable: raw.blockable !== false } } : {}),
     id,
     address,
     name: nullableStr(raw.name),
     to,
     at: strOrEmpty(raw.at),
+    reason,
+    friend: raw.friend === true,
     verified: raw.verified === true,
     first: raw.first === true,
     subject: strOrEmpty(raw.subject),
@@ -202,10 +245,16 @@ async function postParsed<T>(
 export function createQuietMailClient() {
   return {
     getQuiet: (signal?: AbortSignal) => getParsed('/api/mail/quiet', parseQuietSnapshot, signal),
-    getLetter: (id: string, signal?: AbortSignal) =>
-      getParsed(`/api/mail/quiet/letter?id=${encodeURIComponent(id)}`, parseQuietLetter, signal),
-    handOver: async (id: string) => {
-      await postParsed('/api/mail/quiet/hand_over', { id }, (raw) => (isRecord(raw) ? true : null));
+    getStrangers: (signal?: AbortSignal) => getParsed('/api/mail/strangers', parseQuietSnapshot, signal),
+    getLetter: (id: string, signal?: AbortSignal, box: QuietBoxKind = 'quiet') =>
+      getParsed(
+        `/api/mail/${box === 'quiet' ? 'quiet/letter' : 'strangers/stranger'}?id=${encodeURIComponent(id)}`,
+        parseQuietLetter,
+        signal,
+      ),
+    /** `all`: every letter of the same sender that lies there for the same reason. */
+    handOver: async (id: string, all = false) => {
+      await postParsed('/api/mail/quiet/hand_over', { id, ...(all ? { all } : {}) }, (raw) => (isRecord(raw) ? true : null));
     },
   };
 }

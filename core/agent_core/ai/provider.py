@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
 
+from core.agent_core.ai.image_recovery import ImageTrial
 from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, Message, ProtocolName
@@ -142,6 +143,10 @@ class ModelCapabilities:
     effort_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
+class MediaUnavailable(RuntimeError):
+    """A context image's snapshot is missing, revoked, or no longer matches its digest."""
+
+
 class MediaLoader(Protocol):
     """Supplied by the adapter layer; resolves an ``ImageBlock.media_token`` to its bytes at request time."""
 
@@ -150,9 +155,15 @@ class MediaLoader(Protocol):
         ...
 
 
+class CheckpointThread:
+    """An identity local to one checkpoint, never equal to a conversation Session id."""
+
+    refused: bool = False
+
+
 @dataclass
 class ThreadObservation:
-    """One Anthropic request's wire attempts. Side requests have no reusable Session parent."""
+    """One request's wire attempts. A checkpoint never borrows the conversation parent."""
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -161,6 +172,7 @@ class ThreadObservation:
     carry_projection: str = ""
     # True only for the initial conversation request of a transcript-only resume.
     transcript_resume: bool = False
+    checkpoint: CheckpointThread | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +192,8 @@ class ModelRequest:
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
     # Per gateway POST (including failures), independent of successful-upload accounting.
     stream_requests: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
+    # One render only; never part of route equality or a replay_refusal transcript entry.
+    image_trial: ImageTrial | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -272,14 +286,16 @@ class Refusal:
     request's hop. ``search_history`` is a narrower Anthropic compatibility recovery: only completed historical
     web searches become portable; in-flight content and native tool declarations stay intact. It is a run-local
     replay decision, not a claim that the Source cannot execute searches or that a relay account changed.
+    ``image`` names original digests for a trial; only provider-named parts are confirmed before success.
     """
 
-    kind: Literal["pin_unavailable", "opaque_refused", "search_history"]
+    kind: Literal["pin_unavailable", "opaque_refused", "search_history", "image"]
     source_id: Optional[str] = None
     source_identity: Optional[str] = None
     tool: Optional[str] = None
     aspect: Optional[str] = None
     payloads: tuple["OpaquePayload", ...] = ()
+    images: frozenset[str] = frozenset()
 
 
 #: The kinds of opaque payload a response carries for its own account: ``hosted``, a hosted call's native payload

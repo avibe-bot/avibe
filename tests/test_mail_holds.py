@@ -546,7 +546,7 @@ def test_missing_predecessor_rows_do_not_wedge_outbox_or_hide_live_references(cl
     assert client.prepare(missing.letter_id, BOB) is None
     client.finish(lost.letter_id)
     assert all(client.status(q.letter_id).reason == "missing_letter" for q in (missing, lost))
-    assert client.pending() == [(live.letter_id, BOB)]
+    assert client.pending() == [(live.letter_id, BOB, False)]
     assert _receive(client, in_reply_to=live.envelope.message_id).arrival.in_reply_to == live.envelope.message_id
     assert client.prepare(live.letter_id, ROTATED) is None
     assert client.status(live.letter_id).reason == "key_changed" and not _owner(client).questions()

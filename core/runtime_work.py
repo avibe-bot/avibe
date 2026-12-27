@@ -107,6 +107,7 @@ class RuntimeWorkLane(str, Enum):
     SESSION_DELIVERIES = "delivery_queue_recovery"
     MAIL_NOTICES = "mail_notices"
     MAIL_EXCHANGE = "mail_exchange"
+    MAIL_JUNK = "mail_junk"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
     REQUESTS = "requests"
@@ -186,7 +187,7 @@ _PAGE_DRIVEN = (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_S
 _EVENT_LANES = {
     "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
     MAILBOXES_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES),
-    MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES),
+    MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,

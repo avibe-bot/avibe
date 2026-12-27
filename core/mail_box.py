@@ -5,9 +5,12 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_names
+from core import mail, mail_failures, mail_files, mail_names
 from storage.agent_session_rows import try_reserve_write_lock
-from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
+from storage.models import (
+    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    runtime_records,
+)
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
 
@@ -80,11 +83,21 @@ def describe(conn, out, bot, *, own=False, group=None):
 
 
 def parse(text: str, *, pattern=False):
-    address, sep, suffix = text.lower().partition("/")
-    name, _, label = address.partition("@")
+    # An ordinary address may hold a slash of its own; ours never do.
+    address, sep, suffix = text.lower().rpartition("/")
+    if not sep or "@" not in address:
+        address, sep, suffix = text.lower(), "", ""
+    name, _, label = address.rpartition("@")
     label = label.removesuffix(mail._SUFFIX)
-    if (not text.isascii() or not mail._LABEL.fullmatch(label) or
-            sep and not (suffix.isdigit() and len(suffix) <= 19 and 0 < int(suffix) < 2**63)):
+    if not text.isascii() or sep and not (suffix.isdigit() and len(suffix) <= 19 and 0 < int(suffix) < 2**63):
+        raise mail.MailError("invalid_address")
+    if "." in label:
+        from core.mail_outside import domain_address
+
+        if not domain_address(address) and not (pattern and name == "*" and not sep and domain_address(f"x@{label}")):
+            raise mail.MailError("invalid_address")
+        return name, label, int(suffix) if sep else None
+    if not mail._LABEL.fullmatch(label):
         raise mail.MailError("invalid_address")
     if not (pattern and name == "*" and not sep):
         try:
@@ -100,7 +113,10 @@ def _source(bot, incoming, address=None, number=None, *, live=False):
     query = mail.numbered(bot, incoming, live=live).add_columns(numbers.c.number, endpoint.label("address"), c.date)
     if number:
         query = query.where(numbers.c.number == number)
-    if address:
+    if address and "." in address.rpartition("@")[2]:
+        endpoint = func.lower(endpoint)
+        query = query.where(endpoint.endswith(address[1:]) if address.startswith("*") else endpoint == address)
+    elif address:
         match = address + mail._SUFFIX
         query = query.where(endpoint.endswith(match[1:]) if address.startswith("*") else endpoint == match)
     return query
@@ -130,11 +146,13 @@ def _answered(incoming):
     return answer.exists().label("answered")
 
 
-_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full",
+_REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full", "rate_limited",
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed"}
 
 
 def _state(row, now):
+    if row.stranger and row.state == "accepted":
+        return ("answered" if row.answered else "left"), None  # Nothing more is ever told.
     if row.state == "taken":
         return ("answered" if row.answered else "delivered"), None
     if row.state == "waiting" and row.attempted_at:
@@ -170,21 +188,24 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     query = _source(bot, incoming, address, number, live=not history)
     ranked = []
     if incoming and not history:
-        # One name per friend before any friend's second name. Resolve the
-        # peer of the latest use, even if an address changed hands.
+        # One name per friend before any friend's second name, strangers last. Resolve
+        # the peer of the latest use, even if an address changed hands.
         groups = query.where(mail._unread()).with_only_columns(
             func.max(numbers.c.number).label("latest"), func.count().label("n"),
-            func.min(c.date).label("since")).group_by(c.from_addr).subquery()
+            func.min(c.date).label("since")).group_by(c.from_addr, c.stranger.is_(None)).subquery()
         seen = set()
         senders = query.join(groups, groups.c.latest == numbers.c.number).add_columns(
-            c.peer_instance_id, groups.c.n, groups.c.since).order_by(numbers.c.number.desc())
+            c.peer_instance_id, c.stranger, groups.c.n, groups.c.since).order_by(numbers.c.number.desc())
         for row in conn.execute(senders):
             item = dict(address=row.address.removesuffix(mail._SUFFIX), count=row.n, since=row.since)
-            ranked.append((row.peer_instance_id not in seen, row.number, item))
-            seen.add(row.peer_instance_id)
+            if row.stranger:
+                item["stranger"] = row.stranger
+            who = row.peer_instance_id, bool(row.stranger)
+            ranked.append(((not row.stranger, who not in seen), row.number, item))
+            seen.add(who)
             result["unread"] += row.n
         result["senders"].extend(_newest(result, ranked))
-        result["senders"].sort(key=lambda item: item["since"])
+        result["senders"].sort(key=lambda item: ("stranger" in item, item["since"]))
         return result
     if history:
         query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
@@ -203,9 +224,9 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
                             unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
     query = query.add_columns(_answered(incoming))
     if incoming:
-        query = query.add_columns(c.read_at, c.quiet)
+        query = query.add_columns(c.read_at, c.quiet, c.stranger)
     else:
-        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, numbers.c.ended_at)
+        query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at)
     if words:
         query = query.add_columns(case((c.read_at.is_not(None), c.body)).label("body") if incoming else c.body)
     debts = {}
@@ -215,7 +236,8 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             if words and not row.read_at:
                 result["unsearched"] += int(not row.quiet)
                 continue
-            state = "answered" if row.answered else "read" if row.read_at else "blocked" if row.quiet else "unread"
+            state = ("answered" if row.answered else "read" if row.read_at else
+                     "unread" if not row.quiet else "blocked" if row.quiet == "blocked" else "junk")
         else:
             notice = row.id in unseen
             state, reason = _state(row, now)
@@ -232,11 +254,13 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             item["reason"] = reason
         if not incoming and notice:
             debts[row.number] = (row.id, row.reason, row.ended_at)
-        priority = not row.quiet if incoming else not history and notice
+        if row.stranger:
+            item["stranger"] = row.stranger
+        priority = (not row.quiet, not row.stranger) if incoming else not history and notice
         ranked.append((priority, row.number, item))
     page = _newest(result, ranked)
     result["items"].extend(page)
-    shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked")}
+    shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked", "junk")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
         bodies = select(numbers.c.number, c.body).join_from(numbers, letters, c.id == numbers.c.row_id)
@@ -246,6 +270,29 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             if body:
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
     return _ordered(result)
+
+
+_FRESH = timedelta(hours=1)
+
+
+def arrived(conn, bot, *, address, after, now):
+    """Unread letters of the last hour, also what told nobody: a code taken for junk is the likeliest mistake.
+
+    Never one of a sender he has blocked, or anybody could end a wait at will. Known people first, junk last."""
+    c = letters.c
+    query = _source(bot, True, address).add_columns(c.stranger, c.quiet).where(
+        c.read_at.is_(None), c.quiet.is_(None) | c.quiet.not_in(("blocked", "virus")), c.date > (now - _FRESH).isoformat(),
+        numbers.c.number > (after or 0))
+    items = []
+    rows = conn.execute(query.order_by(c.quiet.is_not(None), c.stranger.is_not(None), numbers.c.number.desc()).limit(11)).all()
+    for row in rows[:10]:
+        item = _item(row, "junk" if row.quiet else "unread")
+        if row.stranger:
+            item["stranger"] = row.stranger
+        if row.quiet:
+            item["junk"] = row.quiet
+        items.append(item)
+    return _ordered(dict(ok=True, items=items, more=len(rows) > 10))
 
 
 def settle(engine, sid, bot, owed):
@@ -289,11 +336,17 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         return dict(ok=False, code="not_to_you", number=number) if number else _ordered(result)
     selected = {}
     if len(items) < 100 and budget > 0:
-        page = query.add_columns(c.size_bytes).order_by(c.date, numbers.c.number).limit(100 - len(items))
+        # A stranger's letters come by themselves, once nothing of anybody known is left.
+        known = bool(items)
+        page = query.add_columns(c.size_bytes, c.stranger).order_by(
+            c.stranger.is_not(None), c.date, numbers.c.number).limit(100 - len(items))
         for row in conn.execute(page).all():
-            if (items or selected) and row.size_bytes > budget:
+            if (items or selected) and row.size_bytes > budget or known and row.stranger:
                 break
+            known = known or not row.stranger
             selected[row.id] = _item(row, "read")
+            if row.stranger:
+                selected[row.id]["stranger"] = row.stranger
             budget -= row.size_bytes
     result["remaining"] += total - len(selected)
     if not selected:
@@ -302,7 +355,11 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     answer = select(numbers.c.number).join_from(parent, numbers, parent.c.id == numbers.c.row_id).where(
         parent.c.message_id == c.in_reply_to, parent.c.peer_instance_id == c.peer_instance_id,
         parent.c.route == "outgoing", parent.c.from_bot == bot).scalar_subquery()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, answer.label("answers")).where(c.id.in_(list(selected)))
+    contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
+        refs.c.local_instance_id == work.c.local_instance_id)).where(
+        c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known")).where(
+        c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
         item["text"] = row.body
@@ -310,16 +367,30 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             item["answers"] = row.answers
         if row.subject:
             item["subject"] = row.subject
-        if row.quiet:
+        if row.outside:
+            _outside(item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+        elif row.quiet:
             item["blocked"] = True
         items.append(item)
         if not row.read_at:
             changed.append(row.id)
     if changed:
         conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
-        unread = mail.numbered(bot, True).where(mail._unread()).exists()
+        unread = mail.numbered(bot, True).where(mail._telling()).exists()
         conn.execute(runtime_records.delete().where(runtime_records.c.id == mail._notice_id(bot), ~unread))
     return _ordered(result)
+
+
+def _outside(item, facts, quiet):
+    """Ordinary mail: what is proven, where its files lie, and as much of a long text as one reading shows."""
+    shown = item["text"].encode()
+    if facts["whole"] and len(shown) > mail_files.SHOWN:
+        item["text"] = shown[:mail_files.SHOWN].decode(errors="ignore")
+    else:
+        facts["whole"] = None
+    item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    if quiet:
+        item["junk"] = quiet
 
 
 def withdraw(conn, bot, number, *, address=None):

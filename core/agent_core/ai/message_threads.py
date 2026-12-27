@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -13,7 +12,8 @@ from typing import Any
 from config.paths import get_state_dir
 from core.anthropic_thread_errors import thread_error_fields
 from core.agent_core.ai._common import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, WireRequest, _header_value
-from core.agent_core.ai.provider import ModelEndpoint
+from core.agent_core.ai.provider import CheckpointThread, ModelEndpoint
+from core.agent_core.ai.wire_json import encoded
 
 BETA = "message-threads-2026-08-12"
 MIN_PARENT_TOKENS = 20_000
@@ -22,11 +22,10 @@ MAX_RESTORABLE_PERCENT = 75
 MIN_USAGE_PERCENT = 90
 PARENT_SECONDS = 300
 MAX_ENTRIES = 4096
-
-
-def encoded(obj: Any) -> bytes:
-    # Same encoder options as httpx's compact JSON body.
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+# Process-local route memory after a provider thread refusal: use full requests until restart,
+# so an engine without the newer thread rule cannot repeat the same refusal every turn.
+REFUSED_CONFIGS: set[tuple[bytes, bytes]] = set()
+MAX_REFUSED_CONFIGS = 256
 
 
 def digest(obj: Any) -> bytes:
@@ -62,16 +61,20 @@ class Parent:
     tokens: int | None  # Only a server parent needs a size for delta admission.
     expires: float
     terminal_mark: bool = False
-    pinned_drop_block: bool = False
     carry_projection: str = ""
 
 
 # Only bounded hashes and opaque ids, never prompts or credentials. Missing/evicted entries cost one full upload.
-parents: OrderedDict[str, Parent | str] = OrderedDict()
-claims: OrderedDict[str, object] = OrderedDict()
+parents: OrderedDict[str | CheckpointThread, Parent | str] = OrderedDict()
+claims: OrderedDict[str | CheckpointThread, object] = OrderedDict()
 
 
-def parent_entry(session: str | None, *, claim: bool) -> tuple[Parent | None, str]:
+def forget_checkpoint(key: CheckpointThread) -> None:
+    parents.pop(key, None)
+    claims.pop(key, None)
+
+
+def parent_entry(session: str | CheckpointThread | None, *, claim: bool) -> tuple[Parent | None, str]:
     if not session:
         return None, "no_session"
     entry = parents.pop(session, None) if claim else parents.get(session)
@@ -205,7 +208,6 @@ class Attempt:
     history: bytes
     record: dict
     capture_witness: bool
-    pinned_drop_block: bool = False
 
 
 def _cache_plan(full: dict) -> tuple[str | None, int | None]:
@@ -275,50 +277,16 @@ def terminal_mark(body: dict) -> bool:
     return bool(isinstance(blocks, list) and blocks and "cache_control" in blocks[-1])
 
 
-def _engine_adds_drop_block(full: dict) -> bool:
-    """Mirror the shipped CPA preserved-thinking default on the supported gateway model IDs.
-
-    On a delta CPA no longer sees the signed blocks that caused it to derive the create's fixed fields.
-    Never invent this policy for unknown models, disabled thinking, explicit bindings or forced tool use.
-    """
-    model = full["model"].lower().rsplit("/", 1)[-1].split("[", 1)[0]
-    # Only identify provider IDs whose wire capability is known. Other models still try threads normally.
-    families = (
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-fable-5.2",
-        "claude-fable-5-1",
-        "claude-fable-5.1",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "claude-haiku-5.5",
-    )
-    if not any(
-        model == family or (family != "claude-opus-5-5" and model.startswith(family + "-")) for family in families
-    ):
-        return False
-    thinking = full.get("thinking", {"type": "adaptive"})
-    if not isinstance(thinking, dict) or "block_binding" in thinking:
-        return False
-    if thinking.get("type") != "adaptive" and not (
-        thinking.get("type") == "enabled" and ("opus" in model or "fable" in model)
-    ):
-        return False
-    choice = full.get("tool_choice")
-    if isinstance(choice, dict) and choice.get("type") in ("tool", "any"):
-        return False
-    return any(
-        isinstance(block.get(key), str) and block[key].strip()
-        for msg in full["messages"]
-        if isinstance(msg["content"], list)
-        for block in msg["content"]
-        for tag, key in (("thinking", "signature"), ("redacted_thinking", "data"))
-        if block.get("type") == tag
-    )
-
-
 def record_http_error(record: dict, status: int, body: str, *, hub: bool = False) -> None:
     record.update(thread_error_fields(status, body, hub=hub))
+
+
+def note_thread_refusal(route: bytes, fixed: bytes) -> bool:
+    key = (route, fixed)
+    if key in REFUSED_CONFIGS or len(REFUSED_CONFIGS) >= MAX_REFUSED_CONFIGS:
+        return False
+    REFUSED_CONFIGS.add(key)
+    return True
 
 
 def _continuation_budget(full: dict, suffix: list, parent_tokens: int) -> str | None:
@@ -362,7 +330,7 @@ async def plan_send(
     ep,
     *,
     gateway: bool,
-    session: str | None,
+    session: str | CheckpointThread | None,
     parent: Parent | None,
     repair: bool = False,
     ordinary: str | None = None,
@@ -373,6 +341,8 @@ async def plan_send(
     if not ordinary:
         if not session:
             ordinary = "side_or_pause"
+        elif isinstance(session, CheckpointThread) and session.refused:
+            ordinary = "thread_refused"
         elif gateway and (not ep.source_id or ep.portable):
             ordinary = "unbound_source"
         elif parent is not None and parent.carry_projection != carry_projection:
@@ -380,7 +350,7 @@ async def plan_send(
         elif repair:
             ordinary = "history_repair"
     return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary,
-                                   create_only=create_only)
+                                   create_only=create_only, checkpoint=isinstance(session, CheckpointThread))
 
 
 def prepare(
@@ -392,6 +362,7 @@ def prepare(
     ordinary: str | None,
     *,
     create_only: bool = False,
+    checkpoint: bool = False,
 ) -> Attempt:
     full = wire.body
     msgs = full["messages"]
@@ -418,9 +389,10 @@ def prepare(
             ordinary = cache_reason
     matched_append = False
     capture_witness = False
-    mode = "full" if ordinary or (get_state_dir() / "disable-message-threads").exists() else "create"
+    refused_route = (route, fixed) in REFUSED_CONFIGS
+    mode = "full" if ordinary or refused_route or (get_state_dir() / "disable-message-threads").exists() else "create"
     if mode == "full":
-        reason = ordinary or "disabled"
+        reason = ordinary or ("thread_refused" if refused_route else "disabled")
     elif parent is not None:
         n = parent.count
         if parent.expires <= time.monotonic():
@@ -464,7 +436,14 @@ def prepare(
     delta_rejection = (
         reason if parent is not None and parent.message_id and mode != "continue" and not ordinary else None
     )
-    if mode == "create" and cache_reason:
+    # A checkpoint starts without a witness. Keep both user lookups: the single system block
+    # immediately after the marked final tool already looks back to that tool's cache entry.
+    share_static = (
+        checkpoint and omitted_mark is not None and full.get("tools") and "cache_control" in full["tools"][-1]
+        and isinstance(full.get("system"), list) and len(full["system"]) == 1
+        and full["system"][0].get("cache_control") == full["tools"][-1]["cache_control"]
+    )
+    if mode == "create" and cache_reason and not share_static:
         reason = cache_reason
         if matched_append and omitted_mark is not None:
             reason = "full_history_create"
@@ -473,23 +452,14 @@ def prepare(
             capture_witness = omitted_mark is not None
     if mode == "create":
         body = {**full, "thread": {"type": "create"}}
-        if omitted_mark is not None:
+        if share_static:
+            last = {k: v for k, v in full["tools"][-1].items() if k != "cache_control"}
+            body["tools"] = [*full["tools"][:-1], last]
+        elif omitted_mark is not None:
             # Change only the copy used for create. The ordinary replay keeps every original byte.
             msg = msgs[omitted_mark]
             unmarked = [{k: v for k, v in b.items() if k != "cache_control"} for b in msg["content"]]
             body["messages"] = [*msgs[:omitted_mark], {**msg, "content": unmarked}, *msgs[omitted_mark + 1 :]]
-    pinned_drop_block = gateway and (
-        (mode == "create" and _engine_adds_drop_block(body))
-        or (mode == "continue" and parent is not None and parent.pinned_drop_block)
-    )
-    if pinned_drop_block:
-        body = {
-            **body,
-            "thinking": {
-                **body.get("thinking", {"type": "adaptive"}),
-                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-            },
-        }
     if mode != "full":
         betas.append(BETA)
         if gateway:
@@ -517,5 +487,4 @@ def prepare(
         message_digest(msgs) if mode != "full" or capture_witness else b"",
         record,
         capture_witness,
-        pinned_drop_block,
     )

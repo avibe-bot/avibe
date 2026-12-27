@@ -24,7 +24,7 @@ import { useMinute } from '@/lib/useMinute';
 import { CapabilityTabs } from '../CapabilityTabs';
 import type { FriendKnownKind, LetterSentRequest } from '../letters/friendsApi';
 import { PartnerMailbox } from '../letters/PartnerMailbox';
-import type { QuietSender } from '../letters/quietMailApi';
+import type { QuietBoxKind, QuietSender } from '../letters/quietMailApi';
 import { useFriends } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
 import { useHasOpenMailbox, useQuietMail } from '../letters/useQuietMail';
@@ -42,6 +42,7 @@ import {
   type TimedBotCard,
 } from './contactsModel';
 import { ContactsPageView } from './ContactsPageView';
+import { ExchangedLetterView } from './ExchangedLetterView';
 import { FriendCardView } from './FriendCardView';
 import { FriendRequestsView } from './FriendRequestsView';
 import {
@@ -60,8 +61,9 @@ import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
   | { kind: 'requests' }
-  | { kind: 'quiet'; senderId: string | null }
-  | { kind: 'letter'; id: string; senderId: string | null; fromOlder?: boolean }
+  | { kind: 'quiet'; box: QuietBoxKind; senderId: string | null }
+  | { kind: 'letter'; box: QuietBoxKind; id: string; senderId: string | null; fromOlder?: boolean }
+  | { kind: 'exchanged'; id: string; bot: string; at: string | null }
   | { kind: 'friend'; id: string }
   | { kind: 'sent'; id: string }
   | { kind: 'blocked'; id: string };
@@ -70,16 +72,25 @@ function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | n
   const params = new URLSearchParams(search);
   const view = params.get('view');
   if (view === 'requests') return { kind: 'requests' };
-  if (view === 'quiet') {
+  if (view === 'quiet' || view === 'strangers') {
     const sender = params.get('sender');
-    return { kind: 'quiet', senderId: sender || null };
+    return { kind: 'quiet', box: view, senderId: sender || null };
   }
-  const letterId = params.get('letter');
+  const strangerId = params.get('stranger');
+  const letterId = strangerId || params.get('letter');
   if (letterId) {
     const sender = params.get('sender');
-    return { kind: 'letter', id: letterId, senderId: sender || null, fromOlder: params.get('fromOlder') === '1' };
+    return {
+      kind: 'letter',
+      box: strangerId ? 'strangers' : 'quiet',
+      id: letterId,
+      senderId: sender || null,
+      fromOlder: params.get('fromOlder') === '1',
+    };
   }
   const friendId = params.get('friend');
+  const bot = params.get('with');
+  if (friendId && bot) return { kind: 'exchanged', id: friendId, bot, at: params.get('at') || null };
   if (friendId) return { kind: 'friend', id: friendId };
   const sentId = params.get('sent');
   if (sentId) return { kind: 'sent', id: sentId };
@@ -101,13 +112,18 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
   if (selection.kind === 'requests') return '/contacts?view=requests';
   if (selection.kind === 'quiet') {
     return selection.senderId
-      ? `/contacts?view=quiet&sender=${encodeURIComponent(selection.senderId)}`
-      : '/contacts?view=quiet';
+      ? `/contacts?view=${selection.box}&sender=${encodeURIComponent(selection.senderId)}`
+      : `/contacts?view=${selection.box}`;
   }
   if (selection.kind === 'letter') {
-    const qs = new URLSearchParams({ letter: selection.id });
+    const qs = new URLSearchParams({ [selection.box === 'strangers' ? 'stranger' : 'letter']: selection.id });
     if (selection.senderId) qs.set('sender', selection.senderId);
     if (selection.fromOlder) qs.set('fromOlder', '1');
+    return `/contacts?${qs.toString()}`;
+  }
+  if (selection.kind === 'exchanged') {
+    const qs = new URLSearchParams({ friend: selection.id, with: selection.bot });
+    if (selection.at) qs.set('at', selection.at);
     return `/contacts?${qs.toString()}`;
   }
   return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
@@ -174,19 +190,27 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
-  const canManageOwner = capabilities.is_instance_owner === true;
-  const canReadBots = capabilities.can_read_instance === true || canManageOwner;
+  const canManage = capabilities.can_manage_instance === true;
+  const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
+  const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
-  const lettersEnabled = letters === true && canManageOwner;
+  const lettersEnabled = letters === true && isOwner;
 
   // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or non-owner.
   const friendsCountState = useFriendsCount();
   const friendsState = useFriends();
   const quietState = useQuietMail();
+  const strangersState = useQuietMail('strangers');
   const openMailboxState = useHasOpenMailbox();
 
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  // A new draft each time it opens, with the address of the letter it was opened from.
+  const [addDraft, setAddDraft] = useState({ address: '', nth: 0 });
+  const openAddDialog = useCallback((address = '') => {
+    setAddDraft((prev) => ({ address, nth: prev.nth + 1 }));
+    setAddDialogOpen(true);
+  }, []);
   // Preserves the expanded 「加载更多」 row count in QuietBox across opening a letter and returning via Back.
   const [quietShownLimit, setQuietShownLimit] = useState(20);
   // Holds just-created sent entries so opening one while the big list read is still unread
@@ -610,10 +634,10 @@ export function ContactsPage({
   );
 
   const handleOpenQuietLetter = useCallback(
-    (sender: QuietSender) => {
+    (sender: QuietSender, box: QuietBoxKind) => {
       quietTriggerSelectorRef.current = `[data-quiet-open-sender="${sender.id}"]`;
       if (!isDesktop) savePhoneScroll();
-      openFriendsDetail({ kind: 'letter', id: sender.newest, senderId: sender.id });
+      openFriendsDetail({ kind: 'letter', box, id: sender.newest, senderId: sender.id });
     },
     [isDesktop, openFriendsDetail, savePhoneScroll],
   );
@@ -640,21 +664,22 @@ export function ContactsPage({
     navigate('/contacts', { replace: true });
   }, [currentListDepth, navigate]);
 
+  const letterBox = activeFriendsDetail?.kind === 'letter' ? activeFriendsDetail.box : 'quiet';
   const handleBackFromLetter = useCallback(() => {
     if (currentListDepth > 1) {
       navigate(-1);
       return;
     }
-    navigate('/contacts?view=quiet', {
+    navigate(`/contacts?view=${letterBox}`, {
       replace: true,
       ...(currentListDepth > 0 ? { state: { contactsListDepth: currentListDepth } } : {}),
     });
-  }, [currentListDepth, navigate]);
+  }, [currentListDepth, letterBox, navigate]);
 
   const resolveBotName = useCallback(
     (handle: string): string => {
       const found = botForHandle(handle);
-      return found ? displayName(found) : handle;
+      return found ? displayName(found) : '';
     },
     [botForHandle, displayName],
   );
@@ -666,11 +691,11 @@ export function ContactsPage({
   const partnerRows = useMemo(
     () =>
       buildPartnerListRows(bots, t, now, {
-        includeRole: canManageOwner,
+        includeRole: canManage,
         rosterReadOrder,
         cardsByHandle,
       }),
-    [bots, t, now, canManageOwner, rosterReadOrder, cardsByHandle],
+    [bots, t, now, canManage, rosterReadOrder, cardsByHandle],
   );
 
   const outsideFriends = useMemo(
@@ -742,28 +767,33 @@ export function ContactsPage({
     [activeWaitsCounts, canReadWaits, t, activeWaitsLoading],
   );
 
-  // Scene `book` #11: show 「不提醒的信」 when any partner has an open mailbox OR quiet letters exist.
+  // Scene `book` #11: show 「垃圾箱」 when any partner has an open mailbox OR quiet letters exist.
   // Never show 「没有」 when the quiet count is unknown or failed to read.
   const showQuietRow =
     lettersEnabled &&
     ((quietState.loaded && quietState.available && quietState.count > 0) ||
       (openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen));
 
-  const quietRow = showQuietRow
-    ? {
-        loading: quietState.loading && !quietState.loaded,
-        value:
-          quietState.loaded && quietState.available
-            ? quietState.count > 0
-              ? String(quietState.count)
-              : t('contacts.none')
-            : undefined,
-        selected:
-          isDesktop &&
-          (activeFriendsDetail?.kind === 'quiet' || activeFriendsDetail?.kind === 'letter'),
-        onOpen: () => openFriendsDetail({ kind: 'quiet', senderId: null }, '[data-contacts-door="quiet"]'),
-      }
-    : null;
+  const boxRow = (box: QuietBoxKind, state: typeof quietState) => ({
+    loading: state.loading && !state.loaded,
+    value:
+      state.loaded && state.available ? (state.count > 0 ? String(state.count) : t('contacts.none')) : undefined,
+    selected:
+      isDesktop &&
+      (activeFriendsDetail?.kind === 'quiet' || activeFriendsDetail?.kind === 'letter') &&
+      activeFriendsDetail.box === box,
+    onOpen: () => openFriendsDetail({ kind: 'quiet', box, senderId: null }, `[data-contacts-door="${box}"]`),
+  });
+  const quietRow = showQuietRow ? boxRow('quiet', quietState) : null;
+  // Where this Avibe takes no strangers' letters, its server says so and the row is not there.
+  // Null until it has: nothing is claimed about who may write before that.
+  const strangersWrite = strangersState.loaded ? lettersEnabled && strangersState.available : null;
+  const strangersRow =
+    strangersWrite &&
+    (strangersState.count > 0 ||
+      (openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen))
+      ? boxRow('strangers', strangersState)
+      : null;
 
   const requestsRow =
     lettersEnabled && waitingRequestsCount !== null && waitingRequestsCount > 0
@@ -792,7 +822,7 @@ export function ContactsPage({
       : null;
 
   const headerActions = lettersEnabled ? (
-    <Button type="button" variant="secondary" size="xs" onClick={() => setAddDialogOpen(true)}>
+    <Button type="button" variant="secondary" size="xs" onClick={() => openAddDialog()}>
       <Plus aria-hidden="true" className="size-3.5" />
       {t('contacts.mailFriends.addButton')}
     </Button>
@@ -815,8 +845,8 @@ export function ContactsPage({
       partner: activePartner,
       cardEntry: activeCardEntry,
       rosterReadOrder,
-      canEditSettings: canManageOwner,
-      canReadRole: canManageOwner,
+      canEditSettings: canManage,
+      canReadRole: canManage,
       canReadWaits,
       canReadRunning,
       t,
@@ -826,7 +856,7 @@ export function ContactsPage({
     activePartner,
     activeCardEntry,
     rosterReadOrder,
-    canManageOwner,
+    canManage,
     canReadWaits,
     canReadRunning,
     t,
@@ -919,7 +949,7 @@ export function ContactsPage({
             onNavigate={handleNavigate}
           />
         );
-      } else if (!canManageOwner && activeCardEntry?.card.addresses?.length) {
+      } else if (!isOwner && activeCardEntry?.card.addresses?.length) {
         // Managers and viewers see and copy open addresses from `card.addresses`, nothing else.
         emailSlot = <PartnerAddressesReadOnly addresses={activeCardEntry.card.addresses} />;
       }
@@ -935,7 +965,9 @@ export function ContactsPage({
         emailSlot={emailSlot}
         renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
-        onSelectDealingFriend={(friendId) => openFriendsDetail({ kind: 'friend', id: friendId })}
+        onSelectDealingFriend={(friendId) =>
+          openFriendsDetail({ kind: 'exchanged', id: friendId, bot: effectiveHandle, at: null })
+        }
       />
     );
   } else if (activeFriendsDetail?.kind === 'requests') {
@@ -944,6 +976,7 @@ export function ContactsPage({
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
+        strangersWrite={strangersWrite}
         loaded={friendsState.loaded}
         loading={friendsFirstLoadPending}
         error={friendsState.loadError ? t('contacts.mailFriends.requests.loadFailed') : null}
@@ -957,51 +990,67 @@ export function ContactsPage({
       />
     );
   } else if (activeFriendsDetail?.kind === 'quiet') {
+    const { box } = activeFriendsDetail;
+    const boxState = box === 'quiet' ? quietState : strangersState;
     detail = (
       <QuietBoxView
-        senders={quietState.senders}
+        key={box}
+        box={box}
+        senders={boxState.senders}
         filterSenderId={activeFriendsDetail.senderId}
         shownLimit={quietShownLimit}
         onShowMore={() => setQuietShownLimit((prev) => prev + 20)}
-        unavailableReason={quietState.loaded && !quietState.available ? quietState.reason : null}
-        loaded={quietState.loaded}
-        loading={quietState.loading && !quietState.loaded}
-        error={quietState.loadError ? t('contacts.mailFriends.quiet.loadFailed') : null}
-        refreshError={quietState.refreshError}
+        unavailableReason={boxState.loaded && !boxState.available ? boxState.reason : null}
+        loaded={boxState.loaded}
+        loading={boxState.loading && !boxState.loaded}
+        error={
+          boxState.loadError
+            ? t(box === 'quiet' ? 'contacts.mailFriends.quiet.loadFailed' : 'contacts.mailFriends.strangers.loadFailed')
+            : null
+        }
+        refreshError={boxState.refreshError}
         now={now}
         resolveBotName={resolveBotName}
         isUnblocking={friendsState.isPending}
-        onSelectLetter={handleOpenQuietLetter}
+        onSelectLetter={(sender) => handleOpenQuietLetter(sender, box)}
         onUnblockSender={(senderId) => friendsState.unblockFriend(senderId)}
+        onAddFriend={openAddDialog}
+        onAddPerson={friendsState.addPerson && ((address) => friendsState.addPerson!({ address }))}
+        onNotJunk={box === 'quiet' ? quietState.handOverAll : undefined}
         onClearFilter={() =>
-          navigate('/contacts?view=quiet', {
+          navigate(`/contacts?view=${box}`, {
             replace: true,
             ...(currentListDepth > 0 ? { state: { contactsListDepth: currentListDepth } } : {}),
           })
         }
-        onRetry={() => void quietState.refresh()}
+        onRetry={() => void boxState.refresh()}
         onBack={!isDesktop ? handleBackToList : undefined}
       />
     );
   } else if (activeFriendsDetail?.kind === 'letter') {
-    const letterSenderId = activeFriendsDetail.senderId;
+    const { box, senderId: letterSenderId } = activeFriendsDetail;
     detail = (
       <QuietLetterView
-        key={activeFriendsDetail.id}
+        key={`${box}:${activeFriendsDetail.id}`}
+        box={box}
         letterId={activeFriendsDetail.id}
         redirectToListOnGone={activeFriendsDetail.fromOlder === true}
         now={now}
         botsListed={botsListed}
         isPartnerActive={(handle) => Boolean(botForHandle(handle))}
         resolveBotName={resolveBotName}
-        onLoadLetter={quietState.getLetter}
-        onHandOver={quietState.handOver}
+        onLoadLetter={box === 'quiet' ? quietState.getLetter : strangersState.getLetter}
+        onHandOver={box === 'quiet' ? quietState.handOver : undefined}
+        onAddFriend={openAddDialog}
+        onAddPerson={friendsState.addPerson && ((address) => friendsState.addPerson!({ address }))}
+        onBlockStranger={friendsState.blockFriend}
         onOpenOlderLetter={(olderId) => {
-          // Replace in-place keeping the same list depth so `< 不提醒的信` and phone Back
+          // Replace in-place keeping the same list depth so `< 垃圾箱` and phone Back
           // still return directly to the quiet list.
           navigate(
             friendsDetailPath({
               kind: 'letter',
+              box,
               id: olderId,
               senderId: letterSenderId,
               fromOlder: true,
@@ -1031,6 +1080,29 @@ export function ContactsPage({
         }}
         onOpenQuietBox={handleBackFromLetter}
         onBack={handleBackFromLetter}
+      />
+    );
+  } else if (activeFriendsDetail?.kind === 'exchanged') {
+    const { id, bot, at } = activeFriendsDetail;
+    const listState = currentListDepth > 0 ? { state: { contactsListDepth: currentListDepth } } : {};
+    detail = (
+      <ExchangedLetterView
+        key={`${id}:${bot}:${at ?? ''}`}
+        friendId={id}
+        bot={bot}
+        at={at}
+        now={now}
+        resolveBotName={resolveBotName}
+        onOpenFriend={() => openFriendsDetail({ kind: 'friend', id })}
+        onOpenPartner={botForHandle(bot) ? () => handleSelectPartner(bot) : undefined}
+        // In place, so that Back leaves the letters, not one letter after the other.
+        onOpenOlder={(older) =>
+          navigate(friendsDetailPath({ kind: 'exchanged', id, bot, at: older }), { replace: true, ...listState })
+        }
+        onBack={() => {
+          if (currentListDepth > 1) navigate(-1);
+          else navigate(friendsDetailPath({ kind: 'friend', id }), { replace: true, ...listState });
+        }}
       />
     );
   } else if (
@@ -1069,7 +1141,7 @@ export function ContactsPage({
           now={now}
           resolveBotName={resolveBotName}
           botForHandle={botForHandle}
-          onSelectPartner={handleSelectPartner}
+          onOpenLetters={(bot) => openFriendsDetail({ kind: 'exchanged', id: targetId, bot, at: null })}
           onEditFriend={friendsState.editFriend}
           onRemoveFriend={handleRemoveFriend}
           onBlockFriend={friendsState.blockFriend}
@@ -1084,6 +1156,7 @@ export function ContactsPage({
           pending={friendsState.isPending(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
+          strangersWrite={strangersWrite}
           now={now}
           resolveBotName={resolveBotName}
           onWithdraw={handleWithdrawSent}
@@ -1113,7 +1186,7 @@ export function ContactsPage({
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
           now={now}
-          onOpenQuietBox={(senderId) => openFriendsDetail({ kind: 'quiet', senderId })}
+          onOpenQuietBox={(senderId) => openFriendsDetail({ kind: 'quiet', box: 'quiet', senderId })}
           onUnblock={handleUnblockFriend}
           onRetryRefresh={() => void friendsState.refresh()}
           onBack={!isDesktop ? handleBackToList : undefined}
@@ -1130,7 +1203,9 @@ export function ContactsPage({
       activeFriendsDetail.kind === 'blocked') &&
     resolvedOutsideKind
       ? `${resolvedOutsideKind}:${activeFriendsDetail.id}`
-      : null;
+      : isDesktop && activeFriendsDetail?.kind === 'exchanged'
+        ? `friend:${activeFriendsDetail.id}`
+        : null;
 
   return (
     <div ref={rootRef}>
@@ -1147,6 +1222,7 @@ export function ContactsPage({
         partnersLoading={!botsLoaded}
         listError={listError}
         waitsRow={waitsRow}
+        strangersRow={strangersRow}
         quietRow={quietRow}
         selectedHandle={isDesktop ? effectiveHandle : null}
         selectedOutsideKey={selectedOutsideKey}
@@ -1160,11 +1236,15 @@ export function ContactsPage({
       />
       {lettersEnabled ? (
         <AddFriendDialog
+          key={addDraft.nth}
           open={addDialogOpen}
+          initialAddress={addDraft.address}
           onOpenChange={setAddDialogOpen}
           submitting={friendsState.adding}
           onFindFriend={friendsState.findFriend}
           onAddFriend={friendsState.addFriend}
+          onAddPerson={friendsState.addPerson}
+          onAddedPerson={(entry) => openFriendsDetail({ kind: 'friend', id: entry.id })}
           onAdded={(entry) => {
             setRecentlyCreatedSent((prev) => ({ ...prev, [entry.id]: entry }));
             openFriendsDetail({ kind: 'sent', id: entry.id });

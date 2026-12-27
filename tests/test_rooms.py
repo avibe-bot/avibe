@@ -5,17 +5,18 @@ partner's (``storage.rooms``). Tests that take ``here`` hold in both.
 """
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from storage import message_deliveries as store, messages_service, topic_list_setting, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
-from tests.test_partner_topic_talk import accept, create, end, main_delivery, send, start, talk  # noqa: F401
+from tests.test_partner_topic_talk import accept, create, end, local_owner, main_delivery, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
-from tests.two_rooms import begin, hear, heard_id, step
-from vibe import internal_client
+from tests.two_rooms import begin, hear, heard_id, said_before_the_one_road, step
+from vibe import cli, internal_client
 
 PERSON = 'ses_main'
 
@@ -66,17 +67,18 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
     found = owner('GET', '/api/search/messages?q=Zebrafink').get_json()['sessions']
     assert [(group['session_id'], len(group['matches'])) for group in found] == [(here, 2)]
     if here != PERSON:
-        # Who may talk to the partner in its main chat learns nothing of a topic outside a Project.
-        member = management_http('member')
+        # Who only reads the instance learns nothing of a topic outside a Project. Who manages it finds it.
+        assert 'Zebrafink' in management_http('member')('GET', f'/api/sessions/{here}/messages').text
+        reader = management_http('viewer')
         for path in ('/messages', '/bootstrap', '/activity', '/messages/find?q=Zebrafink', '/queue'):
-            assert 'Zebrafink' not in member('GET', f'/api/sessions/{PERSON}{path}').text
-        assert 'Zebrafink' not in member('GET', '/api/search/messages?q=Zebrafink').text
-        assert member('GET', f'/api/sessions/{here}/messages').status_code == 404
+            assert 'Zebrafink' not in reader('GET', f'/api/sessions/{PERSON}{path}').text
+        assert 'Zebrafink' not in reader('GET', '/api/search/messages?q=Zebrafink').text
+        assert reader('GET', f'/api/sessions/{here}/messages').status_code == 404
         assert not [data for _, data in published if data.get('session_id') == PERSON and 'Zebrafink' in str(data)]
 
 
 @pytest.mark.asyncio
-async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # noqa: F811
+async def test_one_turn_takes_words_from_two_topics(talk, management_http, capsys):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from core.session_turns import _collect_delivery_segment
 
@@ -89,23 +91,28 @@ async def test_one_turn_takes_words_from_two_topics(talk, management_http):  # n
     assert _collect_delivery_segment(payloads) == payloads[:1]  # One Message stands in one room.
 
     tid = await begin(engine, wakes[0])
+    assert cli.cmd_session_models(cli.build_parser().parse_args(['session', 'models', '--session-id', b])) == 0
+    assert json.loads(capsys.readouterr().out)['current']['turn_running'] is True  # A change of its model reaches this Turn.
     first, _ = await step(engine, tid, 'look')
     await hear(engine, tid, wakes[1])
     second, _ = await step(engine, tid, 'say', address=b, words='For B')
     assert end(engine, tid, text='Closing remark')
     assert shown(owner, a) == [('user', 'About A')]
     assert shown(owner, b) == [('user', 'About B'), ('result', 'For B')]
+    # What the partner did stands in its main chat, whoever's words began it, and in no topic.
+    group, = page(owner, PERSON, 'activity')['groups']
+    assert group['status'] == 'done' and group['started_at'] <= group['ended_at']
+    rows = owner('GET', f"/api/sessions/{PERSON}/activity?group_id={group['id']}").get_json()['rows']
+    assert [row['id'] for row in rows] == [first, second]
     for sid in (a, b):
-        # The steps of the Turn stand in every room whose words it took.
-        ids = [row['id'] for group in page(owner, sid, 'activity')['groups']
-               for row in owner('GET', f"/api/sessions/{sid}/activity?group_id={group['id']}").get_json()['rows']]
-        assert ids == [first, second]
-    assert page(owner, PERSON, 'activity')['groups'] == []
-    assert management_http('member')('GET', f'/api/sessions/{PERSON}/activity').get_json()['groups'] == []
+        assert page(owner, sid, 'activity')['groups'] == []
+    other = management_http('viewer')
+    assert page(other, PERSON, 'activity')['groups'] == []
+    assert other('GET', f"/api/sessions/{PERSON}/activity?group_id={group['id']}").status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_other_readers_of_a_project_see_the_words_not_the_steps(talk, management_http, tmp_path):  # noqa: F811
+async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, management_http, tmp_path):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from storage import projects_service
     from vibe.authorization import AuthorizationContext
@@ -120,14 +127,19 @@ async def test_other_readers_of_a_project_see_the_words_not_the_steps(talk, mana
     await step(engine, tid, 'secret-command')
     await step(engine, tid, 'say', address=sid, words='For the Project')
     assert end(engine, tid)
-    assert [group['steps'] for group in page(owner, sid, 'activity')['groups']] == [2]
+    assert [group['steps'] for group in page(owner, PERSON, 'activity')['groups']] == [2]
     reader = management_http('viewer')
     assert [row['text'] for row in page(reader, sid)['messages']] == ['A question', 'For the Project']
-    assert page(reader, sid, 'activity')['groups'] == [] and 'secret-command' not in reader('GET', f'/api/sessions/{sid}/activity').text
-    live = json.dumps({'type': 'message.new', 'data': {'id': 'topic:msg_x', 'session_id': sid, 'type': 'tool_call',
-                                                       'text': 'secret-command', 'metadata': {'turn_id': tid}}})
-    assert _workbench_payload_for_delivery(AuthorizationContext(instance_role='viewer'), 'message.new', live) is None
-    assert _workbench_payload_for_delivery(AuthorizationContext(instance_role='owner'), 'message.new', live)
+    for who, room in ((reader, sid), (reader, PERSON), (owner, sid)):
+        assert page(who, room, 'activity')['groups'] == []
+
+    def told(role, kind):
+        row = {'id': 'topic:msg_x', 'session_id': PERSON, 'type': kind, 'text': 'secret-command', 'metadata': {'turn_id': tid}}
+        return _workbench_payload_for_delivery(
+            AuthorizationContext(instance_role=role), 'message.new', json.dumps({'type': 'message.new', 'data': row}))
+
+    assert told('owner', 'tool_call') and told('viewer', 'tool_call') is None
+    assert told('owner', 'user') is None  # What it heard was said in the topic, and stands there.
 
 
 def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F811
@@ -138,7 +150,7 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
     elsewhere = create(owner, 'main')
     assert owner('DELETE', route.replace(here, elsewhere)).get_json() == {'removed': False}
     if here != PERSON:
-        assert management_http('member')('DELETE', route).status_code == 404
+        assert management_http('viewer')('DELETE', route).status_code in (403, 404)
         assert owner('DELETE', route.replace(here, PERSON)).get_json() == {'removed': False}
     owner = management_http('owner')
     assert owner('DELETE', route).get_json() == {'removed': True}
@@ -148,16 +160,57 @@ def test_taking_back_what_still_waits(talk, here, management_http):  # noqa: F81
         start(engine, [wakes[1]])
 
 
-def test_archiving_a_topic_takes_back_only_what_waits_there(talk):  # noqa: F811
-    engine, owner, _ = talk
-    a, b = create(owner, 'main'), create(owner, 'main')
-    send(owner, a, 'About A', 'one')
-    kept = [send(owner, sid, f'About {sid}', sid)['id'] for sid in (b, PERSON)]
-    assert owner('DELETE', f'/api/sessions/{a}').status_code == 200
-    assert owner('POST', f'/api/sessions/{a}/messages', payload={'text': 'no'}).status_code == 409
-    assert owner('POST', f'/api/sessions/{a}/restore').status_code == 200
-    assert waiting(owner, a) == []
-    assert waiting(owner, b) + waiting(owner, PERSON) == kept
+@pytest.mark.asyncio
+async def test_what_waits_in_a_topic_when_it_ends_is_still_heard(talk):  # noqa: F811
+    """MESSAGE-DELIVERY-345: He ends the topic. That he asked something there before is no less asked."""
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    asked = send(owner, here, 'One thing more', 'one')
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert waiting(owner, here) == [asked['id']]
+    assert await begin(engine, wakes[0])
+    assert shown(owner, here) == [('user', 'One thing more')] and waiting(owner, here) == []
+
+
+def test_who_writes_in_an_ended_topic_brings_it_back(talk, monkeypatch, tmp_path):  # noqa: F811
+    """MESSAGE-DELIVERY-345: Its box is open: his next words need no step before them. An archived Project keeps it shut."""
+    from storage import projects_service
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': project['id']}).get_json()['id']
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    owner('PUT', f'/api/sessions/{here}/draft', payload={'text': 'Not sent yet'})
+    assert owner('GET', f'/api/sessions/{here}/draft').get_json()['text'] == 'Not sent yet'
+    told = []
+    monkeypatch.setattr('vibe.sse_broker.broker.publish', lambda kind, data: told.append((kind, data.get('event'))))
+    said = send(owner, here, 'One thing more', 'one')
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active' and waiting(owner, here) == [said['id']]
+    assert ('session.activity', 'restored') in told
+    assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+    assert send(owner, here, 'One thing more', 'one')['id'] == said['id']  # The page asks again whether it arrived: no new word.
+    assert owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'archived'
+    # A word the service had turned away is taken up again under the same id: it was not heard, so it brings the topic back too.
+    from vibe import internal_client
+
+    async def turned_away(_payload):
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
+    def again(key):
+        return owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'Again', 'metadata': {'client_message_id': key}}).status_code
+    for shut in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(internal_client, 'dispatch_async', turned_away)
+            assert again(str(shut)) == 502
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        if not shut:
+            assert again(str(shut)) == 202 and owner('GET', f'/api/sessions/{here}').get_json()['status'] == 'active'
+            continue
+        with engine.begin() as conn:
+            projects_service.archive_project(conn, project['id'])
+        woken = len(wakes)
+        assert again(str(shut)) in (404, 409) and len(wakes) == woken
+    assert owner('POST', f'/api/sessions/{here}/messages', payload={'text': 'no'}).status_code in (404, 409)
 
 
 def test_a_stopped_start_leaves_the_message_to_send_again(talk, here, published):  # noqa: F811
@@ -246,7 +299,6 @@ async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switc
 
 def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(talk):  # noqa: F811
     """They came in a chat app's envelope that named another tool to answer with."""
-    from core import topics
     from core.session_turns import SessionTurnManager
     from core.workbench_media import resolve_delivery_attachments
     from tests.test_vibey_agent import _context
@@ -256,7 +308,7 @@ def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(
     sid = create(owner, 'main')
     card = upload(owner, sid)
     with engine.begin() as conn:
-        old = topics.admit_owner_input(conn, PERSON, sid, f'avibe::channel::{sid}', 'Files', topics.room_message_id(), 'See this')
+        old = said_before_the_one_road(conn, PERSON, sid, 'See this')
         assert old['id'].startswith('topic:') and not old.get('room_id')
         spec, = resolve_delivery_attachments(conn, old, [card])
         assert spec['token'] == card['token'] and spec['topic_id'] == sid
@@ -268,30 +320,119 @@ def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(
     spec = context.platform_specific
     assert spec['speaks_by_send'] and spec['room_input'].address == sid
     assert not spec['bot_im_origins'] and row['dispatch_text'].endswith('See this')
+    # What the partner reads names the topic it can answer in, not a chat app's room.
+    from core.handlers.message_handler import MessageHandler
+    from core.session_turns import SOURCE_SCHEDULED
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, 'turn_old')
+    context = _context('avibe', PERSON, turn_id='turn_old', delivery_id=old['id'])
+    source, body = SessionTurnManager()._prepare_turn_dispatch(context, turn, [row])
+    facts = asyncio.run(MessageHandler.prepare_input_metadata(SimpleNamespace(_input_user_name=AsyncMock(return_value=None)), context, human=source != SOURCE_SCHEDULED))
+    read = facts.render(body, SimpleNamespace(include_time_info=False, include_user_info=False))
+    assert source != SOURCE_SCHEDULED and 'Harness' not in read and sid in read and read.endswith('See this')
 
 
-def test_send_now_leaves_a_topics_words_out_of_a_turn_that_ends_in_the_main_chat(talk):  # noqa: F811
+def test_the_partner_may_answer_words_from_before_topics_took_this_road(talk):  # noqa: F811
+    from storage import rooms
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        old = said_before_the_one_road(conn, PERSON, sid, 'See this')
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    start(engine, [old], 'turn_old')
+    with engine.connect() as conn:
+        assert rooms.topics_of_turn(conn, 'turn_old') == [sid]
+
+
+@pytest.mark.parametrize('door', ['send_now', 'recovered'])
+def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door):  # noqa: F811
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
 
     engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    if door == 'recovered':  # Its wake was lost, topics went off, and it comes back while a Turn runs that began meanwhile.
+        send(owner, sid, 'Private words')
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [main_delivery(engine)], 'turn_before')
     with run_update_event_transaction(engine) as conn:
         assert accept(conn, tid)
         topic_list_setting.update_settings(conn, {'enabled': True})
-    sid = create(owner, 'main')
-    send(owner, sid, 'Private words')
-    with run_update_event_transaction(engine) as conn:
-        row = store.get_delivery(conn, wakes[-1]['id'])
-        assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
-                                  values={'state': 'queued'})
+    if door == 'send_now':
+        send(owner, sid, 'Private words')
     manager = SessionTurnManager(_Controller(), build_context=_context)
     manager._engine = engine
     manager._active_identity = lambda *_: (tid, 'native')
-    result = asyncio.run(manager.send_now(PERSON, expected_delivery_id=row['id']))
-    assert (result['ok'], result['code']) == (False, 'ordering_fence')
+    manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        if door == 'send_now':
+            assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                      values={'state': 'queued'})
+    if door == 'send_now':
+        result = asyncio.run(manager.send_now(PERSON, expected_delivery_id=row['id']))
+        assert (result['ok'], result['code']) == (False, 'ordering_fence')
+    else:
+        result = asyncio.run(manager.deliver(manager._request_from_delivery(row), context=_context()))
+        assert (result.state, result.turn_id) == ('queued', None)
     assert waiting(owner, sid) == [row['id'].removeprefix('topic:')]
+    # They open the next one.
+    assert asyncio.run(manager.terminalize_turn(tid))
+    with engine.connect() as conn:
+        after = store.get_delivery(conn, row['id'])
+    assert after['turn_id'] not in (None, tid)
+
+
+@pytest.mark.parametrize('door', ['send_now', 'deliver'])
+@pytest.mark.parametrize('first,then', [('owner', 'member'), ('member', 'owner'), ('member', 'member'), ('local', 'owner')])
+def test_words_join_a_turn_only_of_the_person_it_runs_for(talk, here, management_http, first, then, door):  # noqa: F811
+    """A Turn's commands run with the rights of the person it began for. Another manager's words get a Turn of their own."""
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    says = {'owner': owner, 'member': management_http('member'), 'local': local_owner()}
+    send(says[first], here, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+    asked = send(says[then], here, 'And this', 'b')
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    manager._active_identity = lambda *_: (tid, 'native')
+    manager._steer = AsyncMock(side_effect=AssertionError('steered'))
+    manager._remote_delivery_execution_denial = lambda *_, **__: None  # This test has no signed-in browser.
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]['id'])
+        if door == 'send_now':
+            assert store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('reserved',),
+                                      values={'state': 'queued'})
+    call = (manager.send_now(PERSON, expected_delivery_id=row['id']) if door == 'send_now'
+            else manager.deliver(manager._request_from_delivery(row), context=_context()))
+    try:
+        asyncio.run(call)
+    except AssertionError as steered:
+        assert 'steered' in str(steered)
+    joined = {first, then} != {'owner', 'member'}
+    assert manager._steer.await_count == int(joined)
+    if not joined:
+        assert waiting(owner, here) == [asked['id']]
+
+
+@pytest.mark.parametrize('metadata,joins', [({}, True), ({'resource_user_context': 'gone'}, False), ({'resource_user_context': None}, False),
+                                            ({'scheduled_provenance': {'platform_specific': {'message_metadata': {'resource_user_context': []}}}}, False)])
+def test_who_cannot_be_read_is_nobody_and_joins_no_turn(talk, metadata, joins):  # noqa: F811
+    engine, _, wakes = talk
+    owner = local_owner()
+    send(owner, PERSON, 'First', 'a')
+    tid = start(engine, [wakes[-1]], 'turn_first')
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        words = {'id': 'msg_x', 'message_id': None, 'snapshot_json': json.dumps({'metadata_json': json.dumps(metadata)})}
+        assert store.for_same_person(conn, words, turn) is joins
+        assert not store.for_same_person(conn, {**words, 'snapshot_json': None}, turn)
+        assert not store.for_same_person(conn, words, {**turn, 'initial_delivery_id': 'msg_gone'})
 
 
 def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says():
@@ -302,6 +443,64 @@ def test_a_topics_words_wait_for_the_next_turn_whatever_the_steer_setting_says()
             session_id=PERSON, scope_id=None, sender=InputSender('user', 'local', None), kind='user',
             provenance=InputProvenance('web_composer'), dispatch_text='hi', to_bot=True, steer_user_input=True, **fields))
     assert decide().intent == 'steer' and decide(next_turn=True).intent == 'queue'
+
+
+def test_the_first_words_name_a_topic_in_every_list(talk, monkeypatch):  # noqa: F811
+    from vibe.sse_broker import broker
+
+    _, owner, _ = talk
+    sid = create(owner, 'main')
+    told = []
+    monkeypatch.setattr(broker, 'publish', lambda kind, data: told.append((kind, data)))
+    send(owner, sid, 'First words', 'one')
+    send(owner, sid, 'Second words', 'two')
+    named = [data for kind, data in told if kind == 'session.activity' and data.get('event') == 'updated' and data.get('title')]
+    assert [(data['session_id'], data['title'], data['visibility']) for data in named] == [(sid, 'First words', 'topic')]
+
+
+def test_a_topic_named_by_its_first_words_reads_names_not_marks(talk, tmp_path):  # noqa: F811
+    from storage import projects_service, workbench_sessions_service
+
+    engine, owner, _ = talk
+    sid = create(owner, 'main')
+    send(owner, sid, '@<bot:research> look at this')
+    assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == '@Research look at this'
+    # Another chat keeps its title to itself: this name stays, and is read by a whole Project, when that chat is closed to it.
+    with engine.begin() as conn:
+        scope = projects_service.create_project(conn, str(tmp_path))['scope_id']
+        others = [workbench_sessions_service.create_session(conn, scope_id=place, agent_backend='vibey', title='Private matter')['id']
+                  for place in (None, scope)]
+    for other in others:
+        sid = create(owner, 'main')
+        send(owner, sid, f'Like #<{other}> there')
+        assert owner('GET', f'/api/sessions/{sid}').get_json()['title'].split() == ['Like', 'there']
+
+
+@pytest.mark.asyncio
+async def test_the_list_says_the_names_in_the_last_sentence_as_each_reader_may_know_them(talk, management_http, tmp_path):  # noqa: F811
+    from storage import projects_service, topic_list
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    shared = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
+    opened = create(owner, 'main')
+    assert owner('PATCH', f'/api/sessions/{opened}', payload={'title': 'Money matters'}).status_code == 200
+    send(owner, shared)
+    tid = await begin(engine, wakes[0])
+    await step(engine, tid, 'say', address=shared, words=f'New topic: #<{opened}> with @<bot:research>, open it.')
+    assert end(engine, tid)
+
+    def sentence(context):
+        with engine.connect() as conn:
+            row = topic_list.read_row(conn, context, shared)['row']['sentence']
+            assert topic_list.activity_fields(conn, context, shared, answer=True)['sentence'] == row  # Live as read.
+        return row['text']
+
+    viewer = AuthorizationContext(instance_role='viewer', is_remote=True, subject='v')
+    assert sentence(instance_owner_context()) == 'New topic: Money matters…'
+    assert sentence(viewer) == 'New topic:  with @Research…'
 
 
 def test_a_name_given_meanwhile_is_not_overwritten_by_the_first_words(talk, monkeypatch):  # noqa: F811
@@ -461,6 +660,34 @@ def test_a_turn_from_before_topics_came_on_does_not_take_a_topics_words(talk):  
     assert wakes[-1]['priority'] == 'p1'
 
 
+@pytest.mark.asyncio
+async def test_steps_that_topics_began_follow_the_last_words_of_the_main_chat(talk, monkeypatch):  # noqa: F811
+    """However many they are: they can fill the window the page is given, without one word that was said there."""
+    from storage import agent_activity_service
+
+    engine, owner, wakes = talk
+    said = send(owner, PERSON, 'Said here', 'one')
+    tid = await begin(engine, wakes[0], 'turn_main')
+    assert end(engine, tid)
+    for n in range(2):
+        send(owner, create(owner, 'main'), 'Said there', f'topic {n}')
+        tid = await begin(engine, wakes[-1], f'turn_{n}')
+        for _ in range(3):
+            await step(engine, tid, 'look')
+        assert end(engine, tid)
+
+    def places():
+        return [(group['anchor_message_id'], group['anchor_position'], group['steps']) for group in page(owner, PERSON, 'activity')['groups']]
+
+    assert places() == [(said['id'], 'after', 3)] * 2
+    monkeypatch.setattr(agent_activity_service, 'MESSAGE_SCAN_LIMIT', 5)
+    assert places() == [(said['id'], 'after', 1), (said['id'], 'after', 3)]
+    # Of a Turn cut by the window, what was said next is what is known.
+    later = send(owner, PERSON, 'Said later', 'two')
+    await begin(engine, wakes[-1], 'turn_later')
+    assert places() == [(later['id'], 'before', 3)]
+
+
 def test_model_and_state_are_the_partners_in_every_room(talk, monkeypatch):  # noqa: F811
     engine, owner, wakes = talk
     sid = create(owner, 'main')
@@ -488,7 +715,7 @@ def test_model_and_state_are_the_partners_in_every_room(talk, monkeypatch):  # n
     assert asked == [PERSON] * 3
 
 
-def test_first_words_name_an_untitled_topic_and_ask_for_a_better_name_once(talk):  # noqa: F811
+def test_the_partner_is_asked_for_a_title_until_somebody_gave_one(talk):  # noqa: F811
     from core.agent_input import AgentInputMetadata, resolve_room_input
 
     engine, owner, wakes = talk
@@ -503,9 +730,11 @@ def test_first_words_name_an_untitled_topic_and_ask_for_a_better_name_once(talk)
     sid = create(owner, 'main')
     send(owner, sid, 'How does it work?\nMore', 'one')
     send(owner, sid, 'Second', 'two')
-    hint = f"[Once the subject is clear, title this topic: vibe session update --session-id {sid} --title 'short title' --if-untitled]"
-    assert header(sid, wakes[0]) == [f'[Topic {sid} "How does it work?"]', hint, 'words']
-    assert header(sid, wakes[1]) == [f'[Topic {sid} "How does it work?"]', 'words']
+    # The list shows its first words meanwhile. They are not offered as a title.
+    assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == 'How does it work?'
+    hint = f"[No title yet. Once the subject is clear: vibe topic title {sid} 'short title']"
+    for wake in wakes[:2]:
+        assert header(sid, wake) == [f'[Topic {sid}]', hint, 'words']
     chosen = create(owner, 'main')
     assert owner('PATCH', f'/api/sessions/{chosen}', payload={'title': 'Mine'}).status_code == 200
     send(owner, chosen)
@@ -527,6 +756,9 @@ def test_a_removed_partner_leaves_the_topic_to_read(talk, partner):  # noqa: F81
     for method, path in (('POST', 'messages'), ('POST', 'cancel'), ('POST', 'reset')):
         refused = owner(method, f'/api/sessions/{sid}/{path}', payload={'text': 'no'} if path == 'messages' else {})
         assert (refused.status_code, refused.get_json()['code']) == (409, 'bot_unavailable')
+    for handle, code in ((bot.handle, 'bot_unavailable'), ('nobody', 'unknown_bot'), (None, 'unknown_bot')):
+        refused = owner('POST', '/api/sessions', payload={'partner': handle})
+        assert (refused.status_code, refused.get_json()) == (409, {'code': code})
     assert page(owner, sid, 'turn-state')['foreground'] == 'idle'
     assert len(wakes) == 2
     bots.set_bot(bot.agent.name, display_name='Again')
@@ -581,24 +813,120 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     monkeypatch.setattr(internal_client, 'reset_bot_conversation', AsyncMock(return_value={'status_code': 200, 'body': body}))
     answer = owner('POST', f'/api/sessions/{here}/reset', payload={}).get_json()
     assert answer == {'ok': True, 'session_id': here, 'message_id': lines(here)[-1]['id'], 'reset_at': 'now'}
+    if here != PERSON:  # An ended topic offers it too: what is forgotten is the partner's.
+        wakes.clear()
+        send(owner, here, 'Last', key='third')
+        assert end(engine, await begin(engine, wakes[0], 'turn_last'), text='ok')
+        assert owner('DELETE', f'/api/sessions/{here}').status_code == 200
+        assert owner('POST', f'/api/sessions/{here}/reset', payload={}).status_code == 200
+        assert (await reset())['changed'] and len(lines(here)) == 3
 
 
 @pytest.mark.asyncio
-async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
-    """MESSAGE-DELIVERY-345: He stopped the partner before it read his last message. After the reset it reads it, as said here."""
+async def test_a_return_tells_the_topics_that_have_words_after_the_point(talk, monkeypatch, published):  # noqa: F811
+    from core.handlers import restore_points as handler
+    from storage import restore_points
+
+    engine, owner, wakes = talk
+    spoken, quiet = create(owner, 'main'), create(owner, 'main')
+    send(owner, quiet, 'Before the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_before'), text='ok')
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+        at = conn.exec_driver_sql('SELECT created_at FROM restore_points WHERE id=?', (point,)).scalar()
+    send(owner, spoken, 'After the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_after'), text='ok')
+
+    async def fenced(manager, adapter, sid, operation, **_):
+        return operation()
+
+    monkeypatch.setattr(handler, '_fenced', fenced)
+    manager = SimpleNamespace(_sqlite_engine=lambda: engine, controller=None)
+
+    def lines(sid):
+        return [row for row in page(owner, sid)['messages'] if row['metadata'].get('event') == 'context_returned']
+
+    def asked(pid):
+        with engine.connect() as conn:
+            read = handler._read(conn, PERSON, pid, None)
+        return read['messages_removed'], read['topics_forgotten']
+
+    async def back_to(pid, **settings):
+        return await handler._return_to_point(manager, PERSON, pid, **settings)
+
+    def save():
+        with engine.begin() as conn:
+            return restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+
+    # Nothing leaves the main chat, where nothing was said. One topic has words after the point.
+    assert asked(point) == (0, 1)
+    with engine.connect() as conn:
+        inbox = messages_service.list_inbox_sessions(conn, topics=True)['sessions']
+    result = await back_to(point, save_present=True, language='zh')
+    assert 'topic_events' not in result
+    line, = lines(spoken)
+    assert line['metadata']['point_at'] == at and '的存档点，这之后在这里聊的，它不记得了。' in line['text']
+    assert [row['id'] for kind, row in published if kind == 'message.new' and row['type'] == 'notify'] == [line['id']]
+    assert not lines(quiet) and not lines(PERSON)
+    assert shown(owner, spoken)[0] == ('user', 'After the point')
+    with engine.connect() as conn:  # The line is no word of the partner: the Inbox stays as it was.
+        assert messages_service.list_inbox_sessions(conn, topics=True)['sessions'] == inbox
+    await back_to(point, save_present=False)
+    assert len(lines(spoken)) == 1  # Said once, however often he goes back.
+
+    # A line goes when the partner remembers again, and comes back with a memory that lacks the words.
+    send(owner, spoken, 'After the return')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_then'), text='ok')
+    [forgot] = lines(spoken)
+    with engine.begin() as conn:  # A line from before it had an id of its own kind is found as well.
+        conn.exec_driver_sql("UPDATE messages SET id=? WHERE id=?", ('msg_older_line', forgot['id']))
+    forgot['id'] = 'msg_older_line'
+    later = save()
+    published.clear()
+    await back_to(result['saved_point_id'], save_present=False)
+    [now] = lines(spoken)
+    assert now['id'] != forgot['id'] and now['metadata']['point_at'] > at
+    assert [(kind, row['id'], row.get('removed')) for kind, row in published if row.get('type') == 'notify'] == [
+        ('message.updated', forgot['id'], True), ('message.new', now['id'], None)]
+    await back_to(later, save_present=False)
+    assert [row['id'] for row in lines(spoken)] == [forgot['id']]
+    assert not lines(quiet) and not lines(PERSON)
+
+
+@pytest.mark.asyncio
+async def test_a_return_bears_a_message_taken_back_in_an_earlier_version(talk):  # noqa: F811
+    from core.handlers import restore_points as handler
+    from storage import context_return, restore_points
+
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, PERSON, handler.capture(conn, PERSON), kind='manual', label=None)
+    send(owner, sid, 'After the point')
+    assert end(engine, await begin(engine, wakes.pop(), 'turn_after'), text='ok')
+    with engine.begin() as conn:
+        gone = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user', message_type='user', text='Gone')
+        conn.exec_driver_sql("UPDATE messages SET type='topic_removed' WHERE id=?", (gone['id'],))
+    context_return.switch(engine, PERSON, point, save_present=False)
+    assert [row['metadata'].get('event') for row in page(owner, sid)['messages']] == [None, 'context_returned']
+
+
+@pytest.mark.asyncio
+async def test_a_stop_puts_back_unread_words_in_their_room(talk, here):  # noqa: F811
+    """MESSAGE-DELIVERY-346: He stopped the partner before it read his last message. It reads it next, as said here."""
     from core.agent_input import resolve_room_input
-    from storage.agent_transcript import _queue_reset_steers
 
     engine, owner, wakes = talk
     send(owner, here, 'First')
     tid = await begin(engine, wakes[0])
     late = send(owner, here, 'Late words', key='late')
     await hear(engine, tid, wakes[1])
-    assert end(engine, tid, 'canceled')
+    assert end(engine, tid, 'canceled', settled_by='stopped')
     said = shown(owner, here)
     with engine.begin() as conn:
-        assert _queue_reset_steers(conn, PERSON, tid, after=0)
-        again = store.get_delivery(conn, heard_id(here, late['id']) + '~reset')
+        again = store.get_delivery(conn, heard_id(here, late['id']) + '~carry')
         assert again['session_id'] == PERSON and again['room_id'] == (None if here == PERSON else here)
         entry = resolve_room_input(conn, PERSON, again, {'source': 'user', 'platform': 'avibe'})
         assert entry.address == ('main' if here == PERSON else here)
@@ -607,6 +935,10 @@ async def test_a_reset_puts_back_unread_words_in_their_room(talk, here):  # noqa
         assert accept(conn, 'turn_again')
         assert conn.exec_driver_sql('SELECT type FROM messages WHERE id=?', (again['id'],)).scalar() == 'agent_initiated'
     assert shown(owner, here) == said
+    # Now they are the work itself. A second Stop ends them for good.
+    assert end(engine, 'turn_again', 'canceled', settled_by='stopped')
+    with engine.connect() as conn:
+        assert store.list_queued(conn, PERSON) == []
 
 
 @pytest.mark.asyncio

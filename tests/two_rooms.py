@@ -13,9 +13,13 @@ import pytest
 
 from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
 from core.agent_core.tools.base import CallInstance
+from core.agent_input import im_dispatch_text
+from core.im_reply import room_message_id
+from core.input_admission import AdmissionDecision, InputEnvelope, InputProvenance, InputSender, admit_input
 from core.speech import speak
 from core.workbench_media import prepare_reply_media
 from storage import message_deliveries as store, turn_speech
+from storage.agent_session_rows import is_partner_topic
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.background_turn_runs import run_update_event_transaction
 from storage.rooms import heard_id, shown_id  # noqa: F401
@@ -32,7 +36,7 @@ def open_topic(person: str, *, title: str = "语音卡片", project_id: str | No
         if not topic_list_setting.enabled(conn):
             topic_list_setting.update_settings(conn, {"enabled": True})
         return create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, person), title=title,
-                                    project_id=project_id, opened_from=None)
+                                    project_id=project_id, opened_from=None, title_source="agent")
 
 
 @pytest.fixture(params=["main", "topic"])
@@ -74,7 +78,7 @@ def hearer(room: str) -> str:
         return rooms.place(conn, room).person or room
 
 
-def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="queued", priority="p3", did=None) -> dict:
+def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="queued", priority="p3", did=None, metadata=None) -> dict:
     """A person's message in this room that the hearer has not taken yet."""
     from storage import rooms
 
@@ -83,8 +87,34 @@ def wait_here(conn, room: str, text: str, *, scope_id=None, now=None, state="que
     did = heard_id(room, did or store.new_delivery_id())
     store.insert_delivery(conn, delivery_id=did, session_id=person, priority=priority, state=state, dispatch_text=text, now=now,
                           snapshot=store.message_snapshot(scope_id=scope_id, session_id=person, platform="avibe",
-                                                          author="user", source="user", text=text, room_id=where.topic))
+                                                          author="user", source="user", text=text, room_id=where.topic, metadata=metadata))
     return store.get_delivery(conn, did)
+
+
+class _OlderPolicy:
+    id = "default"
+
+    def decide(self, envelope):
+        return AdmissionDecision("steer", self.id, store.OWNER_TOPIC_REASON)
+
+
+def said_before_the_one_road(conn, person: str, topic: str, text: str) -> dict:
+    """The owner's words in a topic as an older version wrote them down, in a chat app's envelope. Such rows are still read.
+
+    ``topic`` is a partner's topic (``top…``) or a room of the first experiment (``top_…``), whose words had no mark of their own.
+    """
+    room, mid = f"avibe::channel::{topic}", room_message_id()
+    floor = conn.exec_driver_sql("SELECT coalesce(max(context_seq),0) FROM messages WHERE session_id=?", (person,)).scalar()
+    origin = {"platform": "avibe", "room": room, "channel_id": topic, "message_id": mid, "topic": "Files", "context_floor": floor,
+              "sender_id": "owner", "sender_name": "Owner", "role": "admin", "is_reply": False, "body_chars": len(text)}
+    native = store.native_dedupe_key("avibe", mid, scope_id=room)
+    envelope = InputEnvelope(
+        person, None, InputSender("harness"), "harness", InputProvenance("im", origin="harness", native_message_id=native),
+        text=text, dispatch_text=im_dispatch_text(origin, text), to_bot=True,
+        metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}}})
+    prefix = store.TOPIC_INPUT if is_partner_topic(topic) else ""
+    return admit_input(conn, envelope, delivery_id=prefix + store.new_delivery_id(),
+                       dedupe_key=store.native_dedupe_key("avibe", native), policy=_OlderPolicy()).delivery
 
 
 async def hear(engine, tid, delivery):

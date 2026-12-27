@@ -535,10 +535,9 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
     if topic_between:
-        from core.topics import admit_owner_input
+        from tests.two_rooms import said_before_the_one_road
         with engine.begin() as conn:
-            did_topic = admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
-                                           'private', 'external', 'words')['id']
+            did_topic = said_before_the_one_road(conn, SID, 'top23456789ab', 'words')['id']
             turn = _accept(conn, [did_topic])
             assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                                evidence_kind='terminal_result')['changed']

@@ -39,6 +39,7 @@ class Homes:
         self.patch = monkeypatch
         self.relay = RelayDouble(monkeypatch)
         self.pipes = Pipes()
+        monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 0)  # Real seconds, only where a test is about them.
         if binary:
             from core import avault_verification as verifier
             from vibe import api
@@ -908,6 +909,48 @@ def test_submission_returns_receipt_that_arrived_before_send_finished(homes):
     sent = homes.send()
     assert sent.outcome == Outcome.TAKEN and sent.attempted_at is None
     assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_submission_gives_a_friend_that_is_there_a_moment_to_confirm(homes, monkeypatch, there):
+    monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 5)
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.start()
+    service, waits = homes.use("One"), []
+
+    def pause(seconds):
+        # The round that fetches the receipt must be able to run meanwhile.
+        assert not service.submitting.is_set()
+        waits.append(seconds)
+        if there and len(waits) == 2:
+            homes.tick("Two")
+            homes.tick("One")
+        return len(waits) == 4  # The service stops: answer with what is known.
+
+    monkeypatch.setattr(service.stop, "wait", pause)
+    sent = homes.send()
+    assert (sent.outcome, len(waits)) == ((Outcome.TAKEN, 2) if there else (Outcome.ACCEPTED, 4))
+    assert homes.relay.calls["send"] == 1 and len(homes.received()) == there
+
+
+@pytest.mark.parametrize("why", ["no ring", "unreadable setting", "others wait", "no time left"])
+def test_submission_answers_at_once_when_it_cannot_wait_for_the_receipt(homes, monkeypatch, why):
+    monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 5)
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: why != "no ring")
+    homes.start()
+    service = homes.use("One")
+    monkeypatch.setattr(service.stop, "wait", lambda seconds: pytest.fail("waited"))
+    if why == "unreadable setting":
+        def refused():
+            raise PermissionError
+        monkeypatch.setattr(mail_exchange, "connector_requested", refused)
+    if why == "others wait":
+        assert service._receipt_waits.acquire(blocking=False) and service._receipt_waits.acquire(blocking=False)
+    if why == "no time left":
+        receipt = service._receipt
+        monkeypatch.setattr(service, "_receipt", lambda store, sid, sent, end: receipt(store, sid, sent, 0))
+    sent = homes.send()
+    assert sent.letter_id and sent.outcome == Outcome.ACCEPTED
 
 
 @pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])

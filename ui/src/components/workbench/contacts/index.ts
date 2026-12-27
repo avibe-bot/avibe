@@ -6,6 +6,7 @@ export { EditFriendDialog, type EditFriendDialogProps } from './EditFriendDialog
 export { BlockedCardView, type BlockedCardViewProps } from './BlockedCardView';
 export { PartnerAddressesReadOnly, type PartnerAddressesReadOnlyProps } from './PartnerAddressesReadOnly';
 export { QuietBoxView, type QuietBoxViewProps } from './QuietBoxView';
+export { ExchangedLetterView, type ExchangedLetterViewProps } from './ExchangedLetterView';
 export { QuietLetterView, type QuietLetterViewProps } from './QuietLetterView';
 export { SentRequestCardView, type SentRequestCardViewProps } from './SentRequestCardView';
 export { FriendRequestsView, type FriendRequestsViewProps } from './FriendRequestsView';

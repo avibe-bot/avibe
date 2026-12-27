@@ -117,6 +117,7 @@
       "workbench_navigation_failed": "Avibe 无法在当前窗口中打开工作台。",
       "database_disk_full": "磁盘已满，Avibe 无法更新数据库。数据没有任何改动。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
       "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
+      "interrupted_first_start": "第一次启动中途断了，数据库还是空的，没有丢东西。把这个文件移到别处，再启动一次：",
       "partial_cut_waiting_for_recovery": {
         "do": "请重启电脑，然后重新打开 Avibe。",
         "why": "上一次更新没有完成，旧的 Avibe 可能还在运行。"
@@ -4556,6 +4557,9 @@
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
     "passkey_change_in_flight": "有一项更换通行密钥正在进行，完成或取消后再继续。",
+    "passkey_wrong_credential": "这不是这个保险库的通行密钥。再试一次，换一把。",
+    "passkey_uv_missing": "验证没有完成，再试一次。",
+    "passkey_prf_mismatch": "这台设备打不开保险库：验证成功了，但通行密钥算出的结果变了。先用你的其他设备打开。",
     "vault_secret_access_denied": "只有实例所有者可以执行此保险库操作。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
@@ -4903,7 +4907,11 @@
         "invalid_query": "请输入搜索内容。",
         "invalid_move": "不允许这样移动。",
         "invalid_copy": "不允许这样复制。",
-        "invalid_response": "服务器返回了异常响应，请重试。"
+        "invalid_response": "服务器返回了异常响应，请重试。",
+        "folder_silent": "现在读不到这个文件夹。",
+        "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+        "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+        "on_macos_hint": "请到 Mac 屏幕上看看，是不是有系统提问没回答。"
       }
     },
     "terminal": {
@@ -5079,8 +5087,6 @@
       "asks": {
         "addBot": "加一个伙伴",
         "addBotAsk": "帮我加一个负责安全的伙伴",
-        "remember": "记住一件事",
-        "rememberAsk": "记住：周一上午不排会",
         "projectStatus": "项目进展如何",
         "projectStatusAsk": "各个项目进展怎么样？",
         "startInProject": "在项目里开工",
@@ -5236,7 +5242,7 @@
     },
     "search": {
       "roleYou": "你",
-      "includeArchived": "包含已归档",
+      "includeArchived": "包含已归档的会话",
       "roleAutomated": "自动触发",
       "roleAgent": "助手",
       "title": "搜索",
@@ -5258,23 +5264,19 @@
       "title": "收件箱",
       "headerCount": "{{unread}} 条未读 · {{total}} 条全部",
       "markAllRead": "全部已读",
+      "allMarkedRead": "已全部标为已读",
       "markRead": "标记已读",
       "swipeRead": "已读",
       "viewAll": "查看完整收件箱",
-      "refresh": "刷新",
       "filterLabel": "显示",
       "filterUnread": "未读",
       "filterAll": "全部",
       "empty": "收件箱还是空的 — Agent 回复会出现在这里。",
       "emptyTitle": "收件箱是空的",
-      "emptyBody": "当 Agent 从某个会话回过来,就会显示在这里。",
-      "allClearTitle": "全部看完了",
+      "allClearTitle": "都看完了。",
       "loadError": "收件箱加载失败。",
-      "allClearBody": "当前没有未读的 Agent 消息。切到\"全部\"可以浏览历史。",
       "backToCanvas": "回到画布",
-      "agent": "Agent",
       "you": "我",
-      "replied": "已回复",
       "loadMore": "加载更多",
       "moreUnreadBeyond": "还有未读会话在后面的分页里,点击「加载更多」查看。",
       "moreUnreadInFull": "有未读会话不在这个预览里,打开完整收件箱查看。",
@@ -5310,12 +5312,6 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "sections": {
-        "bots": "伙伴",
-        "sessions": "会话",
-        "muted": "免打扰",
-        "markRead": "本组全部已读"
-      },
       "navQuiet": "收件箱：有未读，通知已关闭"
     },
     "modules": {
@@ -5357,7 +5353,6 @@
       "moreSettings": "更多通知设置",
       "back": "回到收件箱",
       "open": "通知设置",
-      "button": "通知：{{mode}}",
       "mode": {
         "all": "全部",
         "bots": "仅伙伴",
@@ -6487,7 +6482,6 @@
     "mainDefaultName": "歪比",
     "mainBadge": "主伙伴",
     "mainRole": "你的第一联系人：和你商量，替你分派和跟进",
-    "tag": "伙伴",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "代号：命令行用它找到这位伙伴，创建后不变",
@@ -6617,7 +6611,6 @@
       "delivering": "送达中 · {{count}}",
       "notDelivered": "还没送达 · {{count}}",
       "undelivered": "还没送达",
-      "busy": "{{name}}正在忙…",
       "notDeliveredHint": "{{name}}正忙着手上的事，忙完就会看到你发的消息。",
       "sendDeferred": "{{name}}还没忙完手上的事，忙完就会看到你发的消息。",
       "cancelSend": "不发了",
@@ -6626,8 +6619,10 @@
       "editProfile": "编辑资料",
       "reset": "重置对话",
       "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
+      "resetConfirmBodyTopics": "重置会清空{{name}}手上的上下文，所有话题里聊过的都算在内。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
       "resetConfirmAction": "重置",
       "resetDivider": "已重置对话",
+      "returnedDivider": "{{name}}回到了 {{time}} 的存档点，这之后在这里聊的，它不记得了。",
       "resetError": {
         "unauthorized": "请先登录后再重置对话。",
         "forbidden": "你没有权限重置这个对话。",
@@ -7108,12 +7103,12 @@
       "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
       "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，无法再修改。",
       "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
       "quote": "引用",
       "askInNew": "在新会话询问",
+      "askInNewTopic": "在新话题询问",
       "copy": "复制",
       "selectAll": "全选",
       "askFailed": "无法从选中内容新建会话，请重试。"
@@ -7231,8 +7226,13 @@
     "contextEditedBadge": "上下文已编辑",
     "contextEditedShortBadge": "已编辑",
     "messageEditedTag": "已编辑",
-    "rewrittenStamp": "{{time}} 改写",
-    "rewrittenStampNoTime": "改写",
+    "rewrittenMark": "改过",
+    "versions": {
+      "place": "第 {{at}} 版，共 {{total}} 版",
+      "anew": "重写",
+      "older": "上一版",
+      "newer": "下一版"
+    },
     "withdrawnStamp": "{{time}} 撤回",
     "withdrawnStampNoTime": "撤回",
     "rewrittenSinceLastLooked": "你上次看过之后改写过",
@@ -7297,11 +7297,15 @@
       "confirmTitle": "回到「{{name}}」？",
       "confirmBodyLost_one": "这之后的 {{count}} 条消息会从对话里消失，模型从这里继续。",
       "confirmBodyLost_other": "这之后的 {{count}} 条消息会从对话里消失，模型从这里继续。",
+      "confirmBodyLostMain_one": "这之后的 {{count}} 条消息会从主对话里消失，模型从这里继续。",
+      "confirmBodyLostMain_other": "这之后的 {{count}} 条消息会从主对话里消失，模型从这里继续。",
+      "confirmTopics": "话题里的消息都会留着，但这之后在话题里聊的，{{name}}就不记得了。",
       "confirmBodyNoLost": "模型会从这个存档点继续。",
       "confirmScopeNote": "定时任务、Watch、模型和工作目录不变；文件和命令做过的事不会还原。",
       "confirmPresentSaved": "当前状态已经保存过，不会丢失。",
       "confirmAutoSaveLabel": "回到前，先把当前对话存成存档点",
       "confirmAutoSaveConsequence": "不勾：这之后的对话会永久消失，找不回来。",
+      "confirmAutoSaveConsequenceTopics": "不勾：主对话里这之后的内容会永久消失，{{name}}对话题里这之后内容的记忆也找不回来。",
       "confirmAction": "回到这里",
       "returning": "正在回到存档点…",
       "loadingPreview": "正在检查存档点…",
@@ -7334,6 +7338,13 @@
     "forkedEmptyBody": "已从原会话上下文复刻，当前对话记录从空白开始，原会话上下文已保留，继续对话即可",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
+    "seen": "已看到",
+    "quote": {
+      "withdrawn": "已撤回",
+      "picture": "图片",
+      "file": "文件",
+      "back": "回到刚才"
+    },
     "scrollToBottom": "回到最新",
     "unreadDivider": "未读",
     "unreadDividerLabel": "未读消息",
@@ -7347,6 +7358,7 @@
       "waiting": "等待重试…",
       "attempting": "正在重试…"
     },
+    "topicOpened": "开了新话题「<topic>{{topic}}</topic>」",
     "notifyLabel": "通知",
     "brokeOffLabel": "中断了",
     "retryRequested": "已重试",
@@ -8053,7 +8065,7 @@
         "noteMember": "只有所有者能更换或重置。",
         "noteConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
         "notePasskeyChangeInFlight": "有一项更换通行密钥正在进行，完成后可以重置。",
-        "noteChanged": "旧通行密钥已停用，可以从密码管理器里删掉。",
+        "noteChanged": "新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。",
         "noteInterrupted": "上次更换没有完成，旧通行密钥照常能用。",
         "noteInterruptedCreated": "那次新建的通行密钥没有用上，可以删掉。",
         "lostLink": "通行密钥丢了？",
@@ -9006,7 +9018,7 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
-      "memberDoes": "可发起对话、触发工具并管理这个 Avibe。",
+      "memberDoes": "可以发起对话、管理这个 Avibe，也能让 Agent 在运行 Avibe 的电脑上执行命令。那台电脑上你能打开的文件，对方都能让 Agent 打开。",
       "reads": {
         "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。",
         "member": "对方能读到你和每位伙伴的主对话、所有 Show Page、所有项目，以及不在项目里的对话，包括以前的内容。"
@@ -9990,7 +10002,7 @@
       "signedInHere": "这个 App 已登录",
       "name": "名称",
       "suffix": "-app.avibe.bot",
-      "taken": "这个名字不可用，请换一个。",
+      "taken": "这个名字已被注册。",
       "domain": "域名是 {{host}}。",
       "cancelOther": "取消那一个",
       "problem": {
@@ -10004,7 +10016,7 @@
         "rateLimitedSoon": "avibe.bot 要求稍后再试，什么都没有绑定。",
         "recovering": "上一次绑定可能已经在 avibe.bot 上完成，但这台电脑还没有把它保存完。Avibe 正在继续那一次，不会开始新的绑定。",
         "freshClaim": "你确认之后，avibe.bot 的回复没有送到，而且无法重新获取。这台电脑没有绑定。请再开启并确认一次。",
-        "nameTaken": "绑定完成之前，这个域名变得不可用了。什么都没有绑定。请再开启一次并换一个名字。",
+        "nameTaken": "这个名字已被注册。什么都没有绑定。请再开启一次并换一个名字。",
         "unexplained": "avibe.bot 拒绝了这次请求，没有给出原因。什么都没有绑定。",
         "otherAccount": "这台电脑原来的 Avibe 不在 {{email}} 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",
@@ -10539,11 +10551,11 @@
   },
   "domainField": {
     "free": "可用",
-    "taken": "不可用",
+    "taken": "这个名字已被注册。",
     "reclaim": "你用过的",
     "checking": "检查中…",
     "invalid": "只能用小写字母、数字和连字符",
-    "short": "至少 2 个字符",
+    "short": "至少 3 个字符",
     "long": "最多 46 个字符",
     "hyphenEnds": "不能以连字符开头或结尾",
     "doubleHyphen": "第 3、4 个字符不能都是连字符"
@@ -10623,7 +10635,14 @@
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
+    "summary": {
+      "image": "图片",
+      "imageNamed": "图片：{{name}}"
+    },
+    "ended": "话题已结束",
+    "endedPlaceholder": "接着说，话题会回到列表",
     "menu": {
+      "end": "结束话题",
       "move": "移到…",
       "moveTitle": "移到…",
       "noProject": "不放进项目",
@@ -10780,12 +10799,17 @@
         "wholeAddress": "整个地址",
         "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
         "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
+        "meansAnyone": "别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。",
+        "meansSendAnyone": "它也可以给它们写信，对方看到的是这个地址。",
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
         "footer": "只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。",
         "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
-        "failed": "没有开通，再试一次。"
+        "failed": "没有开通，再试一次。",
+        "meansAnyoneOutside": "谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。",
+        "footerOutside": "往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
+        "footerTaken": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "nameError": {
         "chars": "只能用小写字母、数字和连字符。",
@@ -10803,6 +10827,7 @@
         "restoreFailed": "没有拿回来，再试一次。",
         "addName": "加一个名字",
         "friendsOnlyNote": "只有好友能给它写信。",
+        "anyoneNote": "别的 Avibe 都能给它写信。只有好友，和它主动写过信的，来信才叫醒它。",
         "shareAddress": "分享地址",
         "addressCopied": "已复制地址",
         "selectToCopy": "已选中地址，按复制即可。",
@@ -10810,7 +10835,9 @@
         "copyAddressAria": "复制 {{address}}",
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",
-        "retry": "重试"
+        "retry": "重试",
+        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。",
+        "takenNote": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "addName": {
         "title": "给{{partner}}加一个名字",
@@ -10847,7 +10874,8 @@
         "deleteConfirm": "删掉",
         "deleteKeep": "不删",
         "changeFailed": "没有改上，再试一次。",
-        "deleteFailed": "没有删掉，再试一次。"
+        "deleteFailed": "没有删掉，再试一次。",
+        "deleteConfirmBodyOutside": "以后写到这个地址的信不会送到，和写错了地址一样。手里有这个地址的人不会收到通知。"
       },
       "close": {
         "title": "关掉{{partner}}的邮箱？",
@@ -10860,7 +10888,8 @@
         "lastWarning": "它是这台 Avibe 最后一个邮箱。关掉以后，这台 Avibe 在外面就查不到了。",
         "confirm": "关掉",
         "cancel": "不关",
-        "failed": "没有关上，再试一次。"
+        "failed": "没有关上，再试一次。",
+        "inboundOutside": "写给它的信不会再送到。别的 Avibe 看到的，和写错了地址一样；普通邮件的寄信人不会收到提醒。"
       }
     }
   },
@@ -10959,7 +10988,14 @@
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",
-        "blockConfirmPrompt": "拉黑 {{target}}？它的信以后都不提醒，对方不会知道。"
+        "blockConfirmPrompt": "拉黑 {{target}}？它的信以后都不提醒，对方不会知道。",
+        "kindOutside": "外面的邮箱",
+        "proofLabel": "验证",
+        "proofDomain": "认得出是 {{domain}} 发的，认不出是谁写的",
+        "proofNoRule": "这个域名不提供证明，认不出是不是 {{domain}} 发的",
+        "proofNone": "它还没有来过信",
+        "sinceOutsideLabel": "加入",
+        "removeOutside": "移出通讯录"
       },
       "edit": {
         "title": "改名字和备注",
@@ -10976,6 +11012,7 @@
         "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
         "summaryPlain": "{{when}}，{{by}}",
         "waitingNote": "对方同意以后，两边才能写信。",
+        "waitingNoteWakes": "对方同意后，两边的来信都会叫醒伙伴。",
         "heldBackNote": "能核对之后会自动发出去。",
         "withdraw": "撤回申请",
         "withdrawing": "正在撤回…",
@@ -10990,6 +11027,7 @@
         "claimedName": "自称「{{name}}」",
         "wantsPartner": "想加{{partner}}",
         "sameOwnerClaim": "avibe.bot 说这是你的另一台。你刚才在那台上加的吗？不是就别点。",
+        "warningFormerAvibe": "这不是你以前认识的 {{avibe}}，是另一台现在用这个名字的 Avibe。",
         "warningOtherAvibe": "这不是你的好友 {{avibe}}，是另一台现在用这个名字的 Avibe。",
         "keyChangedOn": "它的钥匙和你以前认识的不一样了。先用别的办法问问它的主人。",
         "agree": "同意",
@@ -11005,6 +11043,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
         "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
+        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
         "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "staleChanged": "这条申请已经不在了。"
@@ -11016,7 +11056,7 @@
         "unblock": "取消拉黑",
         "unblocking": "正在取消…",
         "notFound": "已拉黑里没有这位。",
-        "quietRow": "它的信，在不提醒的信里",
+        "quietRow": "它的信，在垃圾箱里",
         "repliesQuiet": "你的伙伴给它写信，它的回信也不提醒。"
       },
       "add": {
@@ -11046,7 +11086,10 @@
         "confirmSubmit": "仍然发送",
         "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
         "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",
-        "retryFind": "再试一次"
+        "retryFind": "再试一次",
+        "titleOutside": "加进通讯录",
+        "submitOutside": "加进通讯录",
+        "findOutside": "这是外面的邮箱。加进来以后，它来信就叫醒伙伴；对方不用同意，也不会知道。现在还不能写给它。"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",
@@ -11070,15 +11113,35 @@
         "failedGeneric": "没有完成，再试一次。"
       },
       "listLoadFailed": "暂时读不到好友名单，稍后再试。",
+      "exchanged": {
+        "fromFriend": "你的好友 · 地址经过验证。",
+        "waiting": "还没寄出。",
+        "uncertain": "还不知道有没有寄到。",
+        "accepted": "放在 avibe.bot 等对方。",
+        "taken": "对方的 Avibe 收下了。",
+        "noMailbox": "没寄出：对方没有邮箱。",
+        "full": "没寄出：对方满了。",
+        "refused": "没送到：对方不收。",
+        "unreadable": "没送到：对方打不开。",
+        "keyReplaced": "没送到：对方换了钥匙。",
+        "keyChanged": "没寄出：对方换了钥匙。",
+        "expired": "14 天没有确认。",
+        "notSent": "没寄出。",
+        "unknown": "不知道有没有寄到。",
+        "more_one": "更早的还有 {{count}} 封。",
+        "more_other": "更早的还有 {{count}} 封。",
+        "fromOutside": "确实是 {{domain}} 发出的；是谁写的，没有人担保。",
+        "fromOutsideNoRule": "在通讯录里，但这个域名不提供证明：认不出是不是 {{domain}} 发出的。"
+      },
       "quiet": {
-        "rowLabel": "不提醒的信",
-        "title": "不提醒的信",
-        "subtitle": "这些信没有提醒任何人。留 30 天，然后自动删除。",
+        "rowLabel": "垃圾箱",
+        "title": "垃圾箱",
+        "subtitle": "这些信没有告诉伙伴。留 30 天，然后自动删除。",
         "empty": "这里没有信。",
         "filteredEmpty": "这位没有留着的信了。",
         "showAll": "查看全部",
         "loadMore": "加载更多",
-        "loadFailed": "暂时读不到不提醒的信，稍后再试。",
+        "loadFailed": "暂时读不到垃圾箱，稍后再试。",
         "retry": "再试一次",
         "reasonBlocked": "你拉黑的",
         "senderLineWithTime_one": "写给{{partners}} · {{count}} 封 · {{time}}",
@@ -11087,7 +11150,7 @@
         "senderLine_other": "写给{{partners}} · {{count}} 封",
         "partnerJoin": "{{first}}、{{second}}",
         "letter": {
-          "backToQuiet": "不提醒的信",
+          "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
           "authorFrameLabel": "{{address}} 写的内容",
           "factsBlockedVerified": "你拉黑的好友 · 地址经过验证。",
@@ -11108,8 +11171,73 @@
           "autoDeleteDays_other": "什么都不做：{{count}} 天后自动删除。",
           "autoDeleteDate": "什么都不做：{{date}} 自动删除。",
           "notHandedOverYet": "还没有交给{{partner}}。",
-          "goneFromQuiet": "这封信已经不在不提醒的信里了。"
+          "goneFromQuiet": "这封信已经不在垃圾箱里了。",
+          "factsNoName": "没有 {{name}} 这个地址，所以没有告诉任何伙伴，可能写错了。",
+          "factsBlockedStranger": "你拉黑的 · 地址经过验证。",
+          "factsVirusNoName": "信里查出了病毒，附件已经去掉。也没有 {{name}} 这个地址，可能写错了。",
+          "factsVirus": "信里查出了病毒，附件已经去掉。没有告诉{{partner}}。",
+          "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
+          "factsAdvertising": "看着像广告，没有告诉{{partner}}。是模型判断的，可能会错。",
+          "factsScam": "看着像骗子，没有告诉{{partner}}。是模型判断的，可能会错。",
+          "factsBlockedOutside": "你拉黑的。",
+          "notJunkHandOver": "不是垃圾，交给{{partner}}"
+        },
+        "nobody": " {{address}}",
+        "reasonNoName": "没有 {{name}} 这个地址，可能写错了",
+        "notJunk": "不是垃圾",
+        "notJunkDoing": "正在交…",
+        "reasonVirus": "信里有病毒，附件已经去掉",
+        "reasonSpam": "看着像垃圾邮件",
+        "reasonAdvertising": "看着像广告",
+        "reasonScam": "看着像骗子"
+      },
+      "strangers": {
+        "title": "陌生人的来信",
+        "subtitle": "来的时候不叫醒伙伴，它有空会看。",
+        "empty": "这里没有信。",
+        "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
+        "reason": {
+          "avibe": "另一台 Avibe 上的，还不是好友",
+          "new_key": "伙伴给它写过信，但它的钥匙换了"
+        },
+        "facts": {
+          "avibe": "还不是好友，没有叫醒{{partner}}。确实是 {{avibe}} 这台 Avibe 发出的；是谁写的，没有人担保。",
+          "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
+        },
+        "add": "加为好友",
+        "block": "拉黑",
+        "addHint": "加为好友：对方也同意以后，它来信就叫醒{{partner}}。",
+        "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
+        "addOutside": "加进通讯录",
+        "addingOutside": "正在加…",
+        "addOutsideHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不用同意，也不会知道。",
+        "askElsewhere": "要确认是不是他，用别的办法问一声。",
+        "outside": {
+          "reason": {
+            "proven": "确实是 {{domain}} 发出的",
+            "unproven": "证明不了是 {{domain}} 发的",
+            "posing": "用了{{name}}的地址，但没通过验证",
+            "unchecked": "用了{{name}}的地址，但这次没法验证",
+            "waits": "在通讯录里，但它的域名不提供证明"
+          },
+          "facts": {
+            "proven": "不在通讯录里，没有叫醒{{partner}}。确实是 {{domain}} 发出的；是谁写的，没有人担保。",
+            "unproven": "不在通讯录里，没有叫醒{{partner}}。证明不了是 {{domain}} 发出的，可能是别人冒充。",
+            "posing": "用的是{{name}}的地址，但证明不了是 {{domain}} 发出的，可能是别人冒充。所以按陌生人的信放在这里，没有叫醒{{partner}}。",
+            "unchecked": "用的是{{name}}的地址，但这次没法验证是不是 {{domain}} 发出的。所以按陌生人的信放在这里，没有叫醒{{partner}}。",
+            "waits": "在通讯录里，但这个域名不提供证明。今天这样的信已经叫醒过{{partner}} 3 次，这一封就先放在这里。",
+            "nobody": "信里没有能用的寄信地址，没有叫醒{{partner}}。"
+          }
         }
+      },
+      "paper": {
+        "missing": "没有带过来：{{files}}。一封信连附件最多带 1 MB 左右。",
+        "missingMore": "{{files}}，还有 {{count}} 个",
+        "missingJoin": "{{first}}、{{second}}",
+        "file": "{{name}}（{{size}}）",
+        "cut": "这封信太长，后面的没有带过来。",
+        "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。",
+        "reallyOpens": "(实际打开的是 {{url}})"
       }
     }
   }

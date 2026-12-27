@@ -183,6 +183,83 @@ describe('ToastProvider', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(screen.queryByRole('status')).toBeNull();
   });
+
+  it('calls onDismiss(reason) for timeout, manual close, and replacement, and never for action click or unmount', () => {
+    vi.useFakeTimers();
+    const reasons: string[] = [];
+    const actions: string[] = [];
+    let dismissCurrent: (() => void) | void;
+    const Harness = () => {
+      const { showToast } = useToast();
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => {
+              dismissCurrent = showToast(
+                'Marked',
+                'success',
+                { label: 'Undo', onClick: () => actions.push('undo') },
+                { replaceKey: 'mark-all', onDismiss: (reason) => reasons.push(`first:${reason}`) },
+              );
+            }}
+          >
+            First
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              dismissCurrent = showToast(
+                'Marked again',
+                'success',
+                { label: 'Undo', onClick: () => actions.push('undo2') },
+                { replaceKey: 'mark-all', onDismiss: (reason) => reasons.push(`second:${reason}`) },
+              );
+            }}
+          >
+            Second
+          </button>
+          <button type="button" onClick={() => dismissCurrent?.()}>
+            Silent
+          </button>
+        </div>
+      );
+    };
+
+    const view = render(<ToastProvider><Harness /></ToastProvider>);
+
+    // 1. Replacement fires onDismiss('replace') on the first toast; timeout fires onDismiss('timeout') on the second.
+    fireEvent.click(screen.getByRole('button', { name: 'First' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Second' }));
+    expect(reasons).toEqual(['first:replace']);
+    act(() => vi.advanceTimersByTime(6000));
+    expect(reasons).toEqual(['first:replace', 'second:timeout']);
+
+    // 2. Manual close button fires onDismiss('dismiss').
+    reasons.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: 'First' }));
+    const closeBtn = screen.getByRole('status').querySelectorAll('button')[1];
+    fireEvent.click(closeBtn);
+    expect(reasons).toEqual(['first:dismiss']);
+
+    // 3. Action button (Undo) runs action and does NOT fire onDismiss.
+    reasons.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: 'First' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    expect(actions).toEqual(['undo']);
+    expect(reasons).toEqual([]);
+
+    // 4. Returned dismiss handle closes silently without firing onDismiss.
+    fireEvent.click(screen.getByRole('button', { name: 'First' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Silent' }));
+    expect(reasons).toEqual([]);
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // 5. Unmounting while a toast is active does NOT fire onDismiss.
+    fireEvent.click(screen.getByRole('button', { name: 'First' }));
+    view.unmount();
+    expect(reasons).toEqual([]);
+  });
 });
 
 

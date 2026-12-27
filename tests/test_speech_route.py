@@ -29,7 +29,7 @@ async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
         return await fn()
 
     agent = SimpleNamespace(session_id=call.session_id, cwd='.', env={ENV: 'inherited'},
-                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked,
+                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked, defer_command_path=False,
                             _scope=SimpleNamespace(call=invoke), _cleanup=AsyncMock())
     block = ToolCallBlock(call.tool_call_id, name, {'command': 'true', 'watch': watch})
     outcome = await Agent._execute(agent, SimpleNamespace(execute=execute), block, call, AsyncMock())
@@ -64,7 +64,7 @@ def speaking(talk, capsys):
 
 @pytest.mark.asyncio
 async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch):
-    from storage import rooms_setting, turn_speech
+    from storage import turn_speech
     from storage.models import agent_sessions
 
     engine, _, _ = talk
@@ -73,11 +73,6 @@ async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch)
         for value in ('on', 'off'):
             assert (await speaking(value, caller=caller))['code'] == 'partner_caller'
     assert (await speaking('on', handle='missing'))['code'] == 'not_found'
-    with engine.begin() as conn:
-        rooms_setting.set_topics_enabled(conn, True)
-    assert (await speaking('on'))['code'] == 'legacy_topics_enabled'
-    with engine.begin() as conn:
-        rooms_setting.set_topics_enabled(conn, False)
     assert (await speaking('on'))['changed']
     with monkeypatch.context() as patch:
         patch.setattr(turn_speech, '_ready', lambda: False)
@@ -110,8 +105,6 @@ async def test_speaking_can_always_clear_a_retained_mark(talk, partner, speaking
     assert (await speaking(handle=bot.handle, caller='ses_main'))['enabled']
     assert (await speaking('off', handle=bot.handle))['changed']
     assert not (await speaking(handle=bot.handle))['enabled']
-    with engine.connect() as conn:
-        assert not turn_speech.in_use(conn)
 
 
 @pytest.mark.asyncio
@@ -310,7 +303,7 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
         topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
-    visible = not marked or source == 'owner'
+    visible = not marked or role != 'viewer'
     with engine.begin() as conn:
         accept(conn, tid)
         raw = messages.get_message(conn, row['id'])

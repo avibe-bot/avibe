@@ -6,6 +6,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
+from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
 from core.backend_failure import backend_failure_notification_output, emit_backend_failure, harness_failure_origin_run_id
@@ -832,7 +833,7 @@ class ClaudeAgent(BaseAgent):
             intentional_teardown = self._teardown_is_intentional(
                 runtime_session_key, e, client=client
             )
-            if not intentional_teardown and not input_not_sent:
+            if not intentional_teardown and not input_not_sent and not isinstance(e, FolderTimeout):
                 await self.record_model_hub_native_failure(context, diagnostic)
             # Clean up the specific reaction for this request (not FIFO)
             await self._remove_specific_pending_reaction(runtime_session_key, context, request)
@@ -860,6 +861,11 @@ class ClaudeAgent(BaseAgent):
                 # A typed local resume failure or Hub refusal takes precedence
                 # over incidental auth words in a path, model id, or diagnostic.
                 handled = False
+                if isinstance(e, FolderTimeout):
+                    await emit_backend_failure(
+                        self.controller, context, self.name, str(e), request=request, cause=e,
+                    )
+                    return
                 if not missing_session and not input_not_sent and not hub_refusal:
                     handled = await self._offer_auth_recovery(
                         context,

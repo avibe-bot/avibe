@@ -59,7 +59,7 @@ def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path,
     assert owner('GET', URL + '?limit=-1').status_code == 400
 
 
-def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(management_http, topic, monkeypatch):
+def test_who_manages_the_instance_lists_and_restores_an_archived_topic_while_topics_are_on(management_http, topic, monkeypatch):
     sid, pid = topic
     owner = management_http('owner')
     path = f'/api/sessions/{sid}'
@@ -76,13 +76,17 @@ def test_only_owner_with_topics_on_can_list_and_restore_archived_topic(managemen
     assert (row['id'], row['partner'], row['project_id'], row['archived_at']) == (sid, 'research', pid, stamp)
     last = owner('GET', URL + '?limit=1&cursor=' + first['next']).get_json()
     assert last['next'] is None and [r['id'] for r in last['rows']] == [chat]
-    for role in ('member', 'viewer', 'owner'):
+    for role in ('viewer', 'member', 'owner'):
         reader = management_http(role, access_source='organization_group')
         page = reader('GET', URL).get_json()
-        expected = int(role != 'viewer')  # Members still see the ordinary root chat.
-        assert page['total'] == reader('GET', URL + '?limit=0').get_json()['total'] == expected
-        assert [r['id'] for r in page['rows']] == ([chat] if expected else [])
-        assert reader('POST', path + '/restore').status_code == 404
+        expected = [] if role == 'viewer' else [sid, chat]
+        assert [r['id'] for r in page['rows']] == expected
+        assert page['total'] == reader('GET', URL + '?limit=0').get_json()['total'] == len(expected)
+        if role == 'viewer':
+            assert reader('POST', path + '/restore').status_code in (403, 404)
+        else:
+            assert reader('POST', path + '/restore').status_code == 200
+            assert reader('DELETE', path).get_json()['status'] == 'archived'
     with get_cached_sqlite_engine().begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     assert owner('GET', URL + '?limit=0').get_json()['total'] == 1

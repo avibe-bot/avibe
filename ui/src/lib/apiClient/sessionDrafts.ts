@@ -1,4 +1,3 @@
-import { isArchiveRestoreUiEnabled } from '../../components/workbench/sessionArchived';
 import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
@@ -11,6 +10,7 @@ import {
   type SessionDraftWrite,
 } from '../sessionDraftPersistence';
 import { normalizeSessionInfo } from '../sessionInfo';
+import { isPartnerTopicId } from '../partnerTopicId';
 import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
 import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
 import type { ApiTransport } from './transport';
@@ -50,14 +50,11 @@ export function createSessionDraftsController(transport: ApiTransport) {
   let recheckSealedReader = () => {};
 
   const clearSessionDraftCaches = (sessionId: string) => {
-    if (isArchiveRestoreUiEnabled()) {
-      // Archive is reversible: keep any unsent draft text locally in this
-      // browser so it stands in the input after Bring back, while still
-      // clearing staged attachments and unacknowledged sends reclaimed by archive.
-      sessionDraftPersistence.preserveForArchive(sessionId);
-    } else {
-      sessionDraftPersistence.clearSession(sessionId);
-    }
+    if (isPartnerTopicId(sessionId)) return; // Only ended: he goes on writing there, so all he had stays.
+    // Archive is reversible: keep any unsent draft text locally in this
+    // browser so it stands in the input after Bring back, while still
+    // clearing staged attachments and unacknowledged sends reclaimed by archive.
+    sessionDraftPersistence.preserveForArchive(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };

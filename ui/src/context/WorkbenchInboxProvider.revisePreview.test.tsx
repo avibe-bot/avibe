@@ -29,7 +29,7 @@ function inboxRow(
     project_name: null,
     last_activity_at: lastActivityAt,
     last_message_author: 'agent',
-    replied: false,
+   
     preview_text: preview,
     preview_at: lastActivityAt,
     unread_count: unreadCount,

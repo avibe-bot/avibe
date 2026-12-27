@@ -1299,9 +1299,10 @@ class ModelHubTurnGateway:
             )
         thread_calls = frozenset()
         execution.thread_receipt = bool(pin_source_id and endpoint == "messages" and thread_mode(payload) in ("create", "continue"))
+        recovery = request.headers.get(THREAD_RECOVERY_HEADER) if backend == "vibey" else None
+        portable = stream and not pin_source_id and recovery == "portable"
         execution.plain_thread_recovery = bool(
-            pin_source_id and endpoint == "messages" and "thread" not in payload
-            and request.headers.get(THREAD_RECOVERY_HEADER) == "1"
+            endpoint == "messages" and "thread" not in payload and (portable or (pin_source_id and recovery == "1"))
         )
         if pin_source_id and endpoint == "messages" and thread_mode(payload) == "continue":
             try:
@@ -1413,6 +1414,8 @@ class ModelHubTurnGateway:
                 # A pinned or single-use handback cannot retry normally. Keep
                 # its full patience instead of cutting a healthy slow answer.
                 execution.vibey_stream = VibeyStream(patient=bool(pin_source_id or execution.plain_thread_recovery))
+                if portable and execution.plain_thread_recovery and terminalizer.primary_origin:
+                    execution.vibey_stream.last_source = terminalizer.primary_origin.source
             async with self._stream_kept_alive(request, execution, protocol=protocol, stream=stream):
                 resolved = await self.service.resolve_with_recovery(
                     backend=backend,
@@ -1465,6 +1468,8 @@ class ModelHubTurnGateway:
                 )
                 if execution.thread_receipt and execution.vibey_stream:
                     response.headers.update(execution.vibey_stream.headers())
+                    if exc.data.get("alternative") and terminalizer.primary_origin and pin_source_id == terminalizer.primary_origin.source:
+                        response.headers[THREAD_RECOVERY_HEADER] = "portable"
                 return response
             turn_outcome = exc.turn_outcome
             if turn_outcome is None and exc.code == "engine_down":
