@@ -1,6 +1,6 @@
 import { platformText } from '@/lib/platforms';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -145,6 +145,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const [configRetryNonce, setConfigRetryNonce] = useState(0);
   const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
   const [loadedAllPlatforms, setLoadedAllPlatforms] = useState<ReadonlySet<string>>(() => new Set());
+  const [allDiscordGuildId, setAllDiscordGuildId] = useState<string>('');
   const [allPlatformsLoadFailed, setAllPlatformsLoadFailed] = useState(false);
   const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
   const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
@@ -371,6 +372,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           setAllConfigsByPlatform({});
           setChannelScopes({});
           setLoadedAllPlatforms(new Set());
+          setAllDiscordGuildId('');
         }
         setConfigFailed(true);
         setConfigLoaded(true);
@@ -650,6 +652,25 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           },
         };
       });
+      if (refused) {
+        const nextAllChannels = { ...allChannelsByPlatformRef.current };
+        delete nextAllChannels[platform];
+        allChannelsByPlatformRef.current = nextAllChannels;
+        setAllChannelsByPlatform(nextAllChannels);
+        const nextAllConfigs = { ...allConfigsByPlatformRef.current };
+        delete nextAllConfigs[platform];
+        allConfigsByPlatformRef.current = nextAllConfigs;
+        setAllConfigsByPlatform(nextAllConfigs);
+        setLoadedAllPlatforms((prev) => {
+          if (!prev.has(platform)) return prev;
+          const next = new Set(prev);
+          next.delete(platform);
+          return next;
+        });
+        if (platform === 'discord') {
+          setAllDiscordGuildId((cur) => (cur === selectedGuild ? '' : cur));
+        }
+      }
     };
     setChannelScopes((prev) => {
       const cur = prev[targetScopeKey];
@@ -1127,6 +1148,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           let channelsList: any[] | null = [];
           let configsMap: Record<string, ChannelConfig> | null = null;
           let threadConfigsMap: Record<string, Record<string, ChannelConfig>> | null = null;
+          let discordGuildId = '';
           let refreshing = false;
           let failed = false;
           let refused = false;
@@ -1156,6 +1178,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             } else if (p === 'discord') {
               const allowlist = getDiscordGuildAllowlist(settings);
               const guildId = allowlist[0] || selectedGuildIdsRef.current[0] || selectedGuild;
+              discordGuildId = guildId;
               const token = config.discord?.bot_token || '';
               if (guildId && hasChannelCredentials('discord')) {
                 const result = await api.discordChannels(token, guildId, force, showUnavailable);
@@ -1186,7 +1209,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               threadConfigsMap = null;
             }
           }
-          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, refreshing, failed, refused };
+          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, discordGuildId, refreshing, failed, refused };
         })
       );
       if (allPlatformsRequestVersionRef.current !== requestVersion) return;
@@ -1229,6 +1252,30 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           }
         }
         pinBotFilterKeys(botFilter, matched);
+      }
+      const discordResult = results.find((result) => result.platform === 'discord');
+      if (discordResult) {
+        if (!discordResult.failed && discordResult.discordGuildId) {
+          setAllDiscordGuildId(discordResult.discordGuildId);
+        } else if (discordResult.refused) {
+          setAllDiscordGuildId('');
+        }
+      }
+      const refusedPlatforms = new Set(results.filter((r) => r.refused).map((r) => r.platform));
+      if (refusedPlatforms.size > 0) {
+        setChannelScopes((prev) => {
+          let changed = false;
+          const next: typeof prev = {};
+          for (const [key, entry] of Object.entries(prev)) {
+            const owner = key.includes(':') ? key.slice(0, key.indexOf(':')) : key;
+            if (refusedPlatforms.has(owner)) {
+              changed = true;
+            } else {
+              next[key] = entry;
+            }
+          }
+          return changed ? next : prev;
+        });
       }
       const anyFailed = results.some((r) => r.failed);
       const anySucceeded = results.some((r) => !r.failed);
@@ -1292,44 +1339,57 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     config: ChannelConfig;
   };
 
-  const scopeStateForPlatform = (p: string) =>
-    channelScopes[channelScopeKey(p, p === 'discord' ? selectedGuild : '')];
+  const scopeStateForPlatform = useCallback(
+    (p: string) => channelScopes[channelScopeKey(p, p === 'discord' ? selectedGuild : '')],
+    [channelScopes, selectedGuild],
+  );
 
-  const rowsForPlatformOnAllTab = (p: string) => {
-    const own = scopeStateForPlatform(p);
-    if (own?.loaded) return own.rows;
-    if (allChannelsByPlatform[p]) return allChannelsByPlatform[p];
-    return own?.rows ?? EMPTY_CHANNEL_ROWS;
-  };
+  // Joint (All-tab) rows for a platform. For Discord, the joint read applies only
+  // to the guild it was read for; switching to another guild uses that guild's own scope.
+  const jointRowsForPlatform = useCallback(
+    (p: string) => {
+      if (!loadedAllPlatforms.has(p)) return null;
+      if (p === 'discord' && selectedGuild && allDiscordGuildId && allDiscordGuildId !== selectedGuild) {
+        return null;
+      }
+      return allChannelsByPlatform[p] ?? null;
+    },
+    [allChannelsByPlatform, allDiscordGuildId, loadedAllPlatforms, selectedGuild],
+  );
 
-  const rowsForPlatformTab = (p: string) => {
-    const own = scopeStateForPlatform(p);
-    if (own) return own.rows;
-    // On a non-Discord tab, reuse already-fetched All-tab rows until the single-platform read settles;
-    // for Discord, rows are guild-scoped so only the matching (discord, selectedGuild) scope applies.
-    if (p !== 'discord' && allChannelsByPlatform[p]) return allChannelsByPlatform[p];
-    return EMPTY_CHANNEL_ROWS;
-  };
+  // Single source of truth for which read supplies a platform's rows and counts:
+  // - All tab: the joint answer if present, else the platform's own rows if loaded.
+  // - Platform tab: the platform's own rows if loaded (preserving e.g. Slack browse-all),
+  //   else the joint answer so a failed own read keeps known rows and counts intact.
+  const resolvePlatformRows = useCallback(
+    (p: string, mode: 'all' | 'tab') => {
+      const own = scopeStateForPlatform(p);
+      const joint = jointRowsForPlatform(p);
+      if (mode === 'all') {
+        return joint ?? (own?.loaded ? own.rows : EMPTY_CHANNEL_ROWS);
+      }
+      return own?.loaded ? own.rows : (joint ?? EMPTY_CHANNEL_ROWS);
+    },
+    [jointRowsForPlatform, scopeStateForPlatform],
+  );
 
-  const configsForPlatform = (p: string) =>
-    allConfigsByPlatform[p] || (p === platform ? configs : {});
+  const configsForPlatform = useCallback(
+    (p: string) => allConfigsByPlatform[p] || (p === platform ? configs : {}),
+    [allConfigsByPlatform, configs, platform],
+  );
 
   const platformChannelCounts = useMemo(() => {
     const counts: Record<string, { total: number; active: number }> = {};
     const platforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
     for (const p of platforms) {
-      const own = channelScopes[channelScopeKey(p, p === 'discord' ? selectedGuild : '')];
-      const channelList =
-        pageTab === p
-          ? (own ? own.rows : (p !== 'discord' ? (allChannelsByPlatform[p] || EMPTY_CHANNEL_ROWS) : EMPTY_CHANNEL_ROWS))
-          : (own?.loaded ? own.rows : (allChannelsByPlatform[p] || own?.rows || EMPTY_CHANNEL_ROWS));
-      const configMap = allConfigsByPlatform[p] || (p === platform ? configs : {});
+      const channelList = resolvePlatformRows(p, pageTab === p ? 'tab' : 'all');
+      const configMap = configsForPlatform(p);
       const total = channelList.length;
       const active = channelList.filter((c: any) => configMap[c.id]?.enabled !== false && configMap[c.id]?.enabled !== undefined && configMap[c.id]?.enabled).length;
       counts[p] = { total, active };
     }
     return counts;
-  }, [config, pageTab, platform, selectedGuild, channelScopes, configs, allChannelsByPlatform, allConfigsByPlatform]);
+  }, [config, configsForPlatform, pageTab, resolvePlatformRows]);
 
   const allTabCounts = useMemo(() => {
     let total = 0;
@@ -1541,7 +1601,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     const tabPlatforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
 
     const buildRowsForPlatform = (p: string, mode: 'all' | 'tab' = 'all'): AggregatedRow[] => {
-      const channelList = mode === 'tab' ? rowsForPlatformTab(p) : rowsForPlatformOnAllTab(p);
+      const channelList = resolvePlatformRows(p, mode);
       const configsMap = configsForPlatform(p);
       return channelList.map((c: any) => ({
         platform: p,
@@ -1675,19 +1735,17 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
     const activeTabScope = pageTab === 'all' ? undefined : scopeStateForPlatform(pageTab);
     const platformCountKnown = (p: string) =>
-      p === 'discord' && pageTab === 'discord'
-        ? scopeStateForPlatform(p)?.loaded === true
-        : (loadedAllPlatforms.has(p) || scopeStateForPlatform(p)?.loaded === true);
+      jointRowsForPlatform(p) !== null || scopeStateForPlatform(p)?.loaded === true;
     const allTabCountKnown =
       allPlatformsLoaded && (tabPlatforms.length === 0 || tabPlatforms.some(platformCountKnown));
     const activeTabLoaded =
       pageTab === 'all'
         ? allTabCountKnown
-        : (activeTabScope?.loaded === true || (pageTab !== 'discord' && loadedAllPlatforms.has(pageTab)));
+        : platformCountKnown(pageTab);
     const activeTabLoadFailed = configFailed || (
       pageTab === 'all'
-        ? (allPlatformsLoadFailed || (singlePlatformLoadFailed && !loadedAllPlatforms.has(platform)))
-        : (activeTabScope?.failed === true || (pageTab !== 'discord' && !activeTabScope?.loaded && allPlatformsLoadFailed && !loadedAllPlatforms.has(pageTab)))
+        ? (allPlatformsLoadFailed || (singlePlatformLoadFailed && jointRowsForPlatform(platform) === null))
+        : (activeTabScope?.failed === true || (!activeTabScope?.loaded && allPlatformsLoadFailed && jointRowsForPlatform(pageTab) === null))
     );
     const pageReadsPending =
       !configLoaded ||

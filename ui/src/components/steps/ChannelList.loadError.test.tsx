@@ -340,4 +340,123 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
     await waitFor(() => expect(api.getConfig).toHaveBeenCalledTimes(2));
     expect(await screen.findByText('cso-room')).toBeTruthy();
   });
+
+  it('6) Rescan on All shows a newly discovered group for a platform previously opened on its own tab, and 403 on All removes it', async () => {
+    const api = buildRealSettingsApi();
+    api.getConfig.mockResolvedValue({
+      platform: 'slack',
+      platforms: { enabled: ['slack', 'telegram'] },
+      slack: { has_bot_token: true, bot_token: 'xoxb-slack' },
+      telegram: { has_bot_token: true, bot_token: 'tg-tok' },
+    });
+    api.getSettings.mockImplementation(async (p: string) => ({
+      channels:
+        p === 'telegram'
+          ? {
+              TG_1: { enabled: true, routing: {} },
+              TG_2: { enabled: true, routing: {} },
+            }
+          : { SLACK_1: { enabled: true, routing: {} } },
+      threads: p === 'telegram' ? {} : undefined,
+      agent_catalog: { agents: [] },
+    }));
+
+    let tgMode: 'initial' | 'with-new' | 'refused' = 'initial';
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/slack/channels') {
+        return jsonResponse({ ok: true, channels: [{ id: 'SLACK_1', name: 'slack-main' }] });
+      }
+      if (path === '/api/telegram/chats') {
+        if (tgMode === 'refused') return jsonResponse({ ok: false, error: 'forbidden' }, 403);
+        if (tgMode === 'with-new') {
+          return jsonResponse({
+            ok: true,
+            channels: [
+              { id: 'TG_1', name: 'tg-old' },
+              { id: 'TG_2', name: 'tg-new' },
+            ],
+          });
+        }
+        return jsonResponse({ ok: true, channels: [{ id: 'TG_1', name: 'tg-old' }] });
+      }
+      return jsonResponse({ ok: true });
+    });
+    apiHolder.current = api;
+
+    renderPage();
+    expect(await screen.findByText('tg-old')).toBeTruthy();
+
+    // Open Telegram tab so channelScopes['telegram'] caches ['tg-old'].
+    fireEvent.click(screen.getByRole('button', { name: /Telegram/i }));
+    expect(await screen.findByText('tg-old')).toBeTruthy();
+
+    // Return to All tab, then Rescan: fresh joint read brings tg-new — it MUST show over the older own scope.
+    fireEvent.click(screen.getByRole('button', { name: /channelList\.allChannelsTab/ }));
+    await waitFor(() => expect(screen.getByText('tg-old')).toBeTruthy());
+    tgMode = 'with-new';
+    fireEvent.click(screen.getByRole('button', { name: /channelList\.rescan/ }));
+    expect(await screen.findByText('tg-new')).toBeTruthy();
+
+    // Next Rescan on All returns 403 for Telegram: both joint and own cached rows MUST be removed.
+    tgMode = 'refused';
+    fireEvent.click(screen.getByRole('button', { name: /channelList\.rescan/ }));
+    await waitFor(() => expect(screen.queryByText('tg-old')).toBeNull());
+    expect(screen.queryByText('tg-new')).toBeNull();
+  });
+
+  it('7) keeps known rows, count pill, and header count while showing waits.loadError when a platform own read fails after a good All read', async () => {
+    const api = buildRealSettingsApi();
+    api.getConfig.mockResolvedValue({
+      platform: 'slack',
+      platforms: { enabled: ['slack', 'telegram'] },
+      slack: { has_bot_token: true, bot_token: 'xoxb-slack' },
+      telegram: { has_bot_token: true, bot_token: 'tg-tok' },
+    });
+    api.getSettings.mockImplementation(async (p: string) => ({
+      channels:
+        p === 'telegram'
+          ? {
+              TG_1: { enabled: true, routing: {} },
+              TG_2: { enabled: true, routing: {} },
+            }
+          : { SLACK_1: { enabled: true, routing: {} } },
+      threads: p === 'telegram' ? {} : undefined,
+      agent_catalog: { agents: [] },
+    }));
+
+    let failTelegramOwnRead = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/slack/channels') {
+        return jsonResponse({ ok: true, channels: [{ id: 'SLACK_1', name: 'slack-main' }] });
+      }
+      if (path === '/api/telegram/chats') {
+        if (failTelegramOwnRead) return jsonResponse({ ok: false, error: 'telegram blip' }, 500);
+        return jsonResponse({
+          ok: true,
+          channels: [
+            { id: 'TG_1', name: 'tg-one' },
+            { id: 'TG_2', name: 'tg-two' },
+          ],
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+    apiHolder.current = api;
+
+    renderPage();
+    expect(await screen.findByText('tg-one')).toBeTruthy();
+    expect(await screen.findByText('tg-two')).toBeTruthy();
+
+    // Open Telegram tab while Telegram's own read fails with 500:
+    // the 2 known rows and count MUST stay (never drop to 0) with waits.loadError + Retry.
+    failTelegramOwnRead = true;
+    const tgTab = screen.getByRole('button', { name: /Telegram/i });
+    fireEvent.click(tgTab);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadError'));
+    expect(screen.getByText('tg-one')).toBeTruthy();
+    expect(screen.getByText('tg-two')).toBeTruthy();
+    expect(tgTab.textContent).toContain('2');
+    expect(tgTab.textContent).not.toContain('0');
+    expect(screen.getByText(/channelList\.headerSummaryPlatform.*"active":2,"discovered":2/)).toBeTruthy();
+  });
 });
