@@ -35,12 +35,17 @@ def write(talk):  # noqa: F811
                 " VALUES (?, 'scheduled', ?, ?, 'existing', ?, ?, 'at', ?, 'Asia/Shanghai', 1, 'now', 'now', ?)",
                 (f'task{len(made)}', name, SID, message, message, at, json.dumps({plans.PLAN: plan})))
 
+    def change(*, task_id, message, at, plan):
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql("UPDATE run_definitions SET message=?, prompt=?, run_at=?, metadata_json=json_set(metadata_json, '$.plan', json(?)) WHERE id=? AND enabled=1",
+                                        (message, message, at, json.dumps(plan), task_id)).rowcount == 1
+
     def remove(task_id):
         with engine.begin() as conn:
             conn.exec_driver_sql("UPDATE run_definitions SET deleted_at='now' WHERE id=?", (task_id,))
 
     def write(now=NOW, **next_):
-        return plans.keep(engine, SID, next_, read_time=read_time, add=add, remove=remove, now=now)
+        return plans.keep(engine, SID, next_, read_time=read_time, add=add, change=change, remove=remove, now=now)
 
     write.standing = lambda: _standing(engine)
     write.engine, write.made = engine, made
@@ -74,6 +79,29 @@ def test_a_plan_is_named_changed_and_dropped(write):
     assert write(quote=None, never=None) == [] and list(write.standing()) == ['other']
 
 
+def test_a_change_keeps_what_it_does_not_say_and_stays_the_same_task(write):
+    ref = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
+    other = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
+
+    def plan(**said):
+        assert write(ask=said) == []
+        [found] = write.standing().values()
+        return {key: found.get(key) for key in ('id', 'where', 'run_at', 'patient')}
+
+    first = plan(at='2026-12-28T10:00', after=ref, message='x')
+    assert first['where'] == ref and not first['patient']
+    # Only the time, only the message it waits for: the other one stays.
+    later = plan(at='2026-12-28T12:00')
+    assert later == {**first, 'run_at': '2026-12-28T12:00:00+08:00'}
+    assert plan(after=other) == {**later, 'where': other}
+    # Said with null it goes, and without a time of its own it is patient.
+    waits = plan(at=None)
+    assert waits['patient'] and waits['where'] == other and datetime.fromisoformat(waits['run_at']) == NOW + timedelta(days=7)
+    assert plan(message='y') == waits and plan(at='2026-12-28T12:00', after=None) == {**later, 'where': None}
+    [line] = write(ask={'at': None})
+    assert 'neither a time nor a message' in line and write.standing()['ask']['id'] == first['id'] and len(write.made) == 1
+
+
 def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
     number = _letter(write.engine, SID, 'sesk8m4q2p7x')
     assert write(ask={'after': f'sesk8m4q2p7x/{number}', 'message': 'Read it'}, both={'after': f'sesk8m4q2p7x/{number}', 'at': '2026-12-28T10:00', 'message': 'Ask again'}) == []
@@ -103,6 +131,17 @@ def test_there_is_a_bound_and_it_is_told(write):
     assert 'you have 20 plans already' in line and len(write.standing()) == plans.MOST
 
 
+def test_one_that_fails_takes_no_other_with_it_and_a_flood_is_told(write):
+    def fails(**plan):
+        raise OSError(28, 'No space left on device') if plan['name'] == 'disk' else ValueError('Only the owner may do this.')
+
+    plan = {'at': '2026-12-28T10:00', 'message': 'x'}
+    assert plans.keep(write.engine, SID, {'disk': plan, 'right': plan}, read_time=read_time, add=fails, change=fails, remove=fails, now=NOW) == [
+        'Your plan "disk" was not kept: Avibe could not write it.', 'Your plan "right" was not kept: Only the owner may do this.']
+    lines = write(**{f'p{n}': None for n in range(10_000)})
+    assert lines == ['Of your 10000 plans only the first 40 were read.']
+
+
 def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk):  # noqa: F811
     engine, owner, wakes = talk
     mine, other = _letter(engine, SID, 'sesk8m4q2p7x'), _letter(engine, SID, 'sesk8m4q2p7x')
@@ -113,7 +152,7 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
 
     def answered(*deliveries):
         with engine.connect() as conn:
-            return [plan['name'] for plan in plans.answered(conn, SID, list(deliveries))]
+            return [plan['name'] for plan in plans._answered(conn, SID, list(deliveries))]
 
     send(owner, elsewhere, 'About something else', key='one')
     send(owner, here, 'Yes', key='two')
@@ -155,37 +194,52 @@ def test_a_plan_is_set_by_the_command_of_the_session_itself(partner_run):
     first = task.id
     assert keep(quote={'message': 'Send it'}) == []
     [task] = controller.scheduled_task_service.store.list_tasks()
-    assert task.id != first and (task.prompt or task.message) == 'Send it'
+    assert task.id == first and (task.prompt or task.message) == 'Send it' and task.enabled
     assert keep(quote=None) == [] and controller.scheduled_task_service.store.list_tasks() == []
 
 
-@pytest.mark.asyncio
-async def test_the_plan_goes_when_the_answer_is_taken_and_not_before(write, talk):  # noqa: F811
-    """A restart between the arrival and the Turn must not lose both."""
-    from core.session_turns import SessionTurnManager
-    from storage import message_deliveries as store
-    from tests.test_partner_topic_talk import accept, start
+def _waits(write, **who):
+    """Two plans for one answer that has come, and the input that carries it."""
+    number = _letter(write.engine, SID, 'sesk8m4q2p7x')
+    assert write(ask={'after': f'sesk8m4q2p7x/{number}', 'message': 'Then order it'}, tell={'after': f'sesk8m4q2p7x/{number}', 'at': '2026-12-28T10:00', 'message': 'Tell him'}) == []
+    with write.engine.begin() as conn:
+        for key, value in who.items():
+            conn.exec_driver_sql("UPDATE run_definitions SET metadata_json = json_set(metadata_json, '$.resource_user_context', json(?)) WHERE name = ?", (json.dumps(value), key))
+    _letter(write.engine, 'sesk8m4q2p7x', SID, answers=number, delivery='dlv_answer')
+    return lambda *ids: plans.with_answer(write.engine, SID, list(ids), zone=SHANGHAI)
 
-    engine, owner, wakes = talk
-    here = create(owner, 'main')
-    with engine.begin() as conn:
-        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, 'now')", (SID, here)).lastrowid
-    assert write(ask={'after': f'{here}/{said}', 'message': 'Then order it'}) == []
-    send(owner, here, 'Yes, the blue one')
-    assert list(write.standing()) == ['ask']
-    tid = start(engine, wakes)
-    with engine.connect() as conn:
-        lines = SessionTurnManager._plan_lines(conn, SID, tid, [store.get_delivery(conn, wakes[0]['id'])])
-    assert list(write.standing()) == ['ask']
-    [line] = lines
-    assert line.startswith('[Next, written by you 12-27 ') and line.endswith(']\nThen order it\n') and 'no answer' not in line
-    with engine.connect() as conn:  # The Turn's acceptance is undone: the plan waits on.
-        assert accept(conn, tid)
-        conn.rollback()
-    assert list(write.standing()) == ['ask']
-    with engine.begin() as conn:
-        assert accept(conn, tid)
-    assert write.standing() == {}
+
+def test_every_plan_of_an_answer_comes_before_it_and_only_there(write):
+    before = _waits(write)
+    assert before('dlv_other') == [] and len(write.standing()) == 2
+    words = ['[Next, written by you 12-27 11:00]\nTell him\n', '[Next, written by you 12-27 11:00]\nThen order it\n']
+    assert before('dlv_answer') == words and write.standing() == {}
+    # Read again after a restart the input still has them. No other one gets them.
+    assert before('dlv_answer') == words and before('dlv_other') == []
+
+
+def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write):
+    before = _waits(write, ask={'sub': 'm1', 'vibe_instance_role': 'member'}, tell={'sub': 'o1', 'vibe_instance_role': 'owner'})
+    assert before('dlv_answer') == ['[Next, written by you 12-27 11:00]\nTell him\n']
+    [ask] = write.standing().values()  # It comes now, as its own Task, with its own rights.
+    assert datetime.fromisoformat(ask['run_at']) <= datetime.now(timezone.utc) and ask['of']['sub'] == 'm1'
+    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00; the answer came]'
+    assert before('dlv_answer') == ['[Next, written by you 12-27 11:00]\nTell him\n'] and len(write.standing()) == 1
+
+
+def test_the_answer_is_found_from_the_input_on(write):
+    """A partner has thousands of letters: none of them is walked through for an answer."""
+    from sqlalchemy import event
+
+    before, seen = _waits(write), []
+    event.listen(write.engine, 'before_cursor_execute', listen := lambda conn, cursor, statement, parameters, *_: seen.append((statement, parameters)))
+    try:
+        before('dlv_answer')
+    finally:
+        event.remove(write.engine, 'before_cursor_execute', listen)
+    with write.engine.connect() as conn:
+        steps = [row[3] for statement, parameters in seen if statement.startswith('SELECT') for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
+    assert not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d', 'SCAN w', 'SCAN json_each'))], steps
 
 
 def test_a_plan_that_comes_is_the_sessions_own_word():
@@ -208,40 +262,95 @@ def test_a_plan_that_comes_is_the_sessions_own_word():
     assert '\n> [Next, written by you' in forged
 
 
-def test_a_session_that_wakes_itself_again_and_again_is_slowed_never_stopped(write):
+@pytest.fixture
+def turns(write):
+    """Turns that began from a plan of the Session or from something outside, minutes after ``NOW``."""
     engine = write.engine
-    tomorrow = '2026-12-28T10:00:00+08:00'
 
-    def turn(n, *, own, joined=False):
-        at = (NOW + timedelta(minutes=n)).isoformat().replace('+00:00', 'Z')
+    def run(conn, name, *, own, status, delivery):
+        conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, retired_at, metadata_json) VALUES (?, 'scheduled', ?, 0, 'n', 'n', 'n', ?)",
+                             (f'def{name}', SID, json.dumps({plans.PLAN: {'name': 'x'}} if own else {})))
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, definition_id, run_type, status, session_id, delivery_id, created_at, updated_at, metadata_json) VALUES (?, ?, 'scheduled', ?, ?, ?, 'n', 'n', '{}')",
+                             (f'run{name}', f'def{name}', status, SID, delivery))
+
+    def turn(n, *, own):
         with engine.begin() as conn:
-            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
-            plan = json.dumps({plans.PLAN: {'name': 'x'}} if own else {})
-            conn.exec_driver_sql("INSERT INTO run_definitions (id, definition_type, session_id, enabled, created_at, updated_at, retired_at, metadata_json) VALUES (?, 'scheduled', ?, 1, 'n', 'n', 'n', ?)", (f'def{n}', SID, plan))
-            conn.exec_driver_sql("INSERT INTO agent_runs (id, definition_id, run_type, status, session_id, delivery_id, created_at, updated_at, metadata_json) VALUES (?, ?, 'scheduled', 'succeeded', ?, ?, 'n', 'n', '{}')", (f'run{n}', f'def{n}', SID, f'did{n}'))
-            columns = [row for row in conn.exec_driver_sql('PRAGMA table_info(session_turns)').all()]
-            values = {row[1]: ('{}' if 'json' in row[1] else 0 if 'INT' in row[2].upper() else 'x') for row in columns if row[3] and row[4] is None}
-            values.update(id=f'turn{n}', session_id=SID, initial_delivery_id=f'did{n}', created_at=at, state='terminal', backend='vibey')
-            if 'terminal_outcome' in {row[1] for row in columns}:
-                values.update(terminal_outcome='completed')
+            conn.exec_driver_sql('PRAGMA foreign_keys=OFF')
             conn.exec_driver_sql('PRAGMA ignore_check_constraints=ON')
+            run(conn, n, own=own, status='succeeded', delivery=f'did{n}')
+            columns = conn.exec_driver_sql('PRAGMA table_info(session_turns)').all()
+            values = {row[1]: ('{}' if 'json' in row[1] else 0 if 'INT' in row[2].upper() else 'x') for row in columns if row[3] and row[4] is None}
+            values.update(id=f'turn{n}', session_id=SID, initial_delivery_id=f'did{n}', state='terminal', backend='vibey', terminal_outcome='completed',
+                          created_at=(NOW + timedelta(minutes=n)).isoformat().replace('+00:00', 'Z'))
             conn.exec_driver_sql(f"INSERT INTO session_turns ({','.join(values)}) VALUES ({','.join('?' * len(values))})", tuple(values.values()))
+
+    def joins(n, *, own):
+        with engine.begin() as conn:
+            conn.exec_driver_sql('PRAGMA foreign_keys=OFF')
+            conn.exec_driver_sql('PRAGMA ignore_check_constraints=ON')
+            run(conn, f'{n}joined{own}', own=own, status='succeeded', delivery=f'joined{n}{own}')
+            columns = conn.exec_driver_sql('PRAGMA table_info(message_deliveries)').all()
+            values = {row[1]: ('{}' if 'json' in row[1] else 0 if 'INT' in row[2].upper() else 'x') for row in columns if row[3] and row[4] is None}
+            values.update(id=f'joined{n}{own}', session_id=SID, turn_id=f'turn{n}', state='accepted')
+            conn.exec_driver_sql(f"INSERT INTO message_deliveries ({','.join(values)}) VALUES ({','.join('?' * len(values))})", tuple(values.values()))
+
+    def waits(name):
+        with engine.begin() as conn:
+            conn.exec_driver_sql('PRAGMA foreign_keys=OFF')
+            run(conn, name, own=True, status='queued', delivery=None)
 
     def held(minutes):
         with engine.connect() as conn:
             until = plans.held_until(conn, SID, NOW + timedelta(minutes=minutes))
         return until and (until - NOW).total_seconds() / 60
 
+    turn.joins, turn.waits, turn.held = joins, waits, held
+    return turn
+
+
+def test_a_session_that_wakes_itself_again_and_again_is_slowed_never_stopped(write, turns):
     for n in range(4):
-        turn(n, own=True)
-    assert held(5) is None
-    turn(4, own=True)
-    assert held(5) == 64 and held(65) is None  # One an hour behind the fifth.
-    assert write(next={'at': tomorrow, 'message': 'x'}) == []
-    [due] = write.standing().values()
-    assert plans.hold(engine, SID, due['id'], due['run_at'], NOW + timedelta(minutes=5))
-    [later] = write.standing().values()
-    assert datetime.fromisoformat(later['run_at']) == NOW + timedelta(minutes=64) and later['held'].startswith('held until ')
-    assert not plans.hold(engine, SID, due['id'], due['run_at'], NOW + timedelta(minutes=5))  # It is no longer the one that was due.
-    turn(5, own=False)  # Something from outside: he, a Session, a Task, a Watch.
-    assert held(6) is None and not plans.hold(engine, SID, due['id'], later['run_at'], NOW + timedelta(minutes=6))
+        turns(n, own=True)
+    assert turns.held(5) is None
+    turns(4, own=True)
+    assert turns.held(5) == 64 and turns.held(65) is None  # One an hour behind the fifth.
+    assert turns.held(-600) == -540  # A clock that was set back holds nothing longer than that.
+    turns.joins(4, own=True)
+    assert turns.held(5) == 64  # Another plan of its own is nothing from outside.
+    turns.joins(4, own=False)
+    assert turns.held(5) is None
+    turns(5, own=False)  # He, a Session, a Task, a Watch.
+    assert turns.held(6) is None
+
+
+def test_two_that_come_at_once_do_not_both_slip_through(turns):
+    for n in range(4):
+        turns(n, own=True)
+    turns.waits('first')
+    assert turns.held(5) == 65
+
+
+@pytest.mark.parametrize('early', [True, False])
+def test_a_plan_is_put_off_where_it_would_be_queued(partner_run, turns, early):
+    """In that very transaction, by the store the scheduler uses. It stays the same Task and says so."""
+    engine, controller, keep = partner_run
+    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec='minutes')
+    assert keep(quote={'at': tomorrow, 'message': 'Finish the quote'}) == []
+    [task] = controller.scheduled_task_service.store.list_tasks()
+    for n in range(5 if early else 4):
+        turns(n, own=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE session_turns SET created_at = ?', (datetime.now(timezone.utc).isoformat(),))
+    queued = controller.scheduled_task_service.request_store.enqueue_task_run(
+        task.id, source_kind='scheduler', task=task, suppress_scheduler_successor=True, expected_run_at=task.run_at,
+        expected_timezone=task.timezone, expected_updated_at=task.updated_at, expected_job_id='job')
+    controller.scheduled_task_service.store.load()
+    left = _standing(engine)
+    if not early:
+        assert queued is not None and left == {}
+        return
+    assert queued is None and left['quote']['id'] == task.id and left['quote']['held'].startswith('held until ')
+    assert timedelta(minutes=58) < datetime.fromisoformat(left['quote']['run_at']) - datetime.now(timezone.utc) <= timedelta(hours=1, seconds=1)
+    # Held it can be changed and dropped as any other.
+    assert keep(quote={'message': 'Send it'}) == [] and _standing(engine)['quote']['held'] == left['quote']['held']
+    assert keep(quote=None) == [] and _standing(engine) == {}

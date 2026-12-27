@@ -228,10 +228,6 @@ class _Route:
     speed: Optional[str]
 
 
-def _final_text(message: AssistantMessage) -> str:
-    return "\n".join(block.text for block in message.content if isinstance(block, TextBlock) and block.text)
-
-
 @dataclass
 class _Run:
     """One Turn's state, published before its first await (``handle_message``)."""
@@ -279,14 +275,19 @@ class _Run:
     continuations: int = 0
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
-    #: Words that nobody was told came back to the Session (``core.closing_slip``). Its work was done by then:
-    #: whatever becomes of that one more request, the Turn has completed.
-    came_back: bool = False
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
+
+    @property
+    def came_back(self) -> bool:
+        """Words that nobody was told came back to the Session, and nothing new has come in since (``core.closing_slip``).
+
+        The work of the Turn was done by then: whatever becomes of that one more step, it has completed.
+        """
+        return self.agent is not None and self.agent.closed
 
     def release_references(self) -> None:
         """Detach finished Turn data even when a traceback retains the run or Agent."""
@@ -416,6 +417,9 @@ class VibeyAgent(BaseAgent):
                     # Raised during or after settlement (its emits, or a failure notice): the
                     # shared owner's fallback releases the runtime gate, so it must see it.
                     raise
+                if turn.came_back:
+                    logger.warning("Turn %s was done before this", turn_id, exc_info=True)
+                    return await self._settle(turn)
                 turn.settled = True
                 self._log_failure(turn, "error", type(error).__name__, "local", f"turn failed: {error}")
                 # Where it was raised, for debugging only: the WARNING above is the failure's one line.
@@ -461,8 +465,8 @@ class VibeyAgent(BaseAgent):
                 turn.stop_event.set()
                 await self._settle_open_calls(runtime, stop=turn.stop_event, wait_for_legacy=True)
             raise
-        if resuming and await asyncio.to_thread(self._came_back, turn.turn_id):
-            turn.came_back = True
+        if resuming:
+            turn.slip = await asyncio.to_thread(turn_speech.read, self._engine, turn.turn_id, 'slip')
         if resuming and await self._take_committed_final(turn):
             # The run that died committed the Turn's final: this one ends where that one
             # would have, with no model call. A Stop now loses to it, as it does live.
@@ -1457,13 +1461,8 @@ class VibeyAgent(BaseAgent):
             return session_plans.keep(
                 self._engine, run.session_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
                 add=lambda **plan: command(("task", "add"), timezone=zone, **plan),
+                change=lambda **plan: command(("task", "update"), timezone=zone, **plan),
                 remove=lambda task_id: command(("task", "remove"), task_id=task_id))
-
-    def _came_back(self, turn_id: str) -> bool:
-        from core import closing_slip
-
-        with self._engine.connect() as conn:
-            return closing_slip.came_back(conn, turn_id)
 
     def _reads_slips(self, turn_id: str, system: Any) -> bool:
         from core.speaking_texts import asks_for_a_slip
@@ -1476,32 +1475,36 @@ class VibeyAgent(BaseAgent):
         from core import closing_slip
 
         try:
+            with self._engine.connect() as conn:
+                facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
+            if not facts and not broken:
+                return
             with self._engine.begin() as conn:
-                if facts := closing_slip.of_turn(conn, run.session_id, run.turn_id):
-                    reserve_write_lock(conn)
-                    if not closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc)):
-                        return
-            if facts and (plans := facts.get("next")):
-                if told := self._keep_plans(run, plans):
-                    with self._engine.begin() as conn:
-                        closing_slip.tell(conn, run.final_row, told)
+                reserve_write_lock(conn)
+                if not closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc)):
+                    return
+            told = ["Your last slip was not read: it is not valid JSON."] if broken else []
+            if plans := facts.get("next"):
+                told += self._keep_plans(run, plans)
+            if told:
+                with self._engine.begin() as conn:
+                    closing_slip.tell(conn, run.final_row, told)
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
     def _bring_back(self, context: Any, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
+        from storage.agent_transcript import render_text
         from storage.session_delegations import turn_took_person_input
 
-        spec = context.platform_specific or {}
-        room = spec.get("room_input")
-        address = f"{room.address}/{room.number}" if room and room.number else room.address if room else None
-        final = _final_text(message)
         try:
+            if not closing_slip.read(render_text(message)).prose:
+                return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                person = bool(spec.get("bot_im_origins")) or turn_took_person_input(conn, turn_id)
-                return closing_slip.bring_back(conn, session_id, turn_id, final, address=address, person=person)
+                person = bool((context.platform_specific or {}).get("bot_im_origins")) or turn_took_person_input(conn, turn_id)
+                return closing_slip.bring_back(conn, session_id, turn_id, person=person)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None
@@ -1530,12 +1533,11 @@ class VibeyAgent(BaseAgent):
 
         async def closing(message: AssistantMessage) -> Optional[AgentInput]:
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-            if run is None or not run.slip or run.came_back or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+            if run is None or not run.slip or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
             line = await asyncio.to_thread(self._bring_back, request.context, session_id, run.turn_id, message)
             if line is None:
                 return None
-            run.came_back = True
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
 
         agent = Agent(
@@ -1834,6 +1836,9 @@ class VibeyAgent(BaseAgent):
         """
         run.settled = True
         request, context = run.request, run.request.context
+        if run.came_back and not run.final_row:
+            logger.warning("Nothing came of the line for lost words: Turn=%s reason=%s kind=%s", run.turn_id, run.reason, run.cause and run.cause.kind)
+            await self._take_committed_final(run)
         reason = run.reason or "error"
         # The failure is the error that decided the outcome, never a diagnostic, whose text is only a fallback
         # detail. Model Hub records it against the route only when the served source produced it (C-6).

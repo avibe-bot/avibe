@@ -311,10 +311,9 @@ def harness_source(
     if trigger == "watch":
         parts = ["Watch", definition, name]
     elif trigger == "scheduled" and isinstance(plan := spec.get("task_plan"), Mapping):
-        from core.session_plans import header
+        from core.session_plans import alone
 
-        return header(plan, came="; ".join(filter(None, (
-            "no answer came" if plan.get("patient") else "", plan.get("held"))))).strip("[]")
+        return alone(plan).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":

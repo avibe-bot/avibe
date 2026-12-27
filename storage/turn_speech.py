@@ -161,9 +161,9 @@ def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
     """
     on = facts(conn, turn_id).get('slip') is True
     if on and not asked:
-        t = session_turns.c
-        conn.execute(update(session_turns).where(t.id == turn_id).values(
-            terminal_evidence_json=func.json_remove(t.terminal_evidence_json, '$.slip')))
+        from storage.message_deliveries import forget_turn_fact
+
+        forget_turn_fact(conn, turn_id, 'slip')
     return on and asked
 
 

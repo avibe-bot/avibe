@@ -1465,8 +1465,9 @@ class CommittedResponse:
     agent_name: Optional[str] = None
 
 
-def last_response(conn: Connection, session_id: str) -> Optional[CommittedResponse]:
+def last_response(conn: Connection, session_id: str, *, before: Optional[int] = None) -> Optional[CommittedResponse]:
     """The last model response the Session's own rows committed, by one bounded index read."""
+    place = messages.c.context_seq
     row = conn.execute(
         select(
             messages.c.id,
@@ -1479,7 +1480,7 @@ def last_response(conn: Connection, session_id: str) -> Optional[CommittedRespon
         )
         .where(
             messages.c.session_id == session_id,
-            messages.c.context_seq.is_not(None),
+            place.is_not(None) if before is None else place < before,
             messages.c.type.in_(RESPONSE_TYPES),
         )
         .order_by(messages.c.context_seq.desc())
@@ -1522,15 +1523,24 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
     steer is what follows it. Every read is bounded by the Session's context tail or by
     the Turn's own Deliveries.
     """
+    from core.closing_slip import came_back
+
+    def ends(response: Optional[CommittedResponse]) -> bool:
+        return bool(
+            response is not None
+            and response.turn_id == turn_id
+            and not response.has_tool_calls
+            and response.stop_reason not in _UNFINISHED_STOP_REASONS
+            # Released versions committed a reply pending input superseded as ``output``.
+            and response.message_type != "output"
+        )
+
     response = last_response(conn, session_id)
-    if (
-        response is None
-        or response.turn_id != turn_id
-        or response.has_tool_calls
-        or response.stop_reason in _UNFINISHED_STOP_REASONS
-        # Released versions committed a reply pending input superseded as ``output``.
-        or response.message_type == "output"
-    ):
+    # The line for words that nobody was told is no work. Where nothing came of it, the answer they stood in is the final.
+    line = came_back(conn, session_id, turn_id)
+    if line is not None and not ends(response):
+        response = last_response(conn, session_id, before=line)
+    if not ends(response):
         return None
     later_input = conn.execute(
         select(messages.c.id)
@@ -1541,7 +1551,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         )
         .limit(1)
     ).first()
-    if later_input is not None:
+    if later_input is not None and line is None:
         return None
     unconsumed = conn.execute(
         text(

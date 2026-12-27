@@ -455,7 +455,9 @@ class Agent:
         self.retry = retry
         self._discard_blank_final = discard_blank_final
         # Asked once a response would end the run: an input here goes on with it, as a follow-up would.
+        # The host's work is done with it, so a request that has only this to answer is asked once: ``closed``.
         self._closing = closing
+        self._closed = False
         self._speaks_by_send = speaks_by_send
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
@@ -519,6 +521,11 @@ class Agent:
         self._tools = dict(zip(names, tools))
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
+
+    @property
+    def closed(self) -> bool:
+        """Whether the input ``closing`` gave is the last that came in, also of those that wait. A new one is new work."""
+        return self._closed and not self._steers and not self._follow_ups
 
     async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None, person: bool = False) -> bool:
         async with self._lock:
@@ -817,6 +824,7 @@ class Agent:
         )
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
+        self._closed = False
 
     def _inputs_unanswered(self) -> tuple[str, ...]:
         """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
@@ -1368,6 +1376,9 @@ class Agent:
                         if isinstance(terminal, ProviderError) and not relieve and rerender is None and not drop_effort
                         else None
                     )
+                    if self.closed:
+                        relieve = drop_effort = refusal_retry = False
+                        rerender = delay = None
                     if delay is not None and terminal.after_thinking:
                         if thinking_retried:
                             delay = None
@@ -1535,8 +1546,9 @@ class Agent:
                     pending = [(item, True) for item in self._steers]
                     if not pending:
                         pending = [(item, False) for item in self._follow_ups]
+                line = None
                 if (not pending and not failed and not message.tool_calls and self._closing is not None
-                        and (line := await self._closing(message)) is not None):
+                        and not self._closed and (line := await self._closing(message)) is not None):
                     self._follow_ups.append(line)
                     pending = [(line, False)]
                 final = not message.tool_calls and not pending and not failed
@@ -1554,6 +1566,7 @@ class Agent:
                     await self._consume(item)
                     (self._steers if is_steer else self._follow_ups).popleft()
                     consumed.append((item, is_steer))
+                    self._closed = item is line
         finally:
             if row is not None and not self._consumer_closed:
                 await emit(
@@ -1762,7 +1775,7 @@ class Agent:
                     length_tool_retries += 1
                     # Reuse the bounded loop retry budget so an impossible
                     # tool call cannot spin forever after repeated truncation.
-                    if length_tool_retries > self.retry.max_retries:
+                    if self.closed or length_tool_retries > self.retry.max_retries:
                         self._open = False
                         decided = self._outcome.primary("error")
                         await self._error(

@@ -919,6 +919,10 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             post_to = task.post_to
             deliver_key = task.deliver_key
         metadata = dict(task.metadata or {})
+        if plan := getattr(args, "plan", None):
+            from core.session_plans import PLAN
+
+            metadata[PLAN] = plan  # Only from a Session's own closing slip, as in ``_task_add``.
         if requested_scope_key:
             metadata["session_scope_id"] = requested_scope_key
         elif scope_arg_present:

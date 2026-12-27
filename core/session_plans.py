@@ -6,11 +6,17 @@ where every waiting message is. It is set by the road of ``vibe task add --at``:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 import json
+import logging
 from typing import Any, Callable, Mapping
 
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
+
+from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+
+logger = logging.getLogger(__name__)
 
 #: A plan's own facts in the metadata of its Task: ``name``, ``written_at``, and the message it waits for: ``after`` (its
 #: number) and ``where`` (its address as written). ``patient``: it has no time of its own.
@@ -32,32 +38,43 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
     """The plans of a Session that have not come yet, by name."""
     plans = {}
     for row in conn.execute(sql(
-        "SELECT id, run_at, timezone, coalesce(message, prompt) AS message, metadata_json FROM run_definitions "
+        "SELECT id, run_at, coalesce(message, prompt) AS message, metadata_json FROM run_definitions "
         "WHERE session_id = :sid AND definition_type = 'scheduled' AND enabled = 1 AND deleted_at IS NULL AND retired_at IS NULL "
         f"AND json_type(metadata_json, '$.{PLAN}') = 'object' ORDER BY run_at, id"), {"sid": session_id}).mappings():
-        facts = json.loads(row["metadata_json"])[PLAN]
-        plans[str(facts.get("name"))] = {**facts, "id": row["id"], "run_at": row["run_at"], "message": row["message"]}
+        metadata = json.loads(row["metadata_json"])
+        plans[str(metadata[PLAN].get("name"))] = {
+            **metadata[PLAN], "id": row["id"], "run_at": row["run_at"], "message": row["message"],
+            "of": metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)}
     return plans
 
 
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
             read_time: Callable[[str], str], now: datetime) -> dict[str, Any]:
-    """The words, the time and the message a plan waits for. A name given again keeps what it does not say anew."""
-    message = plan.get("message", (old or {}).get("message"))
+    """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew."""
+    old = old or {}
+    message = plan.get("message", old.get("message"))
     if not isinstance(message, str) or not message.strip():
         raise NotKept("it has no message")
     if len(message) > LONGEST:
         raise NotKept(f"its message is longer than {LONGEST} characters")
     if len(name) > 80:
         raise NotKept("its name is longer than 80 characters")
-    at, after = plan.get("at"), plan.get("after")
-    if old and at is None and after is None:
-        return {**{key: old[key] for key in ("after", "where", "patient") if old.get(key)}, "message": message, "at": old["run_at"]}
-    waits = {} if after is None else {"after": _waits_for(conn, session_id, after), "where": after.strip()}
-    if at is None and not waits:
+    if "after" not in plan:
+        waits = {key: old[key] for key in ("after", "where") if old.get(key)}
+    else:
+        waits = {} if plan["after"] is None else {"after": _waits_for(conn, session_id, plan["after"]), "where": plan["after"].strip()}
+    new = {"message": message, **waits}
+    if (at := plan.get("at")) is not None:
+        return {**new, "at": _time(at, read_time, now)}
+    if "at" not in plan and old and not old.get("patient"):
+        return {**new, "at": old["run_at"], **({"held": old["held"]} if old.get("held") else {})}
+    if not waits:
         raise NotKept("it has neither a time nor a message to wait for")
-    if at is None:
-        return {"message": message, "at": (now + PATIENCE).isoformat(timespec="seconds"), **waits, "patient": True}
+    kept = old.get("patient") and waits["after"] == old.get("after")
+    return {**new, "at": old["run_at"] if kept else (now + PATIENCE).isoformat(timespec="seconds"), "patient": True}
+
+
+def _time(at: Any, read_time: Callable[[str], str], now: datetime) -> str:
     try:
         run_at = read_time(at) if isinstance(at, str) else None
     except ValueError:
@@ -66,7 +83,7 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
         raise NotKept(f"{json.dumps(at, ensure_ascii=False)[:60]} is no time I can read; write it like 2026-03-31T09:00+08:00")
     if datetime.fromisoformat(run_at) <= now:
         raise NotKept("its time has passed")
-    return {"message": message, "at": run_at, **waits}
+    return run_at
 
 
 def _waits_for(conn: Connection, session_id: str, after: Any) -> int:
@@ -84,82 +101,129 @@ def _waits_for(conn: Connection, session_id: str, after: Any) -> int:
 
 
 def keep(engine: Any, session_id: str, plans: Mapping[str, Any], *, read_time: Callable[[str], str],
-         add: Callable[..., None], remove: Callable[[str], None], now: datetime | None = None) -> list[str]:
+         add: Callable[..., None], change: Callable[..., None], remove: Callable[[str], None], now: datetime | None = None) -> list[str]:
     """Set, change and drop plans as the slip says; what was not kept comes back as lines for the next input.
 
-    ``add`` and ``remove`` are the commands. Each plan stands for itself.
+    ``add``, ``change`` and ``remove`` are the commands: a plan that is changed stays the same Task, so there is never a
+    second one beside it. Each plan stands for itself.
     """
     now = now or datetime.now(timezone.utc)
     told = []
-    for name, plan in plans.items():
-        with engine.connect() as conn:
-            old = standing(conn, session_id)
+    for name, plan in islice(plans.items(), 2 * MOST):
+        try:
+            with engine.connect() as conn:
+                old = standing(conn, session_id)
+                if plan is not None:
+                    if name not in old and len(old) >= MOST:
+                        raise NotKept(f"you have {MOST} plans already; drop one with null")
+                    new = checked(conn, session_id, name, plan, old.get(name), read_time, now)
             if plan is None:
                 if name in old:
                     remove(old[name]["id"])
                 continue
-            try:
-                if name not in old and len(old) >= MOST:
-                    raise NotKept(f"you have {MOST} plans already; drop one with null")
-                new = checked(conn, session_id, name, plan, old.get(name), read_time, now)
-            except NotKept as why:
-                told.append(f'Your plan "{name[:80]}" was not kept: {why}.')
-                continue
-        facts = {"name": name, "written_at": now.isoformat(timespec="seconds"), **{
-            key: new[key] for key in ("after", "where", "patient") if new.get(key)}}
-        add(name=name, message=new["message"], at=new["at"], plan=facts)
-        if name in old:
-            remove(old[name]["id"])
+            facts = {"name": name, "written_at": now.isoformat(timespec="seconds"), **{
+                key: new[key] for key in ("after", "where", "patient", "held") if new.get(key)}}
+            if name in old:
+                change(task_id=old[name]["id"], message=new["message"], at=new["at"], plan=facts)
+            else:
+                add(name=name, message=new["message"], at=new["at"], plan=facts)
+        except Exception as why:
+            if not isinstance(why, ValueError):  # Not one of ours, nor a refusal of the command.
+                logger.warning("A plan of Session=%s was not kept", session_id, exc_info=True)
+                why = "Avibe could not write it"
+            told.append(f'Your plan "{name[:80]}" was not kept: {str(why).rstrip(".")}.')
+    if len(plans) > 2 * MOST:
+        told.append(f"Of your {len(plans)} plans only the first {2 * MOST} were read.")
     return told
 
 
-def answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[dict[str, Any]]:
+def _answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[dict[str, Any]]:
     """The plans whose message is answered by one of these inputs: by its number, or by a person's words in that room."""
-    waiting = {plan["after"]: plan for plan in standing(conn, session_id).values() if plan.get("after")}
-    if not waiting or not delivery_ids:
+    waiting = [plan for plan in standing(conn, session_id).values() if plan.get("after")]
+    if not waiting:
         return []
     ids = json.dumps(delivery_ids)
-    numbers = set(conn.execute(sql(
-        "SELECT a.answers FROM json_each(:ids) d JOIN agent_runs r ON r.delivery_id = d.value "
-        "JOIN agent_messages a ON a.run_id = r.id WHERE a.receiver_session_id = :sid AND a.answers IS NOT NULL"),
+    numbers = set(conn.execute(sql(  # From the few inputs on, never from all the Session ever got.
+        "SELECT a.answers FROM json_each(:ids) d CROSS JOIN agent_runs r ON r.delivery_id = d.value "
+        "CROSS JOIN agent_messages a ON a.run_id = r.id WHERE a.receiver_session_id = :sid AND a.answers IS NOT NULL"),
         {"ids": ids, "sid": session_id}).scalars())
-    rooms = set(conn.execute(sql(
-        "SELECT coalesce(m.room_id, m.session_id) FROM json_each(:ids) d JOIN message_deliveries m ON m.id = d.value "
-        "WHERE coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user'"),
-        {"ids": ids}).scalars())
-    for number in waiting:
-        where = conn.execute(sql(
-            "SELECT receiver_session_id FROM agent_messages WHERE number = :n AND held_state = 'room'"), {"n": number}).scalar()
-        if where in rooms:
-            numbers.add(number)
-    return [plan for number, plan in waiting.items() if number in numbers]
+    numbers |= set(conn.execute(sql(
+        "SELECT a.number FROM json_each(:waiting) w CROSS JOIN agent_messages a ON a.number = w.value AND a.held_state = 'room' "
+        "WHERE a.receiver_session_id IN (SELECT coalesce(m.room_id, m.session_id) FROM json_each(:ids) d "
+        " JOIN message_deliveries m ON m.id = d.value "
+        " WHERE coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user')"),
+        {"ids": ids, "waiting": json.dumps([plan["after"] for plan in waiting])}).scalars())
+    return [plan for plan in waiting if plan["after"] in numbers]
+
+
+def with_answer(engine: Any, session_id: str, delivery_ids: list[str], *, zone: Any = None) -> list[str]:
+    """The words of each plan that one of these inputs answers, to stand before it.
+
+    The input takes them over in one statement, which the clock can lose or win but never share: from then on they
+    are its own, also when it is read again after a restart, and the Task has run its course. A plan from the Turn of somebody with
+    less rights than the owner is not told in another's Turn: it comes now, as its own Task, with its own rights.
+    """
+    now = datetime.now(timezone.utc)
+    standing_ = "id = :id AND enabled = 1 AND deleted_at IS NULL AND retired_at IS NULL"
+    with engine.connect() as conn:
+        found = _answered(conn, session_id, delivery_ids)
+    if found:
+        with engine.begin() as conn:
+            for plan in found:
+                values = {"id": plan["id"], "now": now.isoformat(), "input": delivery_ids[0]}
+                if plan["of"] is None or plan["of"].get("vibe_instance_role") == "owner":
+                    conn.execute(sql(
+                        "UPDATE run_definitions SET enabled = 0, retired_at = :now, retirement_reason = 'schedule_consumed', updated_at = :now, "
+                        f"metadata_json = json_set(metadata_json, '$.{PLAN}.came_with', :input) WHERE {standing_}"), values)
+                else:
+                    conn.execute(sql(
+                        "UPDATE run_definitions SET run_at = :now, updated_at = :now, metadata_json = json_set(json_remove("
+                        f"metadata_json, '$.{PLAN}.patient', '$.{PLAN}.after'), '$.{PLAN}.came', 'the answer came') WHERE {standing_}"), values)
+    with engine.connect() as conn:
+        taken = conn.execute(sql(
+            "SELECT coalesce(message, prompt), metadata_json FROM run_definitions WHERE session_id = :sid AND enabled = 0 "
+            "AND instr(metadata_json, 'came_with') > 0 "
+            f"AND json_extract(metadata_json, '$.{PLAN}.came_with') IN (SELECT value FROM json_each(:ids)) ORDER BY run_at, id"),
+            {"sid": session_id, "ids": json.dumps(delivery_ids)}).all()
+    return [f"{header(json.loads(metadata)[PLAN], zone=zone)}\n{message}\n" for message, metadata in taken]
+
+
+#: A Run that is a plan of its Session. ``r`` is the Run.
+_OWN = ("EXISTS (SELECT 1 FROM run_definitions f WHERE f.id = r.definition_id "
+        f"AND json_type(f.metadata_json, '$.{PLAN}') = 'object')")
 
 
 def held_until(conn: Connection, session_id: str, now: datetime) -> datetime | None:
-    """When the next plan may begin a Turn, if this one came too soon behind its likes."""
+    """When the next plan may begin a Turn, if this one came too soon behind its likes: those that wait to begin count too."""
+    waiting = conn.execute(sql(
+        "SELECT count(*) FROM agent_runs r WHERE r.session_id = :sid AND r.status IN ('queued', 'pending', 'running') "
+        f"AND r.definition_id IS NOT NULL AND {_OWN} "
+        "AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id = r.delivery_id AND d.turn_id IS NOT NULL)"), {"sid": session_id}).scalar()
     turns = conn.execute(sql(
         "SELECT t.created_at, "
-        "EXISTS (SELECT 1 FROM agent_runs r JOIN run_definitions f ON f.id = r.definition_id WHERE r.delivery_id = t.initial_delivery_id "
-        f"        AND json_type(f.metadata_json, '$.{PLAN}') = 'object') AS own, "
-        "EXISTS (SELECT 1 FROM message_deliveries d WHERE d.turn_id = t.id AND d.id != t.initial_delivery_id) AS joined "
+        f"EXISTS (SELECT 1 FROM agent_runs r WHERE r.delivery_id = t.initial_delivery_id AND {_OWN}) AS own, "
+        "EXISTS (SELECT 1 FROM message_deliveries d WHERE d.turn_id = t.id AND d.id != t.initial_delivery_id "
+        f"        AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.delivery_id = d.id AND {_OWN})) AS joined "
         "FROM session_turns t WHERE t.session_id = :sid ORDER BY t.created_at DESC, t.id DESC LIMIT :row"),
-        {"sid": session_id, "row": IN_A_ROW}).all()
-    if len(turns) < IN_A_ROW or not all(turn.own and not turn.joined for turn in turns):
+        {"sid": session_id, "row": max(0, IN_A_ROW - waiting)}).all()
+    if waiting + len(turns) < IN_A_ROW or not all(turn.own and not turn.joined for turn in turns):
         return None
-    free = datetime.fromisoformat(turns[0].created_at.replace("Z", "+00:00")) + THEN_EVERY
+    last = now if waiting else datetime.fromisoformat(turns[0].created_at.replace("Z", "+00:00"))
+    free = min(last, now) + THEN_EVERY  # A clock that was set back holds nothing longer.
     return free if free > now else None
 
 
-def hold(engine: Any, session_id: str, task_id: str, run_at: str, now: datetime | None = None) -> bool:
-    """Put a plan off that is due. False when nothing holds it, or when it is no longer the one that was due."""
+def held(conn: Connection, session_id: str, task_id: str, now: datetime | None = None) -> bool:
+    """Put a plan that is due off, if it comes too soon. In the transaction that would queue it."""
     now = now or datetime.now(timezone.utc)
-    with engine.begin() as conn:
-        until = held_until(conn, session_id, now)
-        return until is not None and conn.execute(sql(
-            f"UPDATE run_definitions SET run_at = :until, updated_at = :now, metadata_json = json_set(metadata_json, '$.{PLAN}.held', :clock) "
-            f"WHERE id = :id AND run_at = :due AND deleted_at IS NULL AND retired_at IS NULL AND json_type(metadata_json, '$.{PLAN}') = 'object'"
-        ), {"until": until.isoformat(timespec="seconds"), "now": now.isoformat(), "id": task_id, "due": run_at,
-            "clock": f"held until {until.astimezone():%H:%M}"}).rowcount == 1
+    until = held_until(conn, session_id, now)
+    if until is None:
+        return False
+    until = until.replace(microsecond=0) + timedelta(seconds=bool(until.microsecond))
+    conn.execute(sql(
+        f"UPDATE run_definitions SET run_at = :until, updated_at = :now, metadata_json = json_set(metadata_json, '$.{PLAN}.held', :clock) WHERE id = :id"
+    ), {"until": until.isoformat(), "now": now.isoformat(), "id": task_id, "clock": f"held until {until.astimezone():%H:%M}"})
+    return True
 
 
 def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
@@ -175,13 +239,7 @@ def header(plan: Mapping[str, Any], *, came: str = "", zone: Any = None) -> str:
     return f"[Next, written by you {written}{f'; {came}' if came else ''}]"
 
 
-def before(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[str]:
-    """The words of each plan that one of these inputs answers, to stand before it."""
-    return [f"{header(plan)}\n{plan['message']}\n" for plan in answered(conn, session_id, delivery_ids)]
-
-
-def done(conn: Connection, session_id: str, delivery_ids: list[str]) -> None:
-    """In the very transaction that takes the answer into a Turn, so that neither is lost without the other."""
-    for plan in answered(conn, session_id, delivery_ids):
-        conn.execute(sql("UPDATE run_definitions SET deleted_at = :now WHERE id = :id AND deleted_at IS NULL"),
-                     {"now": datetime.now(timezone.utc).isoformat(), "id": plan["id"]})
+def alone(plan: Mapping[str, Any], *, zone: Any = None) -> str:
+    """The same for one that comes by its own Task: why it comes now, where that is not its time."""
+    return header(plan, zone=zone, came="; ".join(filter(None, (
+        "no answer came" if plan.get("patient") else "", plan.get("came"), plan.get("held")))))

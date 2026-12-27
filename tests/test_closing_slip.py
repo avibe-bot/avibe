@@ -5,6 +5,7 @@ Owner's yes 2026-12-27 10:16; the checks are the gate deputy's (letter 9866).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -16,7 +17,7 @@ from storage import message_deliveries, turn_speech
 from core.agent_core.messages import ToolCallBlock
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
-    _Harness, _turn, continuation_policy, engine, published, session, speech_partner,
+    _Harness, _turn, engine, published, session, speech_partner,
 )
 
 SID = 'ses_main'
@@ -40,12 +41,30 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     ('{"doing": 3, "did": "two\\nlines", "next": {"a": {"at": "10:00"}, "b": null, "c": 4, " ": {}}, "mood": "good"}',
      {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None}}, ''),
     ('{"next": ["a list"]}', {}, ''),
+    # An answer that is JSON is an answer, fenced or not, also where one of our keys stands inside.
+    ('{"answer": 42}', {}, '{"answer": 42}'), ('```json\n{"answer": 42}\n```', {}, '```json\n{"answer": 42}\n```'),
+    # Behind words on the same line, in the ninth line as in the first, and with a line break in a string.
+    ('Done. {"did": "private"}', {'did': 'private'}, 'Done.'),
+    ('\n'.join(f'{n}\n{{"did": "private {n}"}}' for n in range(12)), {'did': 'private 11'}, '\n'.join(map(str, range(12)))),
+    ('{"did": "one\ntwo"}', {'did': 'one two'}, ''),
+    # Cut inside its first key.
+    ('Sent.\n{"doi', {}, 'Sent.'), ('Sent.\n```json\n{', {}, 'Sent.'), ('Is {this} it? {"a', {}, 'Is {this} it? {"a'),
 ])
 def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
     assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
 
 
-@pytest.mark.parametrize('final', ['{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
+@pytest.mark.parametrize('said,prose', [
+    ('{"did": "a",}\nIt is 42.', 'It is 42.'), ('It is 42.\n```json\n{"did": "a" "next": {"x": null}}\n```', 'It is 42.'), ('{"did": "a",}', ''),
+])
+def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
+    assert closing_slip.read(said) == closing_slip.Slip({}, prose, broken=True)
+
+
+@pytest.mark.parametrize('final', [
+    '```json' + '\n' * 100_000 + 'x', '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
+    ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
+    '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
     import time
 
@@ -147,13 +166,13 @@ async def test_off_is_nothing(engine, speech_partner, tmp_path):  # noqa: F811
 
 @pytest.mark.parametrize('continuable', [False, True])
 @pytest.mark.parametrize('kind', ['server', 'rate_limit', 'overloaded', 'network', 'overflow', 'authentication', 'quota_exceeded', 'invalid_request'])
-async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_path, published, continuation_policy, kind, continuable):  # noqa: F811
-    """The work was done. No notice, no Retry, no wait for the quota, and never the work a second time."""
-    continuation_policy(initial_delay_s=0)
+async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_path, published, kind, continuable):  # noqa: F811
+    """The work was done. It is asked once: no notice, no Retry, no wait for the quota, and never the work a second time."""
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))]] + [
-        [ProviderError(kind, 'refused', kind in {'rate_limit', 'overloaded', 'network'}, continuable=continuable)] for _ in range(6)], session_id=SID)
+        [ProviderError(kind, 'refused', kind in {'rate_limit', 'overloaded', 'network', 'server'}, retry_after_s=90, continuable=continuable)] for _ in range(6)], session_id=SID)
     request = harness.request('What is it?', **ASKED)
-    await harness.agent.handle_message(request)
+    await asyncio.wait_for(harness.agent.handle_message(request), 20)
+    assert len(harness.provider.requests) == 2
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'], terminal
     assert not harness.rows('notify') and not harness.rows('error') and not harness.rows('result')
@@ -194,7 +213,8 @@ async def test_a_slip_beside_a_command_is_no_step_and_is_not_lost(engine, slip, 
     assert '"doing"' not in repr(published) and 'the quote' not in repr(published)
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the letter'
-        facts = closing_slip.of_turn(conn, SID, _turn(request.context))
+        facts, broken = closing_slip.of_turn(conn, SID, _turn(request.context))
+    assert not broken
     assert facts['next'] == {'a': {'at': '2'}, 'b': None} and facts.get('did') == ('all of it' if last else None)
 
 
@@ -221,16 +241,126 @@ async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_pa
 async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatch):  # noqa: F811
     from modules.agents.vibey.agent import VibeyAgent
 
-    monkeypatch.setattr(VibeyAgent, '_keep_plans', lambda self, run, plans: ['Your plan "a" was not kept: its time has passed.'])
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"a": {"at": "1", "message": "x"}}}'))], [Done(assistant(''))]], session_id=SID)
-    first = harness.request('Go on', **FROM_A_TASK)
-    await harness.agent.handle_message(first)
-    with engine.connect() as conn:
-        assert closing_slip.untold(conn, SID, 'turn_next') == ['Your plan "a" was not kept: its time has passed.']
-        assert closing_slip.untold(conn, SID, _turn(first.context)) == []
+    why = 'Your plan "a" was not kept: its time has passed.'
+    monkeypatch.setattr(VibeyAgent, '_keep_plans', lambda self, run, plans: [why])
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"a": {"at": "1", "message": "x"}}}\n{"did": "a",}'))], [Done(assistant(''))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    broken = 'Your last slip was not read: it is not valid JSON.'
+    assert closing_slip.untold(engine, SID, 'dlv_1') == [broken, why]
+    # The first input keeps it, also when a restart reads it again. One that joins the same Turn hears nothing of it.
+    assert closing_slip.untold(engine, SID, 'dlv_joined') == [] and closing_slip.untold(engine, SID, 'dlv_1') == [broken, why]
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
+    assert closing_slip.untold(engine, SID, 'dlv_1') == []
+
+
+class _Held:
+    """A request that hangs until it is let go, then ends as it is told."""
+
+    def __init__(self, *events):
+        self.begun, self.go, self.events = asyncio.Event(), asyncio.Event(), events
+
+    async def __call__(self, request, cancel):
+        self.begun.set()
+        await self.go.wait()
+        for event in self.events:
+            yield event
+
+
+async def _joins(harness, request, words, **how):
+    """His message while the Turn runs, by the road of a steer."""
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+
+    tid, native = _turn(request.context), harness.controller.started[0]
+    delivery, attempt = harness.open_steer(words, tid, native, **how)
+    receipt = await harness.agent.steer_active_turn(
+        SteerRequest(SID, tid, native, words, attempt_id=attempt), ActiveSteerTarget('runtime', tid, request.context, request, harness.agent))
+    assert receipt.outcome is SteerOutcome.ACCEPTED
+    harness.accept_steer(delivery, attempt, tid)
+
+
+@pytest.mark.parametrize('kind,retryable,asked', [('rate_limit', True, 3), ('authentication', False, 2)])
+async def test_his_message_beside_the_line_is_new_work(engine, slip, tmp_path, published, kind, retryable, asked):  # noqa: F811
+    """The request that failed had only the line to answer. His message came meanwhile: it is asked for, or he hears that it failed."""
+    net = _Held(ProviderError(kind, 'refused', retryable))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], net, [Done(assistant('It is 43.'))], [Done(assistant(''))]], session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(net.begun.wait(), 10)
+    await _joins(harness, request, 'And plus one?', message_kind='original')
+    net.go.set()
+    await asyncio.wait_for(running, 20)
+    [terminal] = harness.controller.terminals
+    if retryable:
+        # Answered, and since those words reached nobody either, they come back too: once for what came in.
+        assert len(harness.provider.requests) == asked + 1 and _inputs(harness)[-3:] == [unheard_line('main'), 'And plus one?', unheard_line('main')]
+        assert not terminal['is_error'] and not harness.rows('notify')
+    else:
+        assert len(harness.provider.requests) == asked and terminal['is_error'] and harness.rows('notify')
+
+
+async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    from core.agent_input import RoomInputEntry
+
+    asked = []
+
+    def room(conn, session_id, delivery, first):
+        asked.append(delivery['id'])
+        return RoomInputEntry('top7k2m9', 51, None, None)
+
+    monkeypatch.setattr('core.agent_input.resolve_room_input', room)
+    first = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
+    harness = _Harness(engine, tmp_path, 'avibe', [first, [Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
+    request = harness.request('Look at the letters', **FROM_A_TASK)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(first.begun.wait(), 10)
+    await _joins(harness, request, 'What is it?', message_kind='original')
+    first.go.set()
+    await asyncio.wait_for(running, 20)
+    assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+@pytest.mark.parametrize('died', ['the line was asked for', 'a command had answered it', 'the final was there'])
+async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp_path, published, monkeypatch, died, stopped):  # noqa: F811
+    """No request, no notice, no work a second time, and the slip counts once."""
+    from core.restart_resume import restart_resume_plan
+
+    hanging = _Held()
+    call = (ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)
+    scripts = {'the line was asked for': [[Done(assistant(f'It is 42.\n{SLIP}'))], hanging],
+               'a command had answered it': [[Done(assistant(f'It is 42.\n{SLIP}'))], [Done(assistant('', calls=call))], hanging],
+               'the final was there': [[Done(assistant(SLIP))]]}[died]
+    harness = _Harness(engine, tmp_path, 'avibe', scripts, session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    tid = _turn(request.context)
+    if died == 'the final was there':
+        async def dies(run):
+            hanging.begun.set()
+            await hanging.go.wait()
+
+        harness.agent._settle = dies
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(hanging.begun.wait(), 10)
+    harness.controller.shutdown_requested = True
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    harness.controller.shutdown_requested = False
+    asked = len(harness.provider.requests)
+    if stopped and died != 'the final was there':  # He pressed Stop when all was done but the line.
+        monkeypatch.setattr('core.restart_resume.stop_requested', lambda *_: True)
     with engine.connect() as conn:
-        assert closing_slip.untold(conn, SID, 'turn_after_that') == []
+        turn = message_deliveries.get_turn(conn, tid)
+        assert turn['state'] == 'active' and restart_resume_plan(conn, turn) == 'rerun'
+    harness.new_agent()
+    request.context.platform_specific.update({'vibey_resume': True, 'vibey_source_turn_id': tid})
+    await asyncio.wait_for(harness.agent.handle_message(request), 20)
+    assert len(harness.provider.requests) == asked
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('result') and not harness.rows('error')
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
+    assert sum('"closing"' in row['metadata_json'] for row in harness.rows('assistant')) == 1
 
 
 def test_the_internal_door(engine, speech_partner):  # noqa: F811

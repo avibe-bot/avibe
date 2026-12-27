@@ -3982,13 +3982,13 @@ class SessionTurnManager:
         )
 
     @staticmethod
-    def _plan_lines(conn, session_id, turn_id, deliveries) -> tuple[str, ...]:
-        """What stands before an input: a plan it answers, and once what of the last slip was not kept."""
+    def _plan_lines(engine, session_id, deliveries) -> tuple[str, ...]:
+        """What stands before an input: once what of the last slip was not kept, and a plan it answers."""
         from core import closing_slip, session_plans
 
+        ids = [str(row["id"]) for row in deliveries]
         try:
-            told = closing_slip.untold(conn, session_id, turn_id) if deliveries[0].get("turn_role") != "steer" else []
-            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, [str(row["id"]) for row in deliveries]))
+            return tuple([f"[{line}]" for line in closing_slip.untold(engine, session_id, ids[0])] + session_plans.with_answer(engine, session_id, ids))
         except Exception:
             logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
             return ()
@@ -4042,7 +4042,7 @@ class SessionTurnManager:
         harness_hints = []
         room_input = None
         plan_lines = ()
-        speaks_by_send = False
+        speaks_by_send = slip = False
         with self._sqlite_engine().connect() as conn:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
@@ -4053,7 +4053,8 @@ class SessionTurnManager:
                 try:
                     from storage import turn_speech
 
-                    speaks_by_send = turn_speech.marked(conn, leader_turn_id)
+                    speech = turn_speech.facts(conn, leader_turn_id)
+                    speaks_by_send, slip = speech.get("speaks_by_send") is True, speech.get("slip") is True
                 except Exception:
                     logger.warning("Could not read speaks_by_send mark for Turn=%s", leader_turn_id, exc_info=True)
                     speaks_by_send = False
@@ -4061,7 +4062,6 @@ class SessionTurnManager:
                 from core.agent_input import resolve_room_input
 
                 room_input = resolve_room_input(conn, target_sid, leader, first)
-                plan_lines = self._plan_lines(conn, target_sid, leader_turn_id, deliveries)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
@@ -4103,6 +4103,8 @@ class SessionTurnManager:
                 harness_hints.insert(0, carry_line)
         context.files = file_attachments_from_specs(specs)
         context.platform_specific.pop("room_input", None)
+        if slip:
+            plan_lines = self._plan_lines(self._sqlite_engine(), target_sid, deliveries)
         context.platform_specific.pop("plan_lines", None)
         if plan_lines:
             context.platform_specific["plan_lines"] = plan_lines
