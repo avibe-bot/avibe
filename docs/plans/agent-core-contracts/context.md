@@ -729,9 +729,11 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   single new finished entry under a heading whose held entries are gone, reworded, or reopened is their fold, not a
   mark, so an oversized fold is asked to shrink at once. The price is at the edges: among several new entries the fold
   cannot be told apart, and all count as marked that once; and an entry genuinely finished in the turn that reopens a
-  held one is reported as foldable. The
-  waiver does not hold for a mind past twice its limits' sum: that mind is not kept (the table), so the repair names
-  Goals while the turn can still condense.
+  held one is reported as foldable.
+  On a full-size route, keep Goals out of a repair for another section if the excess in Goals comes only from entries
+  just marked. Do not waive the only section that can be named when live text still cannot fit (for instance, an
+  open child under a checked parent). The waiver never holds past twice the targets' sum: that mind is not kept
+  (the table), so the repair names Goals while the turn can still condense.
 
   A failure of the host's part after the model answered (state, lookup, skills, the mind's copy) is a failed
   checkpoint, counted (invariant 4).

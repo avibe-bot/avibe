@@ -1700,6 +1700,16 @@ def test_the_full_window_shares_room_without_raising_the_next_checkpoint_target(
     assert review_mind(nested, nested).problems()
     huge = full.replace("  detail", "  " + "x" * 20_000)
     assert review_mind(huge, huge).problems()
+    # A repair is still needed for live Lessons. It must not also ask to shrink the entry just marked done.
+    started = _mind(**{"## Mission": "- [ ] audit\n  " + "a" * 8_800 + "\n- [ ] next " + "n" * 6_000,
+                       "# 4. Lessons": "l" * 26_000})
+    marked = started.replace("- [ ] audit", "- [x] audit")
+    (repair,) = review_mind(marked, started).problems()
+    assert "Lessons is about" in repair and "Goals" not in repair
+    # Conversely a live child under a freshly checked parent must not waive the only possible repair.
+    child = _mission("- [ ] ship\n  - [ ] pending " + "p" * 28_000)
+    (repair,) = review_mind(child.replace("- [ ] ship", "- [x] ship"), child).problems()
+    assert "Goals is about" in repair
 
 
 def test_goals_past_its_limit_only_by_entries_the_turn_marked_asks_no_repair():

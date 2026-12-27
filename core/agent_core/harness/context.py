@@ -1724,7 +1724,13 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         # shown of it leaves finished entries out and cuts nothing else (``_without_finished``). Not so
         # for a mind past ``mind_revert``: the loop keeps the previous mind instead of it, and the turn must hear of
         # it while it can still condense.
-        waived = not full and _section_tokens(_without(own, marked)) <= limit and tokens <= mind_revert(window)
+        # On a full route the shared fit failed: still spare freshly finished entries when another section
+        # can take the repair. Never waive the only section that could be named (e.g. a live child under a box).
+        waived = (
+            (not full or len(over) > 1)
+            and _section_tokens(_without(own, marked)) <= limit
+            and tokens <= mind_revert(window)
+        )
     # The one repair names both: a mind that lost a live entry may be past a limit as well.
     return MindReview(
         structure=lost,
