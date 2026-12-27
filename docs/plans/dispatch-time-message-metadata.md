@@ -14,6 +14,7 @@ Everything Avibe says of an input stands in ONE LINE of facts above it (owner,
 ```
 [Topic top8w9dtxqmbt/6201 "Topic list", 2026-12-27 10:16 UTC+08:00, iphone_app, voice, 3 unread]
 [Harness: message from main/10555, 2026-12-27 10:16 UTC+08:00, write back when done]
+[Harness: message from main/10557, answers your 10499 "Which way?", 2026-12-27 10:18 UTC+08:00, write back if something is asked or still open]
 [Harness: message from main/10556, answers your 10498 "Next, when it suits you…", 2026-12-27 10:20 UTC+08:00, no reply needed]
 [Now: 2026-12-27 10:16 UTC+08:00, browser, from "Max" <u_123>]
 ```

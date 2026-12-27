@@ -57,7 +57,12 @@ def lines(text="…", *, config=BOTH, **facts):
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(WRITE_BACK,)),
                  [f"[Harness: message from main/10555, {TIME}, write back when done]", WRITE_BACK_HOW], id="letter"),
     pytest.param(dict(harness_source='message from main/10555, answers your 10498 "Next…"', harness_hints=(WRITE_BACK,)),
-                 [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}, write back when done]', WRITE_BACK_HOW], id="an-answer-that-asks"),
+                 [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}, write back if something is asked or still open]'], id="an-answer"),
+    # A gives B a job, B asks which way, and A's answer asks for nothing: B still owes the job.
+    pytest.param(dict(harness_source='message from a/12, answers your 11 "Which way?"', harness_hints=(WRITE_BACK,)),
+                 [f'[Harness: message from a/12, answers your 11 "Which way?", {TIME}, write back if something is asked or still open]'], id="an-answer-to-a-question-about-a-job"),
+    pytest.param(dict(harness_source='agent run ab12 from #<sesbob>, answers your 1', harness_hints=(WRITE_BACK,)),
+                 [f'[Harness: agent run ab12 from #<sesbob>, answers your 1, {TIME}, write back when done]', WRITE_BACK_HOW], id="work-that-is-no-answer"),
     pytest.param(dict(harness_source='message from main/10555, answers your 10498 "Next…"'),
                  [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}]'], id="a-report-to-who-had-asked"),
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(QUIET,)),
