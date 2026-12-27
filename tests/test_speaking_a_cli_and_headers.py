@@ -663,14 +663,14 @@ def test_agent_run_carries_speech_call_only_when_env_set(monkeypatch, capsys):
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
 
     monkeypatch.delenv("AVIBE_SPEECH_CALL", raising=False)
-    args = parser.parse_args(["agent", "run", "--session-id", "sesq4d8n2w6xk", "--message", "hi"])
+    args = parser.parse_args(["agent", "run", "--agent", "worker", "--message", "hi"])
     assert cmd_agent_run(args) == 0
     capsys.readouterr()
     assert "speech_call" not in submit.call_args.args[0]["arguments"]
 
     submit.reset_mock()
     monkeypatch.setenv("AVIBE_SPEECH_CALL", "opaque-call-tok")
-    args = parser.parse_args(["agent", "run", "--session-id", "sesq4d8n2w6xk", "--message", "hi"])
+    args = parser.parse_args(["agent", "run", "--agent", "worker", "--message", "hi"])
     assert cmd_agent_run(args) == 0
     capsys.readouterr()
     assert submit.call_args.args[0]["arguments"]["speech_call"] == "opaque-call-tok"
