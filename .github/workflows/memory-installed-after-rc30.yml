@@ -1,4 +1,4 @@
-name: Installed checkpoint first parent verification
+name: Installed memory verification (scratch)
 
 on:
   push:
@@ -12,21 +12,23 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Two linear commits on the pinned clean base.
-  MASTER_BASE_SHA: '8ea540bff30c0e4e9ddd647d6eaa92d9e6b1733c'
-  PR_HEAD_SHA: '54417af15d01014224718c9bd9acc9f6320bc428'
-  # Identical pretend version for both candidate head and clean master base control wheels.
+  BASE_SHA: '222906e8e9b1cf190def3ba88fbfdad366038b51'
+  CANDIDATE_SHA: '3ae0911d470b87f4c1882e65b61b925165ddd588'
   PRETEND_VERSION: '3.2.15rc32'
-  RC31_TAG: 'gh-v3.2.15rc31'
-  RC31_WHEEL: 'avibe_os-3.2.15rc31-py3-none-any.whl'
-  RC31_SHA256: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae'
+  RED_TEST_ID: 'tests/agent_core/agent/test_compaction.py::test_numbered_mind_edits_use_the_original_lines_once'
+  INSTALLED_VERIFY_SCRIPT: 'scripts/numbered/rehearsal.py'
 
 jobs:
-  parent:
-    name: Installed checkpoint parent walk (rc31 vs candidate vs master)
+  build-wheels:
+    name: Build base and candidate wheels
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
+    outputs:
+      wheel_filename: ${{ steps.provenance.outputs.wheel_filename }}
+      base_wheel_sha256: ${{ steps.provenance.outputs.base_wheel_sha256 }}
+      candidate_wheel_sha256: ${{ steps.provenance.outputs.candidate_wheel_sha256 }}
+      python_version: ${{ steps.provenance.outputs.python_version }}
     defaults:
       run:
         shell: bash
@@ -35,49 +37,50 @@ jobs:
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+          zero40='0000000000000000000000000000000000000000'
+          for name in BASE_SHA CANDIDATE_SHA; do
             val="${!name}"
-            if [[ ! "$val" =~ $hex40 ]]; then
-              echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
+            if [[ ! "$val" =~ $hex40 || "$val" == "$zero40" ]]; then
+              echo "::error::$name must be a non-zero 40-character lowercase hex SHA (got: $val)" >&2
               exit 1
             fi
           done
-          test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
+          test "$BASE_SHA" != "$CANDIDATE_SHA"
 
-      - name: Checkout scratch scripts
+      - name: Checkout candidate commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          persist-credentials: false
-
-      - name: Checkout standalone PR head
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ env.PR_HEAD_SHA }}
+          ref: ${{ env.CANDIDATE_SHA }}
           path: candidate-src
-          fetch-depth: 3
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout clean master base control
+      - name: Checkout fixed base commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ env.MASTER_BASE_SHA }}
-          path: master-src
+          ref: ${{ env.BASE_SHA }}
+          path: base-src
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify standalone head single parent and clean master base
+      - name: Verify base and candidate ancestry and cleanliness
         run: |
           set -euo pipefail
-          test "$(git -C candidate-src rev-parse HEAD)" = "$PR_HEAD_SHA"
+          test "$(git -C candidate-src rev-parse HEAD)" = "$CANDIDATE_SHA"
           test -z "$(git -C candidate-src status --porcelain)"
-          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$MASTER_BASE_SHA"
-          test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
-          test -z "$(git -C master-src status --porcelain)"
+          test "$(git -C base-src rev-parse HEAD)" = "$BASE_SHA"
+          test -z "$(git -C base-src status --porcelain)"
 
-          git -C candidate-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
-          git -C master-src rev-parse HEAD 'HEAD^{tree}'
+          if ! git -C candidate-src merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "::error::CANDIDATE_SHA ($CANDIDATE_SHA) does not descend from BASE_SHA ($BASE_SHA)" >&2
+            exit 1
+          fi
 
-      - name: Set up Python
+          git -C base-src rev-parse HEAD 'HEAD^{tree}'
+          git -C candidate-src rev-parse HEAD 'HEAD^{tree}'
+          git -C candidate-src log --format='%H %P %s' "${BASE_SHA}..HEAD"
+
+      - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
@@ -93,10 +96,10 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           python -m pip install --disable-pip-version-check build
 
-      - name: Build UI assets for candidate and master control
+      - name: Build UI assets for base and candidate
         run: |
           set -euo pipefail
-          for src in candidate-src master-src; do
+          for src in base-src candidate-src; do
             (cd "$src/ui" && npm ci && npm run build)
           done
 
@@ -105,91 +108,216 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for src in candidate-src master-src; do
+          for src in base-src candidate-src; do
             (cd "$src" && python scripts/prepare_local_show_runtime_manifest.py)
           done
 
-      - name: Build local candidate and master control wheels (no publication)
+      - name: Build normal base and candidate wheels (no publication)
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ env.PRETEND_VERSION }}
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: ${{ env.PRETEND_VERSION }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/wheels/candidate" "$RUNNER_TEMP/wheels/master" "$RUNNER_TEMP/wheels/rc31"
+          mkdir -p "$RUNNER_TEMP/wheels/base" "$RUNNER_TEMP/wheels/candidate"
+          (cd base-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/base")
           (cd candidate-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/candidate")
-          (cd master-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/master")
 
-      - name: Fetch published rc31 wheel, verify checksums, and clear source trees
+      - name: Emit wheel digests and build provenance
+        id: provenance
         run: |
           set -euo pipefail
-          curl --fail --location --retry 2 \
-            --output "$RUNNER_TEMP/wheels/rc31/$RC31_WHEEL" \
-            "https://github.com/avibe-bot/avibe/releases/download/$RC31_TAG/$RC31_WHEEL"
-          echo "$RC31_SHA256  $RUNNER_TEMP/wheels/rc31/$RC31_WHEEL" | sha256sum -c -
-
-          expected_wheel="avibe_os-${PRETEND_VERSION}-py3-none-any.whl"
-          cand_whl="$RUNNER_TEMP/wheels/candidate/$expected_wheel"
-          mast_whl="$RUNNER_TEMP/wheels/master/$expected_wheel"
+          wheel_filename="avibe_os-${PRETEND_VERSION}-py3-none-any.whl"
+          base_whl="$RUNNER_TEMP/wheels/base/$wheel_filename"
+          cand_whl="$RUNNER_TEMP/wheels/candidate/$wheel_filename"
+          test -f "$base_whl"
           test -f "$cand_whl"
-          test -f "$mast_whl"
-          cand_sha="$(sha256sum "$cand_whl" | awk '{print $1}')"
-          mast_sha="$(sha256sum "$mast_whl" | awk '{print $1}')"
-          if [[ "$cand_sha" == "$mast_sha" ]]; then
-            echo "::error::Candidate and master control wheels unexpectedly have identical SHA-256 ($cand_sha)" >&2
+
+          base_sha256="$(sha256sum "$base_whl" | awk '{print $1}')"
+          cand_sha256="$(sha256sum "$cand_whl" | awk '{print $1}')"
+          if [[ "$base_sha256" == "$cand_sha256" ]]; then
+            echo "::error::Base and candidate wheels unexpectedly have identical SHA-256 ($base_sha256)" >&2
             exit 1
           fi
 
+          base_tree="$(git -C base-src rev-parse 'HEAD^{tree}')"
+          cand_tree="$(git -C candidate-src rev-parse 'HEAD^{tree}')"
+          commit_count="$(git -C candidate-src rev-list --count "${BASE_SHA}..HEAD")"
+          py_ver="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+          uv_ver="$(uv --version)"
+          node_ver="$(node --version)"
+          npm_ver="$(npm --version)"
+          built_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+          # Guarantee the artifact directory contains strictly the two built wheels and nothing else.
+          actual_files="$(find "$RUNNER_TEMP/wheels" -type f | sort)"
+          expected_files="$(printf '%s\n%s\n' "$base_whl" "$cand_whl" | sort)"
+          test "$actual_files" = "$expected_files"
+
+          {
+            echo "wheel_filename=$wheel_filename"
+            echo "base_wheel_sha256=$base_sha256"
+            echo "candidate_wheel_sha256=$cand_sha256"
+            echo "python_version=$py_ver"
+          } >> "$GITHUB_OUTPUT"
+
+          python3 -I - \
+            "$built_at" "$wheel_filename" "$base_whl" "$base_sha256" "$cand_whl" "$cand_sha256" \
+            "$base_tree" "$cand_tree" "$commit_count" "$py_ver" "$uv_ver" "$node_ver" "$npm_ver" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
           (
-            cd "$RUNNER_TEMP/wheels"
-            sha256sum \
-              "rc31/$RC31_WHEEL" \
-              "candidate/$expected_wheel" \
-              "master/$expected_wheel" \
-              > SHA256SUMS
-            cat SHA256SUMS
-          )
+              built_at,
+              wheel_filename,
+              base_whl,
+              base_sha256,
+              cand_whl,
+              cand_sha256,
+              base_tree,
+              cand_tree,
+              commit_count,
+              py_ver,
+              uv_ver,
+              node_ver,
+              npm_ver,
+          ) = sys.argv[1:]
 
-          # Remove built source trees before installing and exercising wheels.
-          rm -rf "$GITHUB_WORKSPACE/candidate-src" "$GITHUB_WORKSPACE/master-src"
+          base_bytes = Path(base_whl).stat().st_size
+          cand_bytes = Path(cand_whl).stat().st_size
 
-      - name: Install rc31, candidate, and master control wheels into independent paths
+          provenance = {
+              "built_at_utc": built_at,
+              "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "workflow_ref": os.environ.get("GITHUB_REF", ""),
+              "workflow_sha": os.environ.get("GITHUB_SHA", ""),
+              "runner_os": os.environ.get("RUNNER_OS", ""),
+              "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+              "runner_image_os": os.environ.get("ImageOS", ""),
+              "runner_image_version": os.environ.get("ImageVersion", ""),
+              "python_version": py_ver,
+              "uv_version": uv_ver,
+              "node_version": node_ver,
+              "npm_version": npm_ver,
+              "pretend_version": os.environ.get("PRETEND_VERSION", ""),
+              "base": {
+                  "commit": os.environ.get("BASE_SHA", ""),
+                  "tree": base_tree,
+                  "wheel": f"base/{wheel_filename}",
+                  "bytes": base_bytes,
+                  "sha256": base_sha256,
+              },
+              "candidate": {
+                  "commit": os.environ.get("CANDIDATE_SHA", ""),
+                  "tree": cand_tree,
+                  "commits_ahead_of_base": int(commit_count),
+                  "wheel": f"candidate/{wheel_filename}",
+                  "bytes": cand_bytes,
+                  "sha256": cand_sha256,
+              },
+          }
+          print("BUILD_PROVENANCE=" + json.dumps(provenance, sort_keys=True))
+
+          lines = [
+              "### Wheel Build Provenance",
+              "",
+              f"- Built at (UTC): `{built_at}`",
+              f"- Repository: `{provenance['repository']}`",
+              f"- Workflow run: `{provenance['workflow_run_id']}` (attempt `{provenance['workflow_run_attempt']}`, ref `{provenance['workflow_ref']}`, workflow SHA `{provenance['workflow_sha']}`)",
+              f"- Runner: `{provenance['runner_os']}` / `{provenance['runner_arch']}` (`{provenance['runner_image_os']}` `{provenance['runner_image_version']}`)",
+              f"- Toolchain: Python `{py_ver}`, `{uv_ver}`, Node `{node_ver}`, npm `{npm_ver}`",
+              f"- Pretend version: `{provenance['pretend_version']}`",
+              f"- Base commit: `{provenance['base']['commit']}` (tree `{base_tree}`)",
+              f"- Candidate commit: `{provenance['candidate']['commit']}` (tree `{cand_tree}`, commits ahead of base: `{commit_count}`)",
+              "",
+              "| Wheel | File | Bytes | SHA-256 |",
+              "| --- | --- | ---: | --- |",
+              f"| base | `base/{wheel_filename}` | `{base_bytes}` | `{base_sha256}` |",
+              f"| candidate | `candidate/{wheel_filename}` | `{cand_bytes}` | `{cand_sha256}` |",
+              "",
+          ]
+          summary = "\n".join(lines)
+          print(summary)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with Path(summary_path).open("a", encoding="utf-8") as fh:
+                  fh.write(summary)
+          PY
+
+      - name: Retain built wheels only as 1-day artifact (no publication)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: built-wheels
+          path: ${{ runner.temp }}/wheels
+          if-no-files-found: error
+          retention-days: 1
+
+  installed-verify:
+    name: Install both wheels and run keyless dummy verification
+    needs: [build-wheels]
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout scratch verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built wheels artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: built-wheels
+          path: ${{ runner.temp }}/wheels
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Verify wheel digests and install both wheels into independent Python 3.12 venvs
         working-directory: ${{ runner.temp }}
+        env:
+          WHEEL_FILENAME: ${{ needs.build-wheels.outputs.wheel_filename }}
+          BASE_WHEEL_SHA256: ${{ needs.build-wheels.outputs.base_wheel_sha256 }}
+          CANDIDATE_WHEEL_SHA256: ${{ needs.build-wheels.outputs.candidate_wheel_sha256 }}
+          BUILD_PYTHON_VERSION: ${{ needs.build-wheels.outputs.python_version }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_WORKSPACE" = /* ]]
           [[ "$RUNNER_TEMP" = /* ]]
 
-          (
-            cd "$RUNNER_TEMP/wheels"
-            sha256sum -c SHA256SUMS
-            echo "$RC31_SHA256  rc31/$RC31_WHEEL" | sha256sum -c -
-          )
+          install_py_ver="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+          test "$install_py_ver" = "$BUILD_PYTHON_VERSION"
 
-          expected_wheel="avibe_os-${PRETEND_VERSION}-py3-none-any.whl"
+          base_whl="$RUNNER_TEMP/wheels/base/$WHEEL_FILENAME"
+          cand_whl="$RUNNER_TEMP/wheels/candidate/$WHEEL_FILENAME"
+          test -f "$base_whl"
+          test -f "$cand_whl"
+          printf '%s  %s\n' "$BASE_WHEEL_SHA256" "$base_whl" | sha256sum -c -
+          printf '%s  %s\n' "$CANDIDATE_WHEEL_SHA256" "$cand_whl" | sha256sum -c -
+
           base_python="$(command -v python3)"
-          for side in rc31 candidate master; do
-            case "$side" in
-              rc31)
-                wheel="$RUNNER_TEMP/wheels/rc31/$RC31_WHEEL"
-                expected_version='3.2.15rc31'
-                ;;
-              candidate)
-                wheel="$RUNNER_TEMP/wheels/candidate/$expected_wheel"
-                expected_version="$PRETEND_VERSION"
-                ;;
-              master)
-                wheel="$RUNNER_TEMP/wheels/master/$expected_wheel"
-                expected_version="$PRETEND_VERSION"
-                ;;
-            esac
-
+          for side in base candidate; do
+            wheel="$RUNNER_TEMP/wheels/$side/$WHEEL_FILENAME"
             venv_dir="$RUNNER_TEMP/$side"
             uv venv --python "$base_python" "$venv_dir"
             py="$venv_dir/bin/python"
             uv pip install --python "$py" --only-binary=:all: "$wheel"
             uv pip install --python "$py" --no-deps --reinstall --no-cache "$wheel"
 
-            "$py" -I - "$wheel" "$expected_version" "$GITHUB_WORKSPACE" <<'PY'
+            "$py" -I - "$wheel" "$PRETEND_VERSION" "$GITHUB_WORKSPACE" "$BUILD_PYTHON_VERSION" <<'PY'
           import importlib.metadata
           import sys
           import sysconfig
@@ -203,8 +331,12 @@ jobs:
           wheel_path = Path(sys.argv[1]).resolve()
           expected_version = sys.argv[2]
           workspace = Path(sys.argv[3]).resolve()
+          expected_py = sys.argv[4]
           prefix = Path(sys.prefix).resolve()
           purelib = Path(sysconfig.get_path("purelib")).resolve()
+
+          actual_py = ".".join(map(str, sys.version_info[:3]))
+          assert actual_py == expected_py, (actual_py, expected_py)
 
           installed_version = importlib.metadata.version("avibe-os")
           assert installed_version == expected_version, (installed_version, expected_version)
@@ -224,29 +356,32 @@ jobs:
                   assert installed_file.read_bytes() == zf.read(name), name
                   checked += 1
           assert checked > 100, checked
-          print(f"verified {prefix.name}: avibe-os=={installed_version} ({checked} .py files match wheel)")
+          print(f"verified {prefix.name}: avibe-os=={installed_version} on Python {actual_py} ({checked} .py files match wheel)")
           PY
           done
 
-      - name: Run installed parent script outside checkout
+      - name: Run keyless dummy installed verification
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          script_path="$GITHUB_WORKSPACE/scripts/parent.py"
-          rc31_py="$RUNNER_TEMP/rc31/bin/python"
+          if [[ -z "$INSTALLED_VERIFY_SCRIPT" || "$INSTALLED_VERIFY_SCRIPT" == REPLACE_WITH_* || "$INSTALLED_VERIFY_SCRIPT" == *..* || "$INSTALLED_VERIFY_SCRIPT" == /* ]]; then
+            echo "::error::Set INSTALLED_VERIFY_SCRIPT to a repo-relative scratch script path before running (got: '$INSTALLED_VERIFY_SCRIPT')" >&2
+            exit 1
+          fi
+
+          script_path="$GITHUB_WORKSPACE/$INSTALLED_VERIFY_SCRIPT"
+          base_py="$RUNNER_TEMP/base/bin/python"
           candidate_py="$RUNNER_TEMP/candidate/bin/python"
-          master_py="$RUNNER_TEMP/master/bin/python"
 
           [[ "$script_path" = /* ]]
-          [[ "$rc31_py" = /* ]]
+          [[ "$base_py" = /* ]]
           [[ "$candidate_py" = /* ]]
-          [[ "$master_py" = /* ]]
           test -f "$script_path"
-          test -x "$rc31_py"
+          test -x "$base_py"
           test -x "$candidate_py"
-          test -x "$master_py"
 
-          python3 -I "$script_path" "$rc31_py" "$candidate_py" "$master_py"
+          "$candidate_py" -I "$GITHUB_WORKSPACE/scripts/numbered/bounds.py"
+          python3 -I "$script_path" "$base_py" "$candidate_py"
 
   focused-tests:
     name: Red-before and green-after focused tests
@@ -257,55 +392,73 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Validate explicit SHA pins
+      - name: Validate explicit SHA and red-test pins
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+          zero40='0000000000000000000000000000000000000000'
+          for name in BASE_SHA CANDIDATE_SHA; do
             val="${!name}"
-            if [[ ! "$val" =~ $hex40 ]]; then
-              echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
+            if [[ ! "$val" =~ $hex40 || "$val" == "$zero40" ]]; then
+              echo "::error::$name must be a non-zero 40-character lowercase hex SHA (got: $val)" >&2
               exit 1
             fi
           done
-          test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
+          test "$BASE_SHA" != "$CANDIDATE_SHA"
 
-      - name: Checkout standalone PR head
+          if [[ "$RED_TEST_ID" == REPLACE_WITH_* || "$RED_TEST_ID" != *::* ]]; then
+            echo "::error::RED_TEST_ID must be a pytest nodeid like tests/path/test_file.py::test_name (got: '$RED_TEST_ID')" >&2
+            exit 1
+          fi
+          red_file="${RED_TEST_ID%%::*}"
+          if [[ "$red_file" != tests/*.py || "$red_file" == *..* ]]; then
+            echo "::error::RED_TEST_ID file must be under tests/*.py without '..' (got: '$red_file')" >&2
+            exit 1
+          fi
+
+      - name: Checkout candidate commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ env.PR_HEAD_SHA }}
+          ref: ${{ env.CANDIDATE_SHA }}
           path: head-src
-          fetch-depth: 3
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout clean master base
+      - name: Checkout fixed base commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ env.MASTER_BASE_SHA }}
+          ref: ${{ env.BASE_SHA }}
           path: base-src
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify standalone head single parent and clean base
+      - name: Verify base, candidate ancestry, and required focused test files
         run: |
           set -euo pipefail
-          test "$(git -C head-src rev-parse HEAD)" = "$PR_HEAD_SHA"
+          test "$(git -C head-src rev-parse HEAD)" = "$CANDIDATE_SHA"
           test -z "$(git -C head-src status --porcelain)"
-          test "$(git -C head-src show -s --format='%P' HEAD)" = "$MASTER_BASE_SHA"
-          test "$(git -C base-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
+          test "$(git -C base-src rev-parse HEAD)" = "$BASE_SHA"
           test -z "$(git -C base-src status --porcelain)"
 
-          test -f head-src/tests/agent_core/ai/test_anthropic_message_threads.py
+          if ! git -C head-src merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "::error::CANDIDATE_SHA ($CANDIDATE_SHA) does not descend from BASE_SHA ($BASE_SHA)" >&2
+            exit 1
+          fi
+
+          red_file="${RED_TEST_ID%%::*}"
+          test -f "head-src/$red_file"
+          test -f head-src/tests/agent_core/agent/test_context.py
           test -f head-src/tests/agent_core/agent/test_compaction.py
-          test -f head-src/tests/agent_core/ai/test_model_body_budget.py
+          test -f head-src/tests/agent_core/agent/test_fork.py
+          test -f head-src/tests/test_vibey_checkpoint_steps.py
+          test -f head-src/tests/agent_core/tools/test_write_edit.py
           test -f head-src/scripts/ci_loopback_only.sh
-          test -f base-src/tests/agent_core/agent/test_compaction.py
           test -f base-src/scripts/ci_loopback_only.sh
 
-          git -C head-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
           git -C base-src rev-parse HEAD 'HEAD^{tree}'
+          git -C head-src rev-parse HEAD 'HEAD^{tree}'
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
@@ -315,7 +468,7 @@ jobs:
           set -euo pipefail
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
-      - name: Install clean base and PR head sources via uv (as CI)
+      - name: Install clean base and candidate sources via uv (as CI)
         run: |
           set -euo pipefail
           base_python="$(command -v python3)"
@@ -346,18 +499,17 @@ jobs:
             )
           done
 
-      - name: Red-before (copied head test_compaction.py must fail assertion on clean base)
+      - name: Red-before (copied candidate test file must fail assertion on clean base)
         working-directory: base-src
-        env:
-          TARGET_TEST: 'test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent'
         run: |
           set -euo pipefail
-          cp "$GITHUB_WORKSPACE/head-src/tests/agent_core/agent/test_compaction.py" \
-            "$GITHUB_WORKSPACE/base-src/tests/agent_core/agent/test_compaction.py"
+          red_file="${RED_TEST_ID%%::*}"
+          mkdir -p "$(dirname "$GITHUB_WORKSPACE/base-src/$red_file")"
+          cp "$GITHUB_WORKSPACE/head-src/$red_file" "$GITHUB_WORKSPACE/base-src/$red_file"
 
-          changed="$(git status --porcelain)"
-          if [[ "$changed" != " M tests/agent_core/agent/test_compaction.py" ]]; then
-            echo "::error::Expected clean base with only tests/agent_core/agent/test_compaction.py modified (got: '$changed')" >&2
+          changed="$(git status --porcelain --untracked-files=all)"
+          if [[ "$changed" != " M $red_file" && "$changed" != "?? $red_file" ]]; then
+            echo "::error::Expected clean base with only $red_file modified or added (got: '$changed')" >&2
             exit 1
           fi
 
@@ -389,19 +541,23 @@ jobs:
             export VIBE_ASKILL_AUTO_UPDATE="0"
             export NO_PROXY="127.0.0.1,localhost"
             bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" \
-              tests/agent_core/agent/test_compaction.py -k "$TARGET_TEST and matched"
+              "$RED_TEST_ID"
           )
           pytest_rc=$?
           set -e
 
-          python3 -I - "$xml_path" "$TARGET_TEST" "$pytest_rc" <<'PY'
+          python3 -I - "$xml_path" "$RED_TEST_ID" "$pytest_rc" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
           xml_path = Path(sys.argv[1])
-          target = sys.argv[2]
+          red_id = sys.argv[2]
           rc = int(sys.argv[3])
+
+          parts = red_id.split("::")
+          target = parts[-1]
+          target_class = ".".join(parts[1:-1]) if len(parts) > 2 else None
 
           assert rc == 1, f"expected pytest ExitCode.TESTS_FAILED (1), got {rc}"
           assert xml_path.is_file(), f"missing junit xml: {xml_path}"
@@ -414,26 +570,29 @@ jobs:
               assert int(suite.attrib.get("skipped", "0")) == 0, suite.attrib
 
           cases = root.findall(".//testcase")
-          assert cases, f"no testcase recorded for {target}"
+          assert cases, f"no testcase recorded for {red_id}"
           for case in cases:
               name = case.attrib.get("name", "")
+              classname = case.attrib.get("classname", "")
               assert name == target or name.startswith(f"{target}["), f"unexpected testcase: {name!r}"
+              if target_class is not None:
+                  assert classname.endswith(f".{target_class}") or classname == target_class, (classname, target_class)
               assert case.find("error") is None, f"unexpected error in {name}"
               assert case.find("skipped") is None, f"unexpected skip in {name}"
               failures = case.findall("failure")
               assert len(failures) == 1, f"expected 1 failure in {name}, got {len(failures)}"
               message = (failures[0].attrib.get("message") or "").strip()
-              detail = failures[0].text or ""
-              assert 'assert sent[1]["thread"] ==' in detail, 'unexpected failed assertion'
-              assert 'create' in detail and 'continue' in detail, 'expected redundant full create'
+              assert (
+                  message == "AssertionError"
+                  or message.startswith("AssertionError:")
+                  or message.startswith("AssertionError\n")
+              ), f"expected AssertionError failure in {name}, got: {message!r}"
               first_line = message.splitlines()[0]
-              print(f"verified red-before assertion failure: {name} -> {first_line}")
+              print(f"verified red-before assertion failure: {classname}::{name} -> {first_line}")
           PY
 
-      - name: Green-after (focused tests on PR head with isolated home)
+      - name: Green-after (focused tests on candidate with isolated home)
         working-directory: head-src
-        env:
-          TARGET_TEST: 'test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent'
         run: |
           set -euo pipefail
           venv_bin="$RUNNER_TEMP/head-test-venv/bin"
@@ -441,11 +600,26 @@ jobs:
           junit_dir="$RUNNER_TEMP/green-after-junit"
           mkdir -p "$junit_dir"
 
+          red_file="${RED_TEST_ID%%::*}"
           test_files=(
-            "tests/agent_core/ai/test_anthropic_message_threads.py"
+            "tests/agent_core/agent/test_context.py"
             "tests/agent_core/agent/test_compaction.py"
-            "tests/agent_core/ai/test_model_body_budget.py"
+            "tests/agent_core/agent/test_fork.py"
+            "tests/test_vibey_checkpoint_steps.py"
+            "tests/agent_core/tools/test_write_edit.py"
           )
+
+          # Include red_file automatically if it is a new or separate test module.
+          red_in_list=0
+          for f in "${test_files[@]}"; do
+            if [[ "$f" == "$red_file" ]]; then
+              red_in_list=1
+              break
+            fi
+          done
+          if (( red_in_list == 0 )); then
+            test_files+=( "$red_file" )
+          fi
 
           failed=0
           for idx in "${!test_files[@]}"; do
@@ -477,29 +651,36 @@ jobs:
               bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" "$f"
             ); then
               failed=1
-            elif [[ "$f" == "tests/agent_core/agent/test_compaction.py" ]]; then
-              python3 -I - "$xml_path" "$TARGET_TEST" <<'PY' || failed=1
+            elif [[ "$f" == "$red_file" ]]; then
+              python3 -I - "$xml_path" "$RED_TEST_ID" <<'PY' || failed=1
           import sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
           xml_path = Path(sys.argv[1])
-          target = sys.argv[2]
+          red_id = sys.argv[2]
+          parts = red_id.split("::")
+          target = parts[-1]
+          target_class = ".".join(parts[1:-1]) if len(parts) > 2 else None
+
           assert xml_path.is_file(), f"missing junit xml: {xml_path}"
           root = ET.parse(xml_path).getroot()
-          matched = [
-              case
-              for case in root.findall(".//testcase")
-              if case.attrib.get("name", "") == target
-              or case.attrib.get("name", "").startswith(f"{target}[")
-          ]
-          assert matched, f"{target} did not execute in green-after test_compaction.py"
+          matched = []
+          for case in root.findall(".//testcase"):
+              name = case.attrib.get("name", "")
+              classname = case.attrib.get("classname", "")
+              if not (name == target or name.startswith(f"{target}[")):
+                  continue
+              if target_class is not None and not (classname.endswith(f".{target_class}") or classname == target_class):
+                  continue
+              matched.append(case)
+          assert matched, f"{red_id} did not execute in green-after {xml_path}"
           for case in matched:
               name = case.attrib.get("name", "")
               assert case.find("failure") is None, f"{name} failed"
               assert case.find("error") is None, f"{name} errored"
               assert case.find("skipped") is None, f"{name} was skipped"
-              print(f"verified green-after pass: {name}")
+              print(f"verified green-after pass: {case.attrib.get('classname', '')}::{name}")
           PY
             fi
           done
