@@ -1,4 +1,4 @@
-name: Installed memo verification (fix/checkpoint-memo-selection)
+name: Installed shared room verification (fix/checkpoint-shared-room)
 
 on:
   push:
@@ -13,9 +13,9 @@ concurrency:
 
 env:
   # Two linear commits on the pinned clean base.
-  MASTER_BASE_SHA: '098492fd96989a1611e6d672520d4a32397097d0'
-  FIRST_SHA: '023fd02036650088ced3299e92017bb5c1813231'
-  PR_HEAD_SHA: 'fb616624aaf5b58c6972cf7e98e3e0d79513d06e'
+  MASTER_BASE_SHA: '8ea540bff30c0e4e9ddd647d6eaa92d9e6b1733c'
+  PR_BRANCH_SHA: '42ef170ad0b530b89b2c29c799dfd623625c1f38'
+  PR_HEAD_SHA: 'df0766a136a2c152250ce56427c8ae93dd590819'
   # Identical pretend version for both candidate head and clean master base control wheels.
   PRETEND_VERSION: '3.2.15rc32'
   RC31_TAG: 'gh-v3.2.15rc31'
@@ -23,8 +23,8 @@ env:
   RC31_SHA256: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae'
 
 jobs:
-  memo:
-    name: Installed memo walk (rc31 vs candidate vs master)
+  room:
+    name: Installed shared room walk (rc31 vs candidate vs master)
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+          for name in MASTER_BASE_SHA PR_BRANCH_SHA PR_HEAD_SHA; do
             val="${!name}"
             if [[ ! "$val" =~ $hex40 ]]; then
               echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
@@ -71,8 +71,7 @@ jobs:
           set -euo pipefail
           test "$(git -C candidate-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C candidate-src status --porcelain)"
-          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$FIRST_SHA"
-          test "$(git -C candidate-src show -s --format='%P' HEAD^)" = "$MASTER_BASE_SHA"
+          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$PR_BRANCH_SHA $MASTER_BASE_SHA"
           test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
           test -z "$(git -C master-src status --porcelain)"
 
@@ -230,11 +229,11 @@ jobs:
           PY
           done
 
-      - name: Run installed memo script outside checkout
+      - name: Run installed room script outside checkout
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          script_path="$GITHUB_WORKSPACE/scripts/memo.py"
+          script_path="$GITHUB_WORKSPACE/scripts/room.py"
           rc31_py="$RUNNER_TEMP/rc31/bin/python"
           candidate_py="$RUNNER_TEMP/candidate/bin/python"
           master_py="$RUNNER_TEMP/master/bin/python"
@@ -263,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+          for name in MASTER_BASE_SHA PR_BRANCH_SHA PR_HEAD_SHA; do
             val="${!name}"
             if [[ ! "$val" =~ $hex40 ]]; then
               echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
@@ -293,8 +292,7 @@ jobs:
           set -euo pipefail
           test "$(git -C head-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C head-src status --porcelain)"
-          test "$(git -C head-src show -s --format='%P' HEAD)" = "$FIRST_SHA"
-          test "$(git -C head-src show -s --format='%P' HEAD^)" = "$MASTER_BASE_SHA"
+          test "$(git -C head-src show -s --format='%P' HEAD)" = "$PR_BRANCH_SHA $MASTER_BASE_SHA"
           test "$(git -C base-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
           test -z "$(git -C base-src status --porcelain)"
 
@@ -352,7 +350,7 @@ jobs:
       - name: Red-before (copied head test_context.py must fail assertion on clean base)
         working-directory: base-src
         env:
-          TARGET_TEST: 'test_untouched_memo_with_empty_and_trailing_space_messages_round_trips'
+          TARGET_TEST: 'test_the_full_window_shares_room_without_raising_the_next_checkpoint_target'
         run: |
           set -euo pipefail
           cp "$GITHUB_WORKSPACE/head-src/tests/agent_core/agent/test_context.py" \
@@ -427,8 +425,8 @@ jobs:
               assert len(failures) == 1, f"expected 1 failure in {name}, got {len(failures)}"
               message = (failures[0].attrib.get("message") or "").strip()
               detail = failures[0].text or ""
-              assert 'assert memo.read(content) == memo.checked' in detail, 'unexpected failed assertion'
-              assert 'assert None == frozenset' in detail, 'expected rejected untouched list'
+              assert 'assert not review.problems() and not review.needs_cut' in detail, 'unexpected failed assertion'
+              assert 'mind.md is over its length limits' in detail, 'expected unnecessary length repair'
               first_line = message.splitlines()[0]
               print(f"verified red-before assertion failure: {name} -> {first_line}")
           PY
@@ -436,7 +434,7 @@ jobs:
       - name: Green-after (focused tests on PR head with isolated home)
         working-directory: head-src
         env:
-          TARGET_TEST: 'test_untouched_memo_with_empty_and_trailing_space_messages_round_trips'
+          TARGET_TEST: 'test_the_full_window_shares_room_without_raising_the_next_checkpoint_target'
         run: |
           set -euo pipefail
           venv_bin="$RUNNER_TEMP/head-test-venv/bin"
