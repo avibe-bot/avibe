@@ -57,7 +57,8 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
 def every_session(conn: Connection) -> bool:
     from storage import topic_list_setting
 
-    return topic_list_setting.enabled(conn) and _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION})
+    # Its own key first: while it is off, every message of an ordinary chat pays for this one read and no more.
+    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION}) and topic_list_setting.enabled(conn)
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
