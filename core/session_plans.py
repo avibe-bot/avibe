@@ -276,10 +276,10 @@ def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
 def header(plan: Mapping[str, Any], *, came: str = "", zone: Any = None) -> str:
     """The first line of a plan that comes back: its Session's own words, and nobody's consent."""
     written = datetime.fromisoformat(plan["written_at"]).astimezone(zone).strftime("%m-%d %H:%M")
-    return f"[Next, written by you {written}{f'; {came}' if came else ''}]"
+    return f"[Next, written by you {written}{f', {came}' if came else ''}]"
 
 
 def alone(plan: Mapping[str, Any], *, zone: Any = None) -> str:
     """The same for one that comes by its own Task: why it comes now, where that is not its time."""
-    return header(plan, zone=zone, came="; ".join(filter(None, (
+    return header(plan, zone=zone, came=", ".join(filter(None, (
         "no answer came" if plan.get("patient") else "", plan.get("came"), plan.get("held")))))

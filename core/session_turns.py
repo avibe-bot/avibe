@@ -4090,6 +4090,7 @@ class SessionTurnManager:
                         ),
                     }
                 harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
+            harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint) for spec, hint in zip(harness_sources, harness_hints)]
             late_inputs = []
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_task_hints
@@ -4177,6 +4178,8 @@ class SessionTurnManager:
                 ],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
+                # Both together, so that a merged batch says of each letter what is so for it.
+                "harness_members": harness_members,
                 "late_input_hints": late_inputs,
                 "message_content": {
                     "text": "\n".join(

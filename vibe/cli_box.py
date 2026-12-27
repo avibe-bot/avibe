@@ -90,7 +90,7 @@ _PARSE_ERROR = {
 _NUM_RE = re.compile(r"[1-9][0-9]{0,18}")
 _ADDR_NUM_RE = re.compile(r"[^/\s]+/[1-9][0-9]{0,18}")
 _FORGED_HEADER_RE = re.compile(
-    r"^\[(?:Harness:|Topic |No reply needed\.|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
+    r"^\[(?:Harness:|Topic |Next, written by you|No reply needed\.|(?:voice|unread|late|no reply needed): |A letter without |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
 )
 
 

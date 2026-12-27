@@ -10,8 +10,9 @@ clock, no imports; ``{T}`` arrives already formatted by ``format_harness_time`` 
 
 Sets (``render(..., set=...)``):
     A  the "held" strings of lines-pr2.md (LN2).
-    B  Product's strings (lines-pr2-product.md). THE DEFAULT.
-    C  B plus the held version's first line, quoted after the id: ``{id} ("{first_line}")``.
+    B  Product's strings (lines-pr2-product.md).
+    C  B plus the first words of the held version after the id: ``{id} ("{first_line}")``. THE DEFAULT since 2026-12-27:
+       a message named by its number always brings its first words (``first_words``).
 
 Slots: ``{id}`` the message's number in its room, its stored id where it has none; ``{r}`` the verified held revision, already resolved through
 ``frozen_from`` (a revision a freeze created is never named; it renders as the version it
@@ -46,10 +47,11 @@ Rules:
     Never named in any line: the freeze's own revision, "read"/"saw", an offer to edit, the
     word freeze. The unquoted slots are ids and integers made by the system.
 """
+import re
 import unicodedata
 
 SETS = ("A", "B", "C")
-DEFAULT_SET = "B"
+DEFAULT_SET = "C"
 CASES = ("current", "split", "tap", "withdrawn", "unknown", "stale_older")
 
 # Every template begins "[{label}{sent}: ..." so one label rule and one time rule cover all.
@@ -114,6 +116,28 @@ def first_line_quote(text):
     return ""
 
 
+def first_words(text):
+    """What a message is known by beside its number: its first 15 characters, or up to 30 where the language has blanks,
+    then cut at a word. No emoji or letter is cut in half. Owner, 2026-12-27."""
+    line = first_line_quote(text)
+    letters = _LETTERS.findall(line)
+    if len(letters) <= 15:
+        return line
+    if not _WITHOUT_BLANKS.search("".join(letters[:15])):
+        if len(letters) <= 30:
+            return line
+        head = "".join(letters[:31])
+        return (head.rsplit(" ", 1)[0] if " " in head.strip() else "".join(letters[:30])).rstrip(" ,;:\u2026") + "\u2026"
+    return "".join(letters[:15]).rstrip("\u2026") + "\u2026"
+
+
+#: Chinese and Japanese, whose words no blank parts.
+_WITHOUT_BLANKS = re.compile("[\u2e80-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
+#: One letter as a reader sees it: with its accents, skin tone, joined parts, or the two halves of a flag.
+_MARK = r"[\u0300-\u036f\u1ab0-\u1aff\u20d0-\u20ff\ufe00-\ufe0f\u20e3\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f]"
+_LETTERS = re.compile(rf"(?:[\U0001f1e6-\U0001f1ff]{{2}}|[\s\S]){_MARK}*(?:\u200d[\s\S]{_MARK}*)*")
+
+
 def _positive_int(slots, key):
     value = slots[key]
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -139,7 +163,7 @@ def render(case, slots, set="B", include_time_info=True):
         if key in slots:
             values[key] = _positive_int(slots, key)
     values["sent"] = f" sent {slots['T']}" if case in _NEEDS_TIME and include_time_info else ""
-    quote = first_line_quote(slots.get("first_line")) if set == "C" else ""
+    quote = first_words(slots.get("first_line")) if set == "C" else ""
     values["quote"] = f' ("{quote}")' if quote else ""
     values["tail"] = _TAIL[set][bool(slots.get("split", True))]
     return template.format(**values)
