@@ -3124,6 +3124,7 @@ _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
         "job_watch_authorization",
         "caller_context",
         "created_by",
+        "words",
         "turn_id",
         "callback_terminal_turn_id",
         "callback_parent_run_id",

@@ -7293,7 +7293,7 @@
       "onWords": "{{emoji}} {{words}}",
       "more": "更多表情",
       "failed": "表情没有放上，请重试。",
-      "changed": "这条消息刚刚改过，请看过新的再回应。"
+      "changed": "这条消息刚改过，看过新的再点。"
     },
     "quote": {
       "withdrawn": "已撤回",

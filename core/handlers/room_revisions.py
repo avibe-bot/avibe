@@ -124,9 +124,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return {**json.loads(saved), 'changed': False, 'replayed': True}
     cut = latest(conn, [(sid, None)])
     number = revisions.visible_revision(target, author, cut)
-    head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id, reason FROM message_revision_heads
-        WHERE session_id=? AND message_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
-        (sid, mid, author, generation, cut.event_id if cut else None)).first()
+    head = revisions.standing(conn, sid, mid, author, generation, cut.event_id if cut else None, number)
     if head and head.state == 'unsupported' and head.reason:
         return _refused('unsupported_content')
     if not head or number is None or head.revision != number:
@@ -153,12 +151,13 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return _refused('stale', ref=ref, current_ref=f'{mid}@{number}')
     if 'code' in display:
         return display
-    if not revisions.unanswered(conn, sid, target, cut):
-        return _refused('superseded', ref=ref)
+    if closed := revisions.closed_by(conn, sid, target, cut):
+        return _refused(closed, ref=ref)
     changed = revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
     if changed is None:
         raise RuntimeError('Missing display under writer')
-    receipt = revisions.change_receipt(mid, changed, bool(display.get('withdrawn')))
+    receipt = json.loads(conn.exec_driver_sql('SELECT receipt_json FROM message_revisions WHERE message_id=? AND revision=?',
+                                              (mid, changed)).scalar_one())
     if numbered:
         receipt['ref'] = ref
     return receipt

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -206,6 +207,36 @@ def _overtakes(conn: Connection, run) -> int:
         if index == 8 or is_reset_payload(seq, json.loads(payload)):
             return sum(s > seq for s in seqs)
     return len(seqs)
+
+
+def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str, str]:
+    """Who wrote the words of each Task that comes back, and when, said in its line: a note is nobody's consent.
+
+    A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
+    (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
+    copy along with the words, so a change made since says nothing about these. A plan of a closing slip says so itself
+    (``core.session_plans.header``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
+    """
+    from storage.rooms import address_of
+
+    result = {}
+    for run_id, metadata, created_at in conn.exec_driver_sql("""
+        SELECT r.id, r.metadata_json, d.created_at
+        FROM json_each(?) j CROSS JOIN agent_runs r ON r.id = j.value LEFT JOIN run_definitions d ON d.id = r.definition_id
+        WHERE r.run_type = 'scheduled' AND r.source_kind = 'scheduler'""", (json.dumps(run_ids),)):
+        try:
+            facts = json.loads(metadata)
+            words = facts.get("words") or {"by": (facts.get("created_by") or {}).get("caller", {}).get("session_id"), "at": created_at}
+            if facts.get("plan") or not words["by"]:
+                continue
+            when = ""
+            with suppress(Exception):  # Without a time that can be read, the writer alone.
+                when = f" {datetime.fromisoformat(words['at'].replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
+            result[run_id] = f"written by {'you' if words['by'] == receiver else address_of(words['by'])}{when}, not by the user"
+        except Exception:
+            # What nobody can read must never keep a Task from starting.
+            logging.getLogger(__name__).warning("The writer of Run=%s could not be read", run_id, exc_info=True)
+    return result
 
 
 def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> dict[str, str]:

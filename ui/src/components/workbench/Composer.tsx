@@ -66,7 +66,6 @@ import {
 } from '../../lib/voiceRuntimeLoader';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from '../../lib/voiceContext';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
-import type { HeldRevision } from '../../lib/messageRevision';
 import { readDraftInputSurface, writeDraftInputSurface, type DraftInputSurface } from '../../lib/draftInputSurface';
 import {
   ComposerHoldCard,
@@ -544,10 +543,10 @@ export interface ComposerProps {
    *  message), read when a dictation starts (a tap, ⌥Z, or a hold) and sent to recognition.
    *  Surfaces without a conversation leave it unset. */
   readVoiceContext?: () => VoiceContextSource;
-  /** The newest Bot message revision this surface holds right now: read at the press for
+  /** The Bot message revisions this surface holds right now, as metadata of a send: read at the press for
    *  hold-to-talk and at the Send tap for a kept voice take. Surfaces showing no messages
    *  (such as the main-Bot home) leave it unset. */
-  readHeldRevision?: () => HeldRevision | null;
+  readHeldRevisions?: () => Record<string, unknown> | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -648,7 +647,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchAgents,
   onSearchSessions,
   readVoiceContext,
-  readHeldRevision,
+  readHeldRevisions,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -1860,14 +1859,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   );
   const readHoldSendMetadata = (): Record<string, unknown> | undefined => {
     try {
-      const held = readHeldRevision?.();
-      return held ? { held_revision: held } : undefined;
+      return readHeldRevisions?.() ?? undefined;
     } catch {
       return undefined;
     }
   };
   const hold = useHoldToTalk({
-    sendMetadata: readHeldRevision ? readHoldSendMetadata : undefined,
+    sendMetadata: readHeldRevisions ? readHoldSendMetadata : undefined,
     send: async (text: string, metadata: VoiceMessageMetadata) => {
       // One send at a time, typed or spoken: the staged files go with exactly one message.
       if (pendingRef.current) return false;
@@ -2782,7 +2780,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         target: voiceKeepTarget,
         onInsert: insertKeptVoiceText,
         onSend: sendKeptVoiceText,
-        ...(readHeldRevision ? { readSendMetadata: readHoldSendMetadata } : {}),
+        ...(readHeldRevisions ? { readSendMetadata: readHoldSendMetadata } : {}),
       }}
     />
   );
