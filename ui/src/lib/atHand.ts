@@ -15,8 +15,9 @@ export const atHand = {
   now: () => row,
   /** What a request that went out at `asked` says. An instance before this one says nothing. */
   take(told: unknown, asked: number, epoch = getLocalSnapshotEpoch()) {
-    if (!Array.isArray(told) || taken.has(told) || asked < since || epoch !== getLocalSnapshotEpoch()) return;
-    taken.add(told);
+    if (!Array.isArray(told) || taken.has(told)) return;
+    taken.add(told); // Also one that comes too late: handed out again, it would look new.
+    if (asked < since || epoch !== getLocalSnapshotEpoch()) return;
     const drawn = told.filter((each): each is string => REACTION_EMOJIS.has(each));
     row = [...new Set([...drawn, ...AT_HAND])].slice(0, AT_HAND.length);
     since = asked;

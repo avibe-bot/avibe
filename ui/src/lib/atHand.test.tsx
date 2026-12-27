@@ -73,6 +73,10 @@ describe('the five at hand', () => {
     atHand.take(['🔥', '👍', '❤️', '😂', '🎉'], 2);
     atHand.take(kept, 3); // The cache gives the old answer to somebody who asks now.
     expect(opened()[0]).toBe('🔥');
+    const late = [...AT_HAND];
+    atHand.take(late, 1);
+    atHand.take(late, 4); // Nor one that had come too late the first time.
+    expect(opened()[0]).toBe('🔥');
   });
 
   it('take nothing from a read that went out before the last word on it', () => {
