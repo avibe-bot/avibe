@@ -82,7 +82,7 @@ def test_only_with_its_own_key(chat):
     tid = begin(chat)
     with chat.engine.connect() as conn:
         assert not turn_speech.marked(conn, tid)
-    assert send_room(None, asks(chat.sid)) is None  # As before: a letter to itself.
+    assert send_room(None, asks(chat.sid, speech_call=None)) is None  # As before: a letter to itself.
 
 
 def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
@@ -313,7 +313,8 @@ def test_while_something_runs_in_the_background_the_way_stays_as_it_was(chat, be
 
 
 @pytest.mark.asyncio
-async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch):
+@pytest.mark.parametrize('speaks', [True, False])
+async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch, speaks):
     """While it waits for the record of the start, that Turn is stopped and he writes something else."""
     from core import speech_route
 
@@ -323,10 +324,13 @@ async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(cha
         with chat.engine.begin() as conn:
             assert accept(conn, first)
         assert end(chat.engine, first, 'canceled', settled_by='stopped')
+        with chat.engine.begin() as conn:
+            turn_speech.set_backend(conn, chat.backend, speaks)
         begin(chat, 'New', 'turn_new')
 
     monkeypatch.setattr(speech_route.time, 'sleep', slept)
-    assert not (await submit(asks(chat.sid)))['ok']
+    refused = await submit(asks(chat.sid))
+    assert not refused['ok'] and refused['code'] == 'room_no_live_turn'  # And no letter to itself either.
     assert said(chat) == [('user', 'Old'), ('user', 'New')]
 
 
