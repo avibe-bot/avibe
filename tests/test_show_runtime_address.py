@@ -49,6 +49,7 @@ def test_show_runtime_address_filter(runtime, surface):
     for path in ('@id/@scope/module%2Bextra', '@id/__x00__virtual:avibe-show-hmr-transition-client',
                  '@id/__x00__vite/wasm-helper.js', '@id/__x00__vite/dynamic-import-helper.js',
                  'src/main.tsx?import&t=1780732068677', 'index.html?html-proxy&index=0.js',
+                 'node_modules/.vite/deps/react.js?v=1a2b3c4d', 'src/missing.tsx?import',
                  'app.js?worker_file&type=module', 'app.js?raw', 'app.js?url', quote(name),
                  'api/item?tag=%5Bblue%5D&tag=green'):
         assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 200, path
@@ -65,7 +66,14 @@ def test_show_runtime_address_filter(runtime, surface):
         headers = {'accept': 'text/javascript', 'sec-fetch-dest': 'script'}
         assert client.get(base + sent, headers=headers, **kwargs).status_code == 200
         assert seen.pop() == ('GET', '/sessions/ses123/app/' + forwarded, None)
-        assert client.get(base + 'absent/' + sent, headers=headers, **kwargs).status_code == 404
+        assert client.get(base + 'absent/' + sent, headers=headers, **kwargs).status_code == 200
+        assert seen.pop() == ('GET', '/sessions/ses123/app/absent/' + forwarded.partition('?')[0], None)
+    fetch = {'accept': '*/*', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty'}
+    for route in ('point?form=b', 'point/?import&form=b', 'point?raw=1', 'point?import&import',
+                  'point?worker_file&type=demo', 'point?v=%255b', 'point?t=1', 'point?inline&inline',
+                  quote('价格/über uns') + '?raw', quote('e\u0301 ½'), 'ab/' * 170 + 'cd?form=b'):
+        assert client.get(base + route, headers=fetch, **kwargs).status_code == 200, route
+        assert seen.pop() == ('GET', '/sessions/ses123/app/' + route.partition('?')[0], None)
     external = page.parent / 'second picture.png'
     external.touch()
     assert client.get(base + '@fs' + quote(external.as_posix()), **kwargs).status_code == 404
@@ -83,15 +91,41 @@ def test_show_runtime_address_filter(runtime, surface):
     assert seen.pop() == ('GET', '/sessions/ses123/render-markdown', '/reports?tab=2')
     for path in ('@id/item[1]', '@id/item%60', '@id/item%255b', '__open-in-editor', '@fs/item.js?demo', '@id/item%252525255D',
                  '@id/' + 'a' * 513, 'item%60?import', 'item[1].js', 'item%5Cpath.js',
-                 'other.js?v=%255b', 'other.js?t=1', 'other.js?import&import', 'other.js?extra',
-                 'other.js?worker_file&type=demo', 'other.js?raw=1', 'other.js?inline&inline',
+                 '@id/item?demo', '__vite-ping?demo', '__x00__item?demo', 'ab/' * 170 + 'cde?demo',
+                 quote('a\u200bb'), quote('a\u00a0b'), quote('价格[1]'), '@fs/' + quote('价格'), 'item%25?demo',
                  '.notes?raw', '.notes?url', 'api%25252Fitem?tab=2', 'item%2500.js', 'item%255cfile.js',
                  'src//item[1].js', 'item%25255B.js'):
         assert client.get(base + path, headers={'accept': 'text/javascript', 'sec-fetch-dest': 'script'}, **kwargs).status_code == 404, path
     assert client.get(base + '@id/item%60', headers={'accept': 'text/html'}, **kwargs).status_code == 404
-    assert client.request('HEAD', base + 'other.js?demo', **kwargs).status_code == 404
+    assert client.request('HEAD', base + 'point?form=b', headers=fetch, **kwargs).status_code == 200
+    assert seen.pop() == ('HEAD', '/sessions/ses123/app/point', None)
     assert client.get(base + 'docs%2525252525255b', headers={'accept': 'text/markdown'}, **kwargs).status_code == 404
     assert not seen
+
+
+async def test_show_runtime_refusal_log(tmp_path, caplog, monkeypatch):
+    from core import show_runtime_address as addresses
+
+    now = 100.0
+    monkeypatch.setattr(addresses, 'monotonic', lambda: now)
+    monkeypatch.setattr(addresses, '_refusals', addresses.OrderedDict())
+    caplog.set_level('INFO', logger=addresses.__name__)
+
+    async def refused(page, name):
+        path = f'/sessions/{page}/app/{name}?private=value'
+        assert await addresses.runtime_address(path, workspace_root=tmp_path) is None
+
+    await refused('ses1', 'a\nb' + 'x' * 140)
+    await refused('ses1', 'a//b')
+    await refused('ses1', '@id/demo')
+    await refused('ses1', 'bad[1]')
+    await refused('ses2', 'bad[2]')
+    now += 10
+    await refused('ses1', 'bad[3]')
+    lines = [r.getMessage() for r in caplog.records if r.name == addresses.__name__]
+    assert [line.split('reason=')[-1] for line in lines] == ['form', 'query', 'name', 'name', 'name']
+    assert 'page=ses1 name=a\\nb' + 'x' * 116 + ' reason=form' in lines[0]
+    assert all('private' not in line and len(line.splitlines()) == 1 for line in lines)
 
 
 async def test_show_runtime_address_filter_prewarm(runtime):
@@ -105,7 +139,7 @@ async def test_show_runtime_address_filter_prewarm(runtime):
                                            text='import "/show/ses123/src/a.js"; import "/show/ses123/src/b.js?demo";'))],
     )
     assert result.available
-    assert seen == [('GET', path + 'src/main.tsx', None), ('GET', path + 'src/a.js', None)]
+    assert seen == [('GET', path + name, None) for name in ('src/main.tsx', 'src/a.js', 'src/b.js')]
 
 
 def test_show_runtime_address_filter_post_and_vendor(runtime):

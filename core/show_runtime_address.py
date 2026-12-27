@@ -1,8 +1,13 @@
 """Address contract for the Show Page runtime transport."""
 
 import json
+import logging
 import re
+import threading
+import unicodedata
+from collections import OrderedDict
 from pathlib import Path
+from time import monotonic
 from urllib.parse import unquote
 
 
@@ -17,6 +22,23 @@ _PARAMETER = re.compile(
     r"t=[0-9]{13}|v=[0-9a-fA-F]{1,64}|(?:import|direct|html-proxy)=?|index=[0-9]{1,6}\.(?:js|css)"
     r"|raw|url|inline|no-inline|init|inline-css|style-attr|worker|sharedworker|worker_file|type=(?:classic|module|ignore)"
 )
+
+
+_refusals: OrderedDict[tuple[str, str], float] = OrderedDict()
+_refusal_lock = threading.Lock()
+
+
+def _refuse(page: str, name: str, reason: str) -> None:
+    with _refusal_lock:
+        now = monotonic()
+        while _refusals and next(iter(_refusals.values())) <= now:
+            _refusals.popitem(last=False)
+        if (page, reason) in _refusals or len(_refusals) >= 1024:
+            return
+        _refusals[page, reason] = now + 10
+    logging.getLogger(__name__).info(
+        "Show Page address refused page=%s name=%s reason=%s", page, repr(name[:120])[1:-1][:120], reason,
+    )
 
 
 def _asset_query(query: str) -> str:
@@ -110,7 +132,7 @@ async def runtime_address(
         ):
             return path
         return None
-    match = re.fullmatch(rf"/sessions/({_ID})/app/(.*)", raw)
+    match = re.fullmatch(rf"/sessions/({_ID})/app/(.*)", raw, re.DOTALL)
     if not match:
         return None
     relative = match[2]
@@ -118,7 +140,7 @@ async def runtime_address(
         return raw
     asset = _module_path(relative)
     if asset is None:
-        return None
+        return _refuse(match[1], relative, "form")
     # Node dispatches on the literal pathname before entering Vite.
     if relative == "api" or relative.startswith("api/"):
         return path
@@ -126,9 +148,14 @@ async def runtime_address(
     filtered = _asset_query(query) if query else ""
     if filtered != query or not _MODULE.fullmatch(asset):
         if asset.startswith("@id/") or "__vite-" in asset or (filtered != query and asset.startswith("@fs/")):
-            return None
+            return _refuse(match[1], relative, "query" if filtered != query else "name")
         if not await _page_file(root, asset, runtime_dir=runtime_dir):
-            return None
+            # A page route can have its own query, but it cannot select a file transform.
+            if (len(asset) <= 512 and not asset.startswith(("@fs/", "@vite/")) and asset != "@react-refresh"
+                    and not any(part.startswith(".") for part in asset.split("/"))
+                    and all(c in " _@./:+~-" or unicodedata.category(c)[0] in "LNM" for c in asset)):
+                return raw
+            return _refuse(match[1], relative, "name")
     if asset.lower().endswith((".html", ".htm")) and not asset.startswith(("@id/", "@fs/")) and not re.search(
         r"(?:^|&)(?:html-proxy|import|raw|url)(?:=|&|$)", filtered
     ):

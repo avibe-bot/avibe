@@ -192,6 +192,9 @@ async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
                     if filename.suffix in {".log", ".crash", ".ips"} and filename.is_file() and not filename.is_symlink():
                         records.append(filename.read_text(errors="replace"))
                 assert not any(key in record for record in records)
+            for suffix in ('', '?import', '?t=1780732068677', '?form=b'):
+                missing = await client.get(base + 'src/missing.tsx' + suffix, headers={'accept': '*/*'})
+                assert missing.status_code == 404, suffix
             await asyncio.to_thread(manager.stop)
             # A separately configured CLI that does not accept this launch mode
             # exits before listening. The document route must return recovery HTML.
