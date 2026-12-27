@@ -130,6 +130,15 @@ export function isBackendFailureNotice(
     && !!metadata.failure_id;
 }
 
+export function isModelAuthExpiredNotice(
+  message: TerminalAgentMessageCandidate & { source?: string | null },
+): boolean {
+  return message.type === 'notify'
+    && message.author === 'agent'
+    && message.source === 'agent'
+    && message.metadata?.event === 'model_auth_expired';
+}
+
 // This is action eligibility, not transcript visibility. The server additionally
 // rechecks the durable failed-Turn boundary and current Session authority. A
 // Turn whose running commands continue as Watches (``watch_ids``) is not retried:
