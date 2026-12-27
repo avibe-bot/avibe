@@ -242,6 +242,33 @@ def images(data):
             yield from images(data['content'])
 
 
+def check_lookup(req, label):
+    # The second user breakpoint moves with the conversation. Compare the full
+    # prefix at the Read result, not just the two images, ignoring marker locations.
+    def unmarked(value):
+        if isinstance(value, list):
+            return [unmarked(v) for v in value]
+        if isinstance(value, dict):
+            return {k: unmarked(v) for k, v in value.items() if k != 'cache_control'}
+        return value
+
+    messages = req['messages']
+    index, = [i for i, m in enumerate(messages) if m['role'] == 'user' and isinstance(m['content'], list)
+              and any(b.get('tool_use_id') == 'read_pair' for b in m['content'])]
+    block = messages[index]['content'][-1]
+    assert block['type'] == 'tool_result' and block['cache_control']['type'] == 'ephemeral'
+    assert len(list(images(messages[:index+1]))) == 2
+    parts = [req['model'], req['tools'], req['system'], messages[:index+1]]
+    fingerprints = [digest(json.dumps(unmarked(part), ensure_ascii=False, separators=(',', ':'),
+                                      sort_keys=True).encode()) for part in parts]
+    if label == 'pair':
+        lab.lookup = fingerprints
+    else:
+        matched = [a == b for a, b in zip(lab.lookup, fingerprints)]
+        log('cacheable prefix model tools system messages', matched)
+        assert all(matched)
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -301,6 +328,8 @@ class Model(BaseHTTPRequestHandler):
                 lab.seen.append((kind, pics, n))
             if kind == 'continue':
                 assert 'tool_result' in raw and 'HALF_REPLY' not in raw
+            if kind == 'answer' and label in ('pair', 'replay'):
+                check_lookup(req, label)
             if kind == 'answer' and label.startswith('resume'):
                 assert 'summary_marker' in raw and 'HALF_REPLY' not in raw
             tool = kind in ('read', 'edit')
@@ -382,8 +411,8 @@ def journal(sid):
     return rows('SELECT value_json FROM state_meta WHERE key=?', 'checkpoint_work:'+sid)
 
 
-def stopped(name, off=False):
-    sid = session()
+def stopped(name, off=False, sid=None):
+    sid = sid or session()
     send(sid, 'long'+name, pad=200000)
     seen = send(sid, 'fold'+name, pad=78000, hold=True)
     assert [r[0] for r in seen] == ['edit', 'continue']
@@ -407,13 +436,17 @@ def resume(sid, label, fresh):
 def walk():
     with service(old, 'baseline'):
         configure()
+        partner = call('/api/sessions/main')['session']['id']
+        assert partner == 'ses_main'
+        call('/api/sessions/' + partner, {'model': model}, 'PATCH')
         a, b = session(), session()
         for sid, label in [(a, 'baseline6'), (b, 'baseline8')]:
             send(sid, label)
     with service(new, 'candidate'):
-        direct = stopped('direct')
+        direct = stopped('direct', sid=partner)
         resume(direct, 'direct', False)
         assert not journal(direct)
+        log('main partner resumed Stop with one completed Edit')
         flag = state / 'disable-checkpoint-work'
         flag.touch()
         resume(stopped('off', True), 'off', True)
@@ -435,7 +468,7 @@ def walk():
             assert hashes and hashes[-1] == sent[-1]
             if len(hashes) < len(sent):
                 full = sum(4*((file(j).stat().st_size+2)//3) for j in range(2, i+1))
-                assert full > limit and size <= limit and sent[0] not in hashes
+                assert full > limit and size <= limit and hashes == sent[-len(hashes):] and sent[0] not in hashes
                 log('row 8 image base64 alone before cut, body after', full, size)
                 break
             assert sent == hashes
