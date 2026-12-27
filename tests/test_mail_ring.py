@@ -182,10 +182,13 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
            _token(signer, iat=t, exp=t+301), _token(signer, iat=t, exp=t+299),
            _token(signer, iat=t-370, exp=t-70), _token(signer, iat=t+70, exp=t+370)]
     auth, zero = _scope(valid)["headers"]
+    chunked = (b"transfer-encoding", b"chunked")  # How the same empty request arrives through a tunnel on HTTP/2.
+    assert ring._keys.accepts(_scope(valid, headers=[auth, chunked]))
     cases = [_scope(token) for token in bad]
     cases.extend(_scope(valid, method=method) for method in ("GET", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "TRACE"))
     cases.extend(_scope(valid, headers=headers) for headers in (
-        [], [auth, auth], [auth, zero, zero], [auth, (b"content-length", b"1")], [auth, (b"transfer-encoding", b"chunked")]))
+        [], [auth, auth], [auth, zero, zero], [auth, (b"content-length", b"1")], [auth, zero, chunked], [auth, chunked, zero],
+        [auth, chunked, chunked], [auth, (b"transfer-encoding", b"gzip, chunked")]))
     cases.extend([_scope(valid, path="/_avibe/mail/ring/"), _scope(valid, query_string=b"x"),
                   _scope(valid, raw_path=b"/_avibe/mail/%72ing")])
     for scope in cases:
