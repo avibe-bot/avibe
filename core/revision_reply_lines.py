@@ -3,15 +3,16 @@
 A line is trusted system text. ``AgentInputMetadata.render`` (core/agent_input.py) builds it
 from stored facts and puts it after the Harness source/hints and BEFORE ``[Now: ...]``; the
 owner's words are never touched and the sender's text never reaches a slot except through
-``first_line`` (set C), which is cut and neutralised here. One line per owner message that
+``first_line`` (set C), which ``first_words`` cuts and neutralises. One line per owner message that
 carries a fact, in member order, ahead of the merged bodies. This module is pure: no I/O, no
-clock, no imports; ``{T}`` arrives already formatted by ``format_harness_time`` (e.g.
+clock; ``{T}`` arrives already formatted by ``format_harness_time`` (e.g.
 ``2026-12-22 23:10:41 UTC+08:00``).
 
 Sets (``render(..., set=...)``):
     A  the "held" strings of lines-pr2.md (LN2).
-    B  Product's strings (lines-pr2-product.md). THE DEFAULT.
-    C  B plus the held version's first line, quoted after the id: ``{id} ("{first_line}")``.
+    B  Product's strings (lines-pr2-product.md).
+    C  B plus the held version's first words, quoted after the id: ``{id} ("{first_line}")``. THE DEFAULT: a message named
+       by its number always brings them.
 
 Slots: ``{id}`` the message's number in its room, its stored id where it has none; ``{r}`` the verified held revision, already resolved through
 ``frozen_from`` (a revision a freeze created is never named; it renders as the version it
@@ -46,10 +47,10 @@ Rules:
     Never named in any line: the freeze's own revision, "read"/"saw", an offer to edit, the
     word freeze. The unquoted slots are ids and integers made by the system.
 """
-import unicodedata
+from core.first_prompt import first_words
 
 SETS = ("A", "B", "C")
-DEFAULT_SET = "B"
+DEFAULT_SET = "C"
 CASES = ("current", "split", "tap", "withdrawn", "unknown", "stale_older")
 
 # Every template begins "[{label}{sent}: ..." so one label rule and one time rule cover all.
@@ -101,19 +102,6 @@ def batch_label(i=None, n=None):
     return f"Reply {i} of {n}"
 
 
-def first_line_quote(text):
-    """The first nonempty line of a display, cut and neutralised as ``answer_reference`` does it:
-    control/format/line-separator characters removed, 80 characters at most (79 + the ellipsis),
-    ``"`` -> ``'``, ``[`` -> ``(``, ``]`` -> ``)``, ``\\`` -> ``/``. Idempotent. '' if none."""
-    for line in str(text or "").splitlines():
-        cleaned = "".join(c for c in line if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp")).strip()
-        if cleaned:
-            if len(cleaned) > 80:
-                cleaned = cleaned[:79].rstrip() + "\u2026"
-            return cleaned.translate(str.maketrans({'"': "'", "[": "(", "]": ")", "\\": "/"}))
-    return ""
-
-
 def _positive_int(slots, key):
     value = slots[key]
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -139,7 +127,7 @@ def render(case, slots, set="B", include_time_info=True):
         if key in slots:
             values[key] = _positive_int(slots, key)
     values["sent"] = f" sent {slots['T']}" if case in _NEEDS_TIME and include_time_info else ""
-    quote = first_line_quote(slots.get("first_line")) if set == "C" else ""
+    quote = first_words(slots.get("first_line")) if set == "C" else ""
     values["quote"] = f' ("{quote}")' if quote else ""
     values["tail"] = _TAIL[set][bool(slots.get("split", True))]
     return template.format(**values)

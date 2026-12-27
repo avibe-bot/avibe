@@ -813,6 +813,7 @@ async def test_restored_origin_outlives_its_head(bot, question, queue, r, later)
 async def test_split_and_later_tap_match_supplied_f8_from_admission(question, queue, monkeypatch):
     """F8: a second member can be a tap without owning another split or tail."""
     from core import revision_reply_lines
+    from core.first_prompt import first_words
 
     engine, mid = question
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
@@ -826,7 +827,7 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
         lines = prepared.render('then', None).splitlines()
         for i, member in enumerate(f8['members']):
             sample = member['slots']
-            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(sample['first_line'], 'held')
+            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(first_words(sample['first_line']), 'held')
             assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
 
 

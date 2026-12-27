@@ -281,7 +281,7 @@ async def test_the_partner_hears_which_of_them_he_had_seen_older(talk, here, run
                                           **({"held_revision": held[-1]} if newest else {})}})
     assert response.status_code in (200, 202), response.text
     told = [line for line in await asyncio.to_thread(_read, engine, [wakes[-1]]) if "revision" in line]
-    assert len(told) == 1 and f"revision 1 of your message {rows[0]['number']}. Revision 2 is newer." in told[0]
+    assert len(told) == 1 and f"revision 1 of your message {rows[0]['number']} (\"One\"). Revision 2 is newer." in told[0]
 
 
 def test_only_new_words_are_quiet_and_each_message_has_its_own_notification(monkeypatch):

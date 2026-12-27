@@ -239,8 +239,8 @@ def member_keys(rows):
 
 def execution_facts(conn, sid, members, *, user_id=None):
     """Join only the admitted members, not a Session's changing latest reply."""
-    from core.revision_reply_lines import first_line_quote
     from storage.room_numbers import number_for
+    from storage.shown_words import shown_words
 
     result = []
     for i, did in enumerate(members, 1):
@@ -258,7 +258,7 @@ def execution_facts(conn, sid, members, *, user_id=None):
                 held = _snapshot(conn, sid, mid, r)
                 if not held:
                     continue
-                fact.update(r=r, first_line=first_line_quote(held.get('text')))
+                fact.update(r=r, first_line=shown_words(held.get('text') or '').strip())
             if k:
                 newer = _snapshot(conn, sid, mid, k)
                 if not newer:
@@ -278,10 +278,12 @@ def _older(conn, sid, did, user_id, **place):
     """What he had not seen of the messages above, told by their numbers."""
     from storage.message_deliveries import delivery_admission_context
     from storage.room_numbers import number_for
+    from storage.shown_words import shown_words
 
     row = conn.exec_driver_sql('''SELECT delivery_history_json, submitted_at FROM message_deliveries
         WHERE id=? AND coalesce(room_id,session_id)=? AND message_id IS ?''', (did, sid, user_id)).mappings().first()
-    return [dict(place, id=str(number_for(conn, sid, mid) or mid), sent=row['submitted_at'], revised=True, r=r, k=k)
+    return [dict(place, id=str(number_for(conn, sid, mid) or mid), sent=row['submitted_at'], revised=True, r=r, k=k,
+                 first_line=shown_words((_snapshot(conn, sid, mid, r) or {}).get('text') or '').strip())
             for mid, r, k in delivery_admission_context(row).get(OLDER) or ()] if row else []
 
 

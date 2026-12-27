@@ -64,7 +64,7 @@ async def test_his_reaction_stands_at_once_and_is_told_after_five_seconds_as_one
     clock(0.2)
     assert await teller() is None and len(wakes) == number + 1
     # The partner reads it like a word of his. No page shows it as one, not while it waits and not later.
-    line = f'The user put 👍 on your message {said["number"]}: "The page is green."'
+    line = f'The user put 👍 on your message {said["number"]}: "The page is green.…"'
     assert waiting(owner, here) == [] and (await asyncio.to_thread(_read, engine, wakes[-1:]))[-1] == line
     assert wakes[-1]["priority"] == "p1"
     start(engine, wakes[-1:], "turn_hears")
@@ -78,7 +78,7 @@ async def test_his_reaction_stands_at_once_and_is_told_after_five_seconds_as_one
 
 @pytest.mark.parametrize("then, line", [
     (None, None),
-    ("❤️", 'The user put ❤️ on your message {n}: "The page is green."'),
+    ("❤️", 'The user put ❤️ on your message {n}: "The page is green.…"'),
 ])
 async def test_what_he_changes_within_the_seconds_is_heard_as_it_is_at_the_end(talk, here, clock, teller, then, line):  # noqa: F811
     engine, owner, wakes = talk
@@ -124,12 +124,12 @@ async def test_taken_back_after_the_partner_heard_it_says_so(talk, here, clock, 
     clock(6)
     await teller()
     assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-1] == (
-        f'The user took ✅ back from your message {said["number"]}: "The page is green."')
+        f'The user took ✅ back from your message {said["number"]}: "The page is green.…"')
 
 
 @pytest.mark.parametrize("again, line", [
     ("✅", None),
-    ("❤️", 'The user changed ✅ to ❤️ on your message {n}: "The page is green."'),
+    ("❤️", 'The user changed ✅ to ❤️ on your message {n}: "The page is green.…"'),
 ])
 async def test_taking_back_that_still_waits_is_itself_taken_back_unheard(talk, here, clock, teller, again, line):  # noqa: F811
     engine, owner, wakes = talk
