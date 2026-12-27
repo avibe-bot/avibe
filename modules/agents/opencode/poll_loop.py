@@ -17,6 +17,8 @@ from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, T
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import process_reply
+from storage import turn_speech
+from storage.db import get_cached_sqlite_engine
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import bind_persisted_launch, launch_for_context
 from modules.im import MessageContext
@@ -187,6 +189,15 @@ def restored_platform_from_poll_info(poll_info) -> str:
     return session_key.split("::", 1)[0] if "::" in session_key else ""
 
 
+def _speaks(turn_id: str) -> bool:
+    try:
+        return turn_speech.read(get_cached_sqlite_engine(), turn_id, "speaks_by_send")
+    except Exception:
+        # Without the record its texts are shown, as they always were: twice is better than not at all.
+        logger.warning("The way of Turn=%s could not be read", turn_id, exc_info=True)
+        return False
+
+
 def _attach_restored_session_identity(
     platform_specific: dict[str, Any],
     poll_info,
@@ -205,6 +216,10 @@ def _attach_restored_session_identity(
     )
     if logical_turn_id:
         platform_specific.setdefault("turn_token", logical_turn_id)
+        if _speaks(logical_turn_id):
+            # The Turn goes on as it began, whatever the switch says by now: its texts are steps, and its shell speaks.
+            platform_specific["speaks_by_send"] = True
+            platform_specific.setdefault("vibe_agent_backend", "opencode")
 
 
 def restored_context_from_poll_info(poll_info) -> MessageContext:

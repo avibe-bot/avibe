@@ -173,7 +173,9 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     return agent, status_writes, removed, request_sessions
 
 
-def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
+@pytest.mark.parametrize("speaks", [True, False])
+def test_restore_rebinds_persisted_remote_caller_context(monkeypatch, speaks) -> None:
+    monkeypatch.setattr("modules.agents.opencode.poll_loop._speaks", lambda turn_id: speaks and turn_id == "turn-restored")
     poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
     turn_id = "turn-restored"
     poll.processing_indicator = {
@@ -227,6 +229,8 @@ def test_restore_rebinds_persisted_remote_caller_context(monkeypatch) -> None:
     assert bound[0]["extra_env"]["AVIBE_BUILTIN_SKILLS_ROOT"] == (
         "/old-avibe-home/builtin-skills"
     )
+    # A Turn that speaks by sending goes on speaking.
+    assert bound[0]["extra_env"].get("AVIBE_SPEECH_CALL") == ("turn" if speaks else None)
     assert "IGNORED_ENV" not in bound[0]["extra_env"]
     assert "AVIBE_CALLER_SESSION_PROOF" not in bound[0]["extra_env"]
     assert unbound == [("oc-1", bound[0]["binding_token"], binding_path)]

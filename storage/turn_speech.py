@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
+from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import enabled_switches
@@ -16,6 +17,10 @@ from storage.state_switches import enabled_switches
 _SLIP = 'experimental.closing_slip'
 #: Holds back the Sessions that are no partner until their words are proven. It goes out together with the old way.
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
+#: Each of the other backends has a key of its own until it has been tried with its real program. One that is not here has
+#: no shell of ours, or takes its prompt only once, and keeps its final message.
+OTHER_BACKENDS = NATIVE_CLI_BACKENDS
+_BACKEND = 'experimental.speaks_by_send.backend.'
 
 
 def _ready() -> bool:
@@ -42,6 +47,20 @@ def set_slip(conn: Connection, enabled: bool) -> None:
         raise ValueError('invalid speech setting')
     values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
     conn.execute(insert(state_meta).values(key=_SLIP, **values).on_conflict_do_update(index_elements=['key'], set_=values))
+
+
+def backend_speaks(conn: Connection, backend: str) -> bool:
+    return backend == 'vibey' or backend in OTHER_BACKENDS and bool(enabled_switches(conn, {_BACKEND + backend}))
+
+
+def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
+    """Internal: whether the Sessions of this backend speak like those of Vibey."""
+    from storage.message_deliveries import turn_now_iso
+
+    if type(enabled) is not bool or backend not in OTHER_BACKENDS or (enabled and not _ready()):
+        raise ValueError('invalid speech setting')
+    values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
+    conn.execute(insert(state_meta).values(key=_BACKEND + backend, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
 def set_every_session(conn: Connection, enabled: bool) -> None:
@@ -159,21 +178,22 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     """
     from storage import topic_list_setting
 
-    if (backend != 'vibey' or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
+    if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
             or not in_web_chat(conn, session_id) or not _ready()
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
-    if slip_enabled(conn):
+    if backend == 'vibey' and slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
 
 
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
-    return snapshot(conn, session_id, 'vibey') != '{}'
+    backend = conn.scalar(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id))
+    return snapshot(conn, session_id, backend or 'vibey') != '{}'
 
 
 def take_transition(conn: Connection, turn: dict) -> dict:
@@ -181,6 +201,18 @@ def take_transition(conn: Connection, turn: dict) -> dict:
     facts = json.loads(turn['terminal_evidence_json'] or '{}')
     news = facts.get('speaks_by_send') is True and facts.get('pending') and not _was_told(conn, turn['id'])
     return {'speaking_transition': facts['pending'] == 'final' or 'again'} if news else {}
+
+
+def news_above(conn: Connection, turn_id: str, delivery_id: str) -> str | None:
+    """What stands above the input a Turn of another backend than Vibey begins with, if the way has changed. Vibey keeps its
+    own memory and adds it when the input is taken in; the others keep theirs, and get it with the words."""
+    from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE
+
+    turn = conn.execute(select(session_turns.c.backend, session_turns.c.initial_delivery_id).where(session_turns.c.id == turn_id)).first()
+    pending = facts(conn, turn_id).get('pending')
+    if not turn or turn.backend == 'vibey' or turn.initial_delivery_id != delivery_id or not pending:
+        return None
+    return SPEAKING_TRANSITION_LINE if pending == 'final' else SPEAKING_AGAIN_LINE
 
 
 def _showed_finals(conn, session_id, until=None, before=None) -> bool:
@@ -228,6 +260,18 @@ def facts(conn, turn_id):
 def marked(conn: Connection, turn_id: str) -> bool:
     """Read only the exact Turn. Its start receipt can change when native work resumes."""
     return facts(conn, turn_id).get('speaks_by_send') is True
+
+
+def of_a_shell(conn: Connection, session_id: str) -> tuple[str | None, bool]:
+    """The Turn a command of another backend than Vibey speaks in: the one its Session has running, and whether it may already.
+    Only once its program has confirmed the start: until then the Turn can turn out never to have begun, and a command left
+    over from before would speak in it."""
+    from storage.message_deliveries import active_turn
+
+    turn = active_turn(conn, session_id)
+    if not turn or turn['backend'] == 'vibey' or not marked(conn, turn['id']):
+        return None, False
+    return turn['id'], turn['state'] == 'active'
 
 
 def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
