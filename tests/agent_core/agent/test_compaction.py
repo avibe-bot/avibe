@@ -2842,16 +2842,22 @@ async def test_a_mind_piled_past_its_budget_by_an_entry_it_just_finished_still_g
     assert second.payload["mind"] == FIRST_MIND
 
 
+async def test_an_untouched_blank_memo_entry_does_not_spend_a_repair(tmp_path):
+    (model,), (row,), store = await _consolidate(tmp_path, [[[Done(assistant(CHECKPOINT))]]], host=Host(typed={"input": ""}))
+    assert "- [ ] (#1)\n" in _request(model)
+    assert len(model.checkpoint_requests) == 1 and "repair" not in store.audits[-1][2]
+    assert row.payload["memo"] == []
+
+
 async def test_a_memo_changed_beyond_its_checkboxes_keeps_every_candidate(tmp_path):
     scratch = tmp_path / "scratch"
     garbled = [
         _batch(_edit("n", scratch / MEMO_FILE, ("typed input", "the user said to fix it"))),
         [Done(assistant(CHECKPOINT))],
-        [Done(assistant(CHECKPOINT))],
     ]
-    (model,), (row,), _ = await _consolidate(tmp_path, [garbled])
-    repair = model.checkpoint_requests[-1].messages[-1].content[0].text
-    assert "memo.md was changed beyond its checkboxes" in repair
+    (model,), (row,), store = await _consolidate(tmp_path, [garbled])
+    assert len(model.checkpoint_requests) == 2
+    assert "repair" not in store.audits[-1][2]
     assert row.payload["memo"] == [{"seq": 1, "text": "typed input", "truncated": False}]  # never fewer
 
 
@@ -2864,12 +2870,10 @@ async def test_checked_messages_past_the_memo_budget_are_all_kept_each_cut_to_a_
         await run(make_agent(Model([[Done(assistant("ok"))]]), store=store, selection=ROOMY, context=context), "t", f"turn{index}")
     seqs = [row.context_seq for row in await store.load("session") if row.kind == "input"]
     check = _batch(_edit("n", tmp_path / "scratch" / MEMO_FILE, *((f"- [ ] (#{seq})", f"- [x] (#{seq})") for seq in seqs)))
-    model = Model([[Done(assistant("after"))]], [check, [Done(assistant(CHECKPOINT))], [Done(assistant(CHECKPOINT))]])
+    model = Model([[Done(assistant("after"))]], [check, [Done(assistant(CHECKPOINT))]])
     await run(make_agent(model, store=store, selection=ROOMY, context=context), tokens(29_000), row="cross")
-    repair = model.checkpoint_requests[-1].messages[-1].content[0].text
-    # The memo's budget on ROOMY's 32,000-token window: a sixth of the user's 3,000 (section 7). Twelve messages cut to
-    # 300 tokens each, 3,600, and their entries' lines: what the checkpoint would show.
-    assert f"the checked memo messages total about 3,816 tokens, at most {memo_budget(32_000):,}" in repair
+    assert len(model.checkpoint_requests) == 2
+    assert "repair" not in store.audits[-1][2]
     (row,) = [row for row in await store.load("session") if row.kind == "compaction"]
     memo = row.payload["memo"]
     assert [item["seq"] for item in memo] == seqs and all(item["truncated"] for item in memo)
