@@ -47,6 +47,13 @@ def normalize_instance_role(value: object) -> str | None:
     return value if value in INSTANCE_ROLES else None
 
 
+def is_personal_owner_grant(
+    instance_kind: str | None, instance_role: str | None, access_source: str | None,
+) -> bool:
+    """Only the Personal owner has durable access. A delegated owner role can end."""
+    return instance_kind == "personal" and instance_role == "owner" and access_source == "owner"
+
+
 def recognized_instance_kind(value: object) -> str | None:
     """Return a recognized instance kind, or None for a genuine no-kind snapshot.
 
