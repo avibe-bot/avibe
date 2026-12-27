@@ -151,7 +151,7 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
     mine, other = _letter(engine, SID, 'sesk8m4q2p7x'), _letter(engine, SID, 'sesk8m4q2p7x')
     here, elsewhere = create(owner, 'main'), create(owner, 'main')
     with engine.begin() as conn:
-        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z')", (SID, here)).lastrowid
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00.400000Z')", (SID, here)).lastrowid
     assert write(letter={'after': f'sesk8m4q2p7x/{mine}', 'message': 'a'}, room={'after': f'{here}/{said}', 'message': 'b'}, timed={'at': '2026-12-28T10:00', 'message': 'c'}) == []
 
     def answered(*deliveries):
@@ -165,7 +165,7 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
         conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-26T23:59:00Z' WHERE id = ?", (wakes[1]['id'],))
     assert answered(wakes[1]['id']) == []  # He had said that before he was asked.
     with engine.begin() as conn:
-        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:01:00Z' WHERE id = ?", (wakes[1]['id'],))
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00Z' WHERE id = ?", (wakes[1]['id'],))
     for number, found in ((other, []), (mine, ['letter'])):
         delivery = wakes[0]['id'] if number == other else wakes[1]['id']
         _letter(engine, 'sesk8m4q2p7x', SID, answers=number, delivery=delivery)
@@ -418,7 +418,7 @@ def test_with_the_key_off_no_input_changes_for_a_plan_that_stands(write, talk, o
         turn_speech.set_slip(conn, on)
     here = create(owner, 'main')
     with engine.begin() as conn:
-        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z')", (SID, here)).lastrowid
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00.400000Z')", (SID, here)).lastrowid
     assert write(ask={'after': f'{here}/{said}', 'message': 'Then order it'}) == []
     send(owner, here, 'Yes, the blue one')
     tid = start(engine, wakes)

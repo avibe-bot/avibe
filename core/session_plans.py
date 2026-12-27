@@ -158,7 +158,7 @@ def _answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> lis
     found.update(conn.execute(sql(
         "SELECT a.number, m.id FROM json_each(:waiting) w CROSS JOIN agent_messages a ON a.number = w.value AND a.held_state = 'room' "
         "CROSS JOIN json_each(:ids) d CROSS JOIN message_deliveries m ON m.id = d.value AND coalesce(m.room_id, m.session_id) = a.receiver_session_id "
-        "WHERE julianday(m.submitted_at) >= julianday(a.created_at) "
+        "WHERE strftime('%s', m.submitted_at) >= strftime('%s', a.created_at) "  # An input's time has whole seconds.
         "AND coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user'"), values).all())
     return [(plan, found[plan["after"]]) for plan in waiting if plan["after"] in found]
 
