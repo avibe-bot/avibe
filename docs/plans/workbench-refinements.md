@@ -299,7 +299,7 @@ it is still delivered, listed, and unread.
 ### Look
 
 - Collapsed, the default: a header with a cyan `RoleAvatar` (layers icon),
-  "N Harness messages"; below it a dashed chip stacked over two offset sheets,
+  "N background messages"; below it a dashed chip stacked over two offset sheets,
   showing "Latest", the latest member's source, and its one-line preview. The
   whole chip toggles. The header carries no per-source counts or time span:
   the latest chip already names a source, and each member keeps its own.
