@@ -2283,6 +2283,27 @@ def unread_counts_by_session(
     return counts
 
 
+def seen_by_session(
+    conn: Connection,
+    *,
+    topics=False,
+    scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
+    hidden_session_ids: Optional[Iterable[str]] = None,
+) -> dict[str, str]:
+    """``{session_id: since}`` for the chats of this reader whose eyes stand (``seen_messages.standing``), beside
+    :func:`unread_counts_by_session` and for the same chats."""
+    stand = seen_messages.standing(conn)
+    if not stand:
+        return {}
+    query = select(agent_sessions.c.id).where(
+        agent_sessions.c.id.in_(stand), agent_sessions.c.status != "archived",
+        agent_sessions.c.visibility.in_(_visibilities(topics)), agent_sessions.c.id.not_in(_hidden_ids(hidden_session_ids)))
+    if (readable := _readable_session_filter(conn, scope_ids, include_visible_bots, topics)) is not None:
+        query = query.where(readable)
+    return {session_id: stand[session_id] for session_id in conn.scalars(query)}
+
+
 _READABLE_SESSION_CHUNK_SIZE = 500
 
 

@@ -86,6 +86,8 @@ export interface WorkbenchFixtures {
   /** The Inbox's first read failed and nothing is cached. */
   inboxFailed?: boolean;
   unreadBySession?: Record<string, number>;
+  /** The chats whose eyes stand: his last message was read and is not answered yet. */
+  seenChats?: string[];
   /** Inbox states a frame stacks, by name (a moment drawn as the Inbox before and after a change);
    *  `InboxStateProvider` serves one in place of `inboxSessions` and `unreadBySession`. */
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;

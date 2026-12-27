@@ -333,7 +333,7 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
   seen_at?: string;
-  /** The Turn that took it in has ended, and the partner said nothing in this chat after it. */
+  /** The Turn that took it in has ended. */
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
@@ -580,6 +580,8 @@ export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
   unread_by_session: Record<string, number>;
+  /** The chats whose eyes stand, and since when (`lib/seenChats`). */
+  seen_by_session?: Record<string, string>;
   unread_total: number;
   unread_sessions: number;
   /** ``unread_total`` split by category. The page splits its own live map the
