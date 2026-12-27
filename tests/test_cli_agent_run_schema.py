@@ -1286,6 +1286,8 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
      "Not sent: this is now `vibe send reviewer --no-reply`, with the text on standard input."),
     (["--bot", "product/50414", "--sync", "--message-file", "/tmp/a b.md"], "sesq7m2x9kf5d",
      "Not sent: this is now `vibe send product/50414 --text-file '/tmp/a b.md'`."),
+    (["--bot", "main", "--message", "The backup is done"], "ses_main",
+     "Not sent: this is now `vibe send ses_main`, with the text on standard input."),
     (["--agent", "worker", "--sync", "--title", "Read\nit", "--message", "x"], "sesq7m2x9kf5d",
      "Not started: --sync is gone. This is now `vibe agent run --agent worker --title 'Read it' --message '…'`. "
      "The new Session answers you with a letter."),

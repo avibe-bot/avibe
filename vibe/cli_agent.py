@@ -920,9 +920,13 @@ def old_form(args, caller_env) -> str | None:
     import shlex
 
     from core.caller_context import caller_context_from_env
+    from storage.rooms import address_of
 
-    given = vars(args).get
+    given, caller = vars(args).get, caller_context_from_env(caller_env)
     if address := next((value for key in ("bot", "session_id") if (value := str(given(key) or "").strip())), None):
+        name, slash, number = address.partition("/")
+        if caller and name == address_of(caller.session_id):  # To itself. By its handle a partner would speak to the user.
+            address = caller.session_id + slash + number
         words = ["vibe", "send", address, *(("--when", "next") if given("queue") else ()), *(("--no-reply",) if given("no_reply") else ())]
         path = given("message_file")
         if path and path not in ("-", "/dev/stdin"):
@@ -938,7 +942,7 @@ def old_form(args, caller_env) -> str | None:
     words += [*(("--visible",) if given("visibility") == "foreground" else ()), *(("--message", "…") if given("message") else ())]
     line = f"Not started: {' and '.join(gone)} {'is' if len(gone) == 1 else 'are'} gone. This is now `{shlex.join(words)}`."
     if {"--sync", "--wait-timeout"} & set(gone):
-        line += (" The new Session answers you with a letter." if caller_context_from_env(caller_env) is not None
+        line += (" The new Session answers you with a letter." if caller
                  else " Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints.")
     return line
 
