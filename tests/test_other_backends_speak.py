@@ -54,7 +54,8 @@ async def submit(request):
 
 
 def while_it_waits(monkeypatch, happens):
-    """Only this module's clock: another thread sleeps too."""
+    """Only this module's clock: another thread sleeps too. It gives up for its reasons, not because one look was slow."""
+    monkeypatch.setattr('core.speech_route._START_CONFIRMED_WITHIN', 60)
     monkeypatch.setattr('core.speech_route.time', SimpleNamespace(monotonic=time.monotonic, sleep=happens))
 
 
@@ -387,6 +388,7 @@ async def test_a_start_that_is_recorded_between_two_looks_is_not_missed(chat, mo
         return seen
 
     monkeypatch.setattr(turn_speech, 'of_a_shell', look)
+    monkeypatch.setattr('core.speech_route._START_CONFIRMED_WITHIN', 60)
     assert (await submit(asks(chat.sid)))['ok'] and looks == [(tid, False)]
 
 
