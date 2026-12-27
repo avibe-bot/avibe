@@ -934,12 +934,17 @@ def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
 def test_a_word_back_without_a_number_asks_for_no_more_than_one_with_it(harness):
     """54 reports a day on the owner's Mac name no letter. The line knows them as the record does: somebody waited for them.
     The second one of the batch opens something, and says so."""
-    from tests.test_quotes_both_ways import _read
+    from core.handlers.message_handler import MessageHandler
+    from core.session_turns import SessionTurnManager
+    from tests.test_vibey_agent import _context
     h = harness
     _accept(h, _send(h))
     report, more = (_send(h, sender="sesB", recipient="sesA") for _ in range(2))
     batch = _accept(h, report, more, queue_only=True)
-    assert _read(h.engine, batch)[0] == (
+    context = _context("avibe", "sesA", delivery_id=batch[0]["id"])
+    SessionTurnManager()._hydrate_delivery_batch_context(context, batch)
+    facts = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
+    assert facts.render("Both done", SimpleNamespace(include_time_info=False, include_user_info=False)).splitlines()[0] == (
         f"[Harness: agent run {report.id} from #<sesB>, write back if something is asked or still open; "
         f"agent run {more.id} from #<sesB>, write back when done]")
     with h.engine.begin() as conn:
