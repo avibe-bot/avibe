@@ -29,10 +29,7 @@ process that dies in between sets the same plans again by name, and nothing twic
 If the last text still has words and they reached nobody, they come back to the Session once, as an input of the same
 Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
 person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
-was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. So is prose beside a
-whole slip where only letters or read receipts came in (`only_letters`): brought back, it became a message nobody needed.
-After a Task, a Watch or a plan it does come back, since what they find may have to be told: without the net two small
-models corrected a table on such a Task and told nobody, in 3 of 10 and 6 of 8 runs. ADDRESS is where
+was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
 the person of this Turn spoke last; for a chat app the command is `reply` with its room.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
@@ -50,7 +47,8 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 `[Next, written by you 12-27 10:30]`, its Session's own word and nobody's consent.
 
 - Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
-  `after` takes that one away.
+  `after` takes that one away. One that has come already is a new Task by then, and still keeps its message: he puts a
+  reminder off when it has just come.
 - `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
   says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
   in which a Turn accepts it ends the Task and binds the words to the accepted message, which still has them when a
@@ -76,5 +74,8 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A plan that has already come cannot be taken back with `null`.
+- After a letter or a read receipt a sentence of prose above a slip comes back too, and may become a message nobody
+  needed (2 of 64 such Turns in the trial). Leaving it alone was built and taken out: the letter can be the answer he is
+  waiting for, and a plan that comes with its answer looks like that letter.
 - Switched off again, plans that stand still come at their time, under their own header. That header is quoted in other
   people's words also while the key is off; nothing else differs.

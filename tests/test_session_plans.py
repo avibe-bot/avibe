@@ -83,6 +83,34 @@ def test_a_plan_is_named_changed_and_dropped(write):
     assert write(quote=None, never=None) == [] and list(write.standing()) == ['other']
 
 
+def test_a_plan_that_has_come_and_is_put_off_keeps_its_message(write):
+    """The prompt says that a plan named again keeps it, and he puts it off when it has just come."""
+    def ends(name, how):
+        with write.engine.begin() as conn:
+            conn.exec_driver_sql(f"UPDATE run_definitions SET {how} WHERE name = ? AND retired_at IS NULL", (name,))
+
+    came = "enabled = 0, retired_at = '2026-12-28T02:00:00Z', retirement_reason = 'schedule_consumed'"
+    assert write(dentist={'at': '2026-12-28T10:00', 'message': 'Remind him of the dentist'}) == []
+    ends('dentist', came)
+    assert not write.standing() and write(dentist={'at': '2026-12-29T09:00'}) == []
+    assert (write.standing()['dentist']['message'], write.standing()['dentist']['run_at']) == ('Remind him of the dentist', '2026-12-29T09:00:00+08:00')
+    # The last words count, and new ones over them.
+    ends('dentist', came.replace('12-28', '12-29'))
+    assert write(dentist={'at': '2026-12-30T09:00', 'message': 'Has he been there?'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
+    ends('dentist', came.replace('12-28', '12-30'))
+    assert write(dentist={'at': '2026-12-31T09:00'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
+    # Nothing is known of a name that never was, of one that was dropped, and of one from the Turn of somebody else.
+    assert write(never={'at': '2026-12-31T09:00'}) == ['Your plan "never" was not kept: it has no message.']
+    assert write(gone={'at': '2026-12-28T10:00', 'message': 'x'}) == [] and write(gone=None) == []
+    ends('gone', came)
+    assert write(gone={'at': '2026-12-31T09:00'}) == ['Your plan "gone" was not kept: it has no message.']
+    assert write(member={'at': '2026-12-28T10:00', 'message': 'x'}) == []
+    ends('member', came + ", metadata_json = json_set(metadata_json, '$.resource_user_context', json('{\"vibe_instance_role\": \"member\"}'))")
+    assert write(member={'at': '2026-12-31T09:00'}) == ['Your plan "member" was not kept: it has no message.']
+    # An empty message is one that was said.
+    assert write(dentist={'message': ' '}) == ['Your plan "dentist" was not kept: it has no message.']
+
+
 def test_a_change_keeps_what_it_does_not_say_and_stays_the_same_task(write):
     ref = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
     other = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
@@ -296,10 +324,12 @@ def test_the_answer_is_found_from_the_input_on(write):
     try:
         answer.look('dlv_answer')
         answer.accept('dlv_answer')
-        assert write(turn='turn_now', gone=None) == []
+        assert write(turn='turn_now', gone=None, new={'at': '2026-12-31T09:00'}) == ['Your plan "new" was not kept: it has no message.']
     finally:
         event.remove(write.engine, 'before_cursor_execute', listen)
     with write.engine.connect() as conn:
+        [came] = [row[3] for statement, parameters in seen if "retired_at > ''" in statement for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
+        assert came.endswith('(session_id=? AND enabled=? AND deleted_at=? AND retired_at>?)')  # From the newest back, nothing sorted.
         steps = [row[3] for statement, parameters in seen if statement.startswith(('SELECT', 'UPDATE')) for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
     assert steps and not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d ', 'SCAN w ', 'SCAN json_each'))], steps
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.

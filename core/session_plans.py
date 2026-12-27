@@ -62,6 +62,17 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
     return plans
 
 
+def _last_words(conn: Connection, session_id: str, name: str) -> str | None:
+    """What a plan of that name said when it came the last time. The prompt says that a plan named again keeps its message,
+    and the usual moment to put one off is when it has just come."""
+    row = conn.execute(sql(
+        "SELECT coalesce(message, prompt) AS message, metadata_json FROM run_definitions "
+        "WHERE session_id = :sid AND enabled = 0 AND deleted_at IS NULL AND retired_at > '' AND +definition_type = 'scheduled' "
+        f"AND json_extract(metadata_json, '$.{PLAN}.name') = :name ORDER BY retired_at DESC LIMIT 1"),
+        {"sid": session_id, "name": name}).mappings().first()
+    return row["message"] if row and _for_any_turn({"of": json.loads(row["metadata_json"]).get(RESOURCE_USER_CONTEXT_METADATA_KEY)}) else None
+
+
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
             read_time: Callable[[str], str], now: datetime) -> dict[str, Any]:
     """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew.
@@ -69,7 +80,7 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
     With a time beside it, a message it cannot wait for (``unmet``) is no reason to lose the time.
     """
     old = old or {}
-    message = plan.get("message", old.get("message"))
+    message = plan["message"] if "message" in plan else old["message"] if old else _last_words(conn, session_id, name)
     if not isinstance(message, str) or not message.strip():
         raise NotKept("it has no message")
     if len(message) > LONGEST:

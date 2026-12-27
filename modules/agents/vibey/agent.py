@@ -1499,11 +1499,11 @@ class VibeyAgent(BaseAgent):
         from storage.agent_transcript import render_text
 
         try:
-            if not (said := closing_slip.read(render_text(message))).prose:
+            if not closing_slip.read(render_text(message)).prose:
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id, slip=said.whole)
+                return closing_slip.bring_back(conn, session_id, turn_id)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None
