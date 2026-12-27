@@ -445,9 +445,6 @@ def create_app(
 
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
-            payload.get("operation") == "agent.run" and isinstance(arguments, dict)
-            and arguments.get("sync_run") is True
-        ) or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
             and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
         )
@@ -456,8 +453,8 @@ def create_app(
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
-        # Approval, sync-result and device voice waiters belong to this connection.
-        # Disconnect releases Vault ownership, sync-wait suppression and upstream audio/model calls,
+        # Approval and device voice waiters belong to this connection.
+        # Disconnect releases Vault ownership and upstream audio/model calls,
         # not later acknowledge a result which no caller can receive. Ordinary
         # admitted mutations still finish independently of their connection.
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"

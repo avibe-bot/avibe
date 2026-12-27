@@ -1,4 +1,7 @@
-"""Idle-delegate reporting on the existing durable RuntimeWork supervisor."""
+"""``product is idle, your 50412 "…" has no answer``: told once per debt, on the durable RuntimeWork supervisor.
+
+It carries no word of the other one: a result is a letter its author writes (owner, 2026-12-28).
+"""
 from __future__ import annotations
 
 import json
@@ -28,42 +31,9 @@ if TYPE_CHECKING:
     from core.scheduled_tasks import ScheduledTaskService
 
 
-def notice_message(
-    session_id: str, reply: str, *, address: str = "", took_user_input: bool = False, on_record: bool = True
-) -> str:
-    """Render a receipt without quoting a Turn that also took a user's message.
-
-    Otherwise keep the last reply's formatting up to the shared result cap, and
-    give the sender a read-only query escape hatch when it exceeds the inline cap.
-    """
-    from core.agent_input import send_command
-
-    if took_user_input:
-        reason = "personInput" if on_record else "unknown"
-        return f"Read. {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
-    command = send_command(address or session_id)
-    body = str(reply or "")
-    if not body:
-        return (
-            "[The dispatched Turn ended without writing back. "
-            f"Follow up with {command} only if you were waiting on it.]"
-        )
-    header = (
-        "[The dispatched Turn ended without writing back; its last reply is below. "
-        f"Follow up with {command} only if you were waiting on it.]"
-    )
-    pointer = f"\n\n[Reply truncated; use `vibe data query` to read #<{session_id}>'s transcript in full.]"
-    if len(body) > DEFAULT_RESULT_MAX_CHARS:
-        body = body[:DEFAULT_RESULT_MAX_CHARS] + pointer
-    return f"{header}\n{body}"
-
-
 class DelegationSafetyNet:
     def __init__(self, service: ScheduledTaskService) -> None:
         self.service = service
-
-    def _eligible(self, conn, observation):
-        return eligible_pair(conn, observation, sync_run_ids=self.service.sync_waiting_run_ids)
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         store = self.service.request_store.sqlite_backend
@@ -74,7 +44,7 @@ class DelegationSafetyNet:
             items = []
             for row in rows[:limit]:
                 observation = {column.name: row[column.name] for column in session_delegations.c}
-                held = dispatch_still_busy(row) or self._eligible(conn, observation) is None
+                held = dispatch_still_busy(row) or eligible_pair(conn, observation) is None
                 items.append(RuntimeWorkItem(str(row["run_id"]), observation,
                                              rearm_after_process=False, cursor_only=held))
         return items, len(rows) > limit
@@ -89,6 +59,7 @@ class DelegationSafetyNet:
         from core.message_priority import delivery_intent_for_trigger
         from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
         from core.send_address import sender_address
+        from storage.agent_messages import first_words_of
 
         store = self.service.request_store.sqlite_backend
         if store is None:
@@ -101,7 +72,7 @@ class DelegationSafetyNet:
             target = None
         with run_update_event_transaction(store.engine) as conn:
             reserve_write_lock(conn)
-            pair = self._eligible(conn, observation)
+            pair = eligible_pair(conn, observation)
             if pair is None:
                 return False
             if pair.get("unavailable") or pair.get("answered"):
@@ -113,14 +84,14 @@ class DelegationSafetyNet:
             if target is None:
                 return False
             recipient = str(pair["recipient_session_id"])
-            took_user_input = turn_took_person_input(conn, pair["turn_id"])
+            who, number = sender_address(conn, recipient), pair["metadata"].get("message_number")
             metadata = {
                 "source_session_id": recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
+                # The same three facts as in the line of a message that did not complete.
+                "failed_message_target": who, "failed_message_number": number,
+                "failed_message_words": first_words_of(conn, number) if number else None,
             }
-            if not took_user_input:
-                title = conn.execute(select(agent_sessions.c.title).where(agent_sessions.c.id == recipient)).scalar()
-                metadata["source_session_title"] = title or recipient
             authority = pair["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY)
             if isinstance(authority, dict):
                 metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
@@ -133,13 +104,8 @@ class DelegationSafetyNet:
                 "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                "prompt": notice_message(
-                    recipient,
-                    "" if took_user_input else dispatched_turn_reply(conn, str(pair["run_id"])),
-                    address=sender_address(conn, recipient),
-                    took_user_input=took_user_input,
-                    on_record=took_user_input and turn_took_person_input(conn, pair["turn_id"], own=True),
-                ),
+                # What a person sees in the chat; to its Agent the line above says it all.
+                "prompt": f"{who} is idle, {f'your {number}' if number else 'the work you gave it'} has no answer.",
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
             })
             # Once and outbox commit together. The queued notice now wakes A;

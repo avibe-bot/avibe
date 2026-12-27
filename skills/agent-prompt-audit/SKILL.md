@@ -114,10 +114,10 @@ fires across per-run Sessions. A stuck delegated turn stays `running`, so includ
 long-running rows when the complaint is a stall; ordinary IM turns have no
 `agent_runs` row, so read that Session's messages instead. A delegated run can succeed while
 its report never arrives. Check explicit return messages and `session_delegations`:
-an idle recipient with no pending work sends a read receipt unless `no_reply`
-was set. An armed Watch, pending Task, or open delegate defers that receipt.
-`callback_status` and `callback_error` still describe legacy pending callbacks and
-internal failure notices, not a new successful-result promise. Two starting points, each run
+its sender is told once that a recipient is idle and owes an answer, unless
+`no_reply` was set. A job, Watch, one-time Task, or unanswered letter of the
+recipient's own defers that. `callback_status` and `callback_error` describe
+failure notices, not a promised result. Two starting points, each run
 with `vibe data query --sql-file <file>` (or `--sql-file -` for stdin):
 
 ```sql

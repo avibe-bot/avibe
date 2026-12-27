@@ -86,9 +86,6 @@ T11_CLI_UNNUMBERED_BARE = "agent run from the CLI. It has no address, so it cann
 #: Row 15 — added to section 4 of ``CHECKPOINT_REQUEST`` so the partner does not cut its checkpoint short.
 T15_CHECKPOINT_FULL_REPLY = "This one is for you, not a closing note: write it in full."
 
-#: Row 20 — ``--sync`` error text (exit 1) when a caller has no address for a marked partner to answer.
-T20_SYNC_NO_ADDRESS = "{handle} ended its Turn and sent nothing to this command. It can only answer an address."
-
 #: Row 22 — last sentence of the quota-continuation note under the mark (replaces the ``<silent>`` line).
 T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
 
@@ -126,8 +123,3 @@ def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:
     if clean_run_id:
         return T11_CLI_UNNUMBERED_HEADER.format(run_id=clean_run_id)
     return T11_CLI_UNNUMBERED_BARE
-
-
-def sync_no_address_message(handle: str) -> str:
-    """Render Row 20 error message for a ``--sync`` caller without an address."""
-    return T20_SYNC_NO_ADDRESS.format(handle=str(handle or "").strip())

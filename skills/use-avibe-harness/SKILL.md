@@ -38,12 +38,12 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
 | Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run` (old `--bot` and `--session-id` still work), `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
+Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
+A result comes as a letter its author writes; nothing waits for one inline. A failure is told at once. Whoever owes you an answer and does nothing any more is named once: `product is idle, your 50412 "…" has no answer`. While its job, Watch, one-time Task or own unanswered letter runs, you hear nothing: look with `vibe who`. Inspect runs via `vibe runs show`.
 
-`--no-reply` on `vibe send` tags `no reply needed`: opens no receipt, closes a reverse pair, keeps delivery.
+`--no-reply` on `vibe send` tags `no reply needed`: nobody owes you an answer to it.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

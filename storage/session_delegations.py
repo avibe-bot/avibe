@@ -1,12 +1,11 @@
-"""The latest accepted Harness exchange for each directed pair of Sessions.
+"""Who owes whom an answer: for each directed pair of Sessions the latest letter that opened something.
 
-This is a projection, not reply attribution: any Agent message answers the reverse
-pair. Runtime reports answer a pair without asking for a report in return.
+Read from the letters (Product, 2026-12-28): one that wants an answer and does not itself answer opens a debt, any word
+back settles it. Runtime reports settle one without asking for anything in return.
 """
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import bindparam, case, exists, func, literal_column, or_, select, text, update
@@ -21,8 +20,10 @@ from storage.models import (
     agent_runs,
     agent_sessions,
     message_deliveries,
+    run_definitions,
     session_delegations,
     session_turns,
+    vault_requests,
 )
 
 IDLE_NOTICE_ACTOR_PREFIX = "delegation-idle:"
@@ -104,7 +105,7 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         reverse = update(session_delegations).where(
             session_delegations.c.sender_session_id == recipient,
             session_delegations.c.recipient_session_id == sender,
-            session_delegations.c.state.in_(("open", "notified", "answered")),
+            session_delegations.c.state.in_(("open", "notified")),
         )
         actor = str(run["source_actor"] or "")
         if run["source_kind"] == "callback" and actor.startswith(IDLE_NOTICE_ACTOR_PREFIX):
@@ -117,13 +118,10 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             if actor == f"{parent}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled" and _canceled_carry(conn, parent):
                 reverse = reverse.where(session_delegations.c.run_id == parent)
         answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
-        if _object(run["metadata_json"]).get("no_reply") is True:
-            # The run is still delivered and traceable, but it is informational:
-            # it answers an existing reverse delegation without opening another.
-            continue
-        # Once B answers A, further progress/final/supplemental messages stay
-        # answers. Only A sending again rearms A→B; wording/turns are not judged.
-        if run["source_kind"] != "agent" or answered:
+        facts = _object(run["metadata_json"])
+        # A word back opens nothing, whether it names the letter it answers or only settles one. It can hold a question or be
+        # a mere thank-you: the record cannot tell, so nobody is said to owe an answer to it.
+        if run["source_kind"] != "agent" or facts.get("no_reply") is True or facts.get("answers") is not None or answered:
             continue
 
         values = dict(
@@ -178,15 +176,14 @@ def _has_rows(conn: Connection, query) -> bool:
     return bool(conn.execute(select(exists(query))).scalar())
 
 
-def pending_wake_queries(session_id: str):
-    """Session-keyed probes for work the recipient is still doing or about to do.
+def own_work_queries(session_id: str):
+    """Session-keyed probes for what a Session is doing, is about to do, or waits for, besides a letter it can be told of.
 
-    Only a live or waiting Turn, queued input, a live Run for it, or a report it
-    is sending count. A Watch or Task it armed, or a delegation of its own still
-    open, does not: each can wait for hours, and the dispatcher would hear nothing
-    meanwhile (11-15 stall retro). The receipt says the dispatched Turn ended, which
-    is true however the recipient arranged to continue.
+    A live or waiting Turn, queued input, a live Run for it; a Watch or job, a one-time Task or plan that is due; a letter
+    of its own that nobody has taken in yet; an approval of the user. A recurring Task says nothing about this matter: it
+    comes tomorrow as well (Product, 2026-12-28).
     """
+    requester = func.json_extract(case((func.json_valid(vault_requests.c.requester) == 1, vault_requests.c.requester)), "$.session_id")
     return (
         select(session_turns.c.id).where(
             session_turns.c.session_id == session_id, text("state in ('starting', 'active')"),
@@ -200,7 +197,44 @@ def pending_wake_queries(session_id: str):
         select(agent_runs.c.id).where(
             agent_runs.c.session_id == session_id, agent_runs.c.status.in_(_LIVE_RUN_STATUSES),
         ),
+        select(run_definitions.c.id).where(
+            run_definitions.c.session_id == session_id, run_definitions.c.enabled == 1,
+            run_definitions.c.deleted_at.is_(None), run_definitions.c.retired_at.is_(None),
+            or_(run_definitions.c.definition_type == "watch", run_definitions.c.schedule_type == "at"),
+        ),
+        select(agent_runs.c.id).where(
+            literal_column("+agent_runs.source_kind") == "agent", agent_runs.c.source_actor == session_id,
+            agent_runs.c.status.in_(_LIVE_RUN_STATUSES),
+        ),
+        # Decided and not yet told: the word is on its way.
+        select(vault_requests.c.id).where(vault_requests.c.status == "pending", requester == session_id),
+        select(vault_requests.c.id).where(vault_requests.c.callback_status == "pending", requester == session_id),
     )
+
+
+def _goes_on(conn: Connection, session_id: str) -> bool:
+    """Whether anything will still move this Session by itself, also through those whose answer it waits for.
+
+    Somebody in that chain who is at work will answer or be told of. Somebody at its end who does nothing any more and owes
+    an answer is told of to the one before him, who wakes. Where neither is there, they all wait for each other: a circle
+    in which nobody would ever be told.
+    """
+    seen, todo = {session_id}, [session_id]
+    while todo:
+        current = todo.pop()
+        if any(_has_rows(conn, query) for query in own_work_queries(current)):
+            return True
+        others = conn.execute(select(session_delegations.c.recipient_session_id).select_from(session_delegations.join(
+            agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
+        )).where(
+            session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
+            agent_sessions.c.status != "archived",
+        )).scalars().all()
+        if not others and current != session_id:
+            return True
+        todo.extend(other for other in others if other not in seen)
+        seen.update(others)
+    return False
 
 
 def pending_return_queries(sender: str, recipient: str, run_id: str | None = None):
@@ -248,10 +282,8 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
     )
 
 
-def eligible_pair(
-    conn: Connection, observation: dict[str, Any], *, sync_run_ids: frozenset[str] = frozenset(),
-) -> dict[str, Any] | None:
-    """Recheck the pair and all wake-up facts under the caller's writer lock."""
+def eligible_pair(conn: Connection, observation: dict[str, Any]) -> dict[str, Any] | None:
+    """A debt whose Session does nothing any more and waits for nothing: rechecked under the caller's writer lock."""
     pair = conn.execute(select(session_delegations).where(
         session_delegations.c.sender_session_id == observation["sender_session_id"],
         session_delegations.c.recipient_session_id == observation["recipient_session_id"],
@@ -284,17 +316,8 @@ def eligible_pair(
         session = conn.execute(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)).first()
         if session is None or session.status == "archived":
             return {**dict(pair), "unavailable": True}
-    if any(_has_rows(conn, query) for query in pending_wake_queries(recipient)):
+    if _goes_on(conn, recipient):
         return None
-    # These are live controller waiters, not a durable promise which could
-    # strand the pair after a restart. Probe each by PK before the terminal-read
-    # acknowledgement below, closing the poll-versus-idle-notice race.
-    for run_id in sync_run_ids:
-        if _has_rows(conn, select(agent_runs.c.id).where(
-            agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
-            agent_runs.c.source_actor == pair["sender_session_id"], agent_runs.c.session_id == recipient,
-        )):
-            return None
     if any(_has_rows(conn, query) for query in pending_return_queries(
         pair["sender_session_id"], recipient, str(pair["run_id"]),
     )):
@@ -303,52 +326,6 @@ def eligible_pair(
         # The dispatcher called it off; its failure notice, not a receipt, answers it.
         return {**dict(pair), "unavailable": True}
     return {**dict(pair), "metadata": metadata, "turn_id": turn["id"]}
-
-
-def acknowledge_sync_return(engine, run_id: str) -> None:
-    """Record this Run's inline return without answering an unrelated pair.
-
-    A failure before acceptance says nothing about another open delegation. Once
-    accepted, any return closes the pair, without matching replies to its latest Run.
-    """
-    from storage.agent_session_rows import reserve_write_lock
-    from storage.background import OWED_FAILURE_NOTICE_KEY, run_update_event_transaction
-
-    with run_update_event_transaction(engine) as conn:
-        reserve_write_lock(conn)
-        run = conn.execute(select(
-            agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json, message_deliveries.c.state,
-            agent_runs.c.status, agent_runs.c.callback_session_id, agent_runs.c.callback_status,
-        ).select_from(agent_runs.outerjoin(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
-            agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
-            agent_runs.c.status.in_(("succeeded", "failed", "canceled")),
-        )).mappings().first()
-        if run is not None:
-            metadata = _object(run["metadata_json"])
-            # A proven failed start can precede even the Delivery row. Only
-            # record its inline read; never answer a pair before acceptance.
-            prewrite = _object(metadata.get(OWED_FAILURE_NOTICE_KEY)).get("dispatcher_owned_start_failure") is True
-            if run["state"] is None and not prewrite:
-                return
-            if metadata.get("quota_wait") and (run["state"] == "accepted" or metadata.get("quota_stopped")):
-                conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
-                    metadata_json=json.dumps({**metadata, "quota_sync_read": True}), callback_status="skipped",
-                ))
-            elif ((run["state"] == "accepted" or prewrite) and run["status"] == "failed" and run["source_actor"]
-                  and run["source_actor"] == run["callback_session_id"] and not run["callback_status"]):
-                # An answered pair cannot prove which failed Run the inline
-                # waiter read. Leave the callback free to arm on disconnect.
-                conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
-                    metadata_json=json.dumps({**metadata, "dispatcher_sync_read": True}),
-                ))
-            if run["state"] != "accepted":
-                # Stop retired its own pair. Never answer a newer dispatch.
-                return
-            conn.execute(update(session_delegations).where(
-                session_delegations.c.sender_session_id == run["source_actor"],
-                session_delegations.c.recipient_session_id == run["session_id"],
-                session_delegations.c.state.in_(("open", "notified")),
-            ).values(state="answered", updated_at=datetime.now(timezone.utc).isoformat()))
 
 
 def dispatch_origin_query(turn_id: str, session_id: str, *, prewrite: bool = False):
@@ -408,7 +385,7 @@ def dispatch_return_query(run_id: str, *, prewrite: bool = False):
     return query
 
 
-def dispatch_return_state(engine, run_id: str, *, waiting: bool, prewrite: bool = False) -> tuple[str | None, str | None]:
+def dispatch_return_state(engine, run_id: str, *, prewrite: bool = False) -> tuple[str | None, str | None]:
     """Read this Run's return and child together, not a stale notice-list snapshot.
 
     A succeeded callback reaches the dispatcher even when a person cannot
@@ -419,11 +396,9 @@ def dispatch_return_state(engine, run_id: str, *, waiting: bool, prewrite: bool 
         row = conn.execute(dispatch_return_query(run_id, prewrite=prewrite)).first()
     if row is None:
         return None, None
-    status, metadata, child_id, child_status = row
+    status, _, child_id, child_status = row
     if not status:
-        if _object(metadata).get("dispatcher_sync_read") is True:
-            return "inline", None
-        return ("pending" if waiting else None), None
+        return None, None
     if status != "sent":
         return ("pending" if status == "pending" else "failed"), child_id
     if child_status in _LIVE_RUN_STATUSES:
@@ -491,20 +466,3 @@ def turn_took_person_input(conn: Connection, turn_id: str, *, own: bool = False)
     with try_read_index(_TURN_INDEX):
         return conn.execute(_person_input_query(turn_id, own=own)).first() is not None
     return conn.execute(_person_input_query(turn_id, pinned=False, own=own)).first() is not None
-
-
-def dispatched_turn_reply(conn: Connection, run_id: str) -> str:
-    """The last reply of the Turn that took the dispatched Run's input, or "".
-
-    Not the Session's latest reply: that can be hours old and about something
-    else (11-15 retro, 10:08 receipt quoting 04:33).
-    """
-    from storage.message_deliveries import turn_last_reply
-
-    turn = conn.execute(dispatched_turn_query(run_id)).mappings().first()
-    if turn is None or _object(turn["terminal_evidence_json"]).get("speaks_by_send") is True:
-        return ""
-    # The final reply a Turn ends with is in its terminal evidence; a Turn that ends
-    # without one records the last reply it delivered (``record_turn_reply``).
-    final = _object(turn["terminal_evidence_json"]).get("result_text")
-    return str(final or turn_last_reply(conn, str(turn["id"])) or "")

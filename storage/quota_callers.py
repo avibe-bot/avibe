@@ -87,7 +87,7 @@ def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
     if run["run_type"] in AUTOMATIC:
         caller, authority = ScheduledTaskService._definition_failure_owner({**run, "metadata": metadata})
     elif run["source_kind"] == "agent":
-        caller = run["callback_session_id"] or run["source_actor"]
+        caller = run["source_actor"]
         authority = metadata.get("resource_user_context")
     else:
         return None, None
@@ -304,15 +304,14 @@ def stop_outcomes(
         if rid == inline_return:
             # The sender's cancel command returns this exact outcome itself.
             metadata["quota_sync_read"] = True
-        sync = run["callback_session_id"] and run["callback_status"] is None and rid != inline_return
         # Each return is addressed to one caller, so it may say "you".
-        callback = None if sync or rid == inline_return else _notify(conn, run, "stopped", line(
+        callback = None if rid == inline_return else _notify(conn, run, "stopped", line(
             by=_by(stopped_by, _destination(conn, run)[0] if "quota_stopped_by" in metadata else None),
         ))
         conn.execute(update(agent_runs).where(agent_runs.c.id == rid).values(
             status="canceled", cancel_requested=1, cancel_requested_at=now, updated_at=now, completed_at=now,
             result_text=outcome, metadata_json=store._canonical_json(metadata), callback_run_id=callback,
-            callback_status="sent" if callback else None if sync else "skipped",
+            callback_status="sent" if callback else "skipped",
         ))
         conn.execute(update(session_delegations).where(session_delegations.c.run_id == rid,
             session_delegations.c.state == "open").values(state="answered", updated_at=now))
