@@ -1,4 +1,4 @@
-name: Installed shared room verification (fix/checkpoint-shared-room)
+name: Installed checkpoint first parent verification
 
 on:
   push:
@@ -14,8 +14,7 @@ concurrency:
 env:
   # Two linear commits on the pinned clean base.
   MASTER_BASE_SHA: '8ea540bff30c0e4e9ddd647d6eaa92d9e6b1733c'
-  PR_BRANCH_SHA: '42ef170ad0b530b89b2c29c799dfd623625c1f38'
-  PR_HEAD_SHA: 'df0766a136a2c152250ce56427c8ae93dd590819'
+  PR_HEAD_SHA: '54417af15d01014224718c9bd9acc9f6320bc428'
   # Identical pretend version for both candidate head and clean master base control wheels.
   PRETEND_VERSION: '3.2.15rc32'
   RC31_TAG: 'gh-v3.2.15rc31'
@@ -23,8 +22,8 @@ env:
   RC31_SHA256: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae'
 
 jobs:
-  room:
-    name: Installed shared room walk (rc31 vs candidate vs master)
+  parent:
+    name: Installed checkpoint parent walk (rc31 vs candidate vs master)
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -36,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_BRANCH_SHA PR_HEAD_SHA; do
+          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
             val="${!name}"
             if [[ ! "$val" =~ $hex40 ]]; then
               echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
@@ -71,7 +70,7 @@ jobs:
           set -euo pipefail
           test "$(git -C candidate-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C candidate-src status --porcelain)"
-          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$PR_BRANCH_SHA $MASTER_BASE_SHA"
+          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$MASTER_BASE_SHA"
           test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
           test -z "$(git -C master-src status --porcelain)"
 
@@ -229,11 +228,11 @@ jobs:
           PY
           done
 
-      - name: Run installed room script outside checkout
+      - name: Run installed parent script outside checkout
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          script_path="$GITHUB_WORKSPACE/scripts/room.py"
+          script_path="$GITHUB_WORKSPACE/scripts/parent.py"
           rc31_py="$RUNNER_TEMP/rc31/bin/python"
           candidate_py="$RUNNER_TEMP/candidate/bin/python"
           master_py="$RUNNER_TEMP/master/bin/python"
@@ -262,7 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           hex40='^[0-9a-f]{40}$'
-          for name in MASTER_BASE_SHA PR_BRANCH_SHA PR_HEAD_SHA; do
+          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
             val="${!name}"
             if [[ ! "$val" =~ $hex40 ]]; then
               echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
@@ -292,15 +291,15 @@ jobs:
           set -euo pipefail
           test "$(git -C head-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C head-src status --porcelain)"
-          test "$(git -C head-src show -s --format='%P' HEAD)" = "$PR_BRANCH_SHA $MASTER_BASE_SHA"
+          test "$(git -C head-src show -s --format='%P' HEAD)" = "$MASTER_BASE_SHA"
           test "$(git -C base-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
           test -z "$(git -C base-src status --porcelain)"
 
-          test -f head-src/tests/agent_core/agent/test_context.py
+          test -f head-src/tests/agent_core/ai/test_anthropic_message_threads.py
           test -f head-src/tests/agent_core/agent/test_compaction.py
-          test -f head-src/tests/test_vibey_agent_context.py
+          test -f head-src/tests/agent_core/ai/test_model_body_budget.py
           test -f head-src/scripts/ci_loopback_only.sh
-          test -f base-src/tests/agent_core/agent/test_context.py
+          test -f base-src/tests/agent_core/agent/test_compaction.py
           test -f base-src/scripts/ci_loopback_only.sh
 
           git -C head-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
@@ -347,18 +346,18 @@ jobs:
             )
           done
 
-      - name: Red-before (copied head test_context.py must fail assertion on clean base)
+      - name: Red-before (copied head test_compaction.py must fail assertion on clean base)
         working-directory: base-src
         env:
-          TARGET_TEST: 'test_the_full_window_shares_room_without_raising_the_next_checkpoint_target'
+          TARGET_TEST: 'test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent'
         run: |
           set -euo pipefail
-          cp "$GITHUB_WORKSPACE/head-src/tests/agent_core/agent/test_context.py" \
-            "$GITHUB_WORKSPACE/base-src/tests/agent_core/agent/test_context.py"
+          cp "$GITHUB_WORKSPACE/head-src/tests/agent_core/agent/test_compaction.py" \
+            "$GITHUB_WORKSPACE/base-src/tests/agent_core/agent/test_compaction.py"
 
           changed="$(git status --porcelain)"
-          if [[ "$changed" != " M tests/agent_core/agent/test_context.py" ]]; then
-            echo "::error::Expected clean base with only tests/agent_core/agent/test_context.py modified (got: '$changed')" >&2
+          if [[ "$changed" != " M tests/agent_core/agent/test_compaction.py" ]]; then
+            echo "::error::Expected clean base with only tests/agent_core/agent/test_compaction.py modified (got: '$changed')" >&2
             exit 1
           fi
 
@@ -390,7 +389,7 @@ jobs:
             export VIBE_ASKILL_AUTO_UPDATE="0"
             export NO_PROXY="127.0.0.1,localhost"
             bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" \
-              tests/agent_core/agent/test_context.py -k "$TARGET_TEST"
+              tests/agent_core/agent/test_compaction.py -k "$TARGET_TEST and matched"
           )
           pytest_rc=$?
           set -e
@@ -425,8 +424,8 @@ jobs:
               assert len(failures) == 1, f"expected 1 failure in {name}, got {len(failures)}"
               message = (failures[0].attrib.get("message") or "").strip()
               detail = failures[0].text or ""
-              assert 'assert not review.problems() and not review.needs_cut' in detail, 'unexpected failed assertion'
-              assert 'mind.md is over its length limits' in detail, 'expected unnecessary length repair'
+              assert 'assert sent[1]["thread"] ==' in detail, 'unexpected failed assertion'
+              assert 'create' in detail and 'continue' in detail, 'expected redundant full create'
               first_line = message.splitlines()[0]
               print(f"verified red-before assertion failure: {name} -> {first_line}")
           PY
@@ -434,7 +433,7 @@ jobs:
       - name: Green-after (focused tests on PR head with isolated home)
         working-directory: head-src
         env:
-          TARGET_TEST: 'test_the_full_window_shares_room_without_raising_the_next_checkpoint_target'
+          TARGET_TEST: 'test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent'
         run: |
           set -euo pipefail
           venv_bin="$RUNNER_TEMP/head-test-venv/bin"
@@ -443,9 +442,9 @@ jobs:
           mkdir -p "$junit_dir"
 
           test_files=(
-            "tests/agent_core/agent/test_context.py"
+            "tests/agent_core/ai/test_anthropic_message_threads.py"
             "tests/agent_core/agent/test_compaction.py"
-            "tests/test_vibey_agent_context.py"
+            "tests/agent_core/ai/test_model_body_budget.py"
           )
 
           failed=0
@@ -478,7 +477,7 @@ jobs:
               bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" "$f"
             ); then
               failed=1
-            elif [[ "$f" == "tests/agent_core/agent/test_context.py" ]]; then
+            elif [[ "$f" == "tests/agent_core/agent/test_compaction.py" ]]; then
               python3 -I - "$xml_path" "$TARGET_TEST" <<'PY' || failed=1
           import sys
           import xml.etree.ElementTree as ET
@@ -494,7 +493,7 @@ jobs:
               if case.attrib.get("name", "") == target
               or case.attrib.get("name", "").startswith(f"{target}[")
           ]
-          assert matched, f"{target} did not execute in green-after test_context.py"
+          assert matched, f"{target} did not execute in green-after test_compaction.py"
           for case in matched:
               name = case.attrib.get("name", "")
               assert case.find("failure") is None, f"{name} failed"
