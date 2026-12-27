@@ -1513,6 +1513,10 @@
     "routingCanceled": "Routing update canceled."
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "The sign-in for {name} has expired. Sign in again to use it.",
+      "authExpiredMany": "The sign-ins for {names} have expired. Sign in again to use them."
+    },
     "errors": {
       "source_not_found": "Model provider not found.",
       "flow_not_found": "Authorization flow not found.",

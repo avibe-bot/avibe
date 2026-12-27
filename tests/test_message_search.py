@@ -733,3 +733,48 @@ def test_around_takes_precedence_over_before_and_tail(isolated_state):
 
     # Around window centered on m3 (1 older + anchor + 1 newer), not a tail/before page.
     assert [m["text"] for m in page["messages"]] == ["m2", "m3", "m4"]
+
+
+def test_search_messages_includes_partner_for_topics_only(isolated_state):
+    """Partner topic search groups carry ``partner``; ordinary chats omit it."""
+    import json
+
+    from storage import topic_list_setting
+    from vibe.authorization import instance_owner_context
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn, native_id="proj_partner", display_name="Project")
+        _seed_session(conn, scope_id, "ses_plain", title="Plain chat")
+        now = messages_service._utc_now_iso()
+        conn.execute(
+            agent_sessions.insert().values(
+                id="topk7m2x9qf4c",
+                scope_id=scope_id,
+                agent_backend="vibey",
+                agent_variant="default",
+                session_anchor="anchor_topk7m2x9qf4c",
+                native_session_id="",
+                title="Partner topic",
+                status="active",
+                visibility="topic",
+                metadata_json=json.dumps({"partner": "product"}),
+                created_at=now,
+                updated_at=now,
+                last_active_at=now,
+            )
+        )
+        _insert_msg(conn, scope_id, "ses_plain", "user", "unique_partner_needle plain", "2026-06-02T10:01:00Z")
+        _insert_msg(conn, scope_id, "topk7m2x9qf4c", "user", "unique_partner_needle topic", "2026-06-02T10:02:00Z")
+        topic_list_setting.update_settings(conn, {"enabled": True})
+
+    with engine.connect() as conn:
+        found = messages_service.search_messages(
+            conn,
+            query="unique_partner_needle",
+            authorization_context=instance_owner_context(),
+        )
+
+    by_id = {bucket["session_id"]: bucket for bucket in found["sessions"]}
+    assert by_id["topk7m2x9qf4c"]["partner"] == "product"
+    assert "partner" not in by_id["ses_plain"]

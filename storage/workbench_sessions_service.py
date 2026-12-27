@@ -538,6 +538,8 @@ def get_session(
     payload = _session_payloads(conn, [row], include_local_details=_include_local_details(context), context=context)[0]
     if payload["status"] == "archived" and is_partner_topic(session_id):  # Whether the next words there bring it back.
         payload["restorable"] = not payload["project_id"] or project_access_service.is_active_project(conn, payload["project_id"])
+        if payload["project_id"] and not payload["restorable"]:
+            payload["project_archived"] = True
     return payload
 
 
