@@ -23,16 +23,18 @@ def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
     path = "/api/settings/experimental/topic-list"
     changes = []
     monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append((kind, data)))
-    for role in ("viewer", "member"):
+    for role in ("viewer",):
         client = management_http(role)
         for verb in ("GET", "PUT"):
             assert client(verb, path, payload={"enabled": True}).status_code == 403
+    member = management_http("member")
+    assert member("GET", path).get_json() == {"enabled": False}
     owner = management_http("owner")
     assert "topic_list" not in owner("GET", "/api/session").get_json()
     assert owner("GET", path).get_json() == {"enabled": False}
-    assert owner("PUT", path, payload={"enabled": 1}).status_code == 400
+    assert member("PUT", path, payload={"enabled": 1}).status_code == 400
     assert not changes
-    assert owner("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
+    assert member("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
     assert changes == [("experiments.changed", {"topic_list": True})]
     assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
 

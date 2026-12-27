@@ -121,11 +121,13 @@ def test_candidates_search_background_bot_nonvibey_and_pagination(catalog):
         selected = source_filter_session_entries(conn, ["sesArchived", "sesGone", "sesOther", "sesSystem", "sesMissingAgent"], authorization_context=OWNER)
         assert [entry["inactive_reason"] for entry in selected] == ["archived", "unavailable", "unsupported_backend", "unavailable", "unavailable"]
         assert selected[3]["title"] is None  # System metadata must not leak via a saved id either.
-        for role in ("viewer", "editor", "member"):
-            with pytest.raises(InstanceAuthorizationError):
-                list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role=role))
-            with pytest.raises(InstanceAuthorizationError):
-                source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role=role))
+        for role in ("member", "editor"):
+            assert len(list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role=role))["sessions"]) == 4
+            assert len(source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role=role))) == 1
+        with pytest.raises(InstanceAuthorizationError):
+            list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role="viewer"))
+        with pytest.raises(InstanceAuthorizationError):
+            source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role="viewer"))
 
 
 @pytest.mark.asyncio
@@ -445,17 +447,18 @@ def test_http_rpc_preserves_partial_payload_and_owner_boundary(tmp_path, catalog
     client, origin = _remote_model_hub_client(tmp_path, role=role)
     headers = csrf_headers(client, base_url=origin)
     options = {"base_url": origin, "environ_base": remote_peer(), "headers": headers}
+    allowed = role in {"owner", "member", "editor"}
     for path in (PATH, PATH + "/sessions?q=sesSel&include_background=false&page=1&limit=2"):
         response = client.get(path, **options)
-        assert response.status_code == (200 if role == "owner" else 403)
-        if role == "owner" and path == PATH:
+        assert response.status_code == (200 if allowed else 403)
+        if allowed and path == PATH:
             state = response.get_json()["hooks"]["before_search"]
             assert state["last_block"]["reason"] == "owner note" and state["last_failure"] is None
         else:
             assert b"owner note" not in response.content
     response = client.put(PATH, json={"enabled": True, "session_ids": ["sesSelected"]}, **options)
-    assert response.status_code == (200 if role == "owner" else 403)
-    if role != "owner":
+    assert response.status_code == (200 if allowed else 403)
+    if not allowed:
         assert calls == []
         return
     assert response.get_json()["hooks"]["before_search"]["last_block"]["reason"] == "owner note"

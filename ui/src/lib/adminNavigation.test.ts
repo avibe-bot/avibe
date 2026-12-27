@@ -27,8 +27,8 @@ describe('isOwnerOnlyPath', () => {
       '/settings/experimental',
     ];
     expect(ownerOnly.every(isOwnerOnlyPath)).toBe(true);
-    expect(isInstanceOwnerOnlyPath('/settings/experimental')).toBe(true);
-    expect(isInstanceOwnerOnlyPath('/settings/experimental/source-filter')).toBe(true);
+    expect(isInstanceOwnerOnlyPath('/settings/experimental')).toBe(false);
+    expect(isInstanceOwnerOnlyPath('/settings/experimental/source-filter')).toBe(false);
     expect(isInstanceOwnerOnlyPath('/settings/experimental/voicebox')).toBe(true);
     expect(isInstanceOwnerOnlyPath('/settings/computer-use')).toBe(false);
   });

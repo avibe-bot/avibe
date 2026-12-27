@@ -793,11 +793,11 @@ describe('DevicesPage · devices', () => {
     const claim = vi.spyOn(devicesApi, 'startClaim');
     mount('/settings/remote-access', 'member');
 
-    // Nothing of the owner's: no binding, no connection settings, no domain, nobody else's devices.
+    // Connection settings open to a Member; binding, domain, and other people's devices stay the owner's.
     const remoteAccess = await screen.findByRole('switch', { name: '远程访问' });
     expect(screen.queryByRole('button', { name: '开启远程访问' })).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.queryByText('连接方式')).toBeNull();
+    expect(screen.getByText('连接方式')).toBeTruthy();
     expect(screen.queryByText('其他人的设备')).toBeNull();
     await waitFor(() => expect(api.activity).toHaveBeenCalled());
     expect(api.address).not.toHaveBeenCalled();

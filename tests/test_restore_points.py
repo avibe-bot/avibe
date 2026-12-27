@@ -359,8 +359,10 @@ async def test_healthy_point_stays_visible_if_live_media_is_missing(engine, sess
         session, _input(engine, session, "image"), UserMessage((ImageBlock("image/png", "missing"),)),
     )
     request = {"session_id": session, "action": "list", "payload": {}, "language": "en",
-               "caller": {"kind": "remote", "resource_user_context": _snapshot("member")}}
+               "caller": {"kind": "remote", "resource_user_context": _snapshot("viewer")}}
     assert (await service.handle(manager, request))["code"] == "not_owner"
+    request["caller"]["resource_user_context"] = _snapshot("member")
+    assert (await service.handle(manager, request))["points"][0]["id"] == pid
     request["caller"]["resource_user_context"] = _snapshot("owner")
     result = await service.handle(manager, request)
     assert not result["present_is_point"] and result["points"][0]["id"] == pid
@@ -400,7 +402,7 @@ def test_auto_eviction_skips_incoming_point_and_rolls_back_at_batch_limit(engine
 SETTING = "/api/settings/experimental/restore-points"
 
 
-@pytest.mark.parametrize("role", ["owner", "member"])
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
 def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_path, manager, monkeypatch, role):
     from vibe import internal_client
 
@@ -408,11 +410,11 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     path = f"/api/sessions/{session}/restore-points"
     routes = [(client.get, path), (client.post, path), (client.post, path + "/preview-return"),
               (client.post, path + "/return"), (client.patch, path + "/p"), (client.delete, path + "/p")]
-    if role != "owner":
+    if role == "viewer":
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
             assert response.status_code == 403 and response.get_json() == {
-                "ok": False, "error": "instance_access_forbidden", "required_role": "owner",
+                "ok": False, "error": "instance_access_forbidden", "required_role": "member",
                 "code": "not_owner", "message": "Only the instance owner can do this.",
             }
         boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()

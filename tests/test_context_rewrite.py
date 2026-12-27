@@ -48,18 +48,18 @@ async def request(host, sid, action="list", **payload):
     })
 
 
-@pytest.mark.parametrize("role", ["member", "owner"])
+@pytest.mark.parametrize("role", ["viewer", "member", "owner"])
 def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_path, monkeypatch, role):
     client, options = _client(tmp_path, role)
     base = f"/api/sessions/{session}/context-rewrite/"
     routes = [base + action for action in ("list", "detail", "preview-edit", "save")]
     ipc = AsyncMock(side_effect=AssertionError("must not contact the controller"))
     monkeypatch.setattr(internal_client, "context_rewrite", ipc)
-    if role != "owner":
+    if role == "viewer":
         for method, path in [(client.get, SETTING), (client.put, SETTING), *((client.post, route) for route in routes)]:
             denied = method(path, **options)
             assert denied.status_code == 403 and denied.get_json() == {
-                "ok": False, "error": "instance_access_forbidden", "required_role": "owner",
+                "ok": False, "error": "instance_access_forbidden", "required_role": "member",
                 "code": "not_owner", "message": "Only the instance owner can do this.",
             }
         boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
