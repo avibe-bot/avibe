@@ -177,3 +177,48 @@ def test_back_sh_normalizes_relative_env_path(tmp_path: Path) -> None:
     assert res.returncode == 1
     assert f"env_file={rel_env.resolve()}" in res.stdout
     assert "dmg_check=MISSING" in res.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script")
+def test_back_sh_legacy_home_fallback_and_port_resolution(tmp_path: Path) -> None:
+    script = _stage_script(tmp_path)
+
+    # Default port is 5123 when neither AVIBE_PORT nor config.json is set.
+    home_default = tmp_path / "home-default"
+    home_default.mkdir()
+    res_default = subprocess.run(
+        ["/bin/bash", str(script), "--check", "rc30", "rc29"],
+        cwd="/",
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home_default),
+            "AVIBE_APP_DEST": str(tmp_path / "Applications" / "Avibe.app"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res_default.returncode == 1
+    assert "running_version=unreachable (port=5123)" in res_default.stdout
+
+    # Legacy ~/.vibe_remote fallback + ui.setup_port from config.json when ~/.avibe is absent.
+    home_legacy = tmp_path / "home-legacy"
+    cfg_dir = home_legacy / ".vibe_remote" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text('{"ui": {"setup_port": 5998}}\n', encoding="utf-8")
+    res_legacy = subprocess.run(
+        ["/bin/bash", str(script), "--check", "rc30", "rc29"],
+        cwd="/",
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home_legacy),
+            "AVIBE_APP_DEST": str(tmp_path / "Applications" / "Avibe.app"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res_legacy.returncode == 1
+    assert "(port=5998)" in res_legacy.stdout

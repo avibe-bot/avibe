@@ -34,6 +34,35 @@ resolve_abs_path() {
   esac
 }
 
+resolve_default_avibe_home() {
+  if [ -n "${AVIBE_HOME:-}" ]; then
+    resolve_abs_path "$AVIBE_HOME"
+    return 0
+  fi
+  if [ -e "${HOME}/.avibe" ] || [ ! -e "${HOME}/.vibe_remote" ]; then
+    printf '%s' "${HOME}/.avibe"
+  else
+    printf '%s' "${HOME}/.vibe_remote"
+  fi
+}
+
+resolve_port() {
+  if [ -n "${AVIBE_PORT:-}" ]; then
+    printf '%s' "$AVIBE_PORT"
+    return 0
+  fi
+  local cfg="${AVIBE_HOME_DIR}/config/config.json"
+  local configured=""
+  if [ -f "$cfg" ]; then
+    configured="$(/usr/bin/perl -0777 -ne 'if (/"ui"\s*:\s*\{[^{}]*"setup_port"\s*:\s*([0-9]+)/s) { print $1 }' "$cfg" 2>/dev/null || true)"
+  fi
+  if [[ "$configured" =~ ^[0-9]+$ ]] && [ "$configured" -ge 1 ] && [ "$configured" -le 65535 ]; then
+    printf '%s' "$configured"
+  else
+    printf '5123'
+  fi
+}
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename "$0")"
 BACK_ENV_FILE="$(resolve_abs_path "${AVIBE_BACK_ENV:-${SCRIPT_DIR}/back.env}")"
@@ -41,13 +70,15 @@ CACHE_DIR="$(resolve_abs_path "${AVIBE_CACHE_DIR:-${SCRIPT_DIR}}")"
 LOG_FILE="${CACHE_DIR}/back.log"
 LOCK_DIR="${CACHE_DIR}/back.lock"
 APP_DEST="$(resolve_abs_path "${AVIBE_APP_DEST:-/Applications/Avibe.app}")"
-AVIBE_HOME_DIR="$(resolve_abs_path "${AVIBE_HOME:-${HOME}/.avibe}")"
-PORT="${AVIBE_PORT:-5100}"
+DEFAULT_AVIBE_HOME="$(AVIBE_HOME="" resolve_default_avibe_home)"
+AVIBE_HOME_DIR="$(resolve_default_avibe_home)"
+PORT="$(resolve_port)"
 TREES_DIR="${HOME}/Library/Application Support/bot.avibe.desktop/runtime/trees.noindex"
 export AVIBE_BACK_ENV="$BACK_ENV_FILE"
 export AVIBE_CACHE_DIR="$CACHE_DIR"
 export AVIBE_APP_DEST="$APP_DEST"
 export AVIBE_HOME="$AVIBE_HOME_DIR"
+export AVIBE_PORT="$PORT"
 
 CHECK_ONLY=0
 WORKER=0
@@ -502,8 +533,18 @@ fi
 
 for py in "$TREES_DIR"/*/*/python/bin/python3; do
   [ -x "$py" ] || continue
-  log "Stopping runtime via ${py} -I -B -m vibe stop (40s timeout)"
-  run_with_timeout 40 env HOME="$HOME" AVIBE_HOME="$AVIBE_HOME_DIR" "$py" -I -B -m vibe stop >/dev/null 2>&1 || true
+  tree_dir="$(dirname "$(dirname "$(dirname "$py")")")"
+  rt_id=""
+  if [ -f "${tree_dir}/manifest.json" ]; then
+    rt_id="$(/usr/bin/perl -0777 -ne 'if (/"runtime_id"\s*:\s*"([0-9a-f]{64})"/i) { print $1 }' "${tree_dir}/manifest.json" 2>/dev/null || true)"
+  fi
+  if [ -n "$rt_id" ]; then
+    log "Stopping Desktop-managed runtime via ${py} -I -B -m vibe stop --expect-runtime-id ${rt_id:0:12}... (40s timeout)"
+    run_with_timeout 40 env HOME="$HOME" AVIBE_HOME="$AVIBE_HOME_DIR" AVIBE_DESKTOP_MANAGED_RUNTIME=1 AVIBE_DESKTOP_RUNTIME_ID="$rt_id" "$py" -I -B -m vibe stop --expect-runtime-id "$rt_id" >/dev/null 2>&1 || true
+  else
+    log "Stopping runtime via ${py} -I -B -m vibe stop (40s timeout)"
+    run_with_timeout 40 env HOME="$HOME" AVIBE_HOME="$AVIBE_HOME_DIR" "$py" -I -B -m vibe stop >/dev/null 2>&1 || true
+  fi
 done
 sleep 1
 
@@ -516,7 +557,7 @@ pid_owned_by_avibe_home() {
     *" AVIBE_HOME=${AVIBE_HOME_DIR} "*) return 0 ;;
     *" AVIBE_HOME="*) return 1 ;;
   esac
-  if [ "$AVIBE_HOME_DIR" = "${HOME}/.avibe" ]; then
+  if [ "$AVIBE_HOME_DIR" = "$DEFAULT_AVIBE_HOME" ]; then
     case " ${env_line} " in
       *" HOME=${HOME} "*) return 0 ;;
     esac
