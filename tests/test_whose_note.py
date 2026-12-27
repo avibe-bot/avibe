@@ -1,4 +1,4 @@
-"""The line of a Task or Watch that comes back says whose words it brings: a note of one's own is no yes of the user.
+"""The line of a Task that comes back says whose words it brings: a note of one's own is no yes of the user.
 
 Product, 2026-12-27: a small model wrote "delete the old drafts" as its own note, after the user had said "wait until I say
 so", and took it for his consent when it came back.
@@ -85,21 +85,9 @@ def test_the_line_says_it_before_the_time(managers, steer):  # noqa: F811
     assert rooms.address_of(SID) not in first
 
 
-@pytest.mark.parametrize("steer", [False, True])
-@pytest.mark.parametrize("metadata,says", [
-    (by(SID), ", written by you 11-28 10:00, not by the user"),
-    ({**by(SID), "words": {"by": "ses_product", "at": "2026-11-29T04:15:00+00:00"}}, ", written by product 11-29 10:00, not by the user"),
-    ({}, ""),  # Set at a terminal, or a command that a Turn left running: its report is nobody's words.
-])
-def test_the_line_of_a_watch_says_it_too(managers, metadata, says, steer):  # noqa: F811
-    """With the line it had, a small model acted against the user's word after a Watch as often as after a Task."""
-    manager, _, engine, *_ = managers
-    first = _render(manager, [task(engine, "one", metadata, kind=("watch", "watch"))], steer=steer).splitlines()[0]
-    assert first.startswith("[Harness: Watch" + says) and ("not by the user" in first) is bool(says), first
-
-
-@pytest.mark.parametrize("kind", [("agent_run", "agent"), ("agent_run", "cli"), ("scheduled", "cli")])
-def test_a_letter_and_a_task_started_by_hand_say_nothing_of_it(managers, kind):  # noqa: F811
+@pytest.mark.parametrize("kind", [("agent_run", "agent"), ("agent_run", "cli"), ("scheduled", "cli"), ("watch", "watch")])
+def test_a_letter_a_watch_and_a_task_started_by_hand_say_nothing_of_it(managers, kind):  # noqa: F811
+    """A Watch brings what its command printed as well: a yes of the user would stand under a line that denies it."""
     task(managers[2], "one", by(SID), kind=kind)
     with managers[2].connect() as conn:
         assert harness_delivery.whose_note(conn, ["one"], SID) == {}

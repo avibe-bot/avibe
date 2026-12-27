@@ -4141,9 +4141,8 @@ class SessionTurnManager:
 
                 # A batch read again after a restart has one Delivery here; its Message kept the Run of each letter.
                 run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
-                whose = whose_note(conn, run_ids, receiver_session_id)
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
-                    late = late_facts(conn, run_ids)
+                    late, whose = late_facts(conn, run_ids), whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")

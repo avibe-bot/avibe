@@ -483,20 +483,15 @@ def harness_members(spec: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]
     return tuple((str(label), str(hint), str(late)) for label, hint, late in members) if isinstance(members, (list, tuple)) else ()
 
 
-#: The label of a letter that answers one of the reader's own (``harness_source``).
-_ANSWERS = re.compile(r"message from \S+/[0-9]+, answers your [0-9]")
-
-
-def _owed(label: str, hint: str) -> tuple[str, str]:
+def _owed(hint: str) -> tuple[str, str]:
     """What a letter asks of its reader: the fact in its line, and the sentence that explains it.
 
     That somebody waits is a fact: a letter can be in work for hours, and the sentence be condensed away in the meantime.
-    One that answers the reader may be a mere "thank you", and "when done" made models thank for it (Product, 2026-12-27).
     """
     if hint.startswith("No reply needed."):
         return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
     if hint.startswith("Write back with "):
-        return ("write back if it asks for something", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
+        return "write back when done", WRITE_BACK_HOW
     return "", ""
 
 
@@ -739,7 +734,7 @@ class AgentInputMetadata:
         """The piece of the line that is each letter's own, where there are several. One taken back takes its piece along."""
         if len(self.harness_members) < 2:
             return ()
-        return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
+        return tuple(", ".join(filter(None, (label, late, _owed(hint)[0]))) for label, hint, late in self.harness_members)
 
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
@@ -786,7 +781,7 @@ class AgentInputMetadata:
             reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
-            how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
+            how.extend(sentence for _, asks, _ in members if (sentence := _owed(asks)[1]))
             if any(one.endswith(" late") for _, _, one in members):
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
@@ -799,7 +794,7 @@ class AgentInputMetadata:
                     body = text[receipt.end():]
                     waiting.insert(0, "ended without writing back" + (", its last reply is below" if body.strip() else ""))
                     how.append(RECEIPT_HOW)
-                facts = [label, late, time, _owed(label, hint)[0], *waiting]
+                facts = [label, late, time, _owed(hint)[0], *waiting]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
