@@ -7,6 +7,7 @@ AVIBE_HOME_ENV = "AVIBE_HOME"
 AVIBE_HOME_DIRNAME = ".avibe"
 LEGACY_HOME_DIRNAME = ".vibe_remote"
 HOME_MIGRATION_NOTICE_PATH = "state/home_migration_notice"
+_service_home = None
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -67,9 +68,6 @@ def _write_migration_notice(root: Path, message: str) -> bool:
         return False
     print(message, file=sys.stderr)
     return True
-
-
-_service_home = None
 
 
 def _home_key():

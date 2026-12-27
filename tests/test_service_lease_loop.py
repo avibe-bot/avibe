@@ -89,6 +89,50 @@ async def test_slow_watch_probe_leaves_loop_and_other_owners_free(service_lock, 
     assert started[-1] == 'slow'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('during_recovery', [False, True])
+async def test_stop_abandons_only_the_lease_read(service_lock, tmp_path, monkeypatch, during_recovery):
+    service, _ = _watches(tmp_path, [])
+    service._running = False
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    recover = service._inspect_stale_workers
+    recovered = []
+
+    def block():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(5)
+
+    def inspect():
+        recovered.append(True)
+        if during_recovery:
+            block()
+        return recover()
+
+    original = runtime.current_process_owns_service_instance
+
+    def ownership(*, cached=False):
+        if not cached and not during_recovery and not release.is_set():
+            block()
+        return original(cached=cached)
+
+    monkeypatch.setattr(runtime, 'current_process_owns_service_instance', ownership)
+    monkeypatch.setattr(service, '_inspect_stale_workers', inspect)
+    service.start()
+    await asyncio.wait_for(entered.wait(), 2)
+    stop = asyncio.create_task(service.stop())
+    try:
+        if during_recovery:
+            await asyncio.sleep(0.25)
+            assert not stop.done()
+        else:
+            await asyncio.wait_for(asyncio.shield(stop), 1)
+    finally:
+        release.set()
+        await stop
+    assert recovered == ([True] if during_recovery else [])
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='Windows disallows replacing an open lock file')
 @pytest.mark.asyncio
 async def test_replaced_lock_fences_cron_and_waiter_before_next_poll(service_lock, tmp_path):

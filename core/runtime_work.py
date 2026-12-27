@@ -498,8 +498,7 @@ class RuntimeWorkSupervisor:
         assert current is not None
         owner_task: asyncio.Task[_T] | None = None
         while True:
-            if self._requires_service_lease and not await runtime.check_service_lease():
-                self._stop_for_lost_lease()
+            if not await self._admit(registration):
                 raise RuntimeError('runtime work partition is stopping')
             self._require_live_partition_admission(registration)
             owner = registration.workers.get(partition)
@@ -732,6 +731,15 @@ class RuntimeWorkSupervisor:
             or runtime.current_process_owns_service_instance(cached=True)
         )
 
+    async def _admit(self, registration: _Registration) -> bool:
+        if not self._requires_service_lease:
+            return True
+        if await runtime.check_service_lease(lambda: registration.live and self._active):
+            return True
+        if registration.live and self._active:
+            self._stop_for_lost_lease()
+        return False
+
     async def _coordinate(self, registration: _Registration) -> None:
         lane = registration.token.lane
         while registration.live and not self._stopping:
@@ -749,14 +757,10 @@ class RuntimeWorkSupervisor:
                     self._stop_for_lost_lease()
                     return
                 # These scans can themselves reap workers, expire requests or sweep files.
-                if self._requires_service_lease and lane in (
+                if lane in (
                     RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.VAULT_CALLBACKS, RuntimeWorkLane.MAIL_EXCHANGE,
-                ):
-                    if not await runtime.check_service_lease():
-                        self._stop_for_lost_lease()
-                        return
-                    if not registration.live or self._stopping or not self._active:
-                        break
+                ) and not await self._admit(registration):
+                    return
                 # Every admitted worker reserves room for its exact partition in
                 # the bounded backoff ledger. Once that ledger is full, wait for an
                 # existing deadline instead of accepting failures whose identity
@@ -938,13 +942,8 @@ class RuntimeWorkSupervisor:
         partition = item.partition_key
         should_backoff = False
         try:
-            if self._requires_service_lease:
-                held = await runtime.check_service_lease()
-                if not registration.live or self._stopping or not self._active:
-                    return
-                if not held:
-                    self._stop_for_lost_lease()
-                    return
+            if not await self._admit(registration):
+                return
             if registration.live and self._owns_service_instance():
                 with track_read_op("runtime_work_item"):
                     processed = await registration.handler.process(item)

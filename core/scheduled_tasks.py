@@ -2166,7 +2166,7 @@ class ScheduledTaskService:
     async def _admit(self) -> bool:
         if not self._requires_service_lease:
             return self._owns_service_instance()
-        held = await runtime.check_service_lease()
+        held = await runtime.check_service_lease(lambda: self._running is not False)
         return self._running is not False and self._owns_service_instance(held)
 
     def _owns_service_instance(self, held: bool | None = None) -> bool:

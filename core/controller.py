@@ -1528,8 +1528,7 @@ class Controller:
             logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
 
     async def _startup_owner(self) -> bool:
-        owner = await check_service_lease()
-        return owner and not self.shutdown_requested and not getattr(self, '_cleanup_owns_loop', False)
+        return await check_service_lease(lambda: not self.shutdown_requested and not getattr(self, '_cleanup_owns_loop', False))
 
     async def _on_runtime_ready(self) -> None:
         """Start aggregate services, and announce readiness once they are started.

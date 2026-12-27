@@ -200,6 +200,7 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
+_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -1042,9 +1043,6 @@ def service_lock_holder_pid() -> int | None:
     return holder_pid
 
 
-_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
-
-
 def _monitor_service_lock(file) -> None:
     # No expiry on a slow disk. A late answer belongs only to this descriptor.
     while not file.lease_lost.wait(1):
@@ -1070,13 +1068,20 @@ def current_process_owns_service_instance(*, cached: bool = False) -> bool:
     return _same_service_lock(file) and handle is _SERVICE_INSTANCE_LOCK_HANDLE
 
 
-async def check_service_lease() -> bool:
-    """Admission reads can stall; never occupy a store worker or the default executor."""
+async def check_service_lease(live: Callable[[], bool]) -> bool:
+    """Abandon only the admission read on stop, never an admitted operation."""
     handle = _SERVICE_INSTANCE_LOCK_HANDLE
     if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
         return False  # An inherited pool has no live workers.
-    owned = await asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
-    return owned and handle is _SERVICE_INSTANCE_LOCK_HANDLE
+    probe = asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
+    try:
+        while live() and handle is _SERVICE_INSTANCE_LOCK_HANDLE:
+            if probe.done():
+                return probe.result()
+            await asyncio.wait((probe,), timeout=0.1)
+        return False
+    finally:
+        probe.cancel()
 
 
 def service_instance_lock_attached_to_process() -> bool:
