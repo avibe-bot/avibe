@@ -33,20 +33,24 @@ def there(talk, tmp_path, monkeypatch):  # noqa: F811
         turn_speech.set_backend(conn, 'codex', True)
         turn_speech.set_chat_apps(conn, True)
     h = _Harness(engine, tmp_path, 'telegram', [], session_id=SID)
-    h.controller.session_turns._delivery_context = lambda sid: _context('telegram', sid, turn_id='', delivery_id='')
+    h.controller.session_turns.in_flight = {}
     for name, value in (('AVIBE_SESSION_ID', SID), ('AVIBE_CALLER_BACKEND', 'codex'), ('AVIBE_CALLER_PLATFORM', 'telegram')):
         monkeypatch.setenv(name, value)
     return SimpleNamespace(engine=engine, h=h, scope=scope, app=h.controller.im_client)
 
 
-def begin(there, tid='turn_there', text='What is left?'):
+def begin(there, tid='turn_there', text='What is left?', platform='telegram'):
+    """``platform``: where he wrote it, which is where he is answered."""
     with there.engine.begin() as conn:
         row = store.insert_delivery(
             conn, delivery_id='dlv_' + tid, session_id=SID, priority='p3', state='reserved', dispatch_text=text,
-            snapshot=store.message_snapshot(scope_id=there.scope, session_id=SID, platform='telegram', author='user', source='user',
+            snapshot=store.message_snapshot(scope_id=there.scope, session_id=SID, platform=platform, author='user', source='user',
                                             message_type='user', text=text, author_id='u1', author_name='Alex'))
         store.claim_start_batch(conn, turn_id=tid, session_id=SID, backend='codex', deliveries=[row], dispatch_text=text)
         assert accept(conn, tid)
+    context = _context(platform, SID, turn_id=tid, delivery_id='dlv_' + tid)
+    context.platform_specific['speaks_by_send'] = True
+    there.h.controller.session_turns.in_flight[SID] = SimpleNamespace(logical_turn_id=tid, context=context)
     return tid, row
 
 
@@ -85,20 +89,75 @@ async def test_it_says_its_word_there_once_and_its_final_message_to_nobody(there
     assert (await ask(there, asks(SID)))['code'] == 'room_no_live_turn' and len(there.app.sent) == 1
 
 
+def answers_with(there, raises=None, returns=None):
+    """What the app does with every form of a message: how many it was given, and none is confirmed."""
+    given = []
+
+    async def give(context, text=None, *args, **kwargs):
+        given.append(text or kwargs.get('file_path'))
+        if raises:
+            raise raises
+        return returns
+
+    for name in ('send_message', 'send_markdown_message', 'send_message_with_buttons', 'upload_file_from_path'):
+        setattr(there.app, name, give)
+    return given
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('how', ['refused', 'silent'])
-async def test_a_word_the_app_has_not_confirmed_is_said_to_be_uncertain_and_never_sent_again(there, published, how):  # noqa: F811
+@pytest.mark.parametrize('silence', [dict(raises=TimeoutError('no answer')), dict(returns=None)], ids=['no-answer', 'no-id'])
+async def test_silence_ends_it_and_the_word_is_said_to_be_uncertain(there, published, silence):  # noqa: F811
+    """It may have arrived. Each further form of it, without buttons or as a file, would be one more copy in the room."""
     begin(there)
-    if how == 'refused':
-        there.app.fail_sends, there.app.fail_uploads = set(range(1, 20)), 20  # Refused text goes out as a file, if it can.
-    else:
-        there.app.send_results, there.app.upload_results = dict.fromkeys(range(1, 20)), [None] * 20
-    request = asks(SID)
+    given = answers_with(there, **silence)
+    request = asks(SID, message=WORDS)
     unsure = dict(ok=False, code='room_not_confirmed', app='telegram')
     assert await ask(there, request) == unsure
-    tried = there.app.attempts
-    assert tried and kept(there) == [('assistant', 'Two things', False)]
-    assert await ask(there, request) == unsure and there.app.attempts == tried
+    assert len(given) == 1 and kept(there) == [('assistant', WORDS, False)]
+    assert await ask(there, request) == unsure and len(given) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_goes_on_to_the_next_form_and_is_told_as_one(there, published):  # noqa: F811
+    from modules.im.base import SendRejected
+
+    begin(there)
+    given = answers_with(there, raises=SendRejected('chat is closed'))
+    assert await ask(there, asks(SID, message=WORDS)) == dict(ok=False, code='room_refused', app='telegram', reason='chat is closed')
+    assert len(given) > 1 and kept(there) == [('assistant', WORDS, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_word_goes_where_its_turn_came_from_or_nowhere(there, published):  # noqa: F811
+    """He writes into this chat on the page: the answer stands on the page, and not before everybody in the room."""
+    tid, _ = begin(there, platform='avibe')
+    assert (await ask(there, asks(SID)))['ok'] and there.app.sent == []
+    assert kept(there) == [('result', 'Two things', True)]
+    with there.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT platform FROM messages WHERE session_id=? AND author='agent'", (SID,)).scalar() == 'avibe'
+    for live in (None, SimpleNamespace(logical_turn_id='another', context=_context('telegram', SID, turn_id='another', delivery_id=''))):
+        there.h.controller.session_turns.in_flight = {SID: live} if live else {}
+        assert (await ask(there, asks(SID)))['code'] == 'room_no_live_turn' and there.app.sent == [] and len(kept(there)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('taken', [True, False])
+async def test_a_file_that_did_not_get_there_is_named(there, published, tmp_path, taken):  # noqa: F811
+    note = tmp_path / 'note.txt'
+    note.write_text('hello')
+    begin(there)
+    there.app.fail_uploads = 0 if taken else 5
+    said = await ask(there, asks(SID, message=f'Here [note.txt](file://{note})'))
+    assert said['ok'] and said.get('lost_files') == (None if taken else ['note.txt']) and len(there.app.sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text, shown', [('bash {"command": "vibe send sesthere"}', False), ('bash {"command": "ls"}', True)])
+async def test_the_line_of_the_command_does_not_say_it_twice(there, published, text, shown):  # noqa: F811
+    begin(there)
+    context = there.h.controller.session_turns.in_flight[SID].context
+    await there.h.controller.emit_agent_message(context, 'toolcall', text)
+    assert bool(there.app.sent) is shown
 
 
 def test_only_with_the_key_of_the_chat_apps(there):
@@ -144,14 +203,19 @@ async def test_what_stands_there_is_not_changed_and_the_reason_is_true(there, pu
     assert code == 1 and said.startswith('Not changed: what stands in a chat app cannot be changed from here.') and 'new message' in said
 
 
-def test_what_the_command_says_when_the_app_is_silent(invoke, monkeypatch):  # noqa: F811
+def test_what_the_command_says_of_what_the_app_did(invoke, monkeypatch):  # noqa: F811
     from core.control_requests import result
 
     monkeypatch.setenv('AVIBE_SPEECH_CALL', TURN)
     monkeypatch.setenv('AVIBE_SESSION_ID', SID)
     run, submit = invoke
-    submit.return_value = result({'ok': False, 'code': 'room_not_confirmed', 'app': 'slack'})
-    assert run(SID) == (1, 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.\n')
-    assert submit.call_count == 1
+    for answer, code, line in (
+        ({'ok': False, 'code': 'room_not_confirmed', 'app': 'slack'}, 1, 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.'),
+        ({'ok': False, 'code': 'room_refused', 'app': 'wechat', 'reason': 'chat is closed.'}, 1, 'Not sent: WeChat refused this message (chat is closed).'),
+        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt', 'b.png']}, 0, f'Sent as {SID}/7.\nBut Lark did not take note.txt, b.png.'),
+    ):
+        submit.reset_mock()
+        submit.return_value = result(answer)
+        assert run(SID) == (code, line + '\n') and submit.call_count == 1
 
 

@@ -29,6 +29,7 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
+from modules.im.one_try import ONE_TRY, Once
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
@@ -3201,6 +3202,8 @@ class ConsolidatedMessageDispatcher:
         """
         settings_manager = self.controller.get_settings_manager_for_context(context)
         im_client = self._get_im_client(context)
+        if one_try := ONE_TRY.get():
+            im_client = Once(im_client, one_try)
 
         canonical_type = settings_manager._canonicalize_message_type(message_type or "")
         settings_key = self._get_settings_key(context)
@@ -3231,8 +3234,8 @@ class ConsolidatedMessageDispatcher:
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
-            if context.platform != 'avibe':
-                context = _unseen(context)  # And in a chat app it would look like one.
+        if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
+            context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
         if unheard:
             from core.caller_context import caller_context_from_platform_payload
 
@@ -4415,7 +4418,7 @@ class ConsolidatedMessageDispatcher:
                 try:
                     if delivered_as_attachment:
                         notice = self._t("info.resultDeliveredAsAttachment")
-                    elif primary_message_id is None and display_text:
+                    elif primary_message_id is None and display_text and not one_try:  # Who said it hears it, not the room.
                         notice = self._t("error.resultDeliveryFailed")
                     else:
                         notice = None
@@ -4881,6 +4884,9 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
+        lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
+        if one_try := ONE_TRY.get():
+            lost = one_try.lost_files = [(fl.label or "").strip() or os.path.basename(fl.path) for fl in files]
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
@@ -4888,7 +4894,7 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context)
 
         for fl in files:
-            upload_title = (fl.label or "").strip() or os.path.basename(fl.path)
+            upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
             except FolderTimeout:
@@ -4943,6 +4949,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         title=upload_title,
                     )
+                if upload_result and name in lost:
+                    lost.remove(name)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,

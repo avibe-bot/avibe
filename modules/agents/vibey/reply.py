@@ -15,7 +15,8 @@ from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
 from core.reply_enhancer import process_reply, strip_silent_blocks
-from modules.im.base import RoomNotBound, SendRejected
+from modules.im.base import RoomNotBound
+from modules.im.one_try import refusal
 
 
 def _failure(exc: Exception) -> dict:
@@ -23,18 +24,8 @@ def _failure(exc: Exception) -> dict:
     # Never echo SDK exceptions containing request URLs or headers.
     if isinstance(exc, RoomNotBound):
         return {"ok": False, "code": "not_bound"}
-    response = getattr(exc, "response", None)
-    status = getattr(exc, "status", None) or getattr(response, "status_code", None)
-    if isinstance(exc, SendRejected):
-        reason = str(exc)
-    elif isinstance(status, int) and 400 <= status < 500:
-        detail = response.get("error") if hasattr(response, "get") else None
-        reason = detail or getattr(exc, "text", None) or getattr(exc, "message", None) or f"HTTP {status}"
-    elif status == 200 and hasattr(response, "get") and response.get("error"):
-        reason = response.get("error")  # Slack API rejection in a successful HTTP envelope.
-    else:
-        return {"ok": False, "code": "uncertain"}
-    return {"ok": False, "code": "failed", "reason": str(reason)[:300]}
+    reason = refusal(exc)
+    return {"ok": False, "code": "uncertain"} if reason is None else {"ok": False, "code": "failed", "reason": reason}
 
 
 def _without_broadcast(platform: str, body: str) -> str:

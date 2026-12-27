@@ -153,14 +153,17 @@ def send_room(controller, request) -> dict | None:
     if args.get('queue') or args.get('later'):
         return {'ok': False, 'code': 'room_when', 'address': name}
     params = (call, name, address.answers, args['message'], args['operation_key'])
+    # Where a Turn came from only the Turn at work knows: a thread, a direct chat, or the page.
+    live = getattr(getattr(controller, 'session_turns', None), 'in_flight', {}).get(sid)
+    there = (live.logical_turn_id, live.context.platform) if live and live.context else None
     return _spoken(engine, handle, token, call, args['message'],
                    lambda speech, conn, prepared: speech.speak(
-                       conn, *params, prepared=prepared, reopen=args.get('reopen', False),
+                       conn, *params, prepared=prepared, reopen=args.get('reopen', False), there=there,
                        quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
-                   lambda speech, conn: speech.prior(conn, *params))
+                   lambda speech, conn: speech.prior(conn, *params), live.context if there else None)
 
 
-def _spoken(engine, handle, token, call, text, say, found) -> dict:
+def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict:
     """Words of a foreground command: ``say`` while its call lives, later only ``found``, what it said already."""
     from core import speech
     from core.im_reply import Refused
@@ -178,11 +181,11 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
-            new = [row for row in conn.info[speech.SPOKEN] if row.get('platform', 'avibe') != 'avibe']
+            new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
             if not new and (app := turn_speech.chat_app(conn, call.session_id)) and not speech.is_out(conn, word.message_id):
                 return {'ok': False, 'code': 'room_not_confirmed', 'app': app}
         said = {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
-        return {**said, OUTWARD: new[0]} if new else said
+        return {**said, OUTWARD: (new[0], context)} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
     except Refused:
@@ -194,9 +197,12 @@ async def carry(controller, answer: dict) -> dict:
     from core import speech
     from storage.db import get_cached_sqlite_engine
 
-    row = answer.pop(OUTWARD)
-    if await speech.send_out(controller, get_cached_sqlite_engine(), row):
-        return answer
+    row, context = answer.pop(OUTWARD)
+    word = await speech.send_out(controller, get_cached_sqlite_engine(), row, context)
+    if word.out:
+        return {**answer, **({'app': row['platform'], 'lost_files': word.lost_files} if word.lost_files else {})}
+    if word.refused and not word.silent:
+        return {'ok': False, 'code': 'room_refused', 'app': row['platform'], 'reason': word.refused}
     return {'ok': False, 'code': 'room_not_confirmed', 'app': row['platform']}
 
 

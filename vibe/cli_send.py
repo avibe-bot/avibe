@@ -252,10 +252,13 @@ def _room_refusal_text(
     return None
 
 
+def _app(name: Any) -> str:
+    return {"avibe": "the page", "wechat": "WeChat"}.get(name) or (_safe(name).capitalize() if isinstance(name, str) and name else "the chat app")
+
+
 def _not_confirmed(app: Any) -> int:
     """A chat app gave no clear answer. The word is committed, so sending it again could say it twice."""
-    name = _safe(app).capitalize() if isinstance(app, str) and app else "The chat app"
-    return _error(f"Not certain: {name} did not confirm this message. It may have arrived, so do not send it again.")
+    return _error(f"Not certain: {_app(app)} did not confirm this message. It may have arrived, so do not send it again.")
 
 
 def refusal_text(
@@ -614,6 +617,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         code = payload.get("code", "")
         if code == "room_not_confirmed":
             return _not_confirmed(payload.get("app"))
+        if code == "room_refused":
+            reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
+            return _error(f"Not sent: {_app(payload.get('app'))} refused this message ({reason}).")
         if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
             return _uncertain(later=later, room_address=room_target)
         number: str | int | None = address.answers if address.answers is not None else raw_suffix
@@ -636,6 +642,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
             return _uncertain(later=later, room_address=room_target)
         print(format_sent_echo(room_addr, room_num))
+        if lost := payload.get("lost_files"):
+            print(f"But {_app(payload.get('app'))} did not take {', '.join(_safe(name) for name in lost)}.")
         print_put_away(payload)
         return 0
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
