@@ -131,10 +131,27 @@ def capture(conn, sid, value, *, previous=None):
                         quoted = _render(conn, sid, old, row, None, True)
                         if (quoted.get('selection') or '') == selection:
                             return old
-            span = _place(_fold(text), selection)
-            return dict(message_id=mid, author=row['author'], at=row['created_at'],
-                        version=body.get('revision') if row['author'] == 'agent' else None, span=span, form=2)
+            version, span = body.get('revision') if row['author'] == 'agent' else None, _place(_fold(text), selection)
+            if version and selection and not span:
+                version, span = _earlier(conn, sid, row, version, selection) or (version, None)
+            return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
+
+
+def _earlier(conn, sid, row, version, selection):
+    """The newest version before this one that has these words: he picked them while the partner changed the message.
+
+    The page is not asked which one it showed. Nothing before a withdrawal is looked at.
+    """
+    saved = conn.exec_driver_sql('''SELECT revision, display_json FROM message_revisions
+        WHERE message_id=? AND author_session_id=? AND revision<? ORDER BY revision DESC LIMIT ?''', (row['id'], sid, version, _NEAR)).all()
+    for number, raw in saved:
+        body = json.loads(raw)
+        if body.get('withdrawn'):
+            break
+        if span := _place(_fold(_display(dict(row, content_text=None), body)[0]), selection):
+            return number, span
+    return None
 
 
 def _cut(text):
@@ -223,7 +240,7 @@ def _answered(author, metadata):
     return mid if isinstance(mid, str) else None
 
 
-#: How far back a sentence quoted from another message than the answered one is looked for.
+#: How far back a sentence quoted from another message than the answered one, or from an earlier version, is looked for.
 _NEAR = 20
 _FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
 

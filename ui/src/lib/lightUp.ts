@@ -3,9 +3,10 @@
 const NOT_THE_WORDS = '[data-message-quote], [data-seen-sign], [data-message-beside], .bot-avatar';
 const ONCE = { duration: 1800, easing: 'ease-out', fill: 'forwards' } as const;
 
-/** Where `words` stand in what the bubble shows. Spaces do not count: a line break here is a space there. */
+/** Where `words` stand in what the bubble shows. Spaces do not count: a line break here is a space there. Nor does the
+ *  `#` a chat's name is drawn with, or a `|`, which stands between two cells where the page has only an edge. */
 function find(bubble: HTMLElement, words: string): Range | null {
-  const want = words.replace(/\s+/g, '').replace(/…$/, '');
+  const want = words.replace(/[\s#|]+/g, '').replace(/…$/, '');
   const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => (node.parentElement?.closest(NOT_THE_WORDS) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
@@ -13,7 +14,7 @@ function find(bubble: HTMLElement, words: string): Range | null {
   let text = '';
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     for (let at = 0; at < node.data.length; at += 1) {
-      if (/\s/.test(node.data[at])) continue;
+      if (/[\s#|]/.test(node.data[at])) continue;
       letters.push({ node, at });
       text += node.data[at];
     }

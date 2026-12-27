@@ -11,6 +11,7 @@ import pytest
 from storage import message_deliveries as store, message_quotes
 from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_room_revisions import _call
 from tests.test_rooms import PERSON, here, page  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
@@ -236,6 +237,27 @@ def test_a_mention_is_found_however_it_is_spelled(said, picked, found):
     shown = message_quotes._fold(message_quotes._display({"content_text": said}, {})[0])
     span = message_quotes._place(shown, picked)
     assert (span and shown[span[0]:sum(span)]) == found
+
+
+async def test_words_picked_while_the_partner_changes_them_stay_his(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    _say(owner, here, "How far are you?", "ask")
+    turn = await begin(engine, wakes[-1], "turn_said")
+    _, word = await step(engine, turn, "say", address=here, words="Three tests left.")
+    number = next(row["number"] for row in page(owner, here)["messages"] if row["id"] == word.message_id)
+    for words in ("Two tests left.", "All tests passed."):
+        assert _call(engine, f"{'main' if here == PERSON else here}/{number}", words)["ok"]
+    with engine.connect() as conn:
+        def quoted(picked):
+            ref = message_quotes.capture(conn, here, {"message_id": word.message_id, "text": picked})
+            return ref["version"], message_quotes.heard(conn, here, {message_quotes.KEY: ref})
+
+        assert quoted("tests passed") == (3, "> tests passed")
+        assert quoted("Two tests") == (2, "> Two tests")
+        assert quoted("Three tests left") == (1, "> Three tests left")
+        # Words of no version quote the message as it is, and the page says so before he sends.
+        version, line = quoted("Four tests left")
+        assert version == 3 and line.startswith("> All tests passed.")
 
 
 async def test_a_person_reads_the_name_and_the_partner_whom_it_means(talk, here):  # noqa: F811
