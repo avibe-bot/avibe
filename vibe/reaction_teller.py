@@ -53,16 +53,19 @@ class ReactionTeller:
                 pass
 
     async def tell(self) -> float | None:
+        told, wait = await asyncio.to_thread(self._due)
+        await self.dispatch(told)
+        return wait
+
+    async def dispatch(self, told: list[dict]) -> None:
         from vibe import internal_client
 
-        told, wait = await asyncio.to_thread(self._due)
         for delivery in told:
             try:
                 await internal_client.dispatch_async({"session_id": delivery["session_id"], "user_message_id": delivery["id"]})
             except Exception as exc:
                 # It is a durable input by now, and the controller's recovery takes it.
                 logger.warning("Wake unconfirmed for the reaction %s: %s", delivery["id"], type(exc).__name__)
-        return wait
 
     def _due(self) -> tuple[list[dict], float | None]:
         engine = self._engine()

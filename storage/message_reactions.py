@@ -45,6 +45,10 @@ def on_words(who: str, nth: int, letters: str) -> str:
     return f"{who}{_ON}{nth}:{sha256(letters.encode()).hexdigest()[:16]}"
 
 
+def is_on_words(key: str) -> bool:
+    return _ON in key
+
+
 def whose(key: str) -> str:
     return key.partition(_ON)[0]
 
