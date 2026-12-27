@@ -187,8 +187,9 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
 #: On a step that only said something in a room of this Session. It can be read there, so no reader of Activity counts or
 #: shows it.
 OWN_WORDS = "own_words"
-#: How ``vibe send`` answers a change that was made (``vibe/cli_send.py``). A changed word has no record that names its call.
-_DONE = re.compile(r"^(?:Sent as |Changed )|^\S+ (?:is on \S+|says that already)", re.M)
+#: How ``vibe send`` answers what was done (``vibe/cli_send.py``). A changed word has no record that names its call. With the
+#: number, since a refusal gives the words back, and a line of those can begin with "Changed" too.
+_DONE = re.compile(r"^(?:Sent as|Changed) \S+/[0-9]+\b|^\S+ is on \S+/[0-9]+\b|^\S+/[0-9]+ says that already", re.M)
 
 
 def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:

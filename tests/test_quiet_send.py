@@ -127,7 +127,7 @@ async def test_a_sending_that_failed_or_went_to_somebody_else_stays(chat):
     topic = create(owner, "main")
     tid = await begin(engine, wakes[-1])
     await call(engine, tid, says("main/99"), told="Not sent: 99 is not a message of this chat.")
-    await call(engine, tid, f"vibe send --edit {topic}/9 <<'M'\nbetter\nM", told="Not changed: the user has written below it.")
+    await call(engine, tid, f"vibe send --edit {topic}/9 <<'M'\nbetter\nM", told="Not changed: the user has written below it. Your words:\nSent as agreed.\nChanged the plan, it is on time.")
     await call(engine, tid, "vibe send --react 🦖 main/1", told="No emoji put there: that emoji is not in the set the page can show.")
     await call(engine, tid, says("product"), told="Sent as product/12.")
     await call(engine, tid, says("sesk8m4q2p7x"), told="Sent as sesk8m4q2p7x/12.")
