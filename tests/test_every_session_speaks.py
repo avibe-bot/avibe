@@ -108,13 +108,13 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert end(engine, tid)
     tid, _, told = await turn('second')
     assert not told and end(engine, tid)
-    # Nobody hears it twice, also not when the key was off in between.
+    # Where the final message was shown again for a while, it is news again.
     switch(False)
     tid, _, told = await turn('off')
     assert not told and end(engine, tid)
     switch(True)
     tid, _, told = await turn('on')
-    assert not told and end(engine, tid)
+    assert told and end(engine, tid)
 
 
 @pytest.mark.parametrize('how', ['refused', 'stopped'])
@@ -251,9 +251,9 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
     after = await begin(engine, wakes[-1], 'turn_after')
     assert [(row['author'], row['text']) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']] == [
         ('user', 'What is left?'), ('agent', 'Two things.'), ('user', 'And now?')]
-    with engine.connect() as conn:  # The next one is a Turn as before, and what is said there has no number.
+    with engine.connect() as conn:  # The next one is a Turn as before, and with the key what is said there loses its number.
         assert not turn_speech.marked(conn, after)
-        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
+        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
 
 
 def test_the_internal_door(chat):

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from core import session_plans as plans
+from storage import topic_list_setting
 from storage import message_deliveries
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -479,7 +480,7 @@ def test_with_the_key_off_no_input_changes_for_a_plan_that_stands(write, talk, o
 
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, SID, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
         turn_speech.set_slip(conn, on)
     here = create(owner, 'main')
     with engine.begin() as conn:
@@ -520,7 +521,7 @@ def test_his_message_never_hangs_on_a_plan(write, talk, monkeypatch, fault):  # 
 
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, SID, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
         turn_speech.set_slip(conn, True)
     here = create(owner, 'main')
     with engine.begin() as conn:
@@ -552,7 +553,7 @@ def test_an_old_answer_on_its_way_and_the_clock_never_share_a_plan(write, talk):
 
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        turn_speech.set_enabled(conn, SID, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
         turn_speech.set_slip(conn, True)
     here = create(owner, 'main')
     with engine.begin() as conn:
