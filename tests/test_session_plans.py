@@ -147,7 +147,7 @@ def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
     assert datetime.fromisoformat(ask['run_at']) == NOW + timedelta(days=7) and ask['patient'] and not both.get('patient')
     assert plans.shown(ask, zone=SHANGHAI) == f'"ask" after sesk8m4q2p7x/{number}'
     assert plans.shown(both, zone=SHANGHAI) == f'"both" 12-28 10:00 or after sesk8m4q2p7x/{number}'
-    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00; no answer came]'
+    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00, not by the user, no answer came]'
 
 
 @pytest.mark.parametrize('plan,why', [
@@ -297,7 +297,7 @@ def _accepts(engine, ids):
         plans.take_over(conn, SID, list(ids), 'msg_merged')
 
 
-TELL, ORDER = '[Next, written by you 12-27 11:00]\nTell him\n', '[Next, written by you 12-27 11:00]\nThen order it\n'
+TELL, ORDER = '[Next, written by you 12-27 11:00, not by the user]\nTell him\n', '[Next, written by you 12-27 11:00, not by the user]\nThen order it\n'
 
 
 def test_every_plan_of_an_answer_comes_before_it_and_only_there(write):
@@ -317,7 +317,7 @@ def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write)
     answer.accept('dlv_answer')
     [ask] = write.standing().values()  # It comes now, as its own Task, with its own rights.
     assert datetime.fromisoformat(ask['run_at']) <= datetime.now(timezone.utc) and ask['of']['sub'] == 'm1'
-    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00; the answer came]'
+    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00, not by the user, the answer came]'
     assert answer.again('msg_merged') == [TELL]
 
 
@@ -611,3 +611,13 @@ async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):
     finally:
         real.scheduler.shutdown(wait=False)
     assert grace == {plan.id: None, other.id: 300}
+
+
+@pytest.mark.parametrize('by,slip,plan', [
+    (SID, False, 'now'), ('ses_product', False, None), (None, False, None), (SID, True, 'before'), (None, True, 'before')])
+def test_a_plan_somebody_else_changed_is_no_plan_of_its_own(by, slip, plan):
+    """Its header would say that the Session wrote these words, and that the user did not."""
+    metadata = {plans.PLAN: {'name': 'x', 'written_at': 'before'}, 'other': 1}
+    plans.reworded(metadata, SID, by=by, slip=slip)
+    assert metadata['words']['by'] == by and metadata['other'] == 1
+    assert metadata.get(plans.PLAN) == (plan and {'name': 'x', 'written_at': metadata['words']['at'] if plan == 'now' else plan})

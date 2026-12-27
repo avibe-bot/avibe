@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from core import internal_server
+from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
 from core.bots import BotService
 from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.handlers.message_handler import MessageHandler
@@ -104,10 +105,10 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 accepted_pairs.extend(pairs)
                 request = manager._steer.await_args.args[1]
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
-                assert f"[Harness: message from {sender}/{payload['run']['number']}]" in rendered
-                assert ("[No reply needed. If you do not do it, tell the sender.]" in rendered) == ("--no-reply" in flags)
-                if "--no-reply" not in flags:
-                    assert f"`vibe send {sender}/{payload['run']['number']} <<'MSG_END'`" in rendered
+                quiet = "--no-reply" in flags
+                assert rendered.splitlines()[:2] == [
+                    f"[Harness: message from {sender}/{payload['run']['number']}{', no reply needed' if quiet else ', write back when done'}]",
+                    NO_REPLY_HOW if quiet else WRITE_BACK_HOW]
         assert run["metadata"]["callback_mode"] == "failure"
         if not busy:
             manager._start_persisted_turn.assert_awaited_once()

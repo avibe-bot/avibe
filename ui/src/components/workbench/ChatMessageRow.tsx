@@ -51,6 +51,8 @@ import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { MessageQuote } from './MessageQuote';
+import type { Passage } from '../../lib/letters';
+import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
 import {
@@ -259,7 +261,7 @@ export type MessageRowProps = {
   /** He taps an emoji that stands on the message. */
   onReact?: MessageDeeds['onReact'];
   /** Go from this message to the one it quotes, and to the words there. */
-  onOpenQuote?: (messageId: string, quotedId: string, words?: string) => void;
+  onOpenQuote?: (messageId: string, quotedId: string, words?: string, exact?: Passage) => void;
   /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
   seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
@@ -631,6 +633,13 @@ const MessageRowInner = memo(function MessageRowInner({
     (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.shown ?? sentence.text),
     [message.id, onOpenQuote],
   );
+  const passages = useMemo(() => (isUser ? markedPassages(message.text ?? '', message.passages) : undefined), [isUser, message.text, message.passages]);
+  const openPassage = useCallback(
+    ({ message_id, words, source, nth }: MarkedPassage) => (
+      onOpenQuote?.(message.id, message_id, words, nth === undefined ? undefined : { text: source ?? words, nth })
+    ),
+    [message.id, onOpenQuote],
+  );
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
@@ -660,6 +669,8 @@ const MessageRowInner = memo(function MessageRowInner({
       stableBlocks={isAgentRevisionEligible}
       sentences={sentences}
       onOpenSentence={openSentence}
+      passages={passages}
+      onOpenPassage={onOpenQuote ? openPassage : undefined}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -684,7 +695,8 @@ const MessageRowInner = memo(function MessageRowInner({
           : 'opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100',
       )}
     >
-      <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
+      {/* One that was changed and went to the end stands there since then. */}
+      <span className="whitespace-nowrap">{formatLocalDateTime((agentAuthored && message.delivered_at) || message.created_at)}</span>
       {!isWithdrawn && resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
     </span>
   );

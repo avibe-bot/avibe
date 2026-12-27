@@ -123,6 +123,8 @@ from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
+#: On an input: what Avibe said above it that is not said again while the model sees it (``storage.in_sight``).
+HEADER_SAID = "header_said"
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
 # the row carries its outcome, as the other backends' terminal rows do. A final with
 # nothing to show (a silent reply) is the hidden response type ``assistant``: context,
@@ -416,11 +418,13 @@ class SQLiteTranscriptStore:
                     "files": [list(item) for item in rendered.files],
                     **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
                     **({"quoted_body": True} if rendered.quoted_body else {}),
+                    **({"line": rendered.line, "letters": list(rendered.letters)} if rendered.letters else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the
                 # switch marker, so its host context cannot be rebuilt on retry.
                 render["handoff_chars"] = rendered.handoff_chars
+            said = {HEADER_SAID: list(rendered.said)} if rendered is not None and rendered.said else {}
             active_message = message
             active_model = model
             alt_models = [model]
@@ -444,45 +448,42 @@ class SQLiteTranscriptStore:
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                         )
                         alt_models.append(active_model)
-            from storage.agent_session_rows import is_bot_session_id
+            is_first = False
+            try:
+                from storage import turn_speech
 
-            if is_bot_session_id(session_id):
+                first_fn = getattr(turn_speech, "first_input", None)
+                is_first = bool(callable(first_fn) and first_fn(conn, message_id))
+            except ImportError:
                 is_first = False
-                try:
-                    from storage import turn_speech
+            except Exception:
+                import logging
 
-                    first_fn = getattr(turn_speech, "first_input", None)
-                    is_first = bool(callable(first_fn) and first_fn(conn, message_id))
-                except ImportError:
-                    is_first = False
-                except Exception:
-                    import logging
+                logging.getLogger(__name__).warning(
+                    "Could not read first_input for %s", message_id, exc_info=True
+                )
+            if is_first:
+                from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
 
-                    logging.getLogger(__name__).warning(
-                        "Could not read first_input for %s", message_id, exc_info=True
+                if (
+                    render
+                    and isinstance(render.get("header"), str)
+                    and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
+                ):
+                    render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
+                if render.get("handoff_chars"):
+                    render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
+                base_with_transition = stamp_speaking_transition(message)
+                active_message = stamp_speaking_transition(active_message)
+                active_model = _canonical(
+                    {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
+                )
+                alt_models.append(
+                    _canonical(
+                        {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
                     )
-                if is_first:
-                    from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
-
-                    if (
-                        render
-                        and isinstance(render.get("header"), str)
-                        and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
-                    ):
-                        render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
-                    if render.get("handoff_chars"):
-                        render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
-                    base_with_transition = stamp_speaking_transition(message)
-                    active_message = stamp_speaking_transition(active_message)
-                    active_model = _canonical(
-                        {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
-                    )
-                    alt_models.append(
-                        _canonical(
-                            {"version": PAYLOAD_VERSION, "message": message_to_dict(base_with_transition)}, "input"
-                        )
-                    )
-                    alt_models.append(active_model)
+                )
+                alt_models.append(active_model)
             if seq is not None:
                 # A replay may supply the decoded canonical message, without transient render bookkeeping.
                 if render and render != meta.get("carry_render"):
@@ -503,7 +504,7 @@ class SQLiteTranscriptStore:
                 messages.update()
                 .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
                 .values(context_seq=seq, content_json=json.dumps({**content, "model": active_model}), updated_at=utc_now_iso_z(timespec="microseconds"),
-                        **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+                        **({"metadata_json": json.dumps({**meta, **({"carry_render": render} if render else {}), **said})} if render or said else {}))
             )
             return ContextEntry(
                 session_id, seq, "input", message_id, message=active_message,

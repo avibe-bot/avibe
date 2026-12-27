@@ -15,9 +15,9 @@ import logging
 
 from sqlalchemy.engine import Connection
 
+from core.first_prompt import first_words
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from core.reaction_emojis import AT_HAND, known
-from core.revision_reply_lines import first_line_quote
 from storage import message_deliveries as deliveries, message_quotes, message_reactions as reactions
 from storage.agent_session_rows import is_bot_session
 from storage.messages_service import canonical_message_timestamp
@@ -187,7 +187,7 @@ def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str 
         there = reactions.place(message_quotes.places(shown), mark)
         which = message_quotes.which(shown, *there, mark["nth"], mark["of"]) if there else ""
         return f"The user {done} \"{mark['text'].replace(chr(34), chr(39))}\"{which} in {message}."
-    words = first_line_quote(message_quotes.shown(row))
+    words = first_words(message_quotes.shown(row))
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 
 

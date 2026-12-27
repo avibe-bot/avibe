@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from core.agent_input import (
+    WRITE_BACK_HOW,
     HARNESS_SOURCE_FIELDS,
     AgentInputMetadata,
     harness_hint,
@@ -341,8 +342,8 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
         "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
-        "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)\n"
-        "  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet\n"
+        "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
+        "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"
         "  --text-file FILE  read the text from a UTF-8 file instead\n"
         "  --no-reply        no answer and no read receipt wanted\n"
         "  --when now        joins the running Turn, or starts one (default)\n"
@@ -462,7 +463,7 @@ def test_numbered_headers_and_existing_labels_match_words(spec, expected_header)
 
 
 def test_merged_numbered_headers_keep_fields_and_report_hint():
-    for key in ("message_number", "answers", "message_sender", "failed_message_number", "failed_message_target"):
+    for key in ("message_number", "answers", "answers_words", "message_sender", "failed_message_number", "failed_message_target", "failed_message_words"):
         assert key in HARNESS_SOURCE_FIELDS
 
     first = {
@@ -479,20 +480,20 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     }
     kept = [{k: s[k] for k in HARNESS_SOURCE_FIELDS if s.get(k) is not None} for s in (first, second, third)]
     label = harness_label({"harness_sources": [harness_source(s) for s in kept]})
-    hint = harness_hint(kept[0], receiver="ses_target")
+    hints = [harness_hint(spec, receiver="ses_target") for spec in kept]
     now = datetime(2026, 12, 24, 1, 12, 0, tzinfo=timezone.utc)
-    rendered = AgentInputMetadata(harness_source=label, harness_hints=(hint,)).render(
+    rendered = AgentInputMetadata(
+        harness_source=label, harness_hints=tuple(filter(None, hints)),
+        harness_members=tuple((harness_source(spec), hint, "") for spec, hint in zip(kept, hints)),
+    ).render(
         "The build is done.", SimpleNamespace(include_time_info=True, include_user_info=False), now=now,
     )
     assert rendered.splitlines()[0] == (
-        "[Harness: message from product/50414; "
-        "message from sesr3l8q5w2n7/50415, answers your 50412; "
-        "message 50416 from the CLI]"
+        "[Harness: message from product/50414, write back when done; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412, write back when done; "
+        "message 50416 from the CLI, 2026-12-24 01:12 UTC+00:00]"
     )
-    assert rendered.splitlines()[1] == (
-        "[Write back with `vibe send product/50414 <<'MSG_END'` when the work is done, when you need a decision, "
-        "or when a problem changes the plan; not for progress.]"
-    )
+    assert rendered.splitlines()[1] == WRITE_BACK_HOW
 
 
 def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
@@ -637,7 +638,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     ("stopped", "this Turn was stopped.", False),
     ("not_yours", "topk7m2x9qf4c/7 is not a message of yours to the user.", False),
     ("frozen", "the user has written below it.", True),
-    ("superseded", "it is not your latest message there any more.", True),
+    ("superseded", "it can no longer be changed.", True),
     ("disabled", "topics are turned off in this Avibe, and changing a message with them.", False),
     ("im_not_editable", "this Turn has input from a chat app, and what you said in the main chat may stand there too.", True),
     ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", True),

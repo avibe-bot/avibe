@@ -643,15 +643,15 @@ describe('locked voice surface GPU glow', () => {
   });
 });
 
-describe('readHeldRevision wiring into hold-to-talk', () => {
-  it('forwards readHeldRevision through useHoldToTalk.sendMetadata and omits it when readHeldRevision is unset', async () => {
+describe('readHeldRevisions wiring into hold-to-talk', () => {
+  it('forwards readHeldRevisions through useHoldToTalk.sendMetadata and omits it when readHeldRevisions is unset', async () => {
     const onSend = vi.fn(() => true);
     const { rerender } = renderComposer({ onSend });
     await asrAvailable();
     expect(hookMock.options!.sendMetadata).toBeUndefined();
 
     let held: { message_id: string; revision: number } | null = { message_id: 'm1', revision: 1 };
-    rerender(view({ onSend, readHeldRevision: () => held }));
+    rerender(view({ onSend, readHeldRevisions: () => held && { held_revision: held } }));
     expect(hookMock.options!.sendMetadata?.()).toEqual({
       held_revision: { message_id: 'm1', revision: 1 },
     });
@@ -672,11 +672,11 @@ describe('readHeldRevision wiring into hold-to-talk', () => {
     });
   });
 
-  it('swallows a throwing readHeldRevision so a hold press still sends its words without held_revision', async () => {
+  it('swallows a throwing readHeldRevisions so a hold press still sends its words without held_revision', async () => {
     const onSend = vi.fn(() => true);
     renderComposer({
       onSend,
-      readHeldRevision: () => {
+      readHeldRevisions: () => {
         throw new Error('boom');
       },
     });

@@ -592,3 +592,29 @@ async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, 
     assert result["ok"] is True, result
     assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
     assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
+
+
+async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, session, manager):
+    from core.agent_input import NO_REPLY_HOW, VOICE_HOW
+    from storage import in_sight
+    from storage.carry_members import RenderedInput
+
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    transcript = SQLiteTranscriptStore(engine)
+
+    async def turn(body, said=()):
+        await transcript.consume_input(session, _input(engine, session, body), RenderedInput((text(body),), header=body, said=said))
+        await transcript.append_response(session, assistant("ok"), final=True)
+
+    await turn("one")
+    point = _save(engine, session)
+    await turn("two", (VOICE_HOW,))
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == (VOICE_HOW,)
+    await service._return_to_point(manager, session, point, save_present=True)
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == ()
+    await turn("three", (NO_REPLY_HOW,))
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == (NO_REPLY_HOW,)

@@ -5302,11 +5302,13 @@ class ScheduledTaskService:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
                 from core.send_address import sender_address
+                from storage.agent_messages import first_words_of
 
                 target = run["session_id"]
                 if sqlite_store := self.request_store.sqlite_backend:
                     with sqlite_store.engine.connect() as conn:
                         target = sender_address(conn, target)
+                        callback_metadata["failed_message_words"] = first_words_of(conn, run_metadata["message_number"])
                 callback_metadata["failed_message_target"] = target
                 callback_metadata["failed_message_number"] = run_metadata["message_number"]
             # No callback was asked for on a failure-only Run. An explicit
@@ -8961,8 +8963,8 @@ class ScheduledTaskService:
                 ),
                 "source_kind": source_kind,
                 "source_actor": source_actor,
-                **{key: metadata[key] for key in ("message_number", "message_sender", "answers",
-                                                 "failed_message_number", "failed_message_target")
+                **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
+                                                 "failed_message_number", "failed_message_target", "failed_message_words")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),

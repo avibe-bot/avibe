@@ -1137,6 +1137,8 @@ class VibeyAgent(BaseAgent):
             message_id, bot_im, person = await asyncio.to_thread(self._attempt_leader, request.attempt_id, run.turn_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
+            if not await asyncio.to_thread(self._may_join, request.attempt_id, run.turn_id):
+                return steer_result(SteerOutcome.REFUSED, reason="waits_for_final_message")
             # A first binding can arrive after this Turn froze its tools and trust rule.
             # Refuse before admission so the normal queue starts a fresh Turn instead.
             if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
@@ -2511,21 +2513,24 @@ class VibeyAgent(BaseAgent):
             body = "\n".join([body, "", "[User Attachments]", *listed]) if body.strip() else "\n".join(
                 ["[User Attachments]", *listed]
             )
-        rendered = self.render_input(body, metadata)
+        if metadata is not None:
+            metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
+        composed = self.compose_input(body, metadata)
+        rendered = composed.text
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
         unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
-        if outcomes or unnumbered_room or (metadata and (metadata.harness_source or handoff or quotes_body)):
-            from core.agent_input import quote_forged_headers
+        if outcomes or metadata:
             from storage.carry_members import RenderedInput
 
-            rendered_body = quote_forged_headers(body) if quotes_body else body
-            header = rendered.removesuffix(rendered_body)
             return RenderedInput(
                 tuple(content),
-                header=header,
-                handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
+                header=composed.header,
+                handoff_chars=len(handoff) if composed.header.startswith(handoff + "\n\n") else 0,
+                line=composed.line,
+                letters=metadata.letters() if metadata else (),
+                said=composed.said,
                 body_text_block=bool(rendered or not images),
                 files=tuple(outcomes),
                 image_lines=tuple(image_lines),
@@ -2533,6 +2538,17 @@ class VibeyAgent(BaseAgent):
                 unnumbered_room_header=unnumbered_room,
             )
         return UserMessage(content=tuple(content))
+
+    def _said_in_sight(self, session_id: str) -> tuple[str, ...]:
+        """What need not be said again above an input. Without an answer everything is said."""
+        from storage import in_sight
+
+        try:
+            with self._engine.connect() as conn:
+                return in_sight.said(conn, session_id)
+        except Exception:
+            logger.warning("Could not read what Session=%s still sees", session_id, exc_info=True)
+            return ()
 
     def _committed_display(self, message: AssistantMessage, *, final: bool, replied: bool = False) -> str:
         # The row is queryable even before dispatch (or if delivery fails). Hide
@@ -2653,12 +2669,12 @@ class VibeyAgent(BaseAgent):
                 cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
             topics = slip = False
-            if speaks_by_send and bot is not None:
+            if speaks_by_send:
                 tid = (context.platform_specific or {}).get("turn_token")
                 with self._engine.connect() as conn:
-                    topics = topic_list_setting.enabled(conn)
+                    topics = bot is not None and topic_list_setting.enabled(conn)
                     slip = (turn_speech.facts(conn, tid).get("slip") is True if tid
-                            else "slip" in turn_speech.snapshot(conn, bot.session_id, BACKEND))
+                            else "slip" in turn_speech.snapshot(conn, bot.session_id, BACKEND) if bot is not None else turn_speech.slip_enabled(conn))
             return build_system_prompt_blocks(
                 bot=bot,
                 agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
@@ -3282,6 +3298,10 @@ class VibeyAgent(BaseAgent):
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id) if attempt_id else []
             return (str(rows[0]['id']), *self._sender(conn, rows[0])) if rows else (None, False, False)
+
+    def _may_join(self, attempt_id: str, turn_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return turn_speech.may_join(conn, turn_id, [str(row["id"]) for row in delivery_store.attempt_deliveries(conn, attempt_id)])
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

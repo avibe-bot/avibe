@@ -11,6 +11,7 @@ from sqlalchemy import insert, literal
 from sqlalchemy.engine import Connection
 
 from core import internal_server
+from core.agent_input import VOICE_HOW
 from core.handlers.message_handler import MessageHandler
 from modules.agents.codex.agent import CodexAgent
 from storage import input_origins, message_deliveries, messages_service
@@ -28,14 +29,14 @@ from vibe.input_source import resolve_input
 
 @pytest.mark.parametrize('registered', [False, True], ids=['local-or-hint', 'authenticated-remote'])
 @pytest.mark.parametrize(('hint', 'surface', 'expected'), [
-    ('iphone_app', None, 'iphone_app; surface=main; evidence=hint'),
-    ('mac_app', None, 'mac_app; surface=main; evidence=hint'),
-    ('mac_app', 'mini', 'mac_app; surface=mini; evidence=hint'),
-    ('browser', None, 'browser; surface=main; evidence=hint'),
-    ('mac_app', 'notification_reply', 'mac_app; surface=notification_reply; evidence=hint'),
-    ('mac_app', 'ask_vibey', 'mac_app; surface=ask_vibey; evidence=hint'),
-    (None, None, 'unknown'),
-    ('forged', ['mini'], 'unknown'),
+    ('iphone_app', None, 'iphone_app, evidence=hint'),
+    ('mac_app', None, 'mac_app, evidence=hint'),
+    ('mac_app', 'mini', 'mac_app, surface=mini, evidence=hint'),
+    ('browser', None, 'browser, evidence=hint'),
+    ('mac_app', 'notification_reply', 'mac_app, surface=notification_reply, evidence=hint'),
+    ('mac_app', 'ask_vibey', 'mac_app, surface=ask_vibey, evidence=hint'),
+    (None, None, None),
+    ('forged', ['mini'], None),
 ])
 def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, expected, registered, room):  # noqa: F811
     """MESSAGE-DELIVERY-341, MESSAGE-DELIVERY-343: presentation and `here` survive separately."""
@@ -49,7 +50,7 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
                 login_role='owner', device_id='private-id', identity_source='installation',
                 signed_in_at=now, last_active_at=now, cookie_exp=now+600, expires_at=now+600, kind=kind,
             ))
-        expected = expected.removesuffix('; evidence=hint')
+        expected = expected.removesuffix(', evidence=hint')
 
     def authenticated_source(conn, **kwargs):
         if registered:
@@ -116,13 +117,9 @@ def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origi
         assert origins[0].here == here
     assert 'private-id' not in response.text
     heard = inputs[0]['text']
-    if sid != person:
-        line, heard = heard.split('\n', 1)
-        assert line == f'[Topic {sid} "语音卡片"]'
-    assert heard == (
-        '[Input: voice dictation; may contain speech-recognition errors]\n'
-        f'[Source: {expected}]\n看看发布'
-    )
+    line = ', '.join(filter(None, (expected, 'voice')))
+    line = f'[Topic {sid} "语音卡片", {line}]' if sid != person else f'[Input: {line}]'
+    assert heard == f'{line}\n{VOICE_HOW}\n看看发布'
     with create_sqlite_engine().connect() as conn:
         rows = messages_service.list_session_messages(conn, session_id=sid, types=('user',))['messages']
     assert rows[0]['text'] == '看看发布'
@@ -185,7 +182,7 @@ def test_optional_input_origin_cannot_break_workbench_chat(isolated_state, monke
         monkeypatch.setattr(message_deliveries, 'delivery_input_device', lambda *_: fail())
 
     _assert_workbench_turn(
-        sid, 'browser', None, 'iphone_app; surface=main', fixture_source,
+        sid, 'browser', None, 'iphone_app', fixture_source,
         here=None, origin_failed=fault == 'stored-origin',
     )
     assert injected == [fault]
@@ -253,7 +250,7 @@ def test_im_native_consumer_uses_transport(platform):
     metadata = asyncio.run(MessageHandler.prepare_input_metadata(handler, context, human=True))
     backend = SimpleNamespace(controller=None, config=SimpleNamespace(include_user_info=False, include_time_info=False))
     backend.render_input = lambda text, facts: BaseAgent.render_input(backend, text, facts)
-    assert CodexAgent._build_native_input(backend, 'hello', [], metadata)[0]['text'] == f'[Source: im:{platform}]\nhello'
+    assert CodexAgent._build_native_input(backend, 'hello', [], metadata)[0]['text'] == f'[Input: im:{platform}]\nhello'
 
 
 def test_queue_batch_identity_preserves_each_terminal():

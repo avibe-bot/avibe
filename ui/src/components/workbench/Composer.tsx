@@ -66,7 +66,6 @@ import {
 } from '../../lib/voiceRuntimeLoader';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from '../../lib/voiceContext';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
-import type { HeldRevision } from '../../lib/messageRevision';
 import { readDraftInputSurface, writeDraftInputSurface, type DraftInputSurface } from '../../lib/draftInputSurface';
 import {
   ComposerHoldCard,
@@ -544,10 +543,10 @@ export interface ComposerProps {
    *  message), read when a dictation starts (a tap, ⌥Z, or a hold) and sent to recognition.
    *  Surfaces without a conversation leave it unset. */
   readVoiceContext?: () => VoiceContextSource;
-  /** The newest Bot message revision this surface holds right now: read at the press for
+  /** The Bot message revisions this surface holds right now, as metadata of a send: read at the press for
    *  hold-to-talk and at the Send tap for a kept voice take. Surfaces showing no messages
    *  (such as the main-Bot home) leave it unset. */
-  readHeldRevision?: () => HeldRevision | null;
+  readHeldRevisions?: () => Record<string, unknown> | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -569,6 +568,11 @@ export interface ComposerHandle {
    *  with a separating space when the composer is non-empty. No-op when the
    *  mention editor isn't active (the plain-textarea home composer). */
   appendText: (text: string) => void;
+  /** Put text at the cursor, as if he had typed it, with a space where two words
+   *  would run together; words he has selected stay. The text that stood before it,
+   *  or null, changing nothing, while voice capture owns the draft or without the
+   *  mention editor (the plain-textarea home composer). */
+  insertText: (text: string) => { before: string; after: string } | null;
   /** Append text on its own line after whatever is already there (typed text
    *  and staged attachments stay), then focus with the caret at the end. It
    *  never sends. False while voice capture owns the draft. */
@@ -648,7 +652,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchAgents,
   onSearchSessions,
   readVoiceContext,
-  readHeldRevision,
+  readHeldRevisions,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -1860,14 +1864,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   );
   const readHoldSendMetadata = (): Record<string, unknown> | undefined => {
     try {
-      const held = readHeldRevision?.();
-      return held ? { held_revision: held } : undefined;
+      return readHeldRevisions?.() ?? undefined;
     } catch {
       return undefined;
     }
   };
   const hold = useHoldToTalk({
-    sendMetadata: readHeldRevision ? readHoldSendMetadata : undefined,
+    sendMetadata: readHeldRevisions ? readHoldSendMetadata : undefined,
     send: async (text: string, metadata: VoiceMessageMetadata) => {
       // One send at a time, typed or spoken: the staged files go with exactly one message.
       if (pendingRef.current) return false;
@@ -2219,6 +2222,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (voiceDraftLocked()) return;
       if (useMentions) mentionRef.current?.append(text);
       else appendPlain(text, ' ');
+    },
+    insertText: (text: string) => {
+      const at = voiceDraftLocked() ? undefined : mentionRef.current?.captureSelection();
+      return at && mentionRef.current!.replaceSelection({ ...at, start: at.end }, text) ? { before: at.text.slice(0, at.end), after: at.text.slice(at.end) } : null;
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;
@@ -2782,7 +2789,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         target: voiceKeepTarget,
         onInsert: insertKeptVoiceText,
         onSend: sendKeptVoiceText,
-        ...(readHeldRevision ? { readSendMetadata: readHoldSendMetadata } : {}),
+        ...(readHeldRevisions ? { readSendMetadata: readHoldSendMetadata } : {}),
       }}
     />
   );

@@ -12,7 +12,7 @@ from core.audio_asr import (
     append_audio_transcripts_to_message,
     format_audio_transcript_echo,
 )
-from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, is_voice_input, is_workbench_owner
+from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, harness_members, is_voice_input, is_workbench_owner
 from core.input_source import IM_PLATFORMS, source_label
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
@@ -1750,7 +1750,7 @@ class MessageHandler(BaseHandler):
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
-            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
+            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
                                       speaks_by_send=spec.get('speaks_by_send') is True,
                                       plans=tuple(spec.get('plan_lines') or ()),
                                       system_authored=spec.get('system_authored_input') is True)
@@ -1769,7 +1769,7 @@ class MessageHandler(BaseHandler):
             room=spec.get("room_input"),
             plans=tuple(spec.get("plan_lines") or ()),
             ticked=tuple(spec.get("ticked_lines") or ()),
-            quoted=spec.get("quoted_words"),
+            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )
 

@@ -7293,7 +7293,7 @@
       "onWords": "{{emoji}} {{words}}",
       "more": "More emojis",
       "failed": "The emoji was not saved. Try again.",
-      "changed": "This message has just changed. Read it first."
+      "changed": "This message just changed. Read it first."
     },
     "quote": {
       "withdrawn": "Taken back",
@@ -10593,7 +10593,10 @@
     "unreadCount": "{{count}} unread",
     "summary": {
       "image": "Image",
-      "imageNamed": "Image: {{name}}"
+      "imageNamed": "Image: {{name}}",
+      "annotation": "Annotation",
+      "you": "You: {{words}}",
+      "person": "{{name}}: {{words}}"
     },
     "ended": "Topic ended",
     "endedPlaceholder": "Write here and the topic comes back",

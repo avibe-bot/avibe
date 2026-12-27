@@ -131,6 +131,31 @@ def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
         assert "<silent>" not in note
 
 
+@pytest.mark.parametrize("kind,marked", [("cli", False), ("agent", True)])
+def test_who_reads_the_final_message_still_gets_one_after_the_quota(callers, kind, marked):
+    """A script has no address: its work goes on in a Turn that shows its final message, and is told nothing else."""
+    from storage import topic_list_setting, turn_speech
+
+    h = callers
+    with h.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        turn_speech.set_every_session(conn, True)
+    asked = dispatch(h, sync=True)
+    if kind == "cli":
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == asked.id).values(source_kind="cli", source_actor=None))
+    cut(h, _accept(h, asked, finish=False))
+    trial = claim(h)
+    with h.engine.connect() as conn:
+        assert turn_speech.marked(conn, trial) is marked
+        note = store.get_turn(conn, trial)["dispatch_text"]
+    assert ("send nothing" in note) is marked and ("output only `<silent>reason</silent>`" in note) is not marked, note
+    accept(h, trial)
+    finish(h, trial)
+    if not marked:
+        assert h.requests.get_run(asked.id)["result_text"] == "successor reply"
+
+
 def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
     h = callers
     run = dispatch(h)
