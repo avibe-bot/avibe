@@ -1117,19 +1117,24 @@ def test_scope_bot_patch_requires_web_owner(management_http):
     agents = VibeAgentStore()
     agents.ensure_main_bot_agent()
     agents.close()
-    owner, member = management_http("owner"), management_http("member")
+    owner, member, viewer = management_http("owner"), management_http("member"), management_http("viewer")
     path = "/api/settings/scope"
     body = {
         "platform": "telegram", "scope": "channel", "id": "chat", "expected_agent_name": None,
         "changes": {"routing": {"bot_handle": "main"}, "require_bind": False},
     }
+    member_body = {**body, "changes": {"routing": {"bot_handle": "main"}}}
+    assert viewer("PATCH", path, payload=member_body).status_code == 403
+    # Member cannot bind a Bot while disabling require_bind.
     assert member("PATCH", path, payload=body).status_code == 403
     missing = owner("PATCH", path, payload={**body, "changes": {"routing": {"bot_handle": "missing"}}})
     assert missing.status_code == 400 and missing.get_json()["code"] == "bot_not_found"
-    saved = owner("PATCH", path, payload=body).get_json()
-    assert saved["settings"]["bot_available"] is True and "needs_new_session" not in saved
+    saved = member("PATCH", path, payload=member_body).get_json()
+    assert saved["settings"]["bot_available"] is True and saved["settings"]["require_bind"] is True and "needs_new_session" not in saved
     clear = {**body, "expected_bot_handle": "main", "changes": {"routing": {"bot_handle": None}}}
-    assert member("PATCH", path, payload=clear).status_code == 403
+    assert viewer("PATCH", path, payload=clear).status_code == 403
+    assert member("PATCH", path, payload=clear).status_code == 200
+    assert owner("PATCH", path, payload=body).status_code == 200
     assert owner("PATCH", path, payload=clear).status_code == 200
 
 

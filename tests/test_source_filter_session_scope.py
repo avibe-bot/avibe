@@ -121,13 +121,13 @@ def test_candidates_search_background_bot_nonvibey_and_pagination(catalog):
         selected = source_filter_session_entries(conn, ["sesArchived", "sesGone", "sesOther", "sesSystem", "sesMissingAgent"], authorization_context=OWNER)
         assert [entry["inactive_reason"] for entry in selected] == ["archived", "unavailable", "unsupported_backend", "unavailable", "unavailable"]
         assert selected[3]["title"] is None  # System metadata must not leak via a saved id either.
-        for role in ("member", "editor"):
-            assert len(list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role=role))["sessions"]) == 4
-            assert len(source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role=role))) == 1
-        with pytest.raises(InstanceAuthorizationError):
-            list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role="viewer"))
-        with pytest.raises(InstanceAuthorizationError):
-            source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role="viewer"))
+        assert len(list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role="member"))["sessions"]) == 4
+        assert len(source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role="member"))) == 1
+        for role in ("viewer", "editor"):
+            with pytest.raises(InstanceAuthorizationError):
+                list_source_filter_sessions(conn, authorization_context=AuthorizationContext(instance_role=role))
+            with pytest.raises(InstanceAuthorizationError):
+                source_filter_session_entries(conn, ["sesSelected"], authorization_context=AuthorizationContext(instance_role=role))
 
 
 @pytest.mark.asyncio

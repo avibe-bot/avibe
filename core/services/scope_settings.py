@@ -263,6 +263,12 @@ def apply_scope_change(
             updated.routing = RoutingSettings(bot_handle=bot_handle)
             updated.custom_cwd = None
             if kind != "user":
+                if changes.get("require_bind") is False:
+                    from storage.resource_access_service import resolve_resource_access_context
+                    from vibe.authorization import InstanceAuthorizationError
+
+                    if user_context is None or not resolve_resource_access_context(user_context).can_manage_access_members:
+                        raise InstanceAuthorizationError("owner")
                 updated.require_bind = changes.get("require_bind") is not False
         elif bot_handle is not None and (updated.custom_cwd or updated.routing != RoutingSettings(bot_handle=bot_handle)):
             # A matching token with an incompatible override is an invalid
