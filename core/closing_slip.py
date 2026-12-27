@@ -107,6 +107,8 @@ def read(said: str) -> Slip:
 def _known(value: dict) -> dict:
     """What can be used of it. A broken key takes nothing else with it."""
     facts: dict[str, Any] = {key: " ".join(value[key].split()) for key in ("doing", "did") if isinstance(value.get(key), str)}
+    if "doing" in value and value["doing"] is None:
+        facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
     plans = value.get("next")
     if isinstance(plans, dict):
         facts["next"] = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip() and (plan is None or isinstance(plan, dict))}
@@ -228,9 +230,10 @@ def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any
     conn.execute(sql(
         f"UPDATE messages SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.{TAKEN}', json(:kept)) WHERE id = :row AND session_id = :sid"
     ), {"kept": json.dumps({**kept, **({"told": told} if told else {})}), "row": row_id, "sid": session_id})
-    if doing := "".join(c for c in facts.get("doing", "") if c.isprintable()).strip():
+    if "doing" in facts:
+        doing = "".join(c for c in facts["doing"] if c.isprintable()).strip()
         with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
-            who.set_line(conn, session_id, doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…", now)
+            who.set_line(conn, session_id, (doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…") or None, now)
 
 
 def untold(conn: Connection, session_id: str, delivery_ids: list[str], *, accepted: bool) -> list[str]:

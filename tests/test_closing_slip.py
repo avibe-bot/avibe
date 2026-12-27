@@ -47,6 +47,7 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     ('\n'.join(f'{n}\n{{"did": "private {n}"}}' for n in range(12)), {'did': 'private 11'}, '\n'.join(map(str, range(12)))),
     ('{"did": "one\ntwo"}', {'did': 'one two'}, ''),
     ('{"did": "half \\ud83d", "next": {"\\ud83d": null}}', {'did': 'half ?', 'next': {'?': None}}, ''),
+    ('{"doing": null}', {'doing': ''}, ''), ('{"doing": ""}', {'doing': ''}, ''),
     # What stands inside an answer is the answer's. Behind it a slip is one again.
     ('{"answer": {"next": {"a": null}}, "did": "x"}', {}, '{"answer": {"next": {"a": null}}, "did": "x"}'),
     ('[{"did": "x"}, {"next": {"a": null}}]', {}, '[{"did": "x"}, {"next": {"a": null}}]'),
@@ -220,6 +221,18 @@ async def test_what_it_has_in_hand_and_what_it_did_are_kept_once(engine, slip, t
         assert line.startswith('the quote xxx') and line.endswith('…') and len(line) == 280
         assert json.loads(final['metadata_json'])[closing_slip.TAKEN] == {'did': 'read it'} and final['content_text'] == ''
         assert closing_slip.taken(conn, final['id'])  # A Turn that ends a second time after a restart does not take it again.
+
+
+@pytest.mark.parametrize('said', ['""', 'null'])
+async def test_nothing_in_hand_takes_the_line_away(engine, slip, tmp_path, said):  # noqa: F811
+    """Gemini, in the probe: the answer had come and he was told, and `vibe who` still said it was waiting."""
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"doing": "waiting for X"}'))], [Done(assistant('{"did": "nothing new"}'))], [Done(assistant(f'{{"doing": {said}}}'))]], session_id=SID)
+    lines = []
+    for _ in range(3):
+        await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+        with engine.connect() as conn:
+            lines.append(conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar())
+    assert lines == ['waiting for X', 'waiting for X', None]
 
 
 def _steps(harness):

@@ -5,7 +5,7 @@ system: one JSON object, every key optional, left out means unchanged.
 
 | Key | Meaning | Where it goes |
 | --- | --- | --- |
-| `doing` | what the Session has in hand, one line | its line in `vibe who`, cut to the length of that line |
+| `doing` | what the Session has in hand, one line | its line in `vibe who`, cut to the length of that line; empty or `null` takes the line away |
 | `did` | what this Turn did | the metadata of the Turn's last answer (`closing.did`); nobody is shown it |
 | `next` | plans by name: `{"at", "after", "message"}`; named again = changed, `null` = dropped | the Session's own one-time Tasks (`core/session_plans.py`) |
 
