@@ -120,7 +120,6 @@ const PAGE_LOADERS = [
   'src/apps/ModelHubApp.tsx',
   'src/components/workbench/AppsEditorPage.tsx',
   'src/lib/useAddModelDialog.tsx',
-  'src/components/workbench/LazyGlobalPromptsDialog.tsx',
   'src/components/ui/vault-secret-dialog-lazy.ts',
   'src/components/ui/vault-approval-dialog-lazy.tsx',
 ];

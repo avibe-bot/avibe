@@ -2553,6 +2553,11 @@ class CLIProxyEngineAdapter:
             # Nothing the engine runs is Avibe's to restore.
             self.state_store.replace_sources(previous)
             raise
+        except EngineCredentialHelperUnavailableError:
+            # The render failed before any config reached the engine; restoring
+            # the projection must not re-render the unreadable credential.
+            self.state_store.replace_sources(previous)
+            raise
         except Exception:
             applied = self.state_store.list_sources()
             self.state_store.replace_sources(previous)
@@ -3521,7 +3526,7 @@ class CLIProxyEngineAdapter:
         """
 
         metadata = await run_owned_in_thread(
-            self.state_store.credential_metadata,
+            self.state_store.read_credential_metadata,
             credential_ref,
         )
         normalized_vendor = vendor.strip().lower()

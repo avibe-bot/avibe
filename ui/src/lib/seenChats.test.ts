@@ -60,8 +60,11 @@ describe('the chats whose eyes stand', () => {
     seenChats.read(undefined, 14_000); // An instance that does not tell.
     expect(stands()).toBe(true);
     // Two reads that overtake each other: the one asked for later counts, whichever comes first.
+    const late = { chat: at(5) };
     seenChats.read({}, 16_000);
-    seenChats.read({ chat: at(5) }, 15_000);
+    seenChats.read(late, 15_000);
+    expect(stands()).toBe(false);
+    seenChats.read(late, 17_000); // And from the cache it is no newer.
     expect(stands()).toBe(false);
   });
 

@@ -17,7 +17,7 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
 import {
   formatFriendsRefusal,
@@ -225,23 +225,23 @@ export function FriendCardView({
     <div className="flex w-full flex-col gap-5">
       {onBack ? <BackButton onBack={onBack} /> : null}
 
-      <div className="flex items-center gap-3.5">
+      <div className="flex items-center gap-3.5 md:gap-3">
         <span
           aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted"
+          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted md:size-10 md:text-base"
         >
           {monogramInitial(displayName)}
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
-              'truncate font-bold leading-tight text-foreground',
-              monoTitle ? 'font-mono text-lg' : 'text-xl',
+              'truncate font-bold leading-tight text-foreground md:font-semibold',
+              monoTitle ? 'font-mono text-lg md:text-sm' : 'text-xl md:text-base',
             )}
           >
             {displayName}
           </h2>
-          <span className="truncate text-sm text-muted">{kindLine}</span>
+          <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
         </div>
       </div>
 
@@ -438,6 +438,7 @@ export function FriendCardView({
               type="button"
               variant="secondary"
               size="sm"
+              className={CARD_BUTTON}
               disabled={busy}
               onClick={() => setEditOpenForId(friend.id)}
             >
@@ -449,6 +450,7 @@ export function FriendCardView({
               type="button"
               variant="secondary"
               size="sm"
+              className={CARD_BUTTON}
               disabled={busy}
               onClick={() => void handleRemove()}
             >
@@ -463,7 +465,7 @@ export function FriendCardView({
               type="button"
               variant="ghost"
               size="sm"
-              className="text-destructive-ink"
+              className={cn(CARD_BUTTON, 'text-destructive-ink')}
               disabled={busy}
               onClick={() => {
                 setActionErrorState(null);

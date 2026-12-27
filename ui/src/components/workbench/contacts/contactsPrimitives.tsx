@@ -66,7 +66,7 @@ export function ContactsGroup({
   return (
     <div
       className={clsx(
-        'divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0',
+        'card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0',
         className,
       )}
     >
@@ -74,6 +74,12 @@ export function ContactsGroup({
     </div>
   );
 }
+
+/** The keyboard's ring on a row, inside the card's edge. */
+const ROW_FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
+
+/** The buttons of a card: beside the list (md and up) in the small size of 智能's panel. */
+export const CARD_BUTTON = 'md:h-8 md:px-3 md:text-[12px]';
 
 /** A row in the Contacts list (`Row` in kit/abilities.tsx): supports partners (link) and friends/sent/blocked (button). */
 export function ContactsRow({
@@ -108,8 +114,9 @@ export function ContactsRow({
   const interactive = Boolean(href || onSelect);
   const rowClassName = clsx(
     'relative flex w-full items-center gap-3 px-3.5 py-3 text-left transition-colors',
+    interactive && ROW_FOCUS,
     selected
-      ? 'session-row-selected'
+      ? 'card-row-selected'
       : interactive
         ? 'hover:bg-surface-wash active:bg-surface-wash'
         : '',
@@ -217,7 +224,8 @@ export function ContactsValueRow({
 }) {
   const rowClassName = clsx(
     'flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors',
-    selected ? 'session-row-selected' : 'hover:bg-surface-wash active:bg-surface-wash',
+    ROW_FOCUS,
+    selected ? 'card-row-selected' : 'hover:bg-surface-wash active:bg-surface-wash',
   );
   const inner = (
     <>
@@ -270,7 +278,7 @@ export function ContactsMoreRow({
     <ContactsActionLink
       href={href}
       onNavigate={onNavigate}
-      className="flex min-h-11 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash"
+      className={clsx('flex min-h-11 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash', ROW_FOCUS)}
     >
       <span className="min-w-0 flex-1 text-sm text-muted">{children}</span>
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />

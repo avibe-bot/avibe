@@ -30,6 +30,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { SearchBox } from '../ui/search-box';
 import { BackendAvatar } from '../visual';
 import { CapabilityTabs } from './CapabilityTabs';
+import { PageBackLink } from './PageBackLink';
 import { WorkbenchPageHeader } from './WorkbenchPageHeader';
 
 export interface AgentsPageViewProps {
@@ -38,6 +39,8 @@ export interface AgentsPageViewProps {
   /** Live Agents for the Running tab's count; `null` until the first count arrives. */
   runningCount: number | null;
   onSelectTab: (key: AgentsTabKey) => void;
+  /** Where the way back leads, when not to 智能: the partner whose card this was opened from. */
+  back?: { to: string; label: string } | null;
   /** The Running tab's content. */
   running?: ReactNode;
   /** The organization-access summary, when the instance has one. */
@@ -97,6 +100,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   activeTab,
   runningCount,
   onSelectTab,
+  back = null,
   running,
   onboarding,
   loading,
@@ -128,26 +132,29 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 py-2">
       <CapabilityTabs />
-      <WorkbenchPageHeader
-        icon={<BotIcon className="size-5" />}
-        title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
-        subtitle={t('agents.subtitle', { count: agentCount })}
-        actions={
-          <>
-            {canEdit && (
-              // On a phone it keeps its place as an icon: it is the only way to the global prompts.
-              <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
-                <FileText className="size-3.5" />
-                <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
+      <div className="flex flex-col gap-4">
+        <PageBackLink to={back?.to ?? '/agents'}>{back?.label ?? t('intelligence.title')}</PageBackLink>
+        <WorkbenchPageHeader
+          icon={<BotIcon className="size-5" />}
+          title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
+          subtitle={t('agents.subtitle', { count: agentCount })}
+          actions={
+            <>
+              {canEdit && definitions && (
+                // On a phone it keeps its place as an icon: it is the only way to the global prompts.
+                <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
+                  <FileText className="size-3.5" />
+                  <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
+                </Button>
+              )}
+              <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
+                <RefreshCw className={clsx('size-3.5', loading && 'animate-spin')} />
+                {t('common.refresh')}
               </Button>
-            )}
-            <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
-              <RefreshCw className={clsx('size-3.5', loading && 'animate-spin')} />
-              {t('common.refresh')}
-            </Button>
-          </>
-        }
-      />
+            </>
+          }
+        />
+      </div>
 
       {/* Local runtime diagnostics are intentionally unavailable remotely. */}
       <AgentsTabStrip tabs={tabs} active={activeTab} runningCount={runningCount} onSelect={onSelectTab} />

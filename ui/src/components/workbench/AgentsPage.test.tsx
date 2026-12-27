@@ -3572,6 +3572,21 @@ describe('AgentsPage Bots and Agents', () => {
   const agentRow = listItem;
   const panel = () => document.querySelector('aside') as HTMLElement;
 
+  it('leads back to 智能, or to the card of the partner 运行中 was opened from, and has the global prompts on the templates alone', async () => {
+    const back = () => document.querySelector<HTMLAnchorElement>('[data-page-back]')!;
+    const opened = async (entry: string) => {
+      cleanup();
+      renderPage(agentsApi([vibey, csoAgent, reviewer]), { canManageAgents: true, bots: botsState([mainBot, cso]), entry });
+      await waitFor(() => expect(back()).toBeTruthy());
+      return [back().textContent, back().getAttribute('href'), Boolean(screen.queryByRole('button', { name: 'globalPrompts.button' }))];
+    };
+    expect(await opened('/agents?tab=definitions')).toEqual(['intelligence.title', '/agents', true]);
+    expect(await opened('/agents?tab=running')).toEqual(['intelligence.title', '/agents', false]);
+    expect(await opened('/agents?tab=running&from=cso')).toEqual(['Security lead', '/contacts/cso', false]);
+    // A partner that is gone has no card to lead to.
+    expect(await opened('/agents?tab=running&from=gone')).toEqual(['intelligence.title', '/agents', false]);
+  });
+
   it('draws no partner although the roster has some, and lists a Bot\'s Agent only once it is no longer a Bot', async () => {
     const api = agentsApi([vibey, mainAgent, csoAgent, reviewer]);
     const view = renderPage(api, { canManageAgents: true, bots: botsState([mainBot, cso]) });

@@ -3,7 +3,7 @@ import clsx from 'clsx';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi } from '../../context/ApiContext';
+import { ApiError, useApi } from '../../context/ApiContext';
 import type { MessageVersion, MessageVersions } from '../../lib/apiClient/types/sessions';
 import { formatLocalDateTime, formatLocalDayOrSeconds } from '../../lib/relativeTime';
 import { resultFooterParts } from '../../lib/resultFooter';
@@ -83,7 +83,11 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
     const mine = (reads.current.started += 1);
     api.getMessageVersions(sessionId, messageId).then(
       (answer) => {
-        if (mine < reads.current.applied || answer.versions.length === 0) return;
+        if (mine < reads.current.applied) return;
+        if (!answer || !Array.isArray(answer.versions) || answer.versions.length === 0) {
+          if (mine === reads.current.started) setFailed(true);
+          return;
+        }
         reads.current.applied = mine;
         const newest = answer.versions[answer.versions.length - 1];
         setFailed(false);
@@ -91,8 +95,15 @@ export function MessageVersionsSheet({ open, onOpenChange, sessionId, messageId,
         setHere((held) => held ?? newest);
         setKnown((held) => held ?? newest);
       },
-      () => {
-        if (mine === reads.current.started) setFailed(true);
+      (err) => {
+        if (mine !== reads.current.started) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          reads.current.applied = mine;
+          setRead(null);
+          setHere(null);
+          setKnown(null);
+        }
+        setFailed(true);
       },
     );
   }, [api, attempt, messageId, open, revision, sessionId]);

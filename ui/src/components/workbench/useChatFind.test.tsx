@@ -2,7 +2,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { WorkbenchMessage } from '@/context/ApiContext';
+import { ApiError, type WorkbenchMessage } from '@/context/ApiContext';
 
 import { loadRestoredLatestWindow, useChatFind } from './useChatFind';
 
@@ -13,7 +13,8 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('@/context/ApiContext', () => ({
+vi.mock('@/context/ApiContext', async (original) => ({
+  ...(await original<typeof import('@/context/ApiContext')>()),
   useApi: () => mocks.api,
 }));
 
@@ -747,5 +748,84 @@ describe('useChatFind', () => {
     expect(result.current.activeMatch?.messageId).toBe('m1');
     act(() => result.current.step(1));
     expect(result.current.activeMatch?.messageId).toBe('m2_live');
+  });
+
+  it('surfaces searchError on server failure without losing the typed query and recovers on retryFind', async () => {
+    const m1 = makeMsg('m1', 'hello world');
+    mocks.api.findSessionMessages
+      .mockRejectedValueOnce(new ApiError('bad request', 400, 'bad_request'))
+      .mockResolvedValueOnce({
+        matches: [{ message_id: 'm_old', count: 1 }],
+        total: 1,
+      });
+
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [m1],
+        storedMessages: [m1],
+        olderCursor: 'm_old',
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: false,
+        followingTailRef: { current: true },
+        transcriptScrollRef: { current: null },
+        onLoadAroundWindow: vi.fn(),
+        onReloadLatest: vi.fn().mockResolvedValue(true),
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('missing-here'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+
+    expect(result.current.searchError).toBe(true);
+    expect(result.current.query).toBe('missing-here');
+    expect(result.current.totalMatches).toBe(0);
+
+    act(() => result.current.retryFind());
+    expect(result.current.searchError).toBe(false);
+    expect(result.current.searching).toBe(true);
+    expect(result.current.query).toBe('missing-here');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(result.current.searchError).toBe(false);
+    expect(result.current.totalMatches).toBe(1);
+    expect(result.current.activeMatch?.messageId).toBe('m_old');
+  });
+
+  it('clears matches on 401 or 403 refusal instead of keeping stale hits', async () => {
+    const m1 = makeMsg('m1', 'secret token');
+    mocks.api.findSessionMessages.mockRejectedValueOnce(new ApiError('forbidden', 403, 'forbidden'));
+
+    const { result } = renderHook(() =>
+      useChatFind({
+        sessionId: 'ses_a',
+        messages: [m1],
+        storedMessages: [m1],
+        olderCursor: null,
+        showHarnessMessages: true,
+        showPageActive: false,
+        historicalWindow: false,
+        followingTailRef: { current: true },
+        transcriptScrollRef: { current: null },
+        onLoadAroundWindow: vi.fn(),
+        onReloadLatest: vi.fn().mockResolvedValue(true),
+      }),
+    );
+
+    act(() => result.current.openFind());
+    act(() => result.current.setQuery('secret'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+
+    expect(result.current.searchError).toBe(true);
+    expect(result.current.totalMatches).toBe(0);
+    expect(result.current.matchedMessageIds.size).toBe(0);
   });
 });
