@@ -656,7 +656,7 @@ describe('a topic with a partner', () => {
     await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('/chat/top_new_asked'));
     expect(mocks.api.createSession).toHaveBeenCalledWith(
       { partner: 'cso', project_id: projectId, reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
     expect(mocks.api.cacheSessionDraft).toHaveBeenCalledWith('top_new_asked', '"the old tokens" ');
     expect(mocks.api.forkSession).not.toHaveBeenCalled();

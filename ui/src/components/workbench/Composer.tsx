@@ -260,6 +260,11 @@ const voiceSessionLocksDraft = (session?: VoiceRecordingSession): boolean => (
   session != null && ['recording', 'transcribing', 'ready'].includes(session.status)
 );
 
+/** True while a session still has active, transcribing, or retryable voice capture in memory. */
+export const hasPendingVoiceForSession = (sessionId: string | undefined | null): boolean => (
+  Boolean(sessionId && voiceSessionsById.has(sessionId))
+);
+
 const newVoiceDictationId = (): string => (
   globalThis.crypto?.randomUUID?.()
   ?? `voice-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`
@@ -530,6 +535,8 @@ export interface ComposerProps {
   stageMedia?: boolean;
   /** Observe live attachment list changes (e.g. keeping a pending topic alive while files are staged). */
   onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
+  /** Declarative signal of whether the composer currently holds any unsent text, attachment, or voice capture. */
+  onUnsentContentChange?: (hasUnsent: boolean) => void;
   /** What stands above the box and goes with the message: the quote he chose. */
   above?: React.ReactNode;
   /** Focus the textarea on mount (desktop only — skipped on touch devices so it
@@ -652,6 +659,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   sessionId,
   stageMedia = false,
   onAttachmentsChange,
+  onUnsentContentChange,
   above,
   autoFocus = false,
   onSearchAgents,
@@ -1979,6 +1987,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);
+  const hasAnyUnsentContent = hasComposerText || attachments.length > 0 || voiceFlowActive || holdBusy;
+  useEffect(() => {
+    onUnsentContentChange?.(hasAnyUnsentContent);
+  }, [hasAnyUnsentContent, onUnsentContentChange]);
   // A take owns the box from the press to its end: Enter and Send wait, so its staged files go
   // with one message only.
   const canSubmitNow = canSubmit && !holdBusy;

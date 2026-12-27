@@ -30,7 +30,7 @@ import { ApiContext } from '@/context/apiContextInstance';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
-import { ToastProvider } from '@/context/ToastContext';
+import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
 import { WindowManagerProvider } from '@/context/WindowManagerProvider';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
@@ -132,7 +132,7 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     expect(entry.draftText).toBe('"quoted" ');
     expect(createSession).toHaveBeenCalledWith(
       { partner: 'main', project_id: 'proj_1', reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
 
     const created = makeSession('top_adopted_1', { project_id: 'proj_1' });
@@ -306,7 +306,7 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     await waitFor(() => expect(getByTestId('where').textContent).toMatch(/^\/chat\/__new_/));
     expect(createSession).toHaveBeenCalledWith(
       { partner: 'product', project_id: 'proj_2', reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
     unmount();
 

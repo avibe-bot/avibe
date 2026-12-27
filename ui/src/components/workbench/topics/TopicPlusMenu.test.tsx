@@ -121,7 +121,7 @@ describe('the plus of the one list', () => {
     expect(where()).toMatch(/^\/chat\/__new_/);
     expect(mocks.createSession).toHaveBeenCalledWith(
       { partner: 'product', project_id: null, reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
   });
 
@@ -163,7 +163,7 @@ describe('the plus of the one list', () => {
     expect(where()).toMatch(/^\/chat\/__new_/);
     expect(mocks.createSession).toHaveBeenCalledWith(
       { project_id: null, reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
   });
 
@@ -176,7 +176,7 @@ describe('the plus of the one list', () => {
     expect(where()).toMatch(/^\/chat\/__new_/);
     expect(mocks.createSession).toHaveBeenCalledWith(
       { partner: 'cso', project_id: 'proj_a', reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
   });
 
@@ -208,7 +208,7 @@ describe('the plus of the one list', () => {
     expect(where()).toMatch(/^\/chat\/__new_/);
     expect(mocks.createSession).toHaveBeenCalledWith(
       { project_id: null, reuse_empty: true },
-      { handleError: false },
+      { quiet: true },
     );
   });
 

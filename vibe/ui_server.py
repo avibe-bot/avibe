@@ -12982,6 +12982,7 @@ def sessions_create():
                 from storage.models import scope_settings, scopes
 
                 reuse_agent_id, reuse_agent_name = agent_id, agent_name
+                skip_reuse = False
                 if not root:
                     if conn.scalar(select(scopes.c.id).where(scopes.c.id == scope_id)) is None:
                         raise workbench_sessions_service.ProjectNotFoundError(project_id)
@@ -12990,7 +12991,9 @@ def sessions_create():
                     if not _pas.is_active_project(conn, project_id):
                         raise workbench_sessions_service.ProjectArchivedError(project_id)
                     # Mirror create_session's Project default inheritance so reuse matches the
-                    # exact agent_id/agent_name columns persisted for this Project.
+                    # exact agent_id/agent_name columns persisted for this Project. If the
+                    # advisory default is inaccessible to this caller, fall through to create_session's
+                    # own access-fallback logic instead of refusing the request with 403.
                     if not reuse_agent_id and not reuse_agent_name and not agent_backend:
                         proj_default = conn.execute(
                             select(scope_settings.c.agent_name, scope_settings.c.agent_backend)
@@ -13003,14 +13006,17 @@ def sessions_create():
                                 reuse_agent_name = resolved["name"]
                             except LookupError:
                                 reuse_agent_name = proj_default.agent_name
-                reused_id = empty_topic.find_reusable(
-                    conn,
-                    auth_context,
-                    scope_id=scope_id,
-                    partner_agent_id=None,
-                    agent_id=reuse_agent_id,
-                    agent_name=reuse_agent_name,
-                )
+                            except (PermissionError, ConfiguredAssistantRefusal):
+                                skip_reuse = True
+                if not skip_reuse:
+                    reused_id = empty_topic.find_reusable(
+                        conn,
+                        auth_context,
+                        scope_id=scope_id,
+                        partner_agent_id=None,
+                        agent_id=reuse_agent_id,
+                        agent_name=reuse_agent_name,
+                    )
             if reused_id is not None:
                 session = workbench_sessions_service.get_session(
                     conn, reused_id, authorization_context=auth_context,

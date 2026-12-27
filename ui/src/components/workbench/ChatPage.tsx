@@ -148,7 +148,7 @@ import { VaultProvisionDialogProvider } from '../ui/vault-request-card';
 import { usePendingVaultRequests } from '../../lib/usePendingVaultRequests';
 import { useCoalescedWrite } from '../../lib/useCoalescedWrite';
 import { hasInAppBackEntry } from '../../lib/navigationHistory';
-import type { ComposerAttachment, ComposerHandle } from './Composer';
+import { hasPendingVoiceForSession, type ComposerAttachment, type ComposerHandle } from './Composer';
 import type { MentionReference } from '../../lib/mentions';
 import { activityGroupsForForeground, activityRowFromMessage, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type ActivityRow, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
 import { errorMessage } from '@/lib/errorMessage';
@@ -414,7 +414,7 @@ export const ChatPage: React.FC = () => {
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && (isPendingCreate || adoptedOnRender !== null || sessionCanChat);
   const canUseShowPages = capabilities.can_use_show_pages;
-  const canCreateShowPage = canUseShowPages && canChat;
+  const canCreateShowPage = canUseShowPages && canChat && !isPendingCreate;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
     sessionId: string;
     probe: ShowPageAccessProbe;
@@ -5390,6 +5390,7 @@ export const ChatPage: React.FC = () => {
     );
   }, [sendMessage, sessionId, writable]);
 
+  const unsentComposerBySessionRef = useRef<Map<string, boolean>>(new Map());
   const handleComposerAttachmentsChange = useCallback(
     (items: ComposerAttachment[]) => {
       if (sessionId && isPendingTopicId(sessionId)) {
@@ -5398,17 +5399,50 @@ export const ChatPage: React.FC = () => {
     },
     [sessionId],
   );
+  const handleComposerUnsentChange = useCallback(
+    (hasUnsent: boolean) => {
+      if (!sessionId) return;
+      unsentComposerBySessionRef.current.set(sessionId, hasUnsent);
+    },
+    [sessionId],
+  );
 
   // Leaving an untouched empty topic silently deletes it on the server; unsent text, attachments,
-  // voice capture, quotes, messages, or any edit keep it. Deferred via a 0ms timer cancelled on
-  // remount so React StrictMode's mount -> cleanup -> remount cycle never discards a live topic.
-  const emptyLeaveStateRef = useLatestRef({
-    session,
-    messagesCount: messages.length,
-    working,
-    pendingCount: queueRows.length + undecidedSendRows.length + steerRows.length,
-    hasDraftQuote: Boolean(sessionId && sessionDraftQuotes.get(sessionId)),
-  });
+  // voice capture, quotes, messages, or any edit keep it. Snapshots are stored per session id in
+  // a passive effect (never via a render-time ref) so navigating directly from an untouched empty
+  // chat to another /chat/__new_* route still reads the departing session's own metadata and token.
+  const leaveSnapshotBySessionRef = useRef<Map<string, {
+    openedEmpty: boolean;
+    token?: string;
+    messagesCount: number;
+    working: boolean;
+    pendingCount: number;
+    hasDraftQuote: boolean;
+  }>>(new Map());
+  useEffect(() => {
+    if (!sessionId) return;
+    if (isPendingTopicId(sessionId)) {
+      leaveSnapshotBySessionRef.current.set(sessionId, {
+        openedEmpty: true,
+        messagesCount: 0,
+        working: false,
+        pendingCount: 0,
+        hasDraftQuote: Boolean(sessionDraftQuotes.get(sessionId)),
+      });
+      return;
+    }
+    if (session?.id !== sessionId) return;
+    const meta = session.metadata as Record<string, unknown> | undefined;
+    leaveSnapshotBySessionRef.current.set(sessionId, {
+      openedEmpty: typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0,
+      token: openedEmptyTokenOf(session),
+      messagesCount: messages.length,
+      working,
+      pendingCount: queueRows.length + undecidedSendRows.length + steerRows.length,
+      hasDraftQuote: Boolean(sessionDraftQuotes.get(sessionId)),
+    });
+  }, [messages.length, queueRows.length, session, sessionId, steerRows.length, undecidedSendRows.length, working]);
+
   useEffect(() => {
     const leavingId = sessionId;
     if (leavingId) {
@@ -5420,7 +5454,8 @@ export const ChatPage: React.FC = () => {
     }
     return () => {
       if (!leavingId) return;
-      const snapshot = emptyLeaveStateRef.current;
+      const snapshot = leaveSnapshotBySessionRef.current.get(leavingId);
+      const hasUnsentComposer = unsentComposerBySessionRef.current.get(leavingId) === true;
       const editedHere = editedSessionIdRef.current === leavingId;
       const leavingPendingEntry = isPendingTopicId(leavingId) ? readPendingTopic(leavingId) : null;
       const timer = window.setTimeout(() => {
@@ -5428,29 +5463,28 @@ export const ChatPage: React.FC = () => {
         if (isPendingTopicId(leavingId)) {
           const current = readPendingTopic(leavingId);
           if (current && current === leavingPendingEntry && !current.adopted && !current.sending) {
-            if (snapshot.hasDraftQuote) return;
+            if (snapshot?.hasDraftQuote || hasUnsentComposer) return;
             discardPendingTopic(leavingId, api, leavingPendingEntry);
           }
           return;
         }
-        const meta = snapshot.session?.id === leavingId ? (snapshot.session.metadata as Record<string, unknown> | undefined) : undefined;
-        const openedEmpty = typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0;
-        const token = openedEmptyTokenOf(snapshot.session);
         if (
-          openedEmpty
+          snapshot?.openedEmpty
           && snapshot.messagesCount === 0
           && !snapshot.working
           && snapshot.pendingCount === 0
           && !snapshot.hasDraftQuote
           && !editedHere
+          && !hasUnsentComposer
+          && !hasPendingVoiceForSession(leavingId)
           && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
         ) {
-          void api.discardEmptySession(leavingId, { keepalive: true, token });
+          void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
         }
       }, 0);
       scheduledEmptyTopicDiscards.set(leavingId, timer);
     };
-  }, [api, emptyLeaveStateRef, sessionId]);
+  }, [api, sessionId]);
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 
   const transcriptFind = useMemo(
@@ -6017,6 +6051,7 @@ export const ChatPage: React.FC = () => {
           sessionId={isPendingCreate ? undefined : (sessionId ?? undefined)}
           stageMedia={isPendingCreate}
           onAttachmentsChange={handleComposerAttachmentsChange}
+          onUnsentContentChange={handleComposerUnsentChange}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}

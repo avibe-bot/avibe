@@ -50,10 +50,23 @@ export function takeLegacyNewTopicDraft(partner: string | null, projectId: strin
 }
 
 function savePendingDraftForRecovery(partner: string | null, projectId: string | null, text: string): void {
-  if (!text.trim()) return;
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const key = draftStorageKeyFor(partner, projectId);
+    if (!text.trim()) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, text);
+    }
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
+}
+
+function clearPendingDraftRecovery(partner: string | null, projectId: string | null): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.setItem(draftStorageKeyFor(partner, projectId), text);
+      window.sessionStorage.removeItem(draftStorageKeyFor(partner, projectId));
     }
   } catch {
     // Ignore restricted/private storage errors.
@@ -179,6 +192,8 @@ export function updatePendingTopicDraft(pendingId: string, text: string): void {
   const entry = entries.get(pendingId);
   if (!entry) return;
   entry.draftText = text;
+  // Persist every edit immediately so a hard page reload mid-create or after a failure never loses words.
+  savePendingDraftForRecovery(entry.partner, entry.projectId, text);
 }
 
 export function updatePendingTopicStagedFiles(pendingId: string, hasFiles: boolean): void {
@@ -264,7 +279,7 @@ function runCreate(
 ): Promise<WorkbenchSession | null> {
   const payload = buildPayload(entry.partner, entry.projectId);
   const promise = api
-    .createSession(payload, { handleError: false })
+    .createSession(payload, { quiet: true })
     .then((session) => {
       if (entry.discarded) {
         if (hasPendingUserState(entry)) {
@@ -356,6 +371,7 @@ export function markPendingTopicAdopted(pendingId: string): void {
   const entry = entries.get(pendingId);
   if (!entry) return;
   entry.adopted = true;
+  clearPendingDraftRecovery(entry.partner, entry.projectId);
 }
 
 export function discardPendingTopic(

@@ -109,7 +109,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     createSession: (
       payload: WorkbenchSessionCreate,
-      options?: { handleError?: boolean },
+      options?: { quiet?: boolean },
     ): Promise<WorkbenchSession> =>
       postJson('/api/sessions', payload, options),
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>

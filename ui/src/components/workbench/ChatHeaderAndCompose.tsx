@@ -69,9 +69,11 @@ export interface ComposeProps {
   stageMedia?: boolean;
   /** Observe live attachment list changes. */
   onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
+  /** Declarative signal of whether the composer holds any unsent text, attachment, or voice capture. */
+  onUnsentContentChange?: (hasUnsent: boolean) => void;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange, onUnsentContentChange }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -90,6 +92,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         sessionId={sessionId}
         stageMedia={stageMedia}
         onAttachmentsChange={onAttachmentsChange}
+        onUnsentContentChange={onUnsentContentChange}
         initialDraft={initialDraft}
         onDraftChange={onDraftChange}
         onSearchAgents={onSearchAgents}
