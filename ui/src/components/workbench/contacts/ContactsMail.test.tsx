@@ -255,10 +255,11 @@ describe('「邮件」 in 通讯录', () => {
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
     state.pages['box=all'] = {
-      letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported' })], next: null,
+      letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release' } })], next: null,
     };
     open('/contacts?view=mail');
     const mine = await letterRow('mine');
+    expect(mine.textContent).toContain('发布负责人');
     expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
     expect(mine.querySelector('[data-letter-state]')).toBeTruthy();
   });

@@ -142,7 +142,12 @@ export function ContactsMail({
 
   const rows: readonly LetterRow[] = list.rows.map((row) => ({
     ...row,
-    partner: { ...row.partner, avatar: (row.partner.bot && botForHandle(row.partner.bot)?.avatar) || null },
+    partner: {
+      ...row.partner,
+      // The name this reader knows the partner by. A name nobody here has stays as it was written.
+      name: row.partner.bot ? resolvePartnerDisplayName(row.partner.bot, row.partner.name, resolveBotName) : row.partner.name,
+      avatar: (row.partner.bot && botForHandle(row.partner.bot)?.avatar) || null,
+    },
   }));
 
   return (
