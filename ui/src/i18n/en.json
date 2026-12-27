@@ -11089,7 +11089,7 @@
       "quiet": {
         "rowLabel": "Junk",
         "title": "Junk",
-        "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
+        "subtitle": "No Bot was told about these. Kept for 30 days, then deleted.",
         "empty": "No letters here.",
         "filteredEmpty": "No kept letters from this sender.",
         "showAll": "Show all",
@@ -11125,7 +11125,7 @@
           "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
           "goneFromQuiet": "This letter is no longer in Junk.",
-          "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
+          "factsNoName": "There is no {{name}} here, so no Bot was told. Perhaps a typo.",
           "factsBlockedStranger": "Blocked by you · Address verified.",
           "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
           "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
@@ -11146,12 +11146,12 @@
       },
       "strangers": {
         "title": "Letters from strangers",
-        "subtitle": "They wake no partner; it reads them when it has time.",
+        "subtitle": "They wake no Bot; it reads them when it has time.",
         "empty": "No letters here.",
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not a friend yet",
-          "new_key": "A partner wrote to it before, but its key has changed"
+          "new_key": "A Bot wrote to it before, but its key has changed"
         },
         "facts": {
           "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",
