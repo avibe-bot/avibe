@@ -1541,6 +1541,7 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
         schedule_type="cron",
         cron="0 * * * *",
         timezone_name="Asia/Shanghai",
+        metadata={"plan": {"name": "x"}},
     )
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -1560,7 +1561,9 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
     assert payload["definition"]["cron"] == "*/30 * * * *"
     assert payload["definition"]["message"] == "updated"
     # Whose words these are now, for the line they come back under (``whose_note``); at a terminal, nobody's by name.
-    words = store.get_task(task.id).metadata["words"]
+    metadata = store.get_task(task.id).metadata
+    words = metadata["words"]
+    assert "plan" not in metadata  # Changed at a terminal, it is no longer what its Session told itself.
     assert words["by"] is None and words["at"][:19] >= task.created_at[:19]
 
 

@@ -555,3 +555,13 @@ async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):
     finally:
         real.scheduler.shutdown(wait=False)
     assert grace == {plan.id: None, other.id: 300}
+
+
+@pytest.mark.parametrize('by,slip,plan', [
+    (SID, False, 'now'), ('ses_product', False, None), (None, False, None), (SID, True, 'before'), (None, True, 'before')])
+def test_a_plan_somebody_else_changed_is_no_plan_of_its_own(by, slip, plan):
+    """Its header would say that the Session wrote these words, and that the user did not."""
+    metadata = {plans.PLAN: {'name': 'x', 'written_at': 'before'}, 'other': 1}
+    plans.reworded(metadata, SID, by=by, slip=slip)
+    assert metadata['words']['by'] == by and metadata['other'] == 1
+    assert metadata.get(plans.PLAN) == (plan and {'name': 'x', 'written_at': metadata['words']['at'] if plan == 'now' else plan})

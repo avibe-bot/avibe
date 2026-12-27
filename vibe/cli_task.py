@@ -980,9 +980,10 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             else task.prompt
         )
         if message_changed:
-            # Whose words these are now: its line says so when it comes back (``storage.harness_delivery.whose_note``).
+            from core.session_plans import reworded
+
             caller = cli.caller_context_from_env(invocation.caller_env)
-            metadata["words"] = {"by": caller.session_id if caller else None, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            reworded(metadata, task.session_id, by=caller.session_id if caller else None, slip=bool(getattr(args, "plan", None)))
 
         schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
             args,

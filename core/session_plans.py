@@ -266,6 +266,23 @@ def put_off(conn: Connection, session_id: str, task_id: str, now: datetime | Non
     return True
 
 
+def reworded(metadata: dict[str, Any], session_id: str | None, *, by: str | None, slip: bool = False) -> None:
+    """Whose words a Task has now, for the line it comes back under (``storage.harness_delivery.whose_note``). ``by``: None
+    at a terminal, which can be the user himself.
+
+    A plan's own header says that its Session wrote it and the user did not. So one that somebody else changed is no plan
+    any more, and comes back as a Task. ``slip``: the Session's closing slip named it again and has said all this itself.
+    """
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    metadata["words"] = {"by": by, "at": at}
+    if slip or not metadata.get(PLAN):
+        return
+    if by and by == session_id:
+        metadata[PLAN] = {**metadata[PLAN], "written_at": at}
+    else:
+        del metadata[PLAN]
+
+
 def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
     """For the environment: names and times only, never the words of a plan."""
     after = f'after {plan.get("where") or plan["after"]}' if plan.get("after") else ""

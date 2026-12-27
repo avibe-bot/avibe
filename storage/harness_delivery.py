@@ -220,17 +220,22 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
     from storage.rooms import address_of
 
     result = {}
-    for run_id, created_at, author, changed in conn.exec_driver_sql("""
-        SELECT r.id, d.created_at, json_extract(r.metadata_json, '$.created_by.caller.session_id'), json_extract(r.metadata_json, '$.words')
+    for run_id, metadata, created_at in conn.exec_driver_sql("""
+        SELECT r.id, r.metadata_json, d.created_at
         FROM json_each(?) j CROSS JOIN agent_runs r ON r.id = j.value LEFT JOIN run_definitions d ON d.id = r.definition_id
-        WHERE r.run_type = 'scheduled' AND r.source_kind = 'scheduler' AND json_extract(r.metadata_json, '$.plan') IS NULL""", (json.dumps(run_ids),)):
-        if changed:
-            author, created_at = (json.loads(changed).get(key) for key in ("by", "at"))
-        if not author:
-            continue
-        with suppress(ValueError, AttributeError):  # Without a time that can be read, the writer alone.
-            created_at = f"{datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
-        result[run_id] = " ".join(filter(None, ("written by", "you" if author == receiver else address_of(author), created_at))) + ", not by the user"
+        WHERE r.run_type = 'scheduled' AND r.source_kind = 'scheduler'""", (json.dumps(run_ids),)):
+        try:
+            facts = json.loads(metadata)
+            words = facts.get("words") or {"by": (facts.get("created_by") or {}).get("caller", {}).get("session_id"), "at": created_at}
+            if facts.get("plan") or not words["by"]:
+                continue
+            when = ""
+            with suppress(Exception):  # Without a time that can be read, the writer alone.
+                when = f" {datetime.fromisoformat(words['at'].replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
+            result[run_id] = f"written by {'you' if words['by'] == receiver else address_of(words['by'])}{when}, not by the user"
+        except Exception:
+            # What nobody can read must never keep a Task from starting.
+            logging.getLogger(__name__).warning("The writer of Run=%s could not be read", run_id, exc_info=True)
     return result
 
 

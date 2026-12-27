@@ -57,6 +57,20 @@ def test_words_changed_while_a_run_waits_are_not_the_ones_it_brings(managers, by
         assert harness_delivery.whose_note(conn, ["one"], SID) == {"one": "written by you 11-28 10:00, not by the user"}
 
 
+@pytest.mark.parametrize("metadata,says", [
+    ("", None), ("not json", None), ("[]", None), ('{"words": "text"}', None), ('{"words": 3, "created_by": 4}', None), ('{"created_by": {"caller": []}}', None),
+    (json.dumps({"words": {"by": SID, "at": "nonsense"}}), "written by you, not by the user"), (json.dumps({"words": {"by": SID, "at": 7}}), "written by you, not by the user"),
+    (json.dumps({"words": {"by": SID, "at": "9999-12-31T23:59:00+00:00"}}), "written by you, not by the user"), (json.dumps({"words": {"by": SID}}), "written by you, not by the user"),
+])
+def test_what_nobody_can_read_keeps_no_task_from_starting(managers, metadata, says):  # noqa: F811
+    task(managers[2], "one", {})
+    task(managers[2], "two", by(SID))
+    with managers[2].begin() as conn:
+        conn.execute(agent_runs.update().where(agent_runs.c.id == "one").values(metadata_json=metadata))
+        said = harness_delivery.whose_note(conn, ["one", "two"], SID)
+    assert said.pop("two") and said == ({"one": says} if says else {})
+
+
 def test_a_task_that_is_gone_still_names_its_writer(managers):  # noqa: F811
     task(managers[2], "one", by(SID), gone=True)
     with managers[2].connect() as conn:
