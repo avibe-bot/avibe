@@ -22,15 +22,19 @@ if sys.argv[1] == "compare":
         print(("ok  " if ok else "BAD ") + what, flush=True)
 
     def where(x, y):
-        at = next((i for i, (m, n) in enumerate(zip(x, y)) if m != n), min(len(x), len(y)))
-        return f"at {at}: old {x[max(0, at - 90):at + 90]!r} new {y[max(0, at - 90):at + 90]!r}"
+        """Every piece that differs, not only the first."""
+        a, b = re.findall(r"\w+|\W", x), re.findall(r"\w+|\W", y)
+        if len(a) != len(b):
+            at = next((n for n, (m, k) in enumerate(zip(a, b)) if m != k), min(len(a), len(b)))
+            return f"another shape from piece {at}: old {''.join(a[max(0, at - 30):at + 40])!r} new {''.join(b[max(0, at - 30):at + 40])!r}"
+        return "; ".join(f"{''.join(a[max(0, n - 6):n])}[{m} | {k}]" for n, (m, k) in enumerate(zip(a, b)) if m != k)[:700]
 
     must(len(old["requests"]) == len(new["requests"]) and len(old["requests"]) > 10, f"the model is asked as often: {len(old['requests'])}, {len(new['requests'])}")
     for n, (a, b) in enumerate(zip(old["requests"], new["requests"])):
         if a != b:
             at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
             must(False, f"request {n} differs at {at}:\n    old {a[max(0, at - 160):at + 160]!r}\n    new {b[max(0, at - 160):at + 160]!r}")
-    must(old["requests"] == new["requests"], f"every request to the model is the same, {sum(map(len, old['requests'])):,} characters in all, but for ids and times")
+    must(old["requests"] == new["requests"] and "+every: speaking by vibe send is off." in old["key"] + new["key"] and "is off" in new["key"], f"the key is off, and every request to the model is the same, {sum(map(len, old['requests'])):,} characters in all, but for ids and times")
     for name in old["tables"]:
         a, b = old["tables"][name], new["tables"][name]
         must(a == b, f"{name}: the same {len(a)} rows" + "".join(f"\n    {where(x, y)}" for x, y in zip(a, b) if x != y)[:3000])
@@ -100,7 +104,7 @@ def plain(text):
     text = re.sub(r'("client_message_id\\?": ?\\?")[0-9a-f]{16}', r"\1RANDOM", text)
     text = re.sub(r'(_at\\?": ?)\d{10}(?:\.\d+)?', r"\1CLOCK", text)
     text = text.replace(str(WORK), "WORK").replace(str(NEW), "VENV")
-    text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\bsha256:[0-9a-f]{64}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
+    text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\b[a-z]{2,8}_[0-9a-f]{10,40}\b|\bsha256:[0-9a-f]{64}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z| ?UTC[+-]\d\d:\d\d|[+-]\d\d:\d\d)?", "TIME", text)
     return re.sub(r"\b\d\d:\d\d(?::\d\d)?\b", "TIME", re.sub(r"(/api/media/)[\w-]+", r"\1M", text))
 
@@ -178,6 +182,7 @@ def main():
         }.items()},
         "numbers": rows("SELECT count(*) FROM agent_messages WHERE room_message_id IS NOT NULL AND receiver_session_id IN (SELECT value FROM json_each(?))", ids)[0][0],
         "run": plain(run.stdout + run.stderr),
+        "key": subprocess.run([f"{NEW}/bin/vibe", "bot", "speaking", "+every"], env=env(NEW), cwd=WORK, capture_output=True, text=True, timeout=60).stdout,
     }
     # A long chat, and its first page.
     long = new_chat(project)

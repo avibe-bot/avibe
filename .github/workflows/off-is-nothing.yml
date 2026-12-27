@@ -1,6 +1,6 @@
 name: With the key off nothing changes
 
-# Runs only on this branch: one wheel installed twice, the second time with the product files of the PR as they stand on its base.
+# Runs only on this branch: one wheel installed twice, each with all product files of one commit: the merged one and its parent.
 on:
   push:
     branches: [check/off-is-nothing]
@@ -27,16 +27,14 @@ jobs:
           source way-back/off.env
           git fetch -q origin "$MERGE" "$BASE"
           gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name vibe-wheel-linux --dir wheel
-          echo "$SHA256  $(ls wheel/*.whl)" | sha256sum -c
+          sha256sum wheel/*.whl
           for one in new old; do
             uv venv --python 3.12 "$RUNNER_TEMP/$one"
             uv pip install --python "$RUNNER_TEMP/$one/bin/python" wheel/*.whl
             site=$(echo "$RUNNER_TEMP/$one"/lib/python*/site-packages)
             commit=$([[ $one == new ]] && echo "$MERGE" || echo "$BASE")
-            for file in $(git diff --name-only "$BASE" "$MERGE" -- core modules storage vibe config); do
-              git show "$commit:$file" > "$site/$file"
-              echo "$one $(sha256sum < "$site/$file" | cut -c1-12) $file"
-            done
+            git archive "$commit" core modules storage vibe config | tar -x -C "$site"
+            echo "$one is $commit"
           done
           for one in old new; do
             "$RUNNER_TEMP/$one/bin/python" way-back/off.py "$RUNNER_TEMP/$one" "$RUNNER_TEMP/$one" "$RUNNER_TEMP/work-$one" "$RUNNER_TEMP/$one.json" | tee -a "$GITHUB_STEP_SUMMARY"
