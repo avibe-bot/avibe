@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -51,6 +52,19 @@ def private_topic_reply(name, arguments):
     from storage.agent_session_rows import is_partner_topic
     room = str(arguments.get('room') or '').strip()
     return room.startswith('avibe::channel::') and is_partner_topic(room.split('::')[2])
+
+
+#: One ``vibe send`` to a room or Session, its words in a quoted here-document or a file, and nothing else in the command.
+_SAYS = re.compile(
+    r"""\s*vibe\ send\ (?:--no-reply\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?:\ --no-reply)?
+    (?:\ --text-file\ [\w./~-]+\s*|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q)\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end)\s*)""", re.X)
+
+
+def says_to(name: str, arguments: Mapping[str, Any]) -> str | None:
+    """The address, where a command does nothing but say something there."""
+    command = arguments.get("command") if name in ("bash", "powershell") else None
+    said = _SAYS.fullmatch(command) if isinstance(command, str) else None
+    return said["to"] if said else None
 
 
 def _reject_nonfinite_json(token: str) -> Any:
@@ -204,9 +218,15 @@ def project_response_summary(
             "response_id": row_id,
             "order_micros": clock + (-1 if is_native else 1),
             "order_index": index,
+            "context_seq": context_seq,
+            "says_to": None if is_native else _said_at(raw_content[index]),
         }
         for index, call_id, is_native in calls
     ]
+
+
+def _said_at(block: Mapping[str, Any]) -> str | None:
+    return says_to(block.get("name"), object_value(block.get("arguments")))
 
 
 def object_value(value: Any) -> dict:
@@ -433,6 +453,7 @@ def project_response(
             "name": block.tool if is_native else block.name,
             "_media_tokens": media_tokens,
             "arguments": None if is_native else dict(block.arguments),
+            "says_to": None if is_native else says_to(block.name, block.arguments),
             **facts,
         })
     return projected

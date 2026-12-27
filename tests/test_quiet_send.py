@@ -1,0 +1,151 @@
+"""A step that only says something in this very chat is neither counted nor shown: its words stand right below the line.
+
+Product, 2026-12-27. In a partner's chat about half of all Turns consisted of that one step. A sending that failed, and one
+that went to another room or Session, stay steps: nothing in this chat would show them.
+"""
+import pytest
+
+from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
+from core.agent_core.tools.jobs import CallInstance
+from core.workbench_media import prepare_reply_media
+from core.speech import speak
+from core.tool_activity import says_to
+from storage import agent_activity_service as activity, tool_activity_service
+from storage.agent_transcript import SQLiteTranscriptStore
+from storage.background import run_update_event_transaction
+from tests.agent_core.fakes import assistant
+from tests.test_partner_topic_talk import create, end, send, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_tool_activity_projection import _mark
+from tests.two_rooms import _running, begin
+from vibe.authorization import instance_owner_context
+
+ME = "ses_main"
+
+
+def says(address, words="Two things.", more=""):
+    return f"vibe send {address}{more} <<'M'\n{words}\nM"
+
+
+@pytest.mark.parametrize(("command", "to"), [
+    (says("main"), "main"), (says("main/17"), "main"), (says("ses_main", more=" --no-reply"), "ses_main"), (says("top8w9dtxqmbt/6201", "a\n\nb `c` $d"), "top8w9dtxqmbt"),
+    ('vibe send main/3 <<"MSG_END"\nhi\nMSG_END\n', "main"), ("vibe send --no-reply main <<'M'\nM", "main"), ("vibe send main --text-file /work/answer.md", "main"),
+    # Whatever else a command does is work, or can be.
+    (says("main") + "\nrm -rf build", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None),
+    ("vibe send --edit main/17 <<'M'\nhi\nM", None), ("vibe send --withdraw main/17", None), ("vibe send --react 👍 main/17", None),
+    ("vibe send main --when later <<'M'\nhi\nM", None), ("vibe send main --text-file $(make)", None), ("vibe send main", None), ("echo vibe send main", None),
+])
+def test_only_a_command_that_does_nothing_else_counts_as_words(command, to):
+    assert says_to("bash", {"command": command}) == to
+    assert says_to("read", {"command": command}) is None and says_to("bash", {"command": None}) is None
+
+
+async def call(engine, tid, *commands, spoken=(), told="Sent as main/9.", person=ME):
+    """One response of the partner with these commands. ``spoken``: which of them really said something, and where. ``told``: what
+    each command answers; None while it still runs."""
+    store = SQLiteTranscriptStore(engine)
+    blocks = [ToolCallBlock(f"c{tid}:{n}", "bash", {"command": command}) for n, command in enumerate(commands)]
+    entry = await store.append_response(person, assistant("", calls=tuple(blocks)), final=False, turn_id=tid, metadata=_mark())
+    for n, where in dict(spoken).items():
+        at = CallInstance(person, entry.row_id, entry.context_seq, blocks[n].id)
+        with _running(tid, at), run_update_event_transaction(engine) as conn:
+            speak(conn, at, where, None, f"Words {n}.", f"key{tid}{n}{entry.context_seq}", prepared=prepare_reply_media("x"))
+    for n, block in enumerate(blocks):
+        answer = told[n] if isinstance(told, (list, tuple)) else told
+        if answer is not None:
+            await store.append_tool_result(person, ToolResultMessage(block.id, block.name, (text(answer),)), details={}, turn_id=tid)
+    return entry
+
+
+def steps(engine, session=ME):
+    """What the chat shows: how many steps, and the text of each. Both roads must say the same."""
+    with engine.connect() as conn:
+        groups = activity.list_turn_groups(conn, session_id=session, authorization_context=instance_owner_context())["groups"]
+        shown = [activity.get_turn_group(conn, session_id=session, group_id=group["id"], authorization_context=instance_owner_context()) for group in groups]
+    assert [group["steps"] for group in groups] == [len(group["rows"]) for group in shown]
+    return [row["text"] for group in shown for row in group["rows"]]
+
+
+@pytest.fixture
+def chat(talk):  # noqa: F811
+    engine, owner, wakes = talk
+    send(owner, ME, "What is left?")
+    return engine, owner, wakes
+
+
+@pytest.mark.asyncio
+async def test_an_answer_without_work_has_no_line(chat):
+    engine, _, wakes = chat
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, says("main/1"), spoken={0: "main"})
+    assert steps(engine) == []
+    end(engine, tid)
+    assert steps(engine) == []
+
+
+@pytest.mark.asyncio
+async def test_what_was_done_is_counted_and_the_words_are_not(chat):
+    engine, _, wakes = chat
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, "make test", told="ok")
+    await call(engine, tid, says("main/1"), "ls", spoken={0: "main"}, told=("Sent as main/9.", "a"))
+    end(engine, tid)
+    left = steps(engine)
+    assert len(left) == 2 and "make test" in left[0] and "ls" in left[1]
+
+
+@pytest.mark.asyncio
+async def test_a_sending_that_failed_or_went_elsewhere_stays(chat):
+    engine, owner, wakes = chat
+    topic = create(owner, "main")
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, says("main/99"), told="Not sent: 99 is not a message of this chat.")
+    await call(engine, tid, says(topic), spoken={0: topic}, told=f"Sent as {topic}/9.")
+    await call(engine, tid, says("sesk8m4q2p7x"), told="Sent as sesk8m4q2p7x/12.")
+    # Two in one response, one of them refused: only the one that stands in the chat is left out.
+    await call(engine, tid, says("main/1", "first"), says("main/99", "second"), spoken={0: "main"}, told=("Sent as main/9.", "Not sent: no."))
+    end(engine, tid)
+    left = steps(engine)
+    assert len(left) == 4
+    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second"), left):
+        assert words in line
+
+
+@pytest.mark.asyncio
+async def test_while_it_runs_it_is_not_shown_and_a_cut_one_is(chat):
+    engine, _, wakes = chat
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, says("main/1"), told=None)
+    assert steps(engine) == []
+    end(engine, tid, outcome="failed")
+    assert len(steps(engine)) == 1  # Nobody knows what became of it, and no word stands in the chat.
+
+
+@pytest.mark.asyncio
+async def test_nothing_of_it_is_announced_live_and_a_failed_one_is(chat, monkeypatch):
+    from core import message_mirror
+
+    engine, _, wakes = chat
+    announced = []
+    monkeypatch.setattr("core.inbox_events.bus.publish", lambda kind, data: announced.append(data))
+    tid = await begin(engine, wakes[-1])
+    good = await call(engine, tid, says("main/1"), spoken={0: "main"})
+    bad = await call(engine, tid, says("main/99"), told="Not sent: no.")
+    with engine.connect() as conn:
+        for entry, shown in ((good, 0), (bad, 1)):
+            announced.clear()
+            for step in tool_activity_service.response_steps(conn, session_id=ME, response_ids=(entry.row_id,)):
+                message_mirror._publish_activity_event(step)
+            assert len(announced) == shown
+
+
+@pytest.mark.asyncio
+async def test_no_look_at_the_words_where_nobody_said_anything(chat, monkeypatch):
+    engine, _, wakes = chat
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, "make test", says("top8w9dtxqmbt"), told=("ok", "Sent as top8w9dtxqmbt/3."))
+    with engine.connect() as conn:
+        steps_ = tool_activity_service.response_steps(conn, session_id=ME, response_ids=())
+        assert steps_ == []
+        monkeypatch.setattr(conn, "execute", lambda *_: (_ for _ in ()).throw(AssertionError("a read")))
+        assert tool_activity_service.own_words(conn, ME, [{"says_to": "top8w9dtxqmbt", "turn_id": tid}, {"says_to": None, "turn_id": tid}]) == set()
