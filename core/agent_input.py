@@ -422,7 +422,8 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """Where a dispatched Agent Run's result should be reported.
 
     A Session reports to its sender when it is done, needs a decision, or hits a problem that changes the plan
-    (owner wording, 2026-11-18); ``--no-reply`` says that nothing is asked.
+    (owner wording, 2026-11-18); ``--no-reply`` says that nothing is asked. ``settles``: the receiver was waiting for a word
+    of this sender, and this is one, whether it names a letter or not (``session_delegations.waited_for``).
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
@@ -438,6 +439,8 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     if not sender:
         return ""
     command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
+    if spec.get("settles") is True:
+        return f"Write back if something is asked or still open, with {command}."
     return (
         f"Write back with {command} when the work is done, when you need a decision, "
         "or when a problem changes the plan; not for progress."
@@ -491,6 +494,8 @@ def _owed(label: str, hint: str) -> tuple[str, str]:
     """
     if hint.startswith("No reply needed."):
         return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
+    if hint.startswith("Write back if "):
+        return "write back if something is asked or still open", ""
     if hint.startswith("Write back with "):
         return ("write back if something is asked or still open", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
     return "", ""
@@ -783,7 +788,7 @@ class AgentInputMetadata:
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
         elif self.harness_source:
-            reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with "))]
+            reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with ", "Write back if "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
             how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))

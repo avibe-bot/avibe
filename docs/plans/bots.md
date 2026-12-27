@@ -129,8 +129,8 @@ own. A Session has none of these; a Bot has all three.
   `callback_session_id` and `callback_status` are the address and the state of that
   notice, and of nothing else. Vault approval auto-resume is separate.
 - **Progressive disclosure, not system prompt guidance.** The line above a letter
-  says what is asked: `write back when done`, for one that answers `write back if
-  something is asked or still open`, for `--no-reply` `no reply needed`. It says so
+  says what is asked: `write back when done`, for one that answers, with a number or
+  as the word its reader was waiting for, `write back if something is asked or still open`, for `--no-reply` `no reply needed`. It says so
   to everybody: whoever is later said to owe an answer was told that one is wanted
   (Product, 2026-12-28). Ordinary and no-reply Deliveries do not share a merged input
   batch, so each keeps its own; they may join the same running Turn.

@@ -134,6 +134,14 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         ))
 
 
+def waited_for(conn: Connection, session_id: str, authors) -> set[str]:
+    """Those of ``authors`` from whom this Session waits for a word: the next one of theirs that it takes in settles it."""
+    return set(conn.scalars(select(session_delegations.c.recipient_session_id).where(
+        session_delegations.c.sender_session_id == session_id, session_delegations.c.recipient_session_id.in_(authors),
+        session_delegations.c.state.in_(("open", "notified")),
+    )).all())
+
+
 def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozenset[str] = frozenset()):
     """Page only pending pairs, never the Run/Message history."""
     query = (

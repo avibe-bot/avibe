@@ -87,7 +87,7 @@ def _steer_turn(conn, turn_id, batch):
     )
 
 
-def _accept(h, *requests, finish=True, provenance=None, suffix="", into_turn=None, start_only=False):
+def _accept(h, *requests, finish=True, provenance=None, suffix="", into_turn=None, start_only=False, queue_only=False):
     """Use the actual shared acceptance boundary, including multi-sender batching."""
     turn_id = into_turn or "turn_" + uuid4().hex
     with h.engine.begin() as conn:
@@ -110,6 +110,8 @@ def _accept(h, *requests, finish=True, provenance=None, suffix="", into_turn=Non
             conn.execute(update(agent_runs).where(agent_runs.c.id == request.id).values(
                 status="running", delivery_id="msg_" + request.id + suffix,
             ))
+        if queue_only:
+            return batch
         if into_turn:
             _steer_turn(conn, turn_id, batch)
         elif start_only:
@@ -927,6 +929,22 @@ def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
     if moving is not True:
         # Whoever is told wakes. If he is in the circle, the others wait again for somebody who moves.
         assert h.lane._notify(_pair(h, sender=ring[1], recipient=ring[2])) is (ring[2] != "sesA")
+
+
+def test_a_word_back_without_a_number_asks_for_no_more_than_one_with_it(harness):
+    """54 reports a day on the owner's Mac name no letter. The line knows them as the record does: somebody waited for them.
+    The second one of the batch opens something, and says so."""
+    from tests.test_quotes_both_ways import _read
+    h = harness
+    _accept(h, _send(h))
+    report, more = (_send(h, sender="sesB", recipient="sesA") for _ in range(2))
+    batch = _accept(h, report, more, queue_only=True)
+    assert _read(h.engine, batch)[0] == (
+        f"[Harness: agent run {report.id} from #<sesB>, write back if something is asked or still open; "
+        f"agent run {more.id} from #<sesB>, write back when done]")
+    with h.engine.begin() as conn:
+        _start_turn(conn, "turn_batch", [deliveries.get_delivery(conn, row["id"]) for row in batch])
+    assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["run_id"] == more.id
 
 
 def test_two_letters_to_the_same_one_are_measured_each_by_its_own_day(harness):
