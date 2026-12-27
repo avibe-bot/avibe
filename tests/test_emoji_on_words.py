@@ -129,21 +129,47 @@ async def test_the_same_words_twice_are_two_places(talk, here, said):  # noqa: F
     assert _mark(owner, here, said, "👍", "the end", 2).status_code == 409
 
 
-async def test_the_partner_changes_the_message_and_it_stays_with_its_words(talk, here, clock):  # noqa: F811
+async def _said_now(talk, here):  # noqa: F811
+    """The list, said in a Turn that goes on, and how the partner calls it."""
     engine, owner, wakes = talk
     _say(owner, here, "What is left?", "ask")
     _, word = await step(engine, await begin(engine, wakes[-1], "turn_said"), "say", address=here, words=LIST)
     said = next(row for row in page(owner, here)["messages"] if row["id"] == word.message_id)
-    ref = f"{'main' if here == PERSON else here}/{said['number']}"
+    return said, f"{'main' if here == PERSON else here}/{said['number']}"
+
+
+async def test_what_he_has_answered_stays_as_he_answered_it(talk, here, clock):  # noqa: F811
+    engine, owner, _ = talk
+    said, ref = await _said_now(talk, here)
+    assert _call(engine, ref, LIST.replace("Four things", "Four small things"))["ok"]
+    # The change came first: his tap on the words he saw before it puts nothing there.
+    late = _mark(owner, here, said, "✅", "only two words", revision=1)
+    assert (late.status_code, late.get_json()["code"]) == (409, "message_changed") and not _marks(owner, here, said)
+    # His tap came first: the partner says it in a new message, also where the marked words would stay.
+    assert _mark(owner, here, said, "✅", "only two words", revision=2).status_code == 200
+    assert _mark(owner, here, said, "👍", "Keep the end", revision=2).status_code == 200
+    for words in (LIST, None):
+        refused = _call(engine, ref, *([words] if words else []))
+        assert (refused["ok"], refused["code"], refused["emoji"]) == (False, "reacted", "✅")
+    # The last one taken back opens it again, as with one on the whole message.
+    _mark(owner, here, said, None, "only two words")
+    assert _call(engine, ref, LIST)["code"] == "reacted"
+    _mark(owner, here, said, None, "Keep the end")
+    assert _call(engine, ref, LIST)["ok"]
+
+
+async def test_changed_by_an_earlier_version_it_stands_on_its_words_or_nowhere(talk, here, clock, monkeypatch):  # noqa: F811
+    engine, owner, _ = talk
+    said, ref = await _said_now(talk, here)
     _mark(owner, here, said, "✅", "only two words")
     _mark(owner, here, said, "👍", "Keep the end")
+    monkeypatch.setattr(message_reactions, "of_a_person", lambda *_: None)  # It passes these entries by.
     changed = LIST.replace("Keep the end, or drop the end?", "Drop it?").replace("Four things", "Four small things")
     assert _call(engine, ref, changed)["ok"]
     assert _marks(owner, here, said) == [("✅", "only two words", 0)]
     # The words stand there more often now: nobody can say which of them he meant.
     assert _call(engine, ref, changed + "\n\nAgain: only two words.")["ok"] and not _marks(owner, here, said)
     assert _call(engine, ref, LIST)["ok"] and len(_marks(owner, here, said)) == 2
-    assert _mark(owner, here, said, "🎉", "Keep the end", revision=1).status_code == 409  # He has not seen the newest.
     assert _call(engine, ref)["withdrawn"] and not _marks(owner, here, said)
 
 
@@ -192,4 +218,3 @@ async def test_an_earlier_version_passes_it_by(talk, here, said, clock):  # noqa
         raw = json.loads(conn.exec_driver_sql("SELECT payload_json FROM runtime_records WHERE id=?", (f"reaction:{said['id']}",)).scalar_one())
         assert raw.pop("#") == 2 and all(isinstance(each, dict) for each in raw.values())
         assert [each["emoji"] for each in raw.values() if each.get("emoji")] == ["👍"] and len([each for each in raw.values() if each.get("owed")]) == 1
-        assert message_reactions.of_a_person(conn, said["id"]) == "👍"

@@ -5,9 +5,9 @@ read the message sees them. What a person puts there is also a word to the partn
 in which it can still be changed or taken back unheard, and then told (``core.reactions``).
 
 An emoji on some of the words is one more entry of the same person: the words, and which of the places where they stand is
-meant. Where they stand is looked up anew each time, so it stays with them when the partner changes the message; where
-they are gone, or stand there more or less often than before, nobody is shown an emoji on other words. An earlier
-version of Avibe does not know these entries, and passes them by.
+meant. It answers the message as one on the whole does, and the partner changes neither any more. An earlier version of
+Avibe does not know these entries, passes them by, and lets the message be changed. So where the words stand is looked up
+anew each time: where they are gone, or stand there more or less often than before, nobody is shown an emoji on other words.
 
 Every change is counted, and the count is told with them: a page that asked before a change and is answered after it
 sees which of the two is the later one. So a row stays once it is there, also with no emoji left.
@@ -106,8 +106,8 @@ def told_with(conn: Connection, chat: str, delivery: str) -> list[tuple[str, str
 
 
 def of_a_person(conn: Connection, message_id: str) -> str | None:
-    """An emoji a person has put on this message as a whole: his answer to these very words."""
-    return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and _ON not in who and each.get("emoji")), None)
+    """An emoji a person has put on this message or on some of its words: his answer to it as it stands."""
+    return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")), None)
 
 
 def marks(conn: Connection, message_id: str, who: str) -> dict[str, dict]:
