@@ -311,37 +311,41 @@ export function FriendCardView({
               {t('contacts.mailFriends.card.edit')}
             </Button>
           ) : null}
-          {onRemoveFriend && canRemoveFriend ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(CARD_BUTTON, 'ml-auto text-muted')}
-              disabled={busy}
-              onClick={() => void handleRemove()}
-            >
-              <UserMinus aria-hidden="true" />
-              {isRemoving
-                ? t('contacts.mailFriends.card.removing')
-                : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
-            </Button>
-          ) : null}
-          {canBlockFriend ? (
-            <Button
-              ref={blockBtnRef}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(CARD_BUTTON, 'text-muted', !(onRemoveFriend && canRemoveFriend) && 'ml-auto')}
-              disabled={busy}
-              onClick={() => {
-                setActionErrorState(null);
-                setConfirmBlockForId(friend.id);
-              }}
-            >
-              <Ban aria-hidden="true" />
-              {t('contacts.mailFriends.card.block')}
-            </Button>
+          {(onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+            <span className="ml-auto flex items-center gap-1">
+            {onRemoveFriend && canRemoveFriend ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className={cn(CARD_BUTTON, 'text-muted')}
+                disabled={busy}
+                onClick={() => void handleRemove()}
+              >
+                <UserMinus aria-hidden="true" />
+                {isRemoving
+                  ? t('contacts.mailFriends.card.removing')
+                  : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
+              </Button>
+            ) : null}
+            {canBlockFriend ? (
+              <Button
+                ref={blockBtnRef}
+                type="button"
+                variant="ghost"
+                size="sm"
+                className={cn(CARD_BUTTON, 'text-muted')}
+                disabled={busy}
+                onClick={() => {
+                  setActionErrorState(null);
+                  setConfirmBlockForId(friend.id);
+                }}
+              >
+                <Ban aria-hidden="true" />
+                {t('contacts.mailFriends.card.block')}
+              </Button>
+            ) : null}
+            </span>
           ) : null}
         </div>
       ) : null}

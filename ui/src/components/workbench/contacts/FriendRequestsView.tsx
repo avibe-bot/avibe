@@ -4,7 +4,7 @@
 // framed plain-text block—never Markdown, never clickable links, and never cutting the verified `@avibe`.
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft } from 'lucide-react';
+import { Ban, ChevronLeft, UserCheck, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type {
@@ -334,6 +334,7 @@ export function FriendRequestsView({
                   disabled={busy || cannotCheck}
                   onClick={() => void handleAgreeRequest(request.id)}
                 >
+                  <UserCheck aria-hidden="true" />
                   {t('contacts.mailFriends.requests.agree')}
                 </Button>
                 {cannotCheck ? (
@@ -429,6 +430,7 @@ export function FriendRequestsView({
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'agree')}
                 >
+                  <UserCheck aria-hidden="true" />
                   {t('contacts.mailFriends.requests.agree')}
                 </Button>
                 <Button
@@ -439,6 +441,7 @@ export function FriendRequestsView({
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'decline')}
                 >
+                  <X aria-hidden="true" />
                   {t('contacts.mailFriends.requests.decline')}
                 </Button>
               </div>
