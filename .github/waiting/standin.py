@@ -16,6 +16,8 @@ class Fixture(ThreadingHTTPServer):
         self.origin = f'http://127.0.0.1:{self.server_port}'
         self.instance = secrets.token_hex(12)
         self.revision = 41
+        self.removed_at = set()
+        self.grants = Counter()
         self.denials = Counter()
         self.gates = {}
         self.calls = Counter()
@@ -63,10 +65,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith('/authorization-context'):
             body = json.loads(raw)
             who = body['sub']
-            if who == 'manager' and src.revision in (42, 44):
+            if who == 'manager' and src.revision in src.removed_at:
                 src.denials[src.revision] += 1
                 return self.send(dict(error='access_denied'), 403)
-            return self.send(dict(**body, instance_kind='personal', **src.claims(who)))
+            claims = src.claims(who)
+            src.grants[who, claims['vibe_instance_authorization_revision']] += 1
+            return self.send(dict(**body, instance_kind='personal', **claims))
         if not self.path.endswith('/chat/completions'):
             return self.send({}, 404)
         body = json.loads(raw)

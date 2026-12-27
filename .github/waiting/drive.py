@@ -250,7 +250,7 @@ def prepare(case, chat, sender):
     return running, queued
 
 
-def before(case, pairs, version):
+def before(case, pairs, version, *, sent_revision=None):
     for running, queued in pairs:
         active, pending = running.inspect(), queued.inspect()
         record('before', case=case, version=version, running=active, waiting=pending)
@@ -260,17 +260,40 @@ def before(case, pairs, version):
         row, = query('SELECT snapshot_json FROM message_deliveries WHERE id=?', queued.key)
         auth = json.loads(json.loads(row['snapshot_json'])['metadata_json'])['resource_user_context']
         identity = auth.get('web_bot_conversation', {})
+        captured = auth.get('vibe_instance_authorization_revision')
         record('stored_identity', case=case, id=queued.key, matched=identity.get('sub') == queued.who,
-               keys=sorted(identity))
+               keys=sorted(identity), captured_revision=captured)
         assert identity.get('sub') == queued.who
+        if sent_revision is not None:
+            assert captured == sent_revision
 
 
-def change_list(version, *, removed):
-    # The local list changes at the issuer. Only the installed product moves its watermark;
-    # a dispatch (or /api/session on readmission) must resolve the actual grant.
+def watermark():
+    # A fresh interpreter reads the persisted revision, not the syncing process's cache.
+    return int(command(sys.executable, '-B', ROOT / 'drive.py', 'watermark', cwd=ROOT))
+
+
+def change_list(version, event):
+    # Only the installed product moves its watermark and resolves the actual grant.
+    previous = watermark()
+    assert previous == fixture.revision
+    if event == 'removed':
+        fixture.removed_at.add(previous + 1)
     fixture.revision += 1
     command(sys.executable, '-B', ROOT / 'drive.py', 'sync', str(fixture.revision), cwd=ROOT)
-    record('removed' if removed else 'readmitted', version=version, revision=fixture.revision)
+    current = watermark()
+    record(event, version=version, previous_revision=previous, revision=current)
+    assert current == previous + 1 == fixture.revision
+    return current
+
+
+def grants_current():
+    # On rc30 the Personal cookie check schedules an asynchronous refresh. Let it
+    # finish after the observation, so the next case starts with up-to-date claims.
+    rows = query("SELECT subject, claims_json FROM remote_access_authorizations "
+                 "WHERE instance_id=? AND scope_kind='instance' AND authorization_state='current'", fixture.instance)
+    return {row['subject'] for row in rows if json.loads(row['claims_json']).get(
+        'vibe_instance_authorization_revision') == fixture.revision} == set(ROLES)
 
 
 def finish(case, pairs, version, *, switched, removed):
@@ -286,6 +309,15 @@ def finish(case, pairs, version, *, switched, removed):
     for running, queued in pairs:
         active, pending = running.inspect(), queued.inspect()
         record('after', case=case, version=version, running=active, waiting=pending)
+        if case in ('old_list_observation', 'list_change_elsewhere'):
+            # Capture the issuer's answers BEFORE either browser checks its cookie again.
+            record('manager_lookup', case=case, revision=fixture.revision, role=ROLES['manager'],
+                   grants=fixture.grants['manager', fixture.revision], denials=fixture.denials[fixture.revision])
+            assert fixture.denials[fixture.revision] == 0
+            if case == 'old_list_observation':
+                record('observation', case=case, id=queued.key, state=pending['state'], runs=pending['runs'],
+                       replies=len(pending['replies']), reason=pending['reason'])
+                return None
         ok = (running.answered(active) and active['turn'] in pending['waits_for']
               and (not switched or active['model_calls'] >= 2))
         if removed:
@@ -314,23 +346,34 @@ def check():
     route()
     chats = [json.loads(command(CLI, 'bot', 'create', '--name', name, '--handle', name.lower(),
                                 '--role', 'Inventory', '--model', ROUTE))['bot']['session_id']
-             for name in ('Elm', 'Ash', 'Oak')]
+             for name in ('Elm', 'Ash', 'Oak', 'Pine')]
     results = {}
     version = OLD
     observed = []
-    for case, target in [('old_control', None), ('upgrade', NEW), ('new_control', None),
+    for case, target in [('old_control', None), ('old_list_observation', None), ('upgrade', NEW),
+                         ('new_control', None), ('list_change_elsewhere', None),
                          ('rollback', OLD), ('reupgrade', NEW), ('removal', None),
                          ('return_to_old', OLD), ('removal_upgrade', NEW)]:
         removed = case in ('removal', 'removal_upgrade')
         record('begin', case=case, version=version)
         sessions(case + '_before')
-        pairs = [prepare(case, chats[0] if target else chats[2], 'manager')]
+        drift = case in ('old_list_observation', 'list_change_elsewhere')
+        chat = chats[3] if drift else chats[0] if target else chats[2]
+        pairs = [prepare(case, chat, 'manager')]
         if target and not removed:
             pairs.append(prepare(case, chats[1], 'owner'))
-        before(case, pairs, version)
+        sent_revision = fixture.revision if drift else None
+        before(case, pairs, version, sent_revision=sent_revision)
+        if drift:
+            assert version == (OLD if case == 'old_list_observation' else NEW)
+            current = change_list(version, 'list_advanced_elsewhere')
+            before(case, pairs, version, sent_revision=sent_revision)
+            running, queued = pairs[0]
+            record('before_model_release', case=case, version=version, running=running.inspect(), waiting=queued.inspect(),
+                   captured_revision=sent_revision, current_revision=current, manager_grants=fixture.grants['manager', current])
         if removed:
             assert version == (OLD if target else NEW)
-            change_list(version, removed=True)
+            change_list(version, 'removed')
             before(case, pairs, version)
         if target:
             pid = install(target, pid)
@@ -341,11 +384,17 @@ def check():
             # Do not let the removed browser refresh the grant before queue dispatch.
             if not removed:
                 sessions(case + '_after')
-        results[case] = finish(case, pairs, version, switched=bool(target), removed=removed)
+        result = finish(case, pairs, version, switched=bool(target), removed=removed)
+        if drift:
+            sessions(case + '_after')
+            wait(grants_current, 20)
+            if case == 'old_list_observation':
+                continue  # The published wheel's behavior is evidence, not a gate.
+        results[case] = result
         if removed:
             sessions(case, removed=True)
             if case == 'removal':
-                change_list(version, removed=False)
+                change_list(version, 'readmitted')
                 sessions('readmitted')
         else:
             observed.extend(q for _, q in pairs)
@@ -373,7 +422,12 @@ if __name__ == '__main__':
         record('cached_engine')
     else:
         assert socket.if_nameindex() == [(1, 'lo')]
-        if sys.argv[1] == 'sync':
+        if sys.argv[1] == 'watermark':
+            from config.v2_config import V2Config
+            from vibe.remote_access import current_authorization_revision
+
+            print(current_authorization_revision(V2Config.load()))
+        elif sys.argv[1] == 'sync':
             from vibe.remote_access import sync_authorization_revision_once
 
             assert sync_authorization_revision_once().get('authorization_revision') == int(sys.argv[2])
