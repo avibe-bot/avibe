@@ -117,9 +117,10 @@ describe('LogsPanel windowing and visibility-aware refresh', () => {
     vi.useRealTimers();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const showToast = vi.fn();
-    const realSystem = createSystemApi(
-      createApiTransport({ showToast, tRef: { current: ((k: string) => k) as TFunction } }),
-    );
+    const realSystem = createSystemApi({
+      transport: createApiTransport({ showToast, tRef: { current: ((k: string) => k) as TFunction } }),
+      readAuthSession: async () => null,
+    });
     api.getLogs.mockImplementation((lines?: number, source?: string) => realSystem.getLogs(lines, source));
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });

@@ -228,7 +228,7 @@ describe('createApiTransport', () => {
     const projects = createProjectsApi(transport);
     const settings = createSettingsApi(transport);
     const showPages = createShowPagesApi(transport);
-    const system = createSystemApi(transport);
+    const system = createSystemApi({ transport, readAuthSession: async () => null });
     const refused = { ok: false, error: 'bad request' };
 
     const calls = [

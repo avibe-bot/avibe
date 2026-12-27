@@ -85,25 +85,27 @@ export const SkillsPage: React.FC = () => {
   const browseProjectId = browseScope === 'project' ? activeProject?.id : undefined;
 
   const projectsReqRef = useRef(0);
-  const readProjects = useCallback(async () => {
+  const readProjects = useCallback(() => {
     const seq = (projectsReqRef.current += 1);
-    try {
-      const res = await api.listProjects(false, { quiet: true });
-      if (seq !== projectsReqRef.current) return;
-      if (!Array.isArray(res?.projects)) {
-        throw new Error('Invalid projects list response');
-      }
-      setProjects(res.projects);
-      setProjectId((prev) => prev ?? res.projects[0]?.id ?? null);
-      setProjectsState('loaded');
-    } catch (err) {
-      if (seq !== projectsReqRef.current) return;
-      if (isAuthorizationRefusal(err)) {
-        setProjects([]);
-        setProjectId(null);
-      }
-      setProjectsState('failed');
-    }
+    return api
+      .listProjects(false, { quiet: true })
+      .then((res) => {
+        if (seq !== projectsReqRef.current) return;
+        if (!Array.isArray(res?.projects)) {
+          throw new Error('Invalid projects list response');
+        }
+        setProjects(res.projects);
+        setProjectId((prev) => prev ?? res.projects[0]?.id ?? null);
+        setProjectsState('loaded');
+      })
+      .catch((err) => {
+        if (seq !== projectsReqRef.current) return;
+        if (isAuthorizationRefusal(err)) {
+          setProjects([]);
+          setProjectId(null);
+        }
+        setProjectsState('failed');
+      });
   }, [api]);
 
   const refreshProjects = useCallback(async () => {

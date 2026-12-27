@@ -471,9 +471,8 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
               )}
             </>
           ) : !codesLoaded && codesLoading ? (
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
-              <Loader2 className="size-3 animate-spin" />
-              {t('common.loading')}
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted" aria-label={t('common.loading')}>
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
             </span>
           ) : !codesLoaded && codesFailed ? (
             <div role="alert" className="flex items-center gap-2 text-[11px] text-destructive-ink">

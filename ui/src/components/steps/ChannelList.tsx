@@ -221,7 +221,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   // All-channels aggregation: keyed by platform
   const [allChannelsByPlatform, setAllChannelsByPlatform] = useState<Record<string, any[]>>({});
   const [allConfigsByPlatform, setAllConfigsByPlatform] = useState<Record<string, Record<string, ChannelConfig>>>({});
-  const allChannelsByPlatformRef = useRef<Record<string, any[]>>({});
+  const allChannelsByPlatformRef = useRef<typeof allChannelsByPlatform>({});
   const allConfigsByPlatformRef = useRef<Record<string, Record<string, ChannelConfig>>>({});
   useEffect(() => {
     allChannelsByPlatformRef.current = allChannelsByPlatform;

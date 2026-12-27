@@ -702,30 +702,33 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
     [t],
   );
 
-  const readServers = useCallback(async () => {
+  const readServers = useCallback(() => {
     const seq = (loadSeqRef.current += 1);
-    try {
-      const res = await api.listMcpServers(projectId);
-      if (seq !== loadSeqRef.current) return;
-      if (res?.ok && Array.isArray(res.servers)) {
-        setServers(res.servers);
-        if (res.oauthMode === 'direct' || res.oauthMode === 'paste') setOauthMode(res.oauthMode);
-        setLoaded(true);
-        setLoadFailed(false);
-      } else {
+    return api
+      .listMcpServers(projectId)
+      .then((res) => {
+        if (seq !== loadSeqRef.current) return;
+        if (res?.ok && Array.isArray(res.servers)) {
+          setServers(res.servers);
+          if (res.oauthMode === 'direct' || res.oauthMode === 'paste') setOauthMode(res.oauthMode);
+          setLoaded(true);
+          setLoadFailed(false);
+        } else {
+          setLoadFailed(true);
+        }
+      })
+      .catch((err) => {
+        if (seq !== loadSeqRef.current) return;
+        if (isAuthorizationRefusal(err)) {
+          setServers([]);
+          setSelected(null);
+          setLoaded(false);
+        }
         setLoadFailed(true);
-      }
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      if (isAuthorizationRefusal(err)) {
-        setServers([]);
-        setSelected(null);
-        setLoaded(false);
-      }
-      setLoadFailed(true);
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
-    }
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setLoading(false);
+      });
   }, [api, projectId]);
 
   const load = useCallback(async () => {
