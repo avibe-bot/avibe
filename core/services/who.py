@@ -183,7 +183,8 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
 
 
 _SESSION_PREFIX = """SELECT s.id, s.status, s.agent_status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
- s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
+ s.last_active_at, CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.opened_empty_by') END opened_empty_by,
+ w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
  LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
 _SESSION = f"{_SESSION_PREFIX} WHERE s.id=?"
@@ -234,30 +235,47 @@ class Roster:
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
-        self._empty_hidden: dict[str, bool] = {}
+        self._hidden_empty: set[str] | None = None
 
-    def hidden(self, sid):
+    @staticmethod
+    def _viewer_empty_key() -> str:
         from storage import empty_topic
         from vibe.authorization import default_authorization_context
 
+        return empty_topic.creator_key(default_authorization_context())
+
+    def hidden(self, sid):
         if is_partner_topic(sid):
             from storage.project_access_service import can_read_partner_history
+            from vibe.authorization import default_authorization_context
 
             return not can_read_partner_history(self.conn, default_authorization_context(), sid)
-        # Hide untouched empty foreground sessions belonging to another principal (e.g. remote Member).
-        cached_empty = self._empty_hidden.get(sid)
-        if cached_empty is None:
-            loaded = self._sessions.get(sid)
-            if loaded is not None:
-                raw_meta = loaded["metadata_json"]
-            else:
-                row = self.conn.exec_driver_sql("SELECT metadata_json FROM agent_sessions WHERE id=?", (sid,)).first()
-                raw_meta = row[0] if row is not None else None
-            cached_empty = raw_meta is not None and not empty_topic.visible_to_context(
-                raw_meta, default_authorization_context()
-            )
-            self._empty_hidden[sid] = cached_empty
-        if cached_empty:
+        # Hide untouched empty foreground sessions belonging to another principal in O(1) SQL
+        # via the bounded state_meta empty-candidate index (never N+1 per session).
+        loaded = self._sessions.get(sid)
+        if loaded is not None:
+            owner = loaded["opened_empty_by"]
+            if owner is not None and owner != self._viewer_empty_key():
+                return True
+        if self._hidden_empty is None:
+            viewer_key = self._viewer_empty_key()
+            hidden_ids: set[str] = set()
+            for row in self.query(
+                "SELECT key, value_json FROM state_meta "
+                "WHERE key >= 'empty_topic.candidates:' AND key < 'empty_topic.candidates;'"
+            ):
+                if row["key"] == f"empty_topic.candidates:{viewer_key}":
+                    continue
+                try:
+                    items = json.loads(row["value_json"] or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            hidden_ids.add(item["id"])
+            self._hidden_empty = hidden_ids
+        if sid in self._hidden_empty:
             return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
@@ -272,9 +290,14 @@ class Roster:
 
     def _prefetch_sessions(self, sids) -> None:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in self._sessions and not self.hidden(sid)]
+        viewer_key = self._viewer_empty_key() if wanted else None
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
             for row in self.query(f"{_SESSION_PREFIX} WHERE s.id IN ({_placeholders(len(chunk))})", *chunk):
-                self._sessions[row["id"]] = row
+                owner = row["opened_empty_by"]
+                if owner is not None and owner != viewer_key:
+                    self._sessions[row["id"]] = None
+                else:
+                    self._sessions[row["id"]] = row
             for sid in chunk:
                 self._sessions.setdefault(sid, None)
 
@@ -815,7 +838,10 @@ class Roster:
         if self.hidden(sid):
             return None
         if sid not in self._sessions:
-            self._sessions[sid] = self.query(_SESSION, sid).first()
+            row = self.query(_SESSION, sid).first()
+            if row is not None and row["opened_empty_by"] is not None and row["opened_empty_by"] != self._viewer_empty_key():
+                row = None
+            self._sessions[sid] = row
         return self._sessions[sid]
 
     def ref(self, sid):

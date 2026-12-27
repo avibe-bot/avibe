@@ -517,10 +517,10 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
     # and creator ensure_active publishes public `created` event on promotion.
     store = ShowPageStore()
     with pytest.raises(ShowPageError) as exc_info:
-        store.ensure(m_sid, user_context=owner_ctx, require_session=True)
+        store.ensure(m_sid, user_context=owner_ctx)
     assert exc_info.value.code == "session_not_found"
     with pytest.raises(ShowPageError) as exc_info2:
-        store.ensure("ses_discarded_gone", user_context=member_ctx, require_session=True)
+        store.ensure_active("ses_discarded_gone", user_context=member_ctx)
     assert exc_info2.value.code == "session_not_found"
 
     published: list[tuple[str, dict]] = []

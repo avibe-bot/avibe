@@ -10619,6 +10619,7 @@
       "newProject": "新项目"
     },
     "new": {
+      "title": "新话题",
       "withWhom": "和谁聊",
       "inProject": "在 {{name}} 里新开",
       "temporary": "临时 Agent",

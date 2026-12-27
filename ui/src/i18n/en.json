@@ -10619,6 +10619,7 @@
       "newProject": "New project"
     },
     "new": {
+      "title": "New topic",
       "withWhom": "Who with?",
       "inProject": "New in {{name}}",
       "temporary": "Temporary Agent",
