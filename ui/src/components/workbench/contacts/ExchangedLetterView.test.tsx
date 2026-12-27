@@ -43,9 +43,11 @@ describe('ExchangedLetterView', () => {
     const onOpenOlder = vi.fn();
     const onOpenPartner = vi.fn();
     await show({ onOpenOlder, onOpenPartner });
-    fireEvent.click(await screen.findByRole('button', { name: 'desk@home' }));
+    // The head names the writer as the reader calls it, and its address once under the name.
+    fireEvent.click(await screen.findByRole('button', { name: '歪比' }));
     expect(onOpenPartner).toHaveBeenCalledOnce();
-    expect(screen.getByText('写给Mia')).toBeTruthy();
+    expect(screen.getByText('desk@home')).toBeTruthy();
+    expect(screen.getByLabelText('写给').parentElement?.textContent).toBe('Mia');
     expect(screen.getByText('放在 avibe.bot 等对方。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '更早的还有 1 封。' }));
     expect(onOpenOlder).toHaveBeenCalledWith('l1');
@@ -58,7 +60,8 @@ describe('ExchangedLetterView', () => {
     const paper = await screen.findByRole('article', { name: 'mia@harbor 写的内容' });
     expect(paper.textContent).toContain('See https://example.com\n<b>now</b>');
     expect(paper.querySelector('a, b, img')).toBeNull();
-    expect(screen.getByText('写给歪比')).toBeTruthy();
+    expect(screen.getByText('Mia')).toBeTruthy();
+    expect(screen.getByLabelText('写给').parentElement?.textContent).toBe('歪比');
     expect(screen.getByText('你的好友 · 地址经过验证。')).toBeTruthy();
   });
 
@@ -71,7 +74,7 @@ describe('ExchangedLetterView', () => {
     apiFetchMock.mockImplementation(answer(raw)).mockRejectedValueOnce(new Error('offline'));
     await show();
     fireEvent.click(await screen.findByRole('button', { name: '再试一次' }));
-    expect(await screen.findByText('写给Mia')).toBeTruthy();
+    expect((await screen.findByLabelText('写给')).parentElement?.textContent).toBe('Mia');
   });
 
   it('never calls a letter delivered on a state it does not know', () => {

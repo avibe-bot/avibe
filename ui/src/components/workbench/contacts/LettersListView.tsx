@@ -194,13 +194,13 @@ function LetterRowItem({
             {stateWords ? (
               <span data-letter-state="" className={failed ? 'text-destructive-ink' : undefined}>
                 {stateWords}
-                <span aria-hidden="true" className="mx-1.5 text-muted">·</span>
+                <span aria-hidden="true" className="mx-1.5 inline-block size-[2.5px] rounded-full bg-muted align-middle" />
               </span>
             ) : null}
             {reasonWords ? (
               <span data-letter-reason={row.reason ?? undefined} className={warns ? 'text-gold-ink' : undefined}>
                 {reasonWords}
-                <span aria-hidden="true" className="mx-1.5 text-muted">·</span>
+                <span aria-hidden="true" className="mx-1.5 inline-block size-[2.5px] rounded-full bg-muted align-middle" />
               </span>
             ) : null}
             <bdi className="text-foreground">{head}</bdi>

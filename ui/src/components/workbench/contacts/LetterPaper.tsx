@@ -6,7 +6,7 @@
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, Paperclip, ShieldCheck, TriangleAlert } from 'lucide-react';
+import { ArrowRight, Info, Paperclip, TriangleAlert } from 'lucide-react';
 
 import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
 import { formatBytes } from '@/lib/formatBytes';
@@ -80,7 +80,14 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
   ) : (
     <bdi className="break-all font-mono">{address}</bdi>
   );
-  const FactsIcon = warning ? TriangleAlert : ShieldCheck;
+  // The sign says only that a fact follows, or that it is a warning: what the fact is, the words say.
+  const FactsIcon = warning ? TriangleAlert : Info;
+  const reader = (
+    <span className="font-normal text-muted">
+      <ArrowRight aria-label={t('contacts.mail.to')} className={cn('inline size-3.5 align-baseline', called ? 'mx-1.5' : 'mr-1.5')} />
+      <bdi>{to}</bdi>
+    </span>
+  );
 
   return (
     <>
@@ -104,14 +111,12 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
               ) : (
                 writer
               )}
-              <span className="font-normal text-muted">
-                <ArrowRight aria-label={t('contacts.mail.to')} className="mx-1.5 inline size-3.5 align-baseline" />
-                <bdi>{to}</bdi>
-              </span>
+              {called ? reader : null}
             </span>
             {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
           </div>
-          {called ? <bdi className="break-all font-mono text-xs text-muted">{address}</bdi> : null}
+          {/* Under the name its address; a writer known by the address alone has the reader on this line. */}
+          {called ? <bdi className="break-all font-mono text-xs text-muted">{address}</bdi> : <span className="text-sm">{reader}</span>}
         </div>
       </div>
 
