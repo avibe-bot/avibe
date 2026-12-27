@@ -434,6 +434,13 @@ _MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
 _MAX_SESSION_TOKEN_TOTALS = 2048
 
 
+def _unseen(context: MessageContext) -> MessageContext:
+    """The same for what is only written down, and goes out to nobody."""
+    alone = copy.copy(context)
+    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True}
+    return alone
+
+
 class ConsolidatedMessageDispatcher:
     """Dispatch agent messages while preserving existing product behavior."""
 
@@ -3224,16 +3231,16 @@ class ConsolidatedMessageDispatcher:
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
+            if context.platform != 'avibe':
+                context = _unseen(context)  # And in a chat app it would look like one.
         if unheard:
             from core.caller_context import caller_context_from_platform_payload
 
             caller = caller_context_from_platform_payload(context.platform_specific, message=context)
             if text and text.strip() and not is_error and caller and caller.backend not in (None, 'vibey'):
                 # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
-                unseen = copy.copy(context)
-                unseen.platform_specific = {**context.platform_specific, 'suppress_delivery': True}
                 key = output_semantics.idempotency_key
-                kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                kept = await self.emit_agent_message(_unseen(context), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:

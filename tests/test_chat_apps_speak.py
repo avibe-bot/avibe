@@ -77,8 +77,10 @@ async def test_it_says_its_word_there_once_and_its_final_message_to_nobody(there
         assert [(each.destination, each.number) for each in spoken(conn, tid)] == [(SID, word['number'])]
     context = _context('telegram', SID, turn_id=tid, delivery_id='dlv_' + tid)
     context.platform_specific.update(agent_session_target={'id': SID, 'agent_backend': 'codex'}, speaks_by_send=True)
+    await there.h.controller.emit_agent_message(context, 'assistant', 'First I look around.')
     await there.h.controller.emit_agent_message(context, 'result', 'All done.', output=terminal_turn_output())
     assert len(there.app.sent) == 1
+    assert [(kind, text) for kind, text, _ in kept(there)][1:] == [('assistant', 'First I look around.'), ('assistant', 'All done.')]
     assert end(there.engine, tid)
     assert (await ask(there, asks(SID)))['code'] == 'room_no_live_turn' and len(there.app.sent) == 1
 
