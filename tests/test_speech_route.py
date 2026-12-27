@@ -161,6 +161,7 @@ async def test_what_a_script_writes_to_its_own_session_is_a_letter_to_it(talk, m
         for source in ('watch', 'scheduled_task'):
             monkeypatch.setenv('AVIBE_CALLER_SOURCE', source)
             assert send_room(None, _request(name)) is None and send_room(None, _request(name + '/7')) is None
+            assert send_room(None, _request(name, speech_call='gone', operation_key=uuid4().hex))['code'] == 'room_no_live_turn'
             for sign, value in (('AVIBE_CALLER_BACKEND', 'vibey'), ('AVIBE_CALLER_PLATFORM', 'avibe')):  # Either will do.
                 with monkeypatch.context() as turn:
                     turn.setenv(sign, value)
