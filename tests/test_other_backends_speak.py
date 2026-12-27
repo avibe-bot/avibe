@@ -204,3 +204,77 @@ def test_the_number_given_ahead_is_the_one_its_message_has(chat):
         ahead = room_numbers.number_for(conn, chat.sid, row['id'])
         room_numbers.record(conn, row)
         assert ahead and row['number'] == ahead
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_does_not_end_its_turn_is_a_step_too_and_counts_as_delivered(chat, tmp_path):
+    """Words that join while a program is answering, or a second answer of its own: it says the first one, and goes on."""
+    from core.message_output import MessageOutput
+    from tests.test_vibey_agent import _context, _Harness
+
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    tid = begin(chat)
+    context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
+    before = said(chat)
+    for _ in range(2):  # Read again after a restart: the same answer, not a second one.
+        assert await h.controller.emit_agent_message(context, 'result', 'The first answer.', output=MessageOutput(
+            completes_turn=False, completes_run=False, idempotency_key='native_7'))
+    assert await h.controller.emit_agent_message(context, 'result', 'Another one.', output=MessageOutput(completes_turn=False, completes_run=False))
+    assert [row['content_text'] for row in h.rows('assistant')] == ['The first answer.', 'Another one.'] and not h.rows('result')
+    assert said(chat) == before
+    # What belongs to no Turn stays as it was, until it has been walked with the real program.
+    await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
+    assert said(chat) == [*before, ('agent', 'The server is up.')]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_said_in_a_turn_that_may_never_have_begun(chat, monkeypatch):
+    """A command left over from the Turn before finds the next one claimed, but its program has not confirmed the start."""
+    from core import speech_route
+    from storage.agent_mailbox import keep_message
+    from storage.agent_messages import speech_call
+
+    tid = begin(chat, taken=False)
+    monkeypatch.setattr(speech_route, '_START_CONFIRMED_WITHIN', 0)
+    assert (await submit(asks(chat.sid)))['code'] == 'room_no_live_turn'
+    token = speech_call.set(TURN)
+    try:
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'From before')
+            assert not spoken(conn, tid)
+    finally:
+        speech_call.reset(token)
+    monkeypatch.setattr(speech_route, '_START_CONFIRMED_WITHIN', 5)
+    waits = []
+
+    def slept(_):
+        waits.append(1)
+        with chat.engine.begin() as conn:
+            assert accept(conn, tid)
+
+    monkeypatch.setattr(speech_route.time, 'sleep', slept)  # Its first command was quicker than the record of its start.
+    assert (await submit(asks(chat.sid)))['ok'] and waits == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spoke', [True, False])
+async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat, spoke):
+    """Its prompt and its shell are those of the Turn before, whatever the switch says by now."""
+    from tests.test_session_delivery_fsm import _Controller
+    from tests.test_vibey_agent import _context
+    from core.session_turns import SessionTurnManager
+
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, not spoke)
+    controller = _Controller()
+    controller.resolve_agent_for_context = lambda _: chat.backend
+    manager = SessionTurnManager(controller)
+    context = _context('avibe', chat.sid, turn_id='turn_own', delivery_id='')
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
+                                     **({'speaks_by_send': True} if spoke else {}))
+    assert manager.register_agent_initiated_turn(context) is True
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, 'turn_own') is spoke and not turn_speech.facts(conn, 'turn_own').get('pending')
+    for task in [turn.task for turn in manager.in_flight.values()]:
+        task.cancel()

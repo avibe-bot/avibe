@@ -261,6 +261,22 @@ def marked(conn: Connection, turn_id: str) -> bool:
     return facts(conn, turn_id).get('speaks_by_send') is True
 
 
+def of_a_shell(conn: Connection, session_id: str) -> str | None:
+    """The Turn a command of another backend than Vibey speaks in: the one its Session has running. Only once its program has
+    confirmed the start: until then it can turn out never to have begun, and a command left over from before would speak in it."""
+    from storage.message_deliveries import active_turn
+
+    turn = active_turn(conn, session_id)
+    return turn['id'] if turn and turn['backend'] != 'vibey' and turn['state'] == 'active' and marked(conn, turn['id']) else None
+
+
+def carry_on(conn: Connection, turn_id: str, speaks: bool) -> None:
+    """A Turn its program has begun by itself goes on with the prompt and the shell of the one before, whatever the switch says
+    by now. No input stands above it, so no news either."""
+    conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
+        terminal_evidence_json='{"speaks_by_send":true}' if speaks else '{}'))
+
+
 def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
     """Whether the texts of this Turn are read for a slip: it is on, and the prompt this Turn really has asks for one.
 

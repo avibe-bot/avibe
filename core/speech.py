@@ -95,7 +95,7 @@ def _live(conn, turn_id, call):
     if turn_id and turn and turn['id'] == turn_id and turn_speech.marked(conn, turn_id):
         if stopped(conn, turn):
             raise RoomRefused('room_stopped')
-        if call.response_seq is None or turn_speech.live_call(turn_id, call):
+        if turn_speech.of_a_shell(conn, call.session_id) if call.response_seq is None else turn_speech.live_call(turn_id, call):
             return
     raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
