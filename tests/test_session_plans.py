@@ -1,0 +1,124 @@
+"""What a Session means to do next really happens: by name, once, through the road of its own one-time Tasks."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from core import session_plans as plans
+from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+
+SID, NOW = 'ses_main', datetime(2026, 12, 27, 3, 0, tzinfo=timezone.utc)
+SHANGHAI = ZoneInfo('Asia/Shanghai')
+
+
+def read_time(value):
+    from vibe.cli import _normalize_run_at
+
+    return _normalize_run_at(value, 'Asia/Shanghai')
+
+
+@pytest.fixture
+def write(talk):  # noqa: F811
+    """The slip's ``next``, with commands that write what the real ones write."""
+    engine, *_ = talk
+    made = []
+
+    def add(*, name, message, at, plan):
+        made.append(name)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO run_definitions (id, definition_type, name, session_id, session_policy, message, prompt, schedule_type, run_at, timezone, enabled, created_at, updated_at, metadata_json)"
+                " VALUES (?, 'scheduled', ?, ?, 'existing', ?, ?, 'at', ?, 'Asia/Shanghai', 1, 'now', 'now', ?)",
+                (f'task{len(made)}', name, SID, message, message, at, json.dumps({plans.PLAN: plan})))
+
+    def remove(task_id):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE run_definitions SET deleted_at='now' WHERE id=?", (task_id,))
+
+    def write(now=NOW, **next_):
+        return plans.keep(engine, SID, next_, read_time=read_time, add=add, remove=remove, now=now)
+
+    write.standing = lambda: _standing(engine)
+    write.engine, write.made = engine, made
+    return write
+
+
+def _standing(engine):
+    with engine.connect() as conn:
+        return plans.standing(conn, SID)
+
+
+def _letter(engine, sender, receiver, *, answers=None, delivery=None):
+    """A letter between two Sessions, and its number."""
+    with engine.begin() as conn:
+        run = None
+        if delivery:
+            run = f'run_{delivery}'
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, created_at, updated_at, metadata_json) VALUES (?, 'agent_run', 'queued', ?, ?, 'now', 'now', '{}')", (run, receiver, delivery))
+        return conn.exec_driver_sql(
+            "INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at, answers, run_id) VALUES (?, ?, 1, 1, 'now', ?, ?)",
+            (sender, receiver, answers, run)).lastrowid
+
+
+def test_a_plan_is_named_changed_and_dropped(write):
+    assert write(quote={'at': '2026-12-28T10:00', 'message': 'Finish the quote'}, other={'at': '2026-12-28T11:00+00:00', 'message': 'x'}) == []
+    quote = write.standing()['quote']
+    assert (quote['message'], quote['run_at']) == ('Finish the quote', '2026-12-28T10:00:00+08:00')
+    # Named again: the words stay when only the time is new, and the time when only the words are.
+    assert write(quote={'at': '2026-12-29T09:00'}) == [] and write(quote={'message': 'Send it'}) == []
+    assert (write.standing()['quote']['message'], write.standing()['quote']['run_at']) == ('Send it', '2026-12-29T09:00:00+08:00')
+    assert write(quote=None, never=None) == [] and list(write.standing()) == ['other']
+
+
+def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
+    number = _letter(write.engine, SID, 'sesk8m4q2p7x')
+    assert write(ask={'after': f'sesk8m4q2p7x/{number}', 'message': 'Read it'}, both={'after': f'sesk8m4q2p7x/{number}', 'at': '2026-12-28T10:00', 'message': 'Ask again'}) == []
+    ask, both = write.standing()['ask'], write.standing()['both']
+    assert datetime.fromisoformat(ask['run_at']) == NOW + timedelta(days=7) and ask['patient'] and not both.get('patient')
+    assert plans.shown(ask, zone=SHANGHAI) == f'"ask" after sesk8m4q2p7x/{number}'
+    assert plans.shown(both, zone=SHANGHAI) == f'"both" 12-28 10:00 or after sesk8m4q2p7x/{number}'
+    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00; no answer came]'
+
+
+@pytest.mark.parametrize('plan,why', [
+    ({'message': 'x'}, 'neither a time nor a message'), ({'at': '2026-12-28T10:00'}, 'no message'), ({'at': '2026-12-28T10:00', 'message': '  '}, 'no message'),
+    ({'at': '2026-12-27T10:59', 'message': 'x'}, 'time has passed'), ({'at': 'now', 'message': 'x'}, 'no time I can read'),
+    ({'at': 'tomorrow', 'message': 'x'}, 'no time I can read'), ({'at': 7, 'message': 'x'}, 'no time I can read'),
+    ({'after': 'product/9', 'message': 'x'}, 'no message you have sent'), ({'after': 9, 'message': 'x'}, 'no message you have sent'),
+    ({'after': 'nonsense', 'message': 'x'}, 'no message you have sent'), ({'at': '2026-12-28T10:00', 'message': 'x' * 4001}, 'longer than 4000'),
+])
+def test_what_cannot_be_kept_is_told_and_takes_nothing_else_with_it(write, plan, why):
+    [line] = write(bad=plan, good={'at': '2026-12-28T10:00', 'message': 'x'})
+    assert line.startswith('Your plan "bad" was not kept: ') and why in line
+    assert list(write.standing()) == ['good']
+
+
+def test_there_is_a_bound_and_it_is_told(write):
+    assert write(**{f'p{n}': {'at': '2026-12-28T10:00', 'message': 'x'} for n in range(plans.MOST)}) == []
+    [line] = write(more={'at': '2026-12-28T10:00', 'message': 'x'}, p1={'at': '2026-12-28T12:00'})
+    assert 'you have 20 plans already' in line and len(write.standing()) == plans.MOST
+
+
+def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk):  # noqa: F811
+    engine, owner, wakes = talk
+    mine, other = _letter(engine, SID, 'sesk8m4q2p7x'), _letter(engine, SID, 'sesk8m4q2p7x')
+    here, elsewhere = create(owner, 'main'), create(owner, 'main')
+    with engine.begin() as conn:
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, 'now')", (SID, here)).lastrowid
+    assert write(letter={'after': f'sesk8m4q2p7x/{mine}', 'message': 'a'}, room={'after': f'{here}/{said}', 'message': 'b'}, timed={'at': '2026-12-28T10:00', 'message': 'c'}) == []
+
+    def answered(*deliveries):
+        with engine.connect() as conn:
+            return [plan['name'] for plan in plans.answered(conn, SID, list(deliveries))]
+
+    send(owner, elsewhere, 'About something else', key='one')
+    send(owner, here, 'Yes', key='two')
+    assert answered(wakes[0]['id']) == [] and answered(wakes[1]['id']) == ['room']
+    for number, found in ((other, []), (mine, ['letter'])):
+        delivery = wakes[0]['id'] if number == other else wakes[1]['id']
+        _letter(engine, 'sesk8m4q2p7x', SID, answers=number, delivery=delivery)
+        assert [name for name in answered(delivery) if name == 'letter'] == found
