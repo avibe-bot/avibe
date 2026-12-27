@@ -5351,7 +5351,10 @@ export const ChatPage: React.FC = () => {
             return false;
           }
         }
-        const liveNextDraft = composerRef.current?.readText() ?? readPendingTopic(pendingId)?.draftText ?? '';
+        const liveNextDraft =
+          (sessionIdRef.current === pendingId ? composerRef.current?.readText() : undefined)
+          ?? readPendingTopic(pendingId)?.draftText
+          ?? '';
         if (liveNextDraft.trim().length > 0 && sessionIdRef.current === pendingId) {
           api.cacheSessionDraft(created.id, liveNextDraft);
           void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);

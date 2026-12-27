@@ -983,6 +983,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         voiceSessionsById.set(sessionId, liveVoice);
         currentVoiceKey.current = sessionId;
         migratedVoiceKeyRef.current = sessionId;
+      } else if (recordingSessionRef.current?.sessionId === homeVoiceKey) {
+        // Capture startup (mic permission / pipeline.start()) spanned adoption: retarget now so
+        // registration, keeper durability, and error/stop handlers bind to the adopted session.
+        recordingSessionRef.current.sessionId = sessionId;
+        recordingSessionRef.current.keeper?.retarget(sessionId);
+        currentVoiceKey.current = sessionId;
+        migratedVoiceKeyRef.current = sessionId;
       }
       const pendingStaged = attachmentsRef.current.filter(
         (item): item is ComposerAttachment & { file: File } => item.status === 'staged' && Boolean(item.file),
@@ -1686,7 +1693,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             session.realtime?.abort();
             restoreRealtimePreview(session);
             reportVoiceFinalization(session, 'empty');
-            if (!unmountedRef.current && voiceKey === session.sessionId) {
+            if (!unmountedRef.current && currentVoiceKey.current === session.sessionId) {
               showToast(t(emptyVoiceTranslationKey(session)), 'error');
             }
             deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
@@ -1728,14 +1735,21 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       const startedAt = Date.now();
       session.startedAt = startedAt;
 
-      const previous = voiceSessionsById.get(voiceKey);
+      const activeVoiceKey = prevSessionIdRef.current ?? session.sessionId;
+      if (session.sessionId === homeVoiceKey && activeVoiceKey !== homeVoiceKey) {
+        session.sessionId = activeVoiceKey;
+        session.keeper?.retarget(activeVoiceKey);
+        currentVoiceKey.current = activeVoiceKey;
+      }
+      const targetVoiceKey = session.sessionId;
+      const previous = voiceSessionsById.get(targetVoiceKey);
       if (previous) {
         // A retained batch may have settled while microphone setup was pending.
         // Preserve it until the user explicitly retries or discards it.
         pipeline.abort();
         return;
       }
-      voiceSessionsById.set(voiceKey, session);
+      voiceSessionsById.set(targetVoiceKey, session);
       setVoiceRetainedSession(null);
       setRecordingSeconds(0);
       recordingTickerRef.current = setInterval(() => {
