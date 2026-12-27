@@ -24,13 +24,60 @@ import {
 
 const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
+const LEGACY_UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v1:';
 const LEGACY_ADDRESSEE_MARK = '::with:';
 
-function draftStorageKeyFor(partner: string | null, projectId: string | null): string {
+function scopeKeyFor(partner: string | null, projectId: string | null): string {
   const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
   const principal = getLocalSnapshotPrincipal() ?? '__anon__';
-  const scope = who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
-  return `${LEGACY_DRAFT_KEY_PREFIX}${scope}`;
+  return who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
+}
+
+function draftStorageKeyFor(partner: string | null, projectId: string | null): string {
+  return `${LEGACY_DRAFT_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+}
+
+function uncertainStorageKeyFor(partner: string | null, projectId: string | null): string {
+  return `${LEGACY_UNCERTAIN_KEY_PREFIX}${scopeKeyFor(partner, projectId)}`;
+}
+
+export interface PendingLegacyUncertain {
+  sessionId: string;
+  error: string;
+}
+
+/**
+ * Reads persisted uncertain-send state left by the retired NewTopicPage
+ * (`avibe:new-topic-uncertain:v1:<principal>[::with:<addressee>]`) so a user who
+ * upgraded after an uncertain first send can inspect the original session and never
+ * accidentally resend duplicate words into a new topic.
+ */
+function readLegacyNewTopicUncertain(
+  partner: string | null,
+  projectId: string | null,
+): PendingLegacyUncertain | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(uncertainStorageKeyFor(partner, projectId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingLegacyUncertain>;
+    if (typeof parsed.sessionId === 'string' && parsed.sessionId.length > 0 && typeof parsed.error === 'string') {
+      return { sessionId: parsed.sessionId, error: parsed.error };
+    }
+  } catch {
+    // Restricted storage or malformed JSON carries no uncertain state to migrate.
+  }
+  return null;
+}
+
+function clearLegacyNewTopicUncertain(partner: string | null, projectId: string | null): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(uncertainStorageKeyFor(partner, projectId));
+    }
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
 }
 
 /**
@@ -38,13 +85,17 @@ function draftStorageKeyFor(partner: string | null, projectId: string | null): s
  * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), and recovery for drafts
  * persisted when a failed pending creation is left before retrying.
  */
-function takeLegacyNewTopicDraft(partner: string | null, projectId: string | null): string | null {
+function readLegacyNewTopicDraft(
+  partner: string | null,
+  projectId: string | null,
+  remove: boolean,
+): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
     const key = draftStorageKeyFor(partner, projectId);
     const saved = window.sessionStorage.getItem(key);
     if (typeof saved === 'string' && saved.length > 0) {
-      window.sessionStorage.removeItem(key);
+      if (remove) window.sessionStorage.removeItem(key);
       return saved;
     }
   } catch {
@@ -104,6 +155,8 @@ export interface PendingTopicEntry {
   status: PendingTopicStatus;
   session: WorkbenchSession | null;
   error: string | null;
+  /** Migrated uncertain-send state from retired NewTopicPage; blocks creation/send until dismissed. */
+  legacyUncertain: PendingLegacyUncertain | null;
   partnerGoneError: string | null;
   discarded: boolean;
   /** Recorded when leaving with unsent input (e.g. voice-only take) so async completion keeps the session. */
@@ -142,7 +195,11 @@ function clearStoredDraftKeys(filter?: (key: string) => boolean): void {
     const toRemove: string[] = [];
     for (let i = 0; i < window.sessionStorage.length; i += 1) {
       const key = window.sessionStorage.key(i);
-      if (key && key.startsWith(LEGACY_DRAFT_KEY_PREFIX) && (!filter || filter(key))) {
+      if (
+        key
+        && (key.startsWith(LEGACY_DRAFT_KEY_PREFIX) || key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX))
+        && (!filter || filter(key))
+      ) {
         toRemove.push(key);
       }
     }
@@ -160,9 +217,12 @@ function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string
   if (clearAllKeys) {
     clearStoredDraftKeys();
   } else if (previousPrincipal) {
-    const exact = `${LEGACY_DRAFT_KEY_PREFIX}${previousPrincipal}`;
-    const prefixed = `${exact}${LEGACY_ADDRESSEE_MARK}`;
-    clearStoredDraftKeys((key) => key === exact || key.startsWith(prefixed));
+    clearStoredDraftKeys((key) => {
+      const scope = key.startsWith(LEGACY_UNCERTAIN_KEY_PREFIX)
+        ? key.slice(LEGACY_UNCERTAIN_KEY_PREFIX.length)
+        : key.slice(LEGACY_DRAFT_KEY_PREFIX.length);
+      return scope === previousPrincipal || scope.startsWith(`${previousPrincipal}${LEGACY_ADDRESSEE_MARK}`);
+    });
   }
   notify();
 }
@@ -399,7 +459,10 @@ export function startPendingTopicCreate({
   partnerGoneError = null,
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
-  const migratedDraft = initialDraft && initialDraft.length > 0 ? initialDraft : takeLegacyNewTopicDraft(partner, projectId);
+  const legacyUncertain = readLegacyNewTopicUncertain(partner, projectId);
+  const migratedDraft = initialDraft && initialDraft.length > 0
+    ? initialDraft
+    : readLegacyNewTopicDraft(partner, projectId, legacyUncertain === null);
   const seededDraft = migratedDraft && migratedDraft.length > 0 ? migratedDraft : null;
   const entry: PendingTopicEntry = {
     id,
@@ -412,9 +475,10 @@ export function startPendingTopicCreate({
     pendingMeta: null,
     pendingRoute: null,
     sending: false,
-    status: 'creating',
+    status: legacyUncertain ? 'failed' : 'creating',
     session: null,
-    error: null,
+    error: legacyUncertain ? legacyUncertain.error : null,
+    legacyUncertain,
     partnerGoneError,
     discarded: false,
     preserve: false,
@@ -422,9 +486,27 @@ export function startPendingTopicCreate({
     promise: Promise.resolve(null),
   };
   entries.set(id, entry);
-  runCreate(entry, api, fallbackError);
+  if (!legacyUncertain) {
+    runCreate(entry, api, fallbackError);
+  }
   notify();
   return entry;
+}
+
+export function dismissPendingTopicUncertain(
+  pendingId: string,
+  api: PendingCreateApi,
+  fallbackError = 'Failed to start chat',
+): Promise<WorkbenchSession | null> {
+  const entry = entries.get(pendingId);
+  if (!entry || entry.discarded || !entry.legacyUncertain) return Promise.resolve(null);
+  clearLegacyNewTopicUncertain(entry.partner, entry.projectId);
+  clearPendingDraftRecovery(entry.partner, entry.projectId);
+  entry.legacyUncertain = null;
+  entry.error = null;
+  entry.status = 'creating';
+  notify();
+  return runCreate(entry, api, fallbackError);
 }
 
 export function retryPendingTopicCreate(
@@ -434,6 +516,7 @@ export function retryPendingTopicCreate(
 ): Promise<WorkbenchSession | null> {
   const entry = entries.get(pendingId);
   if (!entry || entry.discarded) return Promise.resolve(null);
+  if (entry.legacyUncertain) return Promise.resolve(null);
   if (entry.status === 'resolved' && entry.session) return Promise.resolve(entry.session);
   if (entry.status === 'creating') return entry.promise;
   entry.status = 'creating';
@@ -487,6 +570,9 @@ export function discardPendingTopic(
     });
     entries.delete(pendingId);
   } else if (entry.status === 'failed') {
+    if (entry.legacyUncertain && entry.draftText.trim().length > 0) {
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+    }
     entries.delete(pendingId);
   }
   notify();

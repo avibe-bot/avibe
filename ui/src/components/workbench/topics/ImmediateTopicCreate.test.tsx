@@ -745,4 +745,79 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     expect(createBodies.length).toBe(1);
     expect(createBodies[0].exclude_session_ids).toContain('ses_remote_draft_1');
   });
+
+  it('preserves legacy uncertain-send state, blocks duplicate send, links to original session, and creates after dismiss', async () => {
+    setLocalSnapshotPrincipal('local');
+    window.sessionStorage.setItem('avibe:new-topic-draft:v1:local', 'maybe already sent words');
+    window.sessionStorage.setItem(
+      'avibe:new-topic-uncertain:v1:local',
+      JSON.stringify({ sessionId: 'ses_maybe_sent_99', error: 'Connection lost during send' }),
+    );
+    const createdRow = makeSession('ses_after_dismiss', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_after_1' },
+    });
+    let createCalls = 0;
+    let sendCalls = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        createCalls += 1;
+        return new Response(JSON.stringify(createdRow), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/messages') && method === 'POST') {
+        sendCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/ses_after_dismiss/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router } = mountRealChat();
+    await screen.findByText(/Connection lost during send/);
+    const inspectLink = screen.getByRole('link');
+    expect(inspectLink.getAttribute('href')).toBe('/chat/ses_maybe_sent_99');
+    expect(createCalls).toBe(0);
+
+    // Draft is preserved and sending is blocked until user dismisses the uncertain state.
+    const box = await screen.findByRole('textbox');
+    expect(box.textContent ?? '').toContain('maybe already sent words');
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {});
+    expect(createCalls).toBe(0);
+    expect(sendCalls).toBe(0);
+
+    // Dismissing clears the legacy uncertain key and starts the new session.
+    const dismissBtn = document.querySelector('[data-dismiss-uncertain]') as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    fireEvent.click(dismissBtn);
+    await waitFor(() => expect(createCalls).toBe(1));
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_after_dismiss'));
+    expect(window.sessionStorage.getItem('avibe:new-topic-uncertain:v1:local')).toBeNull();
+  });
 });

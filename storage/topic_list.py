@@ -75,7 +75,10 @@ def create(
         opened_from=None,
         opened_empty_by=empty_topic.creator_key(context) if (opened_empty or reuse_empty) else None,
     )
-    return sessions.get_session(conn, sid, authorization_context=context)
+    session = sessions.get_session(conn, sid, authorization_context=context)
+    if opened_empty or reuse_empty:
+        empty_topic.record_opened_empty(conn, context, session, partner_agent_id=agent)
+    return session
 
 
 #: A file named by a camera, a scanner or a screenshot says nothing about the subject.

@@ -420,14 +420,22 @@ def test_exclude_session_ids_prevents_reusing_browser_drafted_empty_topic(manage
 
 
 def test_is_strictly_empty_uses_indexed_searches_never_table_scans(management_http, tmp_path):
-    """Codex P1: every lookup inside is_strictly_empty (including partner topic deliveries) must use an index."""
+    """Codex P1: every lookup in find_reusable and is_strictly_empty uses bounded indexed SEARCH, never SCAN/TEMP B-TREE."""
     from sqlalchemy import event
 
     pid = _enable_topics_and_project(tmp_path)
     owner = management_http("owner")
-    top_sid = owner(
+    # Seed active non-empty sessions in the same Project so an unindexed scope/order lookup would scan/sort them.
+    for i in range(15):
+        res = owner("POST", "/api/sessions", payload={"project_id": pid, "title": f"Active chat {i}"})
+        assert res.status_code == 201
+    top_res = owner(
         "POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}
-    ).get_json()["id"]
+    )
+    assert top_res.status_code == 201
+    top_body = top_res.get_json()
+    top_sid = top_body["id"]
+    partner_agent_id = top_body["metadata"]["partner_agent_id"]
 
     engine = get_cached_sqlite_engine()
     captured: list[tuple[str, object]] = []
@@ -436,10 +444,17 @@ def test_is_strictly_empty_uses_indexed_searches_never_table_scans(management_ht
         if statement.lstrip().upper().startswith("SELECT"):
             captured.append((statement, parameters))
 
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
     event.listen(engine, "before_cursor_execute", _capture)
     try:
-        with engine.connect() as conn:
-            assert empty_topic.is_strictly_empty(conn, top_sid) is True
+        with engine.begin() as conn:
+            reused = empty_topic.find_reusable(
+                conn,
+                owner_ctx,
+                scope_id=f"avibe::project::{pid}",
+                partner_agent_id=partner_agent_id,
+            )
+            assert reused == top_sid
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
@@ -450,4 +465,5 @@ def test_is_strictly_empty_uses_indexed_searches_never_table_scans(management_ht
                 continue
             plan_rows = conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters).fetchall()
             plan_text = "\n".join(str(r[-1]) for r in plan_rows)
-            assert "SCAN " not in plan_text, f"Unindexed table scan in is_strictly_empty:\nSQL: {statement}\nPLAN:\n{plan_text}"
+            assert "SCAN " not in plan_text, f"Unindexed table scan:\nSQL: {statement}\nPLAN:\n{plan_text}"
+            assert "USE TEMP B-TREE" not in plan_text, f"Unbounded sort/temp B-tree:\nSQL: {statement}\nPLAN:\n{plan_text}"

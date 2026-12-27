@@ -4,8 +4,8 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, UploadCloud } from 'lucide-react';
+import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, UploadCloud, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
@@ -99,6 +99,7 @@ import {
   clearAdoptedSession,
   composerKeyForSession,
   discardPendingTopic,
+  dismissPendingTopicUncertain,
   hasPendingVoiceForSession,
   isPendingTopicId,
   markPendingTopicAdopted,
@@ -5299,6 +5300,9 @@ export const ChatPage: React.FC = () => {
     ) => {
       if (isPendingTopicId(sessionId)) {
         const pendingId = sessionId;
+        if (readPendingTopic(pendingId)?.legacyUncertain) {
+          return false;
+        }
         setPendingTopicSending(pendingId, true);
         const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
         if (!created) {
@@ -5937,8 +5941,30 @@ export const ChatPage: React.FC = () => {
           />
         )}
         {(error || pendingTopic?.error) && !serviceMigrating && (
-          <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
-            {error ?? pendingTopic?.error}
+          <div role="alert" className="motion-appear mx-auto mt-3 flex w-full max-w-[1080px] items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+            <div className="min-w-0 flex-1">
+              {error ?? pendingTopic?.error}
+              {!error && pendingTopic?.legacyUncertain ? (
+                <Link
+                  className="ml-2 underline underline-offset-2"
+                  to={`/chat/${encodeURIComponent(pendingTopic.legacyUncertain.sessionId)}`}
+                >
+                  {t('newSession.inspectSession')}
+                </Link>
+              ) : null}
+            </div>
+            {!error && pendingTopic?.legacyUncertain && sessionId ? (
+              <button
+                type="button"
+                data-dismiss-uncertain=""
+                onClick={() => void dismissPendingTopicUncertain(sessionId, api, t('newSession.createFailed'))}
+                aria-label={t('common.close')}
+                title={t('common.close')}
+                className="-mr-1 -mt-0.5 shrink-0 rounded p-1 text-destructive-ink/70 transition hover:bg-destructive/10 hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         )}
         {(serviceMigrating || offlineSessionId === sessionId) && (

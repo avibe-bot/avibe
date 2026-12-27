@@ -27,10 +27,13 @@ from storage.models import (
     session_turns,
     session_who_lines,
     show_pages,
+    state_meta,
 )
 
 OPENED_EMPTY_BY_KEY = "opened_empty_by"
 OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
+_CANDIDATES_KEY_PREFIX = "empty_topic.candidates:"
+_MAX_CANDIDATES = 50
 _NON_TERMINAL_DELIVERY_STATES = tuple(
     state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
 )
@@ -208,6 +211,75 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
     return True
 
 
+def _candidates_key(owner: str) -> str:
+    return f"{_CANDIDATES_KEY_PREFIX}{owner}"
+
+
+def _read_candidates(conn: Connection, owner: str) -> list[dict[str, Any]]:
+    """O(1) PK lookup of this creator's recently opened empty topics in ``state_meta``."""
+    raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _candidates_key(owner)))
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in loaded if isinstance(item, dict) and isinstance(item.get("id"), str)] if isinstance(loaded, list) else []
+
+
+def _write_candidates(conn: Connection, owner: str, items: list[dict[str, Any]], now_iso: str) -> None:
+    key = _candidates_key(owner)
+    trimmed = items[:_MAX_CANDIDATES]
+    if not trimmed:
+        conn.execute(delete(state_meta).where(state_meta.c.key == key))
+        return
+    encoded = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+    conn.exec_driver_sql(
+        "INSERT INTO state_meta(key, value_json, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (key, encoded, now_iso),
+    )
+
+
+def _forget_candidate(conn: Connection, owner: str, session_id: str, now_iso: str | None = None) -> None:
+    items = _read_candidates(conn, owner)
+    if not items:
+        return
+    remaining = [item for item in items if item.get("id") != session_id]
+    if len(remaining) == len(items):
+        return
+    _write_candidates(conn, owner, remaining, now_iso or datetime.now(timezone.utc).isoformat())
+
+
+def record_opened_empty(
+    conn: Connection,
+    context: Any,
+    session: dict[str, Any],
+    *,
+    partner_agent_id: str | None = None,
+    now_iso: str | None = None,
+) -> None:
+    """Index a freshly created empty topic in ``state_meta`` so ``find_reusable`` stays O(1)."""
+    sid = session.get("id")
+    if not isinstance(sid, str) or not sid:
+        return
+    owner = opened_empty_by(session.get("metadata")) or creator_key(context)
+    now = now_iso or datetime.now(timezone.utc).isoformat()
+    meta = _parse_metadata(session.get("metadata"))
+    resolved_partner = partner_agent_id if partner_agent_id is not None else meta.get("partner_agent_id")
+    entry = {
+        "id": sid,
+        "scope_id": session.get("scope_id"),
+        "visibility": "topic" if resolved_partner else "foreground",
+        "partner_agent_id": resolved_partner if isinstance(resolved_partner, str) and resolved_partner else None,
+        "agent_id": session.get("agent_id"),
+        "agent_name": session.get("agent_name"),
+    }
+    items = [item for item in _read_candidates(conn, owner) if item.get("id") != sid]
+    items.insert(0, entry)
+    _write_candidates(conn, owner, items, now)
+
+
 def find_reusable(
     conn: Connection,
     context: Any,
@@ -219,53 +291,91 @@ def find_reusable(
     exclude_ids: Collection[str] = (),
     now_iso: str | None = None,
 ) -> str | None:
-    """Return, bump, and rotate token on an abandoned empty topic for the same person and place."""
+    """Return, bump, and rotate token on an abandoned empty topic for the same person and place.
+
+    Bounded to a single ``state_meta`` primary-key lookup per creator plus PK verification on
+    matching candidates — never scans ``agent_sessions`` or sorts active history under the write lock.
+    """
     if now_iso is None:
         now_iso = datetime.now(timezone.utc).isoformat()
     c = agent_sessions.c
     owner = creator_key(context)
     visibility = "topic" if partner_agent_id else "foreground"
-    owner_expr = func.json_extract(case((func.json_valid(c.metadata_json), c.metadata_json)), f"$.{OPENED_EMPTY_BY_KEY}")
-    filters = [
-        c.status == "active",
-        c.visibility == visibility,
-        owner_expr == owner,
-        c.scope_id.is_(None) if scope_id is None else c.scope_id == scope_id,
-    ]
-    if exclude_ids:
-        filters.append(c.id.notin_(exclude_ids))
-    if partner_agent_id is not None:
-        partner_expr = func.json_extract(case((func.json_valid(c.metadata_json), c.metadata_json)), "$.partner_agent_id")
-        filters.append(partner_expr == partner_agent_id)
-    else:
-        filters.append(c.agent_id == agent_id if agent_id is not None else c.agent_id.is_(None))
-        filters.append(c.agent_name == agent_name if agent_name is not None else c.agent_name.is_(None))
-    candidates = conn.execute(
-        select(c.id, c.metadata_json).where(*filters).order_by(c.updated_at.desc(), c.id.desc()).limit(10)
-    ).all()
-    for row in candidates:
-        sid = row.id
-        if is_strictly_empty(conn, sid):
-            meta = dict(_parse_metadata(row.metadata_json))
-            meta[OPENED_EMPTY_TOKEN_KEY] = new_empty_token()
-            conn.execute(
-                update(agent_sessions)
-                .where(c.id == sid)
-                .values(
-                    updated_at=now_iso,
-                    last_active_at=now_iso,
-                    metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                )
+    excluded = set(exclude_ids)
+    items = _read_candidates(conn, owner)
+    if not items:
+        return None
+
+    retained: list[dict[str, Any]] = []
+    chosen_sid: str | None = None
+    chosen_entry: dict[str, Any] | None = None
+    dirty = False
+
+    for entry in items:
+        sid = entry["id"]
+        if chosen_sid is not None or sid in excluded:
+            retained.append(entry)
+            continue
+        if (
+            entry.get("visibility") != visibility
+            or entry.get("scope_id") != scope_id
+            or (
+                entry.get("partner_agent_id") != partner_agent_id
+                if partner_agent_id is not None
+                else (entry.get("agent_id") != agent_id or entry.get("agent_name") != agent_name)
             )
-            return sid
-    return None
+        ):
+            retained.append(entry)
+            continue
+
+        row = conn.execute(
+            select(c.scope_id, c.visibility, c.agent_id, c.agent_name, c.metadata_json).where(c.id == sid)
+        ).first()
+        if row is None or row.visibility != visibility or row.scope_id != scope_id:
+            dirty = True
+            continue
+        meta = dict(_parse_metadata(row.metadata_json))
+        if meta.get(OPENED_EMPTY_BY_KEY) != owner:
+            dirty = True
+            continue
+        if partner_agent_id is not None:
+            if meta.get("partner_agent_id") != partner_agent_id:
+                dirty = True
+                continue
+        elif row.agent_id != agent_id or row.agent_name != agent_name:
+            dirty = True
+            continue
+        if not is_strictly_empty(conn, sid):
+            dirty = True
+            continue
+
+        meta[OPENED_EMPTY_TOKEN_KEY] = new_empty_token()
+        conn.execute(
+            update(agent_sessions)
+            .where(c.id == sid)
+            .values(
+                updated_at=now_iso,
+                last_active_at=now_iso,
+                metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            )
+        )
+        chosen_sid = sid
+        chosen_entry = entry
+        dirty = True
+
+    if chosen_entry is not None:
+        retained.insert(0, chosen_entry)
+    if dirty:
+        _write_candidates(conn, owner, retained, now_iso)
+    return chosen_sid
 
 
 def mark_non_empty(conn: Connection, session_id: str) -> bool:
     """Clear ``opened_empty_by`` / token once content or an explicit setting lands. Returns True on first transition."""
     c = agent_sessions.c
     raw = conn.scalar(select(c.metadata_json).where(c.id == session_id))
-    if opened_empty_by(raw) is None:
+    owner = opened_empty_by(raw)
+    if owner is None:
         return False
     meta = dict(_parse_metadata(raw))
     meta.pop(OPENED_EMPTY_BY_KEY, None)
@@ -275,6 +385,7 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
         .where(c.id == session_id)
         .values(metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     )
+    _forget_candidate(conn, owner, session_id)
     return True
 
 
@@ -303,8 +414,10 @@ def discard_if_empty(
     if token is not None and opened_empty_token(row.metadata_json) != token:
         return False, None, None
     if not is_strictly_empty(conn, session_id):
+        _forget_candidate(conn, owner, session_id)
         return False, None, None
     for table in (session_status, session_cache_state, session_who_lines):
         conn.execute(delete(table).where(table.c.session_id == session_id))
     conn.execute(delete(agent_sessions).where(c.id == session_id))
+    _forget_candidate(conn, owner, session_id)
     return True, row.scope_id, owner

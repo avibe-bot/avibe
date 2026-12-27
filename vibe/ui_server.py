@@ -13050,6 +13050,8 @@ def sessions_create():
                     speed=payload.get("speed"),
                     authorization_context=auth_context,
                 )
+                if allow_empty_lifecycle:
+                    empty_topic.record_opened_empty(conn, auth_context, session)
     except ConfiguredAssistantRefusal as err:
         return _assistant_refusal_response(err, starting=True)
     except workbench_sessions_service.ProjectNotFoundError as err:
