@@ -1637,3 +1637,159 @@ def test_probe_manual_recovery_after_hang_records_normal_forced_quit_and_reopen(
     assert stuck["hung_pid_survived_sigkill"] is True
     assert stuck["reopen_rc17_ok"] is False
     assert open_mock.call_count == 0
+
+
+def test_refused_occupied_waits_480s_records_decision_seconds_and_red_bootstrap_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert gate.ROLLBACK_REFUSED_OCCUPIED_WAIT_SECONDS == 480.0
+
+    prev_spec = gate.parse_release_tag("gh-v3.2.15rc29")
+    target_spec = gate.parse_release_tag("gh-v3.2.15rc30")
+    plan = {"previous": prev_spec, "target": target_spec, "check_action": "rc_explicit_check"}
+    ref = {"manifest": {"runtime_version": "3.2.15rc30"}, "dmg_sha256": "deadbeef"}
+
+    class _FakeDummy:
+        port = 5199
+
+        def __enter__(self) -> "_FakeDummy":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    # 1. Green path: decision logged at +287.5 s (< 480 s) is recorded as decision_seconds.
+    sub_ok = tmp_path / "row-ok"
+    home_ok = sub_ok / "h"
+    avibe_ok = home_ok / ".avibe"
+    avibe_ok.mkdir(parents=True)
+    orig_ok = {
+        "app": sub_ok / "Applications/Avibe.app",
+        "slot_prefix": "3.2.15rc29/",
+        "manifest": {"runtime_version": "3.2.15rc29"},
+    }
+    monotonic_ok = iter([1000.0, 1000.0, 1287.5, 1287.5])
+    with (
+        mock.patch.object(gate, "_prepare_env", return_value=(home_ok, avibe_ok, {})),
+        mock.patch.object(gate, "_extract_signed_app", return_value=orig_ok),
+        mock.patch.object(gate, "_launch_and_hydrate", return_value=mock.Mock(pid=1001)),
+        mock.patch.object(gate, "_ps_case", return_value=[]),
+        mock.patch.object(gate, "evaluate_single_runtime", return_value={"app": 1001, "service": 1002, "ui": 1003}),
+        mock.patch.object(gate, "_create_sentinel"),
+        mock.patch.object(gate, "_DummyNonAvibeServer", _FakeDummy),
+        mock.patch.object(gate, "set_config_setup_port"),
+        mock.patch.object(gate, "_trigger_self_update_install", return_value=["menu"]),
+        mock.patch.object(gate, "bootstrap_log_has_rollback_decision", side_effect=[False, True]),
+        mock.patch.object(gate, "_assert_refused_occupied_state", return_value={"state": "pending_verification"}),
+        mock.patch.object(gate, "_cleanup_rollback_row"),
+        mock.patch.object(gate.time, "monotonic", side_effect=lambda: next(monotonic_ok)),
+        mock.patch.object(gate.time, "sleep"),
+    ):
+        res = gate._run_rollback_refused_occupied_row(plan, ref, sub_ok, tmp_path / "dl", token=None)
+    assert res["decision_seconds"] == 287.5
+    assert res["logged_refused_occupied"] is True
+
+    # 2. Timeout path: after 480 s, GateError carries decision_wait_seconds and sanitized bootstrap_log_tail.
+    sub_to = tmp_path / "row-timeout"
+    home_to = sub_to / "h"
+    avibe_to = home_to / ".avibe"
+    avibe_to.mkdir(parents=True)
+    boot_to = home_to / gate.BOOTSTRAP_LOG_REL
+    boot_to.parent.mkdir(parents=True, exist_ok=True)
+    boot_to.write_text(f"line1 {sub_to}\nline2 still_waiting\n", encoding="utf-8")
+    orig_to = {
+        "app": sub_to / "Applications/Avibe.app",
+        "slot_prefix": "3.2.15rc29/",
+        "manifest": {"runtime_version": "3.2.15rc29"},
+    }
+    monotonic_to = iter([2000.0, 2480.5, 2480.5])
+    with (
+        mock.patch.object(gate, "_prepare_env", return_value=(home_to, avibe_to, {})),
+        mock.patch.object(gate, "_extract_signed_app", return_value=orig_to),
+        mock.patch.object(gate, "_launch_and_hydrate", return_value=mock.Mock(pid=2001)),
+        mock.patch.object(gate, "_ps_case", return_value=[]),
+        mock.patch.object(gate, "evaluate_single_runtime", return_value={"app": 2001, "service": 2002, "ui": 2003}),
+        mock.patch.object(gate, "_create_sentinel"),
+        mock.patch.object(gate, "_DummyNonAvibeServer", _FakeDummy),
+        mock.patch.object(gate, "set_config_setup_port"),
+        mock.patch.object(gate, "_trigger_self_update_install", return_value=["menu"]),
+        mock.patch.object(gate, "bootstrap_log_has_rollback_decision", return_value=False),
+        mock.patch.object(gate, "_bundle_short_version", return_value="3.2.15-rc.30"),
+        mock.patch.object(gate, "_cleanup_rollback_row"),
+        mock.patch.object(gate.time, "monotonic", side_effect=lambda: next(monotonic_to)),
+        mock.patch.object(gate.time, "sleep"),
+    ):
+        with pytest.raises(gate.GateError) as exc_info:
+            gate._run_rollback_refused_occupied_row(plan, ref, sub_to, tmp_path / "dl", token=None)
+    assert exc_info.value.code == "refused_occupied_decision_not_logged"
+    assert exc_info.value.detail["wait_timeout_seconds"] == 480.0
+    assert exc_info.value.detail["decision_wait_seconds"] == 480.5
+    assert exc_info.value.detail["bootstrap_log_tail"] == ["line1 <case_root>", "line2 still_waiting"]
+
+    # 3. Every red rollback row (GateError or unexpected Exception) attaches its bootstrap_log_tail.
+    case_root = tmp_path / "case-red"
+    for row_dirname, text in (
+        ("row-refused-db", "boot-a\nboot-b\n"),
+        ("row-quit-wait", "quit-a\nquit-b\n"),
+    ):
+        row_boot = case_root / row_dirname / "h" / gate.BOOTSTRAP_LOG_REL
+        row_boot.parent.mkdir(parents=True, exist_ok=True)
+        row_boot.write_text(text, encoding="utf-8")
+    captured: list[dict[str, object]] = []
+    with (
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_ps_diag_snapshot", return_value=[]),
+        mock.patch.object(gate, "_run_rollback_unapproved_exits_cleanly_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_way_back_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", side_effect=gate.GateError("db_boom", "product_failure", {"stage": "initial"})),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", side_effect=RuntimeError("quit_boom")),
+    ):
+        with pytest.raises(gate.GateError) as rb_exc:
+            gate.run_rollback(
+                "gh-v3.2.15rc29",
+                "gh-v3.2.15rc30",
+                case_root,
+                tmp_path / "dl",
+                token=None,
+                rollback_row="all",
+                on_row_done=lambda partial: captured.append(json.loads(json.dumps(partial))),
+            )
+    assert rb_exc.value.code == "rollback_rows_failed"
+    failed_db = captured[-1]["rows"]["refused_database_incompatible"]
+    assert failed_db["status"] == "fail"
+    assert failed_db["error_detail"]["stage"] == "initial"
+    assert failed_db["error_detail"]["bootstrap_log_tail"] == ["boot-a", "boot-b"]
+    failed_quit = captured[-1]["rows"]["quit_during_30s_wait"]
+    assert failed_quit["status"] == "fail"
+    assert failed_quit["error_detail"]["type"] == "RuntimeError"
+    assert failed_quit["error_detail"]["bootstrap_log_tail"] == ["quit-a", "quit-b"]
+
+    # 4. Top-level red in main() (e.g. relaunch) also attaches bootstrap_log_tail.
+    ev_dir = tmp_path / "ev-relaunch-red"
+    runner_tmp = tmp_path / "runner-tmp"
+    runner_tmp.mkdir()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.setenv("GITHUB_REPOSITORY", gate.intel_smoke.REPO)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/master")
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_tmp))
+    monkeypatch.setenv("MACOS_GATE_TARGET_TAG", "gh-v3.2.15rc30")
+    monkeypatch.setattr(gate.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(sys, "argv", ["prog", "--case", "relaunch", "--evidence-dir", str(ev_dir)])
+
+    def _fail_relaunch(_tag: str, cr: Path, _dl: Path, *, token: str | None) -> dict[str, object]:
+        bl = cr / "h" / gate.BOOTSTRAP_LOG_REL
+        bl.parent.mkdir(parents=True, exist_ok=True)
+        bl.write_text("relaunch-tail-1\nrelaunch-tail-2\n", encoding="utf-8")
+        raise gate.GateError("relaunch_boom", "product_failure", {"step": "ready"})
+
+    with mock.patch.object(gate, "run_relaunch", side_effect=_fail_relaunch):
+        assert gate.main() == 1
+    verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert verdict["status"] == "fail"
+    assert verdict["error_detail"]["step"] == "ready"
+    assert verdict["error_detail"]["bootstrap_log_tail"] == ["relaunch-tail-1", "relaunch-tail-2"]
