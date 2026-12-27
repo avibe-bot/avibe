@@ -20,7 +20,8 @@ the text beside a tool call and one that broke off. A slip opens with one of its
 that opens with another key is an answer. A fence is allowed. A slip that was cut off is neither shown nor taken. One
 that is no valid JSON is not shown, eats no words behind it, and the next input says so. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
-are taken once, when the Turn ends.
+are taken when the Turn ends: the plans first, then the rest with the mark that it was done, in one transaction. A
+process that dies in between sets the same plans again by name, and nothing twice.
 
 ## Words that reached nobody
 
@@ -65,6 +66,7 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 
 - An answer written into the slip itself stays lost.
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
+- A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A plan that has already come cannot be taken back with `null`.
 - Switched off again, plans that stand still come at their time, under their own header. That header is quoted in other
   people's words also while the key is off; nothing else differs.
