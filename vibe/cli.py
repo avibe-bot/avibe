@@ -18461,25 +18461,23 @@ def build_parser(*, account_browser: bool = False):
         help="Run one read-only SQL query",
         description="Run one read-only SQL query on local SQLite state.",
         epilog=(
-            "History and diagnostics (raw tables stay queryable):\n"
+            "Views (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text, backend)\n"
-            "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
+            "    Latest checkpoint (text: mind, memo, now), or first input + latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "    For a Bot's topic, agent_name and backend come from the answering Bot (in sessions and digests)\n"
-            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431 or top.../50431\n"
-            "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
+            "    Bot topics inherit agent_name and backend from the Bot (sessions, digests)\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq)\n"
+            "    role: user/agent/harness; number: 50431 in product/50431; Bot session_id covers all topics (topic: top... or handle)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
-            "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
-            "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
-            "    started_at falls back to row created_at until the result commits.\n"
-            "excerpt(text, 'term'[, width]) shows text around a match; REGEXP takes a Python pattern.\n"
+            "  cache_requests: Vibey cache facts + valuation (Member).\n"
+            "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
+            "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover the schema first:\n"
+            "Schema:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
-            f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
-            "Tasks and Watches are rows of run_definitions."
+            f"PRAGMAs: {', '.join(sorted(SCHEMA_PRAGMAS))}. Tasks/Watches: run_definitions."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data query --help",
