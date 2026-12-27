@@ -93,10 +93,85 @@ async def test_read_paths_survive_and_the_latest_tool_result_is_not_history(prot
         await store.append_response(SESSION, assistant("", calls=(call,)), final=False)
         image = await picture(media, _noise_png((75 + i, 72)))
         await store.append_tool_result(SESSION, ToolResultMessage(call.id, "read", (text("image"), image)), details={})
+    await store.append_response(SESSION, assistant("", calls=(ToolCallBlock("later", "bash", {}),)), final=False)
+    await store.append_tool_result(SESSION, ToolResultMessage("later", "bash", (text("result"),)), details={})
     bodies, reason = await run(protocol, media, store, ["size"], status=413)
     assert reason == "completed" and len(bodies) == 2
     assert all(f"/p/{i}.png" in json.dumps(bodies[-1]) for i in range(2))
     assert not sent(bodies[-1], _noise_png((75, 72))) and sent(bodies[-1], _noise_png((76, 72)))
+
+
+@pytest.mark.parametrize("remote", [True, False])
+async def test_tool_call_does_not_turn_the_question_into_history(media, monkeypatch, remote):
+    from tests.agent_core.ai.test_anthropic_deferred import CLIENT, _sse as tool_response
+    from tests.agent_core.ai.test_image_recovery import stream
+    from tests.agent_core.fakes import FakeTool
+
+    store = InMemoryTranscriptStore()
+    images = [await picture(media, _noise_png((i, 80))) for i in (80, 81, 82)]
+    await store.consume_input(SESSION, "old", UserMessage((text("/old.png"), images[0])))
+    await store.append_response(SESSION, assistant(), final=True)
+    tool = FakeTool("read")
+
+    def respond(body):
+        if not tool.calls:
+            if not remote:
+                monkeypatch.setattr(wire_json, "MAX_BODY_BYTES", 61_000)
+            return stream(tool_response([CLIENT]))
+        if remote and sent(body, _noise_png((80, 80))):
+            return "size"
+
+    bodies, reason = await run("anthropic", media, store, respond, blocks=tuple(images[1:]), status=413, tools=(tool,))
+    assert reason == "completed" and len(tool.calls) == 1
+    assert [len(list(_pictures(b))) for b in bodies] == ([3, 3, 2] if remote else [3, 2])
+    assert all(sent(bodies[-1], _noise_png((i, 80))) for i in (81, 82))
+
+
+async def test_checkpoint_borrows_the_accepted_chat_cut_on_a_cold_load(media):
+    from core.agent_core.ai.registry import create_adapter
+    from tests.agent_core.agent import test_compaction as compaction
+
+    store = InMemoryTranscriptStore()
+    block = await picture(media, _noise_png((80, 80)))
+    await store.consume_input(SESSION, "old", UserMessage((text(compaction.tokens(9_000)), block)))
+    await store.append_response(SESSION, assistant(), final=True)
+    bodies, reason = await run("anthropic", media, store, ["size"], status=413, turn="first")
+    assert reason == "completed" and not list(_pictures(bodies[-1]))
+    seen = []
+
+    def handle(packet):
+        body = json.loads(packet.content)
+        seen.append(body)
+        reply = compaction.CHECKPOINT if "<context-checkpoint-request>" in json.dumps(body) else "ok"
+        return httpx.Response(200, text=SUCCESS.replace('"ok"', json.dumps(reply)))
+
+    sel = replace(compaction.ROOMY, endpoint=replace(compaction.ROOMY.endpoint, protocol="anthropic",
+                  source_identity="first"), capabilities=replace(compaction.ROOMY.capabilities, supports_images=True))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = create_adapter("anthropic", client=client, media_loader=MediaSnapshots(media._engine, media._root))
+        events = await compaction.cross(compaction.make_agent(adapter, store=store, selection=sel))
+    assert events[-1].reason == "completed" and "<context-checkpoint-request>" in json.dumps(seen[0])
+    assert not list(_pictures(seen[0]))
+
+
+async def test_local_exhaustion_never_reports_an_input_sent(monkeypatch):
+    from core.agent_core.agent.events import InputsSent
+    from core.agent_core.agent.hooks import AgentInput
+    from core.agent_core.agent.models import ModelSelection
+    from core.agent_core.ai.provider import ModelCapabilities
+    from tests.agent_core.agent.test_loop import make_agent
+    from tests.agent_core.fakes import FakeModelRouter
+
+    monkeypatch.setattr(wire_json, "MAX_BODY_BYTES", 4096)
+    seen = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda packet: seen.append(packet))) as client:
+        adapter = AnthropicAdapter(client)
+        agent = make_agent(adapter)
+        agent.models = FakeModelRouter(adapter, [ModelSelection(_request().endpoint, ModelCapabilities())])
+        request = AgentInput("current", UserMessage((text("large" * 1000),)))
+        events = [e async for e in agent.run(request, turn_id="current")]
+    assert not seen and events[-1].reason == "context_exhausted"
+    assert not any(isinstance(e, InputsSent) for e in events)
 
 
 @pytest.mark.parametrize("private", [False, True])

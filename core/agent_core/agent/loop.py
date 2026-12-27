@@ -1267,16 +1267,30 @@ class Agent:
                     if request_image_tokens(request.messages):
                         base = next((r.row_id for r in reversed(self._rows) if r.kind == "compaction"),
                                     self._rows[0].row_id if self._rows else "")
-                        body = self._refusals.bodies.setdefault(
-                            (purpose, source, base), BodyBudget(self.session_id, purpose, base),
+                        chat = self._refusals.bodies.setdefault(
+                            ("conversation", source, base), BodyBudget(self.session_id, "conversation", base),
                         )
+                        body = chat if purpose == "conversation" else self._refusals.bodies.setdefault(
+                            (purpose, source, base), BodyBudget(self.session_id, purpose, base, chat=chat),
+                        )
+                        body.inputs = request_image_tokens(tuple(
+                            row.message for row in self._rows if row.context_seq in self._turn_inputs and row.kind == "input"
+                        ))
                     trial = ImageTrial(
                         omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()),
                         ordinary=self._refusals.ordinary_images, body=body,
                     )
                     request = replace(request, image_trial=trial)
-                if purpose == "conversation" and (inputs := self._inputs_unanswered()):
-                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
+                pending_inputs = self._inputs_unanswered() if purpose == "conversation" else ()
+
+                async def uploaded() -> None:
+                    nonlocal pending_inputs
+                    if pending_inputs:
+                        ids, pending_inputs = pending_inputs, ()
+                        await emit(InputsSent, message_ids=ids, at=datetime.now(timezone.utc).isoformat())
+
+                if pending_inputs:
+                    request = replace(request, on_upload=uploaded)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1286,6 +1300,9 @@ class Agent:
                 try:
                     async with aclosing(self._scope.iter_stream(stream)) as events:
                         async for event in events:
+                            if pending_inputs and not isinstance(event, ProviderError):
+                                # Providers without a transport callback: output proves admission.
+                                await uploaded()
                             if isinstance(event, (Done, ProviderError)):
                                 terminal = event
                                 break
@@ -1314,7 +1331,10 @@ class Agent:
                         batch = stage not in batches and trial.body.shrink(terminal.oversized_bytes)
                         if batch:
                             batches.add(stage)
-                    if batch and terminal.oversized_bytes and not (request.stream_requests or request.successful_wires):
+                    if batch and terminal.oversized_bytes and not (
+                        request.stream_requests or request.successful_wires
+                        or (request.thread_observation and request.thread_observation.attempts)
+                    ):
                         # Local planning sent nothing. Do not advance the cache clock or record a model attempt.
                         self._unsettled_wire_facts.pop(id(cache), None)
                         selected, switched = route, None

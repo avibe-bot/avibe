@@ -1074,6 +1074,7 @@ class AnthropicAdapter(ProviderAdapter):
                     translate=translate,
                     successful_wires=request.successful_wires,
                     stream_requests=request.stream_requests,
+                    on_upload=request.on_upload,
                     on_encoded=remember_body,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative or silence_replay,

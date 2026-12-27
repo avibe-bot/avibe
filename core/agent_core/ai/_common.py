@@ -1978,6 +1978,7 @@ async def drive_sse_stream(
     translate: WireTranslator,
     image_trial: ImageTrial | None = None,
     refused: Callable[[ProviderError], bool] | None = None,
+    on_upload: Callable[[], Awaitable[None]] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
@@ -2098,6 +2099,8 @@ async def drive_sse_stream(
                 # Retain the opening task even if cancellation wins the await:
                 # its successful result still belongs to this driver's finally.
                 opening = asyncio.create_task(client.send(request, stream=True))
+                if on_upload is not None:
+                    await on_upload()
                 response = await _await_network(
                     opening,
                     cancel,

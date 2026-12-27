@@ -243,6 +243,8 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             sent_at_us = time.time_ns() // 1000
             opening = asyncio.create_task(client.send(packet, stream=True, follow_redirects=False))
             try:
+                if req.on_upload is not None:
+                    await req.on_upload()
                 resp = await _await_network(opening, cancel)
                 if resp is None:
                     break

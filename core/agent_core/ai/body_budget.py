@@ -1,108 +1,141 @@
-"""Leave a batch of old image occurrences out of a full replay, never out of storage."""
+"""Leave one batch of old image occurrences out of a full replay, never out of storage."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from core.agent_core.ai import wire_json
-from core.agent_core.messages import AssistantMessage, ImageBlock, TextBlock
+from core.agent_core.messages import AssistantMessage, ImageBlock, TextBlock, ToolResultMessage, UserMessage
+
+
+def _protected(messages, inputs):
+    """Keep this Turn's question across tool calls, and the last image Read across text-only tools."""
+    remaining = Counter(inputs)
+    protected = set()
+    found_read = False
+    past_read = False
+    for i in reversed(range(len(messages))):
+        message = messages[i]
+        if isinstance(message, AssistantMessage):
+            if found_read:
+                past_read = True
+        elif isinstance(message, UserMessage):
+            # Match from the end: a reused token must not protect the old occurrence instead of the new one.
+            for block in message.content:
+                if isinstance(block, ImageBlock) and remaining[block.media_token]:
+                    remaining[block.media_token] -= 1
+                    protected.add(i)
+        elif (not past_read and isinstance(message, ToolResultMessage) and message.tool_name.lower() == "read"
+              and any(isinstance(b, ImageBlock) for b in message.content)):
+            protected.add(i)
+            found_read = True
+    return protected
 
 
 @dataclass
 class BodyBudget:
-    """One Session, purpose and route. A cut names a prefix of image occurrences, not files.
+    """Remember exact occurrences: eligibility can have holes (a question amid many tool results).
 
-    An append, including another Read of the very same file, must not move that cut. A fold or
-    restored history with a different prefix must not apply the old ordinal to other pictures.
+    An append, including a new Read of the same file, must not move the cut. A side request can
+    inherit the conversation's omissions but can never publish a change to the conversation.
     """
 
     session: str
     purpose: str
     base: str
-    marker: str | None = None
+    chat: BodyBudget | None = None
+    inputs: tuple[str, ...] = ()
+    omitted: set[str] | None = None
     pending: bool = False
-    candidates: list[tuple[int, int, str, str]] = field(default_factory=list)
+    candidates: list[tuple[str, str]] = field(default_factory=list)
     sizes: dict[str, int] = field(default_factory=dict)
     record: Callable | None = None
     scope: tuple = ()
 
     def _record(self, new=None):
         try:
-            return self.record(self.scope, new) if self.record else None
+            value = self.record(self.scope, new) if self.record else None
+            if isinstance(value, list) and all(isinstance(key, str) for key in value):
+                return set(value)
         except Exception:
             logging.getLogger(__name__).warning("Optional image budget record unavailable")
-            return None
+        return set()
+
+    def _load(self, loader, identity):
+        self.record = getattr(loader, "image_cut", None) if identity else None
+        self.scope = self.session, self.purpose, identity
+        if self.omitted is None:
+            self.omitted = self._record()
+        return self.omitted
 
     def project(self, messages, loader, identity):
         self.candidates = []
         self.sizes.clear()
         boundary = next((i for i in reversed(range(len(messages))) if isinstance(messages[i], AssistantMessage)
                          and messages[i].stop_reason not in ("error", "aborted")), 0)
+        if not boundary:
+            return messages
+        protected = _protected(messages, self.inputs)
         prefix = hashlib.sha256(self.base.encode())
-        self.record = getattr(loader, "image_cut", None) if identity else None
-        self.scope = self.session, self.purpose, identity
+        omitted = self._load(loader, identity)
+        if self.chat:
+            omitted = omitted | self.chat._load(loader, identity)
+        result = list(messages)
         for i, message in enumerate(messages[:boundary]):
             if isinstance(message, AssistantMessage) or not any(isinstance(b, ImageBlock) for b in message.content):
                 continue
-            # Bind the occurrences to their message and path, not merely a list of reusable tokens.
+            # Vibey lists attachments in text. Read keeps the path in its paired call. Never empty
+            # a message, invent placeholder text, or bind a reused token to a replaced history.
             prefix.update(f"/{i}/{getattr(message, 'tool_call_id', '')}/".encode())
+            has_text = False
             for part in message.content:
                 if isinstance(part, TextBlock):
+                    has_text |= bool(part.text.strip())
                     data = part.text.encode(errors="surrogatepass")
                     prefix.update(len(data).to_bytes(8, 'big'))
                     prefix.update(data)
-            # Vibey lists attachment paths in text. Read keeps its path in the paired call. Never
-            # replace an image-only message with an empty (invalid) message or invent placeholder text.
-            has_text = any(isinstance(b, TextBlock) and b.text.strip() for b in message.content)
+            drop = set()
             for j, block in enumerate(message.content):
-                if isinstance(block, ImageBlock):
-                    token = block.media_token.encode()
-                    prefix.update(len(token).to_bytes(8, 'big') + token)
-                    if has_text:
-                        self.candidates.append((i, j, block.media_token, prefix.hexdigest()))
-        if not self.candidates:
-            self.pending = False
-            return messages
-        if self.marker is None:
-            self.marker = self._record() or ""
-        until = next((k + 1 for k, item in enumerate(self.candidates) if item[3] == self.marker), 0)
-        if not until:
-            self.pending = False
-            return messages
-        drop = {}
-        for i, j, _, _ in self.candidates[:until]:
-            drop.setdefault(i, set()).add(j)
-        self.candidates = self.candidates[until:]
-        result = list(messages)
-        for i, positions in drop.items():
-            result[i] = replace(messages[i], content=tuple(b for j, b in enumerate(messages[i].content) if j not in positions))
+                if not isinstance(block, ImageBlock):
+                    continue
+                token = block.media_token.encode()
+                prefix.update(len(token).to_bytes(8, 'big') + token)
+                if has_text and i not in protected:
+                    key = prefix.hexdigest()
+                    if key in omitted:
+                        drop.add(j)
+                    else:
+                        self.candidates.append((block.media_token, key))
+            if drop:
+                result[i] = replace(message, content=tuple(b for j, b in enumerate(message.content) if j not in drop))
         return tuple(result)
 
     def measured(self, loaded):
         self.sizes = {token: len(image.data) for token, image in loaded.items() if image.data}
 
     def shrink(self, local_bytes: int) -> bool:
-        # The exact POST includes all protocol overhead. Only count known base64 bytes as savings.
-        # HTTP 413 does not tell us the upstream's ceiling: take all eligible history in one batch.
+        # Count only known base64 savings. A 413 gives no ceiling: take all eligible history once.
         need = local_bytes - wire_json.MAX_BODY_BYTES * 2 // 3
-        cut = None
-        for _, _, token, marker in self.candidates:
+        batch = set()
+        for token, key in self.candidates:
             if size := self.sizes.get(token):
-                cut = marker
+                batch.add(key)
                 need -= size
                 if local_bytes and need <= 0:
                     break
-        if cut is None:
+        if not batch:
             return False
-        self.marker = cut
+        self.omitted.update(batch)
         self.pending = True
         return True
 
     async def accepted(self):
         if self.pending:
             self.pending = False
-            await asyncio.to_thread(self._record, self.marker)
+            if len(self.omitted) <= 256:
+                await asyncio.to_thread(self._record, sorted(self.omitted))

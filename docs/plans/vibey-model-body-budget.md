@@ -15,6 +15,11 @@ not an estimate or the full history from which it selected a delta.
 - Keep an unchanged cut across appends rather than moving it one picture per
   step. A fold already replaces the prefix. Never edit an image on a fitting
   wire merely to reduce the upload. Keep side work separate from chat.
+- Protect every input of the active Turn through intervening tool calls, plus
+  the last image-bearing Read batch even after a later text-only tool. A side
+  request inherits chat omissions read-only; further cuts are its own. Record
+  only the hashes of omitted occurrences, not a moving ordinal. A local refusal
+  must not mark inputs sent or erase an earlier physical attempt.
 - No new prompt, setting or transcript shape. A size refusal is not evidence
   against an image or Source. Never spend the image recovery budget, replay
   output, or send an oversize fallback.
