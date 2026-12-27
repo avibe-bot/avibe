@@ -91,7 +91,7 @@ def _learnt_the_old_way(conn, session_id) -> bool:
             return False
         if _showed_finals(conn, session_id, until):
             return True
-        if facts is not None or not (link := fork_link(conn, session_id)):
+        if not (link := fork_link(conn, session_id)):  # A silent Turn of its own said nothing: what it took along counts.
             return False
         session_id, until = link[0], link[1] if until is None else min(until, link[1])
     return False
