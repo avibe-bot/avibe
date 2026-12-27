@@ -33,6 +33,8 @@ export interface LettersPage {
   reason?: LettersUnavailableReason;
   letters: ListedLetter[];
   next: string | null;
+  /** Narrowed by `like`: whose letters these are. */
+  of?: string | null;
 }
 
 const BOXES: ReadonlySet<unknown> = new Set<LetterBox>(['letters', 'strangers', 'junk']);
@@ -75,7 +77,7 @@ export function parseLettersPage(raw: unknown): LettersPage | null {
     return { available: false, ...(reason !== undefined ? { reason } : {}), letters: [], next: null };
   }
   return Array.isArray(raw.letters)
-    ? { available: true, letters: parseItems(raw.letters, parseListedLetter), next: nonEmptyStr(raw.next) }
+    ? { available: true, letters: parseItems(raw.letters, parseListedLetter), next: nonEmptyStr(raw.next), of: nonEmptyStr(raw.of) }
     : null;
 }
 

@@ -30,7 +30,7 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
       tab: tab === 'strangers' || tab === 'junk' ? tab : 'all',
       card: get('friend'),
       bot: get('with'),
-      ...(like && (tab === 'strangers' || tab === 'junk') ? { like } : {}),
+      ...(like && !get('friend') && (tab === 'strangers' || tab === 'junk') ? { like } : {}),
       open: stranger
         ? { box: 'strangers', id: stranger }
         : junk

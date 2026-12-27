@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -257,7 +257,7 @@ describe('「邮件」 in 通讯录', () => {
     const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
     state.more = 1;
     state.pages['box=all'] = { letters: [strange('s'), row('a'), strange('older')], next: null };
-    state.pages['box=strangers&like=s'] = { letters: [strange('s'), strange('older')], next: null };
+    state.pages['box=strangers&like=s'] = { letters: [strange('s'), strange('older')], next: null, of: 'li@acme' };
     open('/contacts?view=mail');
     fireEvent.click(await letterRow('s'));
     // Back names the list, whichever box the letter lies in.
@@ -283,7 +283,7 @@ describe('「邮件」 in 通讯录', () => {
   it('shows the whole tab again when the letter it was narrowed by is gone, or when he clears it', async () => {
     const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
     state.pages['box=strangers'] = { letters: [strange('s')], next: null };
-    state.pages['box=strangers&like=s'] = { letters: [strange('s')], next: null };
+    state.pages['box=strangers&like=s'] = { letters: [strange('s')], next: null, of: 'li@acme' };
     apiFetchMock.mockImplementation(async (path) => (path.includes('like=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
     open('/contacts?view=mail&tab=strangers&like=gone');
     await letterRow('s');
@@ -293,6 +293,44 @@ describe('「邮件」 in 通讯录', () => {
     fireEvent.click(await screen.findByRole('button', { name: '清除筛选' }));
     await element('[data-letters-tab="strangers"]');
     expect(where()).toBe('/contacts?view=mail&tab=strangers');
+  });
+
+  it('in the window: another list is another step back, and other letters of it are not', async () => {
+    desktop.is = true;
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.more = 1;
+    state.pages['box=strangers'] = { letters: [strange('s'), strange('older')], next: null };
+    state.pages['box=strangers&like=s'] = { ...state.pages['box=strangers'], of: 'li@acme' };
+    open('/contacts?view=mail&tab=strangers');
+    fireEvent.click(await letterRow('older'));
+    await screen.findByText('whole text of older');
+    fireEvent.click(await letterRow('s'));
+    await screen.findByText('whole text of s');
+    fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s'));
+    fireEvent.click(await letterRow('older'));
+    fireEvent.click(await letterRow('s'));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&stranger=s'));
+    systemBack();
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&stranger=s'));
+    systemBack();
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers'));
+  });
+
+  it('keeps the letter he reads open when its list has nothing left, and the chip when nothing could be read', async () => {
+    state.pages['box=junk&like=j'] = { letters: [], next: null, of: 'x@bulk.example' };
+    open('/contacts?view=mail&tab=junk&like=j&letter=j');
+    expect(await screen.findByText('whole text of j')).toBeTruthy();
+    await waitFor(() => expect(state.asked).toContain('box=junk&like=j'));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(where()).toBe('/contacts?view=mail&tab=junk&like=j&letter=j');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
+    cleanup();
+    apiFetchMock.mockImplementation(async (path) => (path.includes('like=j') ? answer({ error: 'later' }, 503) : serve(path)));
+    open('/contacts?view=mail&tab=junk&like=j');
+    fireEvent.click(await screen.findByRole('button', { name: '清除筛选' }));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
   });
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
@@ -327,6 +365,7 @@ describe('addresses of 「邮件」', () => {
   it('narrows by a letter only where there is no card', () => {
     expect(mailPath(read('?view=mail&tab=junk&like=L&letter=M')!)).toBe('/contacts?view=mail&tab=junk&like=L&letter=M');
     expect(mailPath(read('?view=mail&like=L')!)).toBe('/contacts?view=mail');
+    expect(mailPath(read('?view=mail&tab=junk&friend=f1&like=L')!)).toBe('/contacts?view=mail&tab=junk&friend=f1');
   });
 
   it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {

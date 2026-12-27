@@ -23,6 +23,7 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
       const letters: ListedLetter[] = [];
       let next: string | null = null;
       let pages = 0;
+      let of: string | null;
       reading.current += 1;
       try {
         do {
@@ -30,9 +31,10 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
           if (!answer.available) return { ...answer, pages };
           letters.push(...answer.letters);
           next = answer.next;
+          of = answer.of ?? null;
           pages += 1;
         } while (next && pages < wantedRef.current);
-        return { available: true, letters, next, pages };
+        return { available: true, letters, next, pages, of };
       } catch (err) {
         if ((card || like) && err instanceof FriendsApiError && err.refusal.error === 'changed') {
           return { available: true, letters: [], next: null, pages, cardGone: true };
@@ -71,6 +73,7 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
     loadError: resource.loadError,
     refreshError,
     refresh,
+    of: snapshot?.of ?? null,
     /** The card, or the letter, this list was narrowed by is no more. */
     cardGone: snapshot?.cardGone === true,
     /** This Avibe has no such box, or no letters at all. */
