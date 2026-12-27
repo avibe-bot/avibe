@@ -182,7 +182,7 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
         with engine.connect() as conn:
             assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
         lines = await asyncio.to_thread(_read, engine, [wake], tid)
-        assert lines[0].startswith('[Harness: ') and sid not in lines[0], lines[0]
+        assert lines[0].startswith('[Input: in Project "Work" (') and sid not in lines[0], lines[0]
         [command] = [line.split(' --message-file')[0].split()[1:] for line in lines if ' show reply ' in line]
         monkeypatch.setenv('AVIBE_SESSION_ID', sid)
         monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
