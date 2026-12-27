@@ -83,13 +83,17 @@ class Listens(talk.Handler):
         super().do_POST()
 
 
-names = {}
+known = {}  # The three chats by name, wherever they stand.
 
 
 def plain(text):
-    """Ids and times out, each id by the order it was seen in: another id in the same place is a difference."""
+    """Ids and times out. The chats keep their names, any other id is called by the order it comes in within this one text:
+    another id in the same place is a difference. Two chats work side by side, so nothing is ordered across them."""
+    names = dict(known)
+
     def named(found):
         return names.setdefault(found[0], f"<id{len(names)}>")
+    text = re.sub(r'("client_message_id\\?": \\?")[0-9a-f]{16}', r"\1RANDOM", text)
     text = text.replace(str(WORK), "WORK").replace(str(NEW), "VENV")
     text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z| ?UTC[+-]\d\d:\d\d|[+-]\d\d:\d\d)?", "TIME", text)
@@ -151,15 +155,18 @@ def main():
     time.sleep(4)
     chats = {"the chat": chat, "the other one": other["id"], "the fork": fork}
     ids = json.dumps(list(chats.values()))
+    known.update({one: f"<{name}>" for name, one in chats.items()})
+    asked = [json.dumps(json.loads(body), sort_keys=True, ensure_ascii=False) for body in bodies]
+    asked.sort(key=lambda body: list(chats.values()).index(re.search(r"session: (ses\w+)", body)[1]))  # Stable: each chat in its own order.
     out = {
-        "requests": [plain(json.dumps(json.loads(body), sort_keys=True, ensure_ascii=False)) for body in bodies],
+        "requests": [plain(body) for body in asked],
         "pages": {name: json.loads(plain(json.dumps({"messages": page(one), "unread": api(f"sessions/{one}/bootstrap")["unread_count"]}, sort_keys=True, ensure_ascii=False)))
                   for name, one in chats.items()},
-        "tables": {name: [plain(json.dumps(row, ensure_ascii=False)) for row in rows(sql, ids)] for name, sql in {
-            "messages": "SELECT session_id, author, type, source, content_text, content_json, metadata_json, context_seq FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY session_id, created_at, rowid",
+        "tables": {name: [plain(json.dumps(row, ensure_ascii=False)) for row in rows(sql, *[ids] * sql.count("?"))] for name, sql in {
+            "messages": "SELECT session_id, author, type, source, content_text, content_json, metadata_json, context_seq FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at, rowid",
             "letters": "SELECT sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers FROM agent_messages WHERE receiver_session_id IN (SELECT value FROM json_each(?)) ORDER BY number",
-            "turns": "SELECT session_id, state, terminal_outcome, start_receipt_outcome, settled_by FROM session_turns WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
-            "runs": "SELECT session_id, run_type, status, source_kind, result_text FROM agent_runs WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+            "turns": "SELECT session_id, state, terminal_outcome, start_receipt_outcome, settled_by FROM session_turns WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
+            "runs": "SELECT session_id, run_type, status, source_kind, result_text FROM agent_runs WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
         }.items()},
         "numbers": rows("SELECT count(*) FROM agent_messages WHERE room_message_id IS NOT NULL AND receiver_session_id IN (SELECT value FROM json_each(?))", ids)[0][0],
         "run": plain(run.stdout + run.stderr),
