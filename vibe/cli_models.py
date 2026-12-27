@@ -185,7 +185,7 @@ def _image_arguments(args: Namespace) -> dict[str, Any]:
                 raw = handle.read(_PROMPT_MAX_BYTES + 1)
                 if len(raw) > _PROMPT_MAX_BYTES:
                     raise cli.TaskCliError("--prompt-file exceeds 64 KiB.", code="invalid_arguments")
-                prompt = raw.decode("utf-8-sig")
+                prompt = cli.cli_text.file_text(raw.removeprefix(b"\xef\xbb\xbf"), "--prompt-file")
         except cli.TaskCliError:
             raise
         except (OSError, ValueError):
