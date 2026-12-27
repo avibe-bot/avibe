@@ -22,8 +22,8 @@ def source():
     commit = git('rev-parse', 'HEAD')
     tree = git('rev-parse', 'HEAD^{tree}')
     parents = git('show', '-s', '--format=%P', 'HEAD').split()
-    assert commit == stage.HEAD and tree == '7a2bfc8e3eef12142c159812913a384fa98120e1'
-    assert parents == ['22a17149440038c2b3e0082dc6544ee675820bac']
+    assert commit == stage.HEAD and tree == '80505e6ae7cea165c77cf28fd1ba60e049f7daa4'
+    assert parents == ['428b49f7e9e89ef3bfeaf69535bdb0750bc76458']
     assert git('status', '--porcelain', '--untracked-files=no') == ''
     return dict(commit=commit, tree=tree, parents=parents, tracked_clean_before_build=True)
 
@@ -51,7 +51,7 @@ def package():
     assert all(info[key] == value for key, value in checkout.items())
     PACKAGE.mkdir()
     (PACKAGE / 'bundles').mkdir()
-    old = stage.published(stage.TMP, 30, stage.PIN)
+    old = stage.published(stage.TMP, 31, stage.PIN)
     stage.build(PACKAGE, old)
     wheel, = PACKAGE.glob('*.whl')
     archive, = (PACKAGE / 'bundles').glob('*.tgz')
