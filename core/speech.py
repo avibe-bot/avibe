@@ -1,6 +1,7 @@
 """Committed partner speech. One writer, independent of Turn settlement."""
 from __future__ import annotations
 
+import asyncio
 import copy
 from dataclasses import dataclass
 import hashlib
@@ -146,23 +147,38 @@ def _keep(conn, sid, agent, text, turn, name, platform):
     author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
     row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform=platform, author='agent', author_id=author_id,
         author_name=name, message_type='assistant', source='agent', text=text,
-        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn})
+        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn,
+                  'carried': {'ok': False, 'code': 'room_not_confirmed', 'app': platform}})
     room_numbers.give(conn, sid, row)
     row[TO_CARRY] = True
     return row
 
 
-def is_out(conn, message_id: str) -> tuple[bool, list[str]]:
-    """Whether such a word has got there, and which files of it did not. Only then is its display written; one that is kept
-    here alone has one too (``delivery_suppressed``)."""
-    kind, kept_here, lost = conn.exec_driver_sql(
-        "SELECT json_extract(content_json,'$.kind'), json_extract(metadata_json,'$.delivery_suppressed'), json_extract(metadata_json,'$.lost_files') "
-        "FROM messages WHERE id=?", (message_id,)).first() or (None, None, None)
-    return kind is not None and not kept_here, json.loads(lost or '[]')
+def _became_of(conn, row, word) -> dict:
+    """The answer about a word that was carried, once and for all. Its display is written only where it stands; one that is
+    kept here alone has one too (``delivery_suppressed``)."""
+    app = row['platform']
+    out = conn.exec_driver_sql("SELECT json_type(content_json,'$.kind') IS NOT NULL AND json_extract(metadata_json,'$.delivery_suppressed') IS NOT 1 "
+                               "FROM messages WHERE id=?", (row['id'],)).scalar()
+    if out:
+        answer = {'ok': True, **({'app': app, 'lost_files': word.lost_files, 'silent': word.silent} if word.lost_files else {})}
+    elif word.refused and not word.silent and not word.taken:
+        answer = {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused}
+    else:
+        answer = {'ok': False, 'code': 'room_not_confirmed', 'app': app}
+    conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.carried',json(?)) WHERE id=?", (json.dumps(answer), row['id']))
+    return answer
 
 
-async def send_out(controller, engine, row, context) -> OneTry:
-    """Carry a committed word to where its Turn came from, by the road every reply takes that does not end its Turn, and once."""
+def became_of(conn, message_id: str) -> dict | None:
+    """The same for the command that asks again; None for a word that is carried nowhere. While it is on its way nobody knows."""
+    kept = conn.exec_driver_sql("SELECT json_extract(metadata_json,'$.carried') FROM messages WHERE id=?", (message_id,)).scalar()
+    return json.loads(kept) if kept else None
+
+
+async def send_out(controller, engine, row, context) -> dict:
+    """Carry a committed word to where its Turn came from, by the road every reply takes that does not end its Turn, and once.
+    Returns what became of it."""
     from core.message_output import MessageOutput
 
     context = copy.copy(context)
@@ -177,12 +193,12 @@ async def send_out(controller, engine, row, context) -> OneTry:
         logging.getLogger(__name__).warning('A word could not be carried to %s', row['platform'], exc_info=True)
     finally:
         ONE_TRY.reset(this)
-    with engine.begin() as conn:  # What came back from there says which output it was, not that it was sent.
-        if word.lost_files:
-            conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.lost_files',json(?)) WHERE id=?",
-                                 (json.dumps(word.lost_files), row['id']))
-        word.out, _ = is_out(conn, row['id'])
-    return word
+
+    def settle():
+        with engine.begin() as conn:
+            return _became_of(conn, row, word)
+
+    return await asyncio.to_thread(settle)
 
 
 def publish(engine, row) -> None:

@@ -643,7 +643,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
             return _uncertain(later=later, room_address=room_target)
         print(format_sent_echo(room_addr, room_num))
         if lost := payload.get("lost_files"):
-            print(f"But {_app(payload.get('app'))} did not take {', '.join(_safe(name) for name in lost)}.")
+            print(f"But {_app(payload.get('app'))} did not {'confirm' if payload.get('silent') is True else 'take'} {', '.join(_safe(name) for name in lost)}.")
         print_put_away(payload)
         return 0
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (

@@ -17,8 +17,7 @@ from .base import SendRejected
 class OneTry:
     """What became of it."""
 
-    #: It stands there: its display was written.
-    out: bool = False
+    #: Nothing more of it is sent: the app may have taken it, or a part of it is there already.
     silent: bool = False
     #: A part of it, or one form, is there.
     taken: bool = False
@@ -80,7 +79,10 @@ class Once:
                 reason = refusal(exc)
                 self._word.silent, self._word.refused = reason is None, reason or self._word.refused
                 raise
-            self._word.silent, self._word.taken = not sent, self._word.taken or bool(sent)  # Without an id it says nothing.
+            if not sent:  # Without an id it has said nothing.
+                self._word.silent = True
+                raise NotConfirmed("the app named no message")
+            self._word.taken = True
             return sent
 
         return once

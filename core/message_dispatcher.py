@@ -4797,6 +4797,8 @@ class ConsolidatedMessageDispatcher:
                 # content (e.g. as a .md upload) rather than recording a partial
                 # as a successful delivery.
                 logger.warning("Split result chunk %d of %d failed to send; abandoning partial split", index, len(chunks))
+                if index and (one_try := ONE_TRY.get()):
+                    one_try.silent = True  # The whole of it would say its beginning a second time.
                 return None
 
             if first_message_id is None:

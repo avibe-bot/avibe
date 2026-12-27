@@ -183,10 +183,8 @@ def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict
                 return _denial(conn, call.session_id, handle, stale=True)
             new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
             said = {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
-            if not new and (app := turn_speech.chat_app(conn, call.session_id)):  # Said before: what became of it stands with it.
-                out, lost = speech.is_out(conn, word.message_id)
-                return ({**said, **({'app': app, 'lost_files': lost} if lost else {})} if out
-                        else {'ok': False, 'code': 'room_not_confirmed', 'app': app})
+            if not new and (became := speech.became_of(conn, word.message_id)):
+                return {**said, **became} if became['ok'] else became
         return {**said, OUTWARD: (new[0], context)} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
@@ -200,12 +198,8 @@ async def carry(controller, answer: dict) -> dict:
     from storage.db import get_cached_sqlite_engine
 
     row, context = answer.pop(OUTWARD)
-    word = await speech.send_out(controller, get_cached_sqlite_engine(), row, context)
-    if word.out:
-        return {**answer, **({'app': row['platform'], 'lost_files': word.lost_files} if word.lost_files else {})}
-    if word.refused and not word.silent and not word.taken:
-        return {'ok': False, 'code': 'room_refused', 'app': row['platform'], 'reason': word.refused}
-    return {'ok': False, 'code': 'room_not_confirmed', 'app': row['platform']}
+    became = await speech.send_out(controller, get_cached_sqlite_engine(), row, context)
+    return {**answer, **became} if became['ok'] else became
 
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:

@@ -105,7 +105,7 @@ def answers_with(there, raises=None, returns=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('silence', [dict(raises=TimeoutError('no answer')), dict(returns=None)], ids=['no-answer', 'no-id'])
+@pytest.mark.parametrize('silence', [dict(raises=TimeoutError('no answer')), dict(returns=None), dict(returns='')], ids=['no-answer', 'nothing', 'no-id'])
 async def test_silence_ends_it_and_the_word_is_said_to_be_uncertain(there, published, silence):  # noqa: F811
     """It may have arrived. Each further form of it, without buttons or as a file, would be one more copy in the room."""
     begin(there)
@@ -123,8 +123,54 @@ async def test_a_refusal_goes_on_to_the_next_form_and_is_told_as_one(there, publ
 
     begin(there)
     given = answers_with(there, raises=SendRejected('chat is closed'))
-    assert await ask(there, asks(SID, message=WORDS)) == dict(ok=False, code='room_refused', app='telegram', reason='chat is closed')
-    assert len(given) > 1 and kept(there) == [('assistant', WORDS, False)]
+    request, refused = asks(SID, message=WORDS), dict(ok=False, code='room_refused', app='telegram', reason='chat is closed')
+    assert await ask(there, request) == refused
+    tries = len(given)
+    assert tries > 1 and kept(there) == [('assistant', WORDS, False)]
+    with there.engine.begin() as conn:  # What the app said stands with the word, wherever its Session is by now.
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (SID,))
+    assert await ask(there, request) == refused and len(given) == tries
+
+
+@pytest.mark.asyncio
+async def test_while_a_part_of_it_is_on_its_way_nobody_knows(there, published, tmp_path):  # noqa: F811
+    """The words are there, the app still has the file, and the command is given again. Then it refuses the file."""
+    from modules.im.base import SendRejected
+
+    note = tmp_path / 'note.txt'
+    note.write_text('hello')
+    begin(there)
+    request, meanwhile = asks(SID, message=f'Here [note.txt](file://{note})'), []
+
+    async def holds(*_, **__):
+        meanwhile.append(await ask(there, request))
+        raise SendRejected('too big')
+
+    there.app.upload_file_from_path = holds
+    said = await ask(there, request)
+    assert meanwhile == [dict(ok=False, code='room_not_confirmed', app='telegram')]
+    assert said['ok'] and said['lost_files'] == ['note.txt'] and not said['silent'] and await ask(there, request) == said and len(meanwhile) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text_there', [True, False])
+async def test_a_long_text_whose_document_got_no_id_is_not_said_to_be_there(there, published, monkeypatch, text_there):  # noqa: F811
+    from modules.im.base import SendRejected
+
+    begin(there)
+    given = answers_with(there, **(dict(returns='im-1') if text_there else dict(raises=SendRejected('no'))))
+
+    async def nameless(*_, **__):
+        given.append('the document')
+        return ''
+
+    there.app.upload_markdown = nameless
+    dispatcher = there.h.controller.message_dispatcher
+    monkeypatch.setattr(dispatcher, '_result_within_limit', lambda *_: False)
+    monkeypatch.setattr(dispatcher, '_should_split_long_result', lambda *_: False)
+    said = await ask(there, asks(SID))
+    assert given.count('the document') == 1 and given[-1] == 'the document'
+    assert (said['silent'] and said['lost_files'] == ['result.md (the full text)']) if text_there else said['code'] == 'room_not_confirmed'
 
 
 @pytest.mark.asyncio
@@ -155,7 +201,7 @@ async def test_a_file_that_did_not_get_there_is_named(there, published, tmp_path
 
 @pytest.mark.asyncio
 async def test_a_part_of_it_that_is_there_is_no_refusal(there, published, monkeypatch):  # noqa: F811
-    """Two parts, and the app refuses the second one and every other form."""
+    """Two parts, and the app refuses the second one. The whole of it as a file would say the first part twice."""
     from core.message_dispatcher import _ResultSplit
     from modules.im.base import SendRejected
 
@@ -164,17 +210,17 @@ async def test_a_part_of_it_that_is_there_is_no_refusal(there, published, monkey
 
     async def give(context, text=None, *args, **kwargs):
         given.append(text)
-        if len(given) > 1:
+        if len(given) == 2:
             raise SendRejected('too much')
         return 'im-1'
 
-    for name in ('send_message', 'send_markdown_message', 'send_message_with_buttons', 'upload_file_from_path'):
+    for name in ('send_message', 'send_markdown_message', 'send_message_with_buttons', 'upload_file_from_path', 'upload_markdown'):
         setattr(there.app, name, give)
     dispatcher = there.h.controller.message_dispatcher
     monkeypatch.setattr(dispatcher, '_result_within_limit', lambda *_: False)
     monkeypatch.setattr(dispatcher, '_should_split_long_result', lambda *_: True)
     monkeypatch.setattr(dispatcher, '_plan_result_split_for_context', lambda *_: _ResultSplit(chunks=['One.', 'Two.'], links_whole=True))
-    assert (await ask(there, asks(SID)))['code'] == 'room_not_confirmed' and given[:2] == ['One.', 'Two.']
+    assert (await ask(there, asks(SID)))['code'] == 'room_not_confirmed' and given == ['One.', 'Two.']
 
 
 @pytest.mark.asyncio
@@ -191,7 +237,7 @@ async def test_what_never_left_is_not_out_and_stands_where_it_would_have_gone(th
         raise RuntimeError('the service dies here')
 
     monkeypatch.setattr(there.h.controller, 'emit_agent_message', dies)
-    assert not (await ask(there, asks(SID, message='On the page')))['ok']
+    assert await ask(there, asks(SID, message='On the page')) == dict(ok=False, code='room_not_confirmed', app='avibe')
     with there.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT platform FROM messages WHERE content_text='On the page'").scalar() == 'avibe'
 
@@ -264,9 +310,22 @@ def test_what_the_command_says_of_what_the_app_did(invoke, monkeypatch):  # noqa
         ({'ok': False, 'code': 'room_not_confirmed', 'app': 'slack'}, 1, 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.'),
         ({'ok': False, 'code': 'room_refused', 'app': 'wechat', 'reason': 'chat is closed.'}, 1, 'Not sent: WeChat refused this message (chat is closed).'),
         ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt', 'b.png']}, 0, f'Sent as {SID}/7.\nBut Lark did not take note.txt, b.png.'),
+        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'slack', 'lost_files': ['note.txt'], 'silent': True}, 0, f'Sent as {SID}/7.\nBut Slack did not confirm note.txt.'),
     ):
         submit.reset_mock()
         submit.return_value = result(answer)
         assert run(SID) == (code, line + '\n') and submit.call_count == 1
 
 
+@pytest.mark.asyncio
+async def test_a_card_that_lark_refuses_is_a_refusal():
+    """Every word with buttons is one there: without this it had no second form, and "may have arrived"."""
+    from modules.im.feishu import FeishuBot
+    from modules.im.one_try import refusal
+
+    async def reply_message(*_, **__):
+        return SimpleNamespace(success=lambda: False, msg='too many tables', code=1)
+
+    with pytest.raises(RuntimeError) as refused:
+        await FeishuBot._reply_message_with_card(SimpleNamespace(_api=SimpleNamespace(reply_message=reply_message)), 'om_1', '{}')
+    assert refusal(refused.value) == 'Feishu reply card failed: too many tables'
