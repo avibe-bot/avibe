@@ -671,4 +671,58 @@ describe('TopicRow swipe to end / archive', () => {
     pullLeft(link, 50);
     expect(rowSlider('t_in_proj').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
   });
+
+  it('drops the pending swipe gesture when long press fires so a drifting finger cannot open the row behind the sheet', () => {
+    vi.useFakeTimers();
+    const onMenu = vi.fn();
+    const onLeave = vi.fn();
+    let holdCtrl!: TopicListHoldController;
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <HoldProbe onController={(c) => { holdCtrl = c; }}>
+            <TopicRow topic={makeTopic('t_lp')} unread={0} onMenu={onMenu} onLeave={onLeave} />
+            <SidebarTopicRow
+              topic={makeTopic('s_lp')}
+              inGroup={false}
+              unread={0}
+              canManageMetadata
+              onNavigate={vi.fn()}
+              onMenu={onMenu}
+              onLeave={onLeave}
+            />
+          </HoldProbe>
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_lp', 's_lp');
+
+    // Neither row clips focus rings on itself (surrounding card / scrolling list clips at its edge).
+    expect(rowOuter('t_lp').className).not.toContain('overflow-x-clip');
+    expect(rowOuter('s_lp').className).not.toContain('overflow-x-clip');
+
+    for (const id of ['t_lp', 's_lp']) {
+      onMenu.mockClear();
+      const target = id === 't_lp' ? rowLink(id) : rowLink(id).querySelector('button')!;
+      dispatchPointer(target, 'pointerdown', 240, 100, 0, { pointerId: 9 });
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+      expect(onMenu).toHaveBeenCalledTimes(1);
+
+      // Finger stays down and drifts 60 px left, then lifts.
+      dispatchPointer(target, 'pointermove', 228, 100, 600, { pointerId: 9 });
+      dispatchPointer(target, 'pointermove', 180, 100, 616, { pointerId: 9 });
+      dispatchPointer(target, 'pointerup', 180, 100, 700, { pointerId: 9 });
+
+      expect(onMenu).toHaveBeenCalledTimes(1);
+      expect(rowSlider(id).style.transform).toBe('');
+      expect(rowSwipeButton(id)?.getAttribute('aria-hidden')).toBe('true');
+      act(() => {
+        vi.advanceTimersByTime(1100);
+      });
+      expect(holdCtrl.isHeld()).toBe(false);
+    }
+  });
 });

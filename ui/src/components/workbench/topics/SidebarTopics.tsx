@@ -624,7 +624,7 @@ export function SidebarTopics({
         <div
           ref={listRef}
           id="workbench-topic-list"
-          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5"
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-x-hidden overflow-y-auto pr-0.5"
           {...hold.bind}
         >
           {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}

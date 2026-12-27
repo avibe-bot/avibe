@@ -62,6 +62,8 @@ export interface CardSwipeHandle {
   dragging: boolean;
   /** Close an open row (or snap it shut immediately when `immediate` is true). */
   close: (options?: { immediate?: boolean }) => void;
+  /** Drop any pending or active touch gesture (for example once a long press takes over). */
+  cancel: () => void;
   /** Synchronous read of whether this row is currently open (safe for double-tap guards). */
   isOpenNow: () => boolean;
   /** Spread on the row's outer element. */
@@ -462,6 +464,23 @@ export function useCardSwipe(
     closeImplRef.current(options);
   }, [closeImplRef]);
 
+  const cancelImpl = () => {
+    const current = gesture.current;
+    if (!current) return;
+    gesture.current = null;
+    if (current.active) {
+      setDragging(false);
+      (slider.current?.firstElementChild as HTMLElement | null)?.style.removeProperty('--press-scale');
+      closeFrom(current.offset);
+    } else if (current.base !== 0 && openSideRef.current === null) {
+      animateTo(current.base, 0);
+    }
+  };
+  const cancelImplRef = useLatestRef(cancelImpl);
+  const cancel = useCallback(() => {
+    cancelImplRef.current();
+  }, [cancelImplRef]);
+
   const openTo = (side: SwipeSide, fromOffset: number, targetOffset: number) => {
     openSideRef.current = side;
     setOpenSide(side);
@@ -665,6 +684,7 @@ export function useCardSwipe(
     open: openSide !== null,
     dragging,
     close,
+    cancel,
     isOpenNow,
     /** Spread on the row. */
     row: {

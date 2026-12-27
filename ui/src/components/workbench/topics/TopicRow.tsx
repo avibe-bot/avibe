@@ -213,6 +213,7 @@ export const TopicRow = memo(function TopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
+      swipe.cancel();
       clickSwallowCleanupRef.current?.();
       clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
@@ -271,7 +272,7 @@ export const TopicRow = memo(function TopicRow({
     <div
       data-flip-id={topic.id}
       {...swipe.row}
-      className={clsx('relative overflow-x-clip', leaveAction && 'touch-pan-y touch-pinch-zoom')}
+      className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
     >
       {leaveAction && (
         <TopicSwipeAction

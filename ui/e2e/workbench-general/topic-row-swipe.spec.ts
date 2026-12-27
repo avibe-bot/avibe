@@ -280,9 +280,17 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
     }
   };
 
-  // 1. Pull partner topic left, let go -> stays open at -78px.
+  // 1. Pull partner topic left, let go -> stays open at -78px and causes no horizontal overflow.
   await pullRowLeft('top_end_1');
   await expect.poll(() => settledTx(page, 'top_end_1')).toBeLessThanOrEqual(-76);
+  const noHorizontalOverflow = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>('#app-shell-scroll');
+    return (
+      document.documentElement.scrollWidth <= window.innerWidth &&
+      (!scroller || scroller.scrollWidth <= scroller.clientWidth)
+    );
+  });
+  expect(noHorizontalOverflow).toBe(true);
 
   // 2. Tap on the open row itself closes it and does NOT open the chat.
   const openLink = page.locator('a[data-topic="top_end_1"]');
