@@ -157,11 +157,13 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
                 with suppress(ValueError, AttributeError):
                     if json.loads(value).get("ok") is True:
                         return False
-    # An answer on a Show Page stands where he asked. It keeps no Turn: it is what this Session has marked since this one began.
+    # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
+    # no Turn: it is one this Session has given since this one began.
     from storage import rooms
 
     session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
-    pages = conn.execute(sql("SELECT DISTINCT session_id FROM show_session_events WHERE event_type = 'assistant.mark.created' AND created_at >= :begun"),
+    pages = conn.execute(sql("SELECT DISTINCT session_id FROM show_session_events WHERE event_type = 'assistant.mark.created' AND created_at >= :begun "
+                             "AND json_valid(payload_json) AND json_extract(payload_json, '$.replyTo') IS NOT NULL"),
                          {"begun": begun}).scalars().all()
     return all(rooms.place(conn, page).person != session_id for page in pages)
 

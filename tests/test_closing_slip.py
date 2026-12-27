@@ -129,9 +129,10 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     (ASKED, 'room', 'Answered.', False),
     # Product, 10:18: he asked, the work went to a Session, and he hears nothing of it.
     (ASKED, 'letter', 'I have asked X, back in an hour.', True),
-    # A comment on a Show Page is answered on the page. A mark from before he asked is no answer.
+    # A comment on a Show Page is answered on the page. An answer from before he asked is none, nor is a note beside the work.
     (ASKED, 'page', 'Answered on the page.', False),
-    (ASKED, 'older mark', 'It is 42.', True),
+    (ASKED, 'older page', 'It is 42.', True),
+    (ASKED, 'note on a page', 'It is 42.', True),
     (FROM_A_TASK, 'letter', 'Handed on.', False),
     (FROM_A_TASK, None, 'Nothing new.', True),
 ])
@@ -139,11 +140,12 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
     request = harness.request('What is it?', **how)
     tid = _turn(request.context)
-    if said in ('page', 'older mark'):
+    if said and said.endswith('page'):
         with engine.begin() as conn:
             conn.exec_driver_sql("INSERT INTO show_session_events (id, session_id, event_type, actor, scope, anchor_json, payload_json, created_at) "
-                                 "VALUES ('evt', ?, 'assistant.mark.created', 'assistant', 'default', '{}', '{}', ?)",
-                                 (SID, message_deliveries.turn_now_iso() if said == 'page' else '2026-12-01T00:00:00Z'))
+                                 "VALUES ('evt', ?, 'assistant.mark.created', 'assistant', 'default', '{}', ?, ?)",
+                                 (SID, json.dumps({'body': '42', **({} if said.startswith('note') else {'replyTo': 'show_evt_1'})}),
+                                  '2026-12-01T00:00:00Z' if said.startswith('older') else message_deliveries.turn_now_iso()))
     elif said:
         _sent(engine, tid, room=said == 'room')
     await harness.agent.handle_message(request)
