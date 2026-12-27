@@ -1254,7 +1254,8 @@ MSG_END
 
 - A Bot also speaks to its user with this command, in its main chat (`product`)
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
-  message.
+  message. The own command of a Watch or a Task speaks to nobody: what it sends to
+  the Session it belongs to, by handle or id, wakes that Session.
 - A topic that was ended takes nothing at first: the command says who ended it and
   when, and sends nothing. An answer the user asked for still belongs in it: send it
   again with `--reopen`, and the topic comes back to the user with it, unread.

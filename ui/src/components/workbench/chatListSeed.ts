@@ -1,5 +1,6 @@
 import type { InboxSession, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { WorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
+import { BOT_SESSION_ID_PREFIX } from '../../lib/bots';
 import { ROOT } from '../../lib/topicList/state';
 
 // What the lists a chat is opened from already say about it, so a chat with no
@@ -36,14 +37,16 @@ export function listedSession(
 }
 
 /** A row standing in for the Session from what its Inbox row says, and, for a
- *  Bot's conversation, the Agent the Bot runs on. Everything else is unknown
- *  until the bootstrap answers. */
+ *  Bot's conversation or topic, the Agent the Bot runs on. Everything else is
+ *  unknown until the bootstrap answers. */
 export function sessionFromList(
   sessionId: string,
   inboxRow: InboxSession | null,
   botAgentName: string | null,
+  botSessionId: string | null = null,
 ): WorkbenchSession {
   const at = inboxRow?.last_activity_at ?? '';
+  const partner = inboxRow?.partner?.trim() || null;
   return {
     id: sessionId,
     scope_id: inboxRow?.scope_id ?? null,
@@ -51,11 +54,18 @@ export function sessionFromList(
     title: inboxRow?.title ?? null,
     agent_id: null,
     agent_name: botAgentName,
-    agent_backend: null,
+    agent_backend: inboxRow?.agent_backend ?? null,
     agent_variant: null,
     model: null,
     reasoning_effort: null,
     status: 'active',
+    ...(partner
+      ? {
+          visibility: 'topic' as const,
+          partner,
+          person_id: botSessionId ?? `${BOT_SESSION_ID_PREFIX}${partner}`,
+        }
+      : {}),
     pinned: false,
     agent_status: 'idle',
     workdir: null,

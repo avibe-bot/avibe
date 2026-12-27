@@ -1561,7 +1561,8 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
     # Whose words these are now, for the line they come back under (``whose_note``); at a terminal, nobody's by name.
     metadata = store.get_task(task.id).metadata
     words = metadata["words"]
-    assert "plan" not in metadata  # Changed at a terminal, it is no longer what its Session told itself.
+    # A plan stays one, and says that its words are no longer what its Session told itself.
+    assert metadata["plan"]["writer"] is None and metadata["plan"]["written_at"] == words["at"]
     assert words["by"] is None and words["at"][:19] >= task.created_at[:19]
 
 
