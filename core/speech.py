@@ -131,10 +131,49 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
     return row
 
 
+def _keep(conn, sid, agent, text, turn, name, platform):
+    """A word for a chat app, committed before it is sent (``send_out``). Its display is written once it is out there."""
+    from core.message_mirror import _session_row
+    from storage import assistant_history, room_numbers
+
+    session = _session_row(conn, sid)
+    author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
+    row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform=platform, author='agent', author_id=author_id,
+        author_name=name, message_type='assistant', source='agent', text=text,
+        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn})
+    room_numbers.give(conn, sid, row)
+    return row
+
+
+def is_out(conn, message_id: str) -> bool:
+    """Whether a word for a chat app has got there: only then is its display written."""
+    return conn.exec_driver_sql("SELECT json_extract(content_json,'$.kind') FROM messages WHERE id=?", (message_id,)).scalar() is not None
+
+
+async def send_out(controller, engine, row) -> bool:
+    """Carry a committed word into its chat app, by the road every reply takes that does not end its Turn."""
+    from core.message_output import MessageOutput
+
+    context = controller.session_turns._delivery_context(row['session_id'])
+    context.platform_specific.update(turn_token=row['metadata']['turn_id'], speaks_by_send=True)
+    try:
+        sent = await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
+            completes_turn=False, completes_run=False, persisted_row_id=row['id'], idempotency_key=row['id']))
+    except Exception:
+        logging.getLogger(__name__).warning('A word could not be carried to %s', row['platform'], exc_info=True)
+        sent = None
+    if sent:
+        return True
+    with engine.connect() as conn:
+        return is_out(conn, row['id'])
+
+
 def publish(engine, row) -> None:
     """After commit: the word itself, the chat's place in the list, unread and push."""
     from core import message_mirror
 
+    if row.get('platform', 'avibe') != 'avibe':
+        return  # The dispatcher shows it, once it is in its chat app.
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
@@ -203,6 +242,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
 
     An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
     """
+    from storage import turn_speech
+
     reserve_write_lock(conn)
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
@@ -214,6 +255,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     handle = rooms.address_of(source)
     sid = rooms.spoken_in(source, address)
     main = sid == source
+    app = turn_speech.chat_app(conn, sid) if main else None
     agent, name = _agent_of(conn, source, ran)
     if not sid:
         raise RoomRefused('room_not_found', address=address)
@@ -253,10 +295,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')
     seq = caller.response_seq
-    row = _say(conn, sid, source, agent, parsed, room_message_id(seq or 0), prepared, parent, turn, name)
+    row = (_keep(conn, sid, agent, text, turn, name, app) if app else
+           _say(conn, sid, source, agent, parsed, room_message_id(seq or 0), prepared, parent, turn, name))
     if not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
-    if parsed.files:
+    if parsed.files and not app:
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     stamped = conn.exec_driver_sql('''UPDATE agent_messages SET sender_turn_id=?, call_seq=?, operation_key=?,

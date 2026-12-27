@@ -584,6 +584,8 @@ def _error_payload(cli, request: ControlRequest, exc: Exception, help_command) -
 
 
 async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dict[str, Any]:
+    from core.speech_route import OUTWARD, carry
+
     loop = asyncio.get_running_loop()
     # Admission, file access, configuration and SQLite all run off the loop. The
     # second deadline check is inside the worker, after any executor queue wait.
@@ -613,7 +615,7 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
                         # A commit may already have landed. Never serialize SQL parameters or tool text.
                         return failure('execution_unknown', 'execution_unknown', execution='execution_unknown')
                     if room is not None:
-                        return result(room)
+                        return room if OUTWARD in room else result(room)
                 elif line := old_form(args, request.caller_env):
                     # A command from before an update can still be running against this service.
                     return failure("old_form", line)
@@ -634,7 +636,9 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
         except Exception as exc:
             return result(cli._task_error_payload(exc, help_command="vibe agent run --help"))
 
-    return await run_sync(enqueue)
+    answer = await run_sync(enqueue)
+    # A word for a chat app is committed by now, and is sent from here: no worker waits for the app.
+    return result(await carry(controller, answer)) if OUTWARD in answer else answer
 
 
 FAST_CLI_VERSION = 1

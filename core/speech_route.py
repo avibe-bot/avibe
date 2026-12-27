@@ -11,6 +11,8 @@ ENV = 'AVIBE_SPEECH_CALL'
 #: What every shell of another backend than Vibey carries. Nobody can tell there which command belongs to which step, so a
 #: word belongs to the Turn its Session has running, also that of a process in the background (Product, 2026-12-27).
 TURN = 'turn'
+#: A word that is committed and still has to go out to its chat app (``carry``).
+OUTWARD = 'outward'
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -150,6 +152,7 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
     from core import speech
     from core.im_reply import Refused
     from core.workbench_media import prepare_reply_media
+    from storage import turn_speech
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
 
@@ -162,11 +165,26 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
-        return {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
+            new = [row for row in conn.info[speech.SPOKEN] if row.get('platform', 'avibe') != 'avibe']
+            if not new and (app := turn_speech.chat_app(conn, call.session_id)) and not speech.is_out(conn, word.message_id):
+                return {'ok': False, 'code': 'room_not_confirmed', 'app': app}
+        said = {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
+        return {**said, OUTWARD: new[0]} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
     except Refused:
         return {'ok': False, 'code': 'room_unavailable'}
+
+
+async def carry(controller, answer: dict) -> dict:
+    """Send what ``send_room`` has committed for a chat app, and say whether it got there."""
+    from core import speech
+    from storage.db import get_cached_sqlite_engine
+
+    row = answer.pop(OUTWARD)
+    if await speech.send_out(controller, get_cached_sqlite_engine(), row):
+        return answer
+    return {'ok': False, 'code': 'room_not_confirmed', 'app': row['platform']}
 
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:

@@ -252,6 +252,12 @@ def _room_refusal_text(
     return None
 
 
+def _not_confirmed(app: Any) -> int:
+    """A chat app gave no clear answer. The word is committed, so sending it again could say it twice."""
+    name = _safe(app).capitalize() if isinstance(app, str) and app else "The chat app"
+    return _error(f"Not certain: {name} did not confirm this message. It may have arrived, so do not send it again.")
+
+
 def refusal_text(
     code: str,
     name: str,
@@ -606,6 +612,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     payload = response["payload"]
     if response["exit_code"]:
         code = payload.get("code", "")
+        if code == "room_not_confirmed":
+            return _not_confirmed(payload.get("app"))
         if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
             return _uncertain(later=later, room_address=room_target)
         number: str | int | None = address.answers if address.answers is not None else raw_suffix

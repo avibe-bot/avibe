@@ -707,9 +707,12 @@ def resolve_room_input(
 
     A batch has one room and becomes one Message, so its first Delivery speaks for all.
     """
+    from core.input_source import IM_PLATFORMS
     from storage import room_numbers, rooms, topic_list
 
     topic = rooms.topic_of(delivery)
+    if first.get("platform") in IM_PLATFORMS and first.get("source") == "user":
+        return RoomInputEntry(rooms.address_of(session_id))  # His message there has no number of ours.
     if first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
         return None
     title = hint = None
@@ -901,7 +904,10 @@ class AgentInputMetadata:
             waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         body = text
         if self.room:
-            facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
+            show_sender = not self.workbench_owner and getattr(config, "include_user_info", True)
+            facts, how = self._facts(config, show_sender=show_sender)
+            if self.im_origin:
+                facts.insert(0, _im_label(self.im_origin, show_sender=show_sender))
             lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(self.place, time, *facts, *waiting)))
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
