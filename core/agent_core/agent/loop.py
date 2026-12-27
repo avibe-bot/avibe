@@ -3269,7 +3269,11 @@ class Agent:
                 # Persistence is optional. A failed save cannot lose the synchronous checkpoint.
                 logger.warning("Cannot save checkpoint step: %s", type(exc).__name__)
 
-        checkpoint = message_threads.CheckpointThread()
+        # Only a fresh, full checkpoint halts on the chat's actual prefix. A resumed or rolling turn
+        # always starts a private thread from scratch, even if its text happens to match an older parent.
+        checkpoint = message_threads.CheckpointThread(
+            first_parent_of=self.session_id if saved is None and turn.units is None and not turn.skip_units else None
+        )
         try:
             try:
                 seeds = saved.files if saved else turn.files
