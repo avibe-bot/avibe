@@ -25,8 +25,11 @@ from storage.models import (
 )
 
 logger = logging.getLogger(__name__)
-# The public halves of the gateway's two signing keys. None is made yet, and without one no outside letter is taken.
-GATEWAY_KEYS: frozenset[str] = frozenset()
+# The public halves of the gateway's two signing keys: the one in use, and the spare its owner keeps. No other seal is taken.
+GATEWAY_KEYS: frozenset[str] = frozenset({
+    "4uH6RIoNxz0WWbmfEXVOzNejJTXANA_jQyU-jpVHLCA",
+    "h90Wjp9qJBai8TBUMtPAmMePyMmm4TaeZIk6hRsDC48",
+})
 GATEWAY = "smtp.avibe.email"
 NOBODY = "unknown@unknown.invalid"  # A mail that names no usable sender. No such domain can exist.
 UNPROVEN_WAKES = 3  # A day, for one partner, by all known people whose domain offers no proof.

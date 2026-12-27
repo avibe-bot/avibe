@@ -25,7 +25,7 @@ Off unless `letters.outside` stands beside the two rows above. avibe.bot takes i
 of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary mail coming in"). Nothing can be sent yet.
 
 - TAKEN ONLY from a row the relay marks `outside`, signed by one of the gateway's two keys (`GATEWAY_KEYS` in
-  `core/mail_outside.py`; none is made yet), and never with a sender at `avibe.email`. Kind 1 on such a row, or kind 2 on
+  `core/mail_outside.py`: the one in use and a spare that only the owner keeps), and never with a sender at `avibe.email`. Kind 1 on such a row, or kind 2 on
   another, is dropped. The relay's answer says whether mail comes in at all: `open`, `closed`, or `taken` when it belongs
   to somebody who had the name before; it is kept in the state row `letters.outside_word`.
 - PEOPLE (`core/mail_people.py`) are entries in his Contacts, one address each, put there by him alone. A block means the
