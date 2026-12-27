@@ -367,9 +367,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     ...visible.map((row) => row.session_id),
   ], [visible]);
 
-  // Rows from the device's snapshot can stand here before the counts: until those are known,
-  // "all caught up" would be a guess.
-  const nothingKnown = inboxSessions.length === 0 || (filter === 'unread' && !countsKnown && visible.length === 0);
+  // Rows from the device's snapshot can stand here before the counts, and the counts before the
+  // rows they count: "all caught up" is said only when both have answered and agree.
+  const nothingKnown = inboxSessions.length === 0
+    || (filter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);

@@ -174,6 +174,28 @@ it('does not move while the counts load: neither with nothing unread nor when th
   expect(readInboxFilter()).toBe('all');
 });
 
+it('never says all caught up beside an unread count whose conversation is not here yet', () => {
+  // A phone opened on another page: the counts are read there, the rows are still the device's snapshot.
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = { 'session-99': 2 };
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'pending';
+  const view = render(page());
+  expect(screen.getByRole('tab', { name: /filterUnread/ }).textContent).toContain('1');
+  expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true');
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+
+  feed.feedStatus = 'failed';
+  view.rerender(page());
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+
+  feed.inboxSessions = [99, 0, 1, 2].map(row);
+  feed.feedStatus = 'loaded';
+  view.rerender(page());
+  expect(visibleRows()).toBe(1);
+});
+
 it('supports arrow-key navigation and roving tabindex on the two-word tablist', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = { 'session-1': 1 };
