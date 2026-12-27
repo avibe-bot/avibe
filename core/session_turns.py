@@ -3982,13 +3982,15 @@ class SessionTurnManager:
         )
 
     @staticmethod
-    def _plan_lines(engine, session_id, deliveries) -> tuple[str, ...]:
-        """What stands before an input: once what of the last slip was not kept, and a plan it answers."""
+    def _plan_lines(conn, session_id, deliveries) -> tuple[str, ...]:
+        """What stands before an input: once what of the last slip was not kept, and a plan it answers. Only a look."""
         from core import closing_slip, session_plans
 
         ids = [str(row["id"]) for row in deliveries]
+        accepted_by = deliveries[0]["turn_id"] if deliveries[0]["state"] == "accepted" else None
         try:
-            return tuple([f"[{line}]" for line in closing_slip.untold(engine, session_id, ids[0])] + session_plans.with_answer(engine, session_id, ids))
+            told = closing_slip.untold(conn, session_id, ids, accepted=accepted_by is not None)
+            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, accepted_by=accepted_by))
         except Exception:
             logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
             return ()
@@ -4062,6 +4064,8 @@ class SessionTurnManager:
                 from core.agent_input import resolve_room_input
 
                 room_input = resolve_room_input(conn, target_sid, leader, first)
+                if slip:
+                    plan_lines = self._plan_lines(conn, target_sid, deliveries)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
@@ -4103,8 +4107,6 @@ class SessionTurnManager:
                 harness_hints.insert(0, carry_line)
         context.files = file_attachments_from_specs(specs)
         context.platform_specific.pop("room_input", None)
-        if slip:
-            plan_lines = self._plan_lines(self._sqlite_engine(), target_sid, deliveries)
         context.platform_specific.pop("plan_lines", None)
         if plan_lines:
             context.platform_specific["plan_lines"] = plan_lines

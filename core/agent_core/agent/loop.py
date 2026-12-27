@@ -455,9 +455,9 @@ class Agent:
         self.retry = retry
         self._discard_blank_final = discard_blank_final
         # Asked once a response would end the run: an input here goes on with it, as a follow-up would.
-        # The host's work is done with it, so a request that has only this to answer is asked once: ``closed``.
+        # ``closed``: it is the last that came in. The host's work was done by then, so a request is asked once.
         self._closing = closing
-        self._closed = False
+        self.closed = False
         self._speaks_by_send = speaks_by_send
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
@@ -522,11 +522,6 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    @property
-    def closed(self) -> bool:
-        """Whether the input ``closing`` gave is the last that came in, also of those that wait. A new one is new work."""
-        return self._closed and not self._steers and not self._follow_ups
-
     async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None, person: bool = False) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
@@ -537,6 +532,7 @@ class Agent:
             if admit is not None and not await admit():
                 return False
             self._steers.append(replace(queued, person_at=time.monotonic()) if person else queued)
+            self.closed = False  # New work, from its admission on.
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -544,6 +540,7 @@ class Agent:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
             self._follow_ups.append(deepcopy(input))
+            self.closed = False
             return True
 
     async def take_pending_inputs(self) -> tuple[AgentInput, ...]:
@@ -824,7 +821,6 @@ class Agent:
         )
         self._rows.append(row)
         self._turn_inputs.add(row.context_seq)
-        self._closed = False
 
     def _inputs_unanswered(self) -> tuple[str, ...]:
         """The input rows of this Session behind its last response, oldest first, as far as the context still holds them."""
@@ -1548,7 +1544,7 @@ class Agent:
                         pending = [(item, False) for item in self._follow_ups]
                 line = None
                 if (not pending and not failed and not message.tool_calls and self._closing is not None
-                        and not self._closed and (line := await self._closing(message)) is not None):
+                        and not self.closed and (line := await self._closing(message)) is not None):
                     self._follow_ups.append(line)
                     pending = [(line, False)]
                 final = not message.tool_calls and not pending and not failed
@@ -1566,7 +1562,7 @@ class Agent:
                     await self._consume(item)
                     (self._steers if is_steer else self._follow_ups).popleft()
                     consumed.append((item, is_steer))
-                    self._closed = item is line
+                self.closed = self.closed or line is not None
         finally:
             if row is not None and not self._consumer_closed:
                 await emit(

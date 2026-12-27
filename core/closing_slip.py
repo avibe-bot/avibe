@@ -22,19 +22,20 @@ KEYS = ("doing", "did", "next")
 DID_LIMIT = 2000
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
-#: Where a slip begins: an object that opens with one of its keys, or a line that is the empty one. An object that opens
-#: with another key is words: ``{"answer": 42}`` is an answer.
-_OPENS = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|^\{\s*\}(?=[ \t]*$)', re.MULTILINE)
+#: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
+#: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
+_OPENS = re.compile(r'[\[{](?=\s*["\[{}])')
+_SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
-_BRACES = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[{}]', re.DOTALL)
+_BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
 
 
 @dataclass(frozen=True)
 class Slip:
     """``prose``: what is left of a text without its slips. Where it is the last one, words meant for somebody.
 
-    ``broken``: a slip stood there that nobody can read. One that was only cut off is not broken.
+    ``broken``: a slip stood there that nobody can read, or half of one.
     """
 
     facts: Mapping[str, Any] = field(default_factory=dict)
@@ -42,13 +43,13 @@ class Slip:
     broken: bool = False
 
 
-def _behind(text: str, opening: int) -> int | None:
-    """Where the object that opens there ends, valid or not. None when the text ends first."""
+def _behind(text: str, opening: int, limit: int) -> int | None:
+    """Where what opens there ends, valid or not. None when the text ends first."""
     depth = 0
-    for token in _BRACES.finditer(text, opening):
-        if token.group() == "{":
+    for token in _BRACKETS.finditer(text, opening, limit):
+        if token.group() in ("{", "["):
             depth += 1
-        elif token.group() == "}":
+        elif token.group() in ("}", "]"):
             depth -= 1
             if not depth:
                 return token.end()
@@ -64,31 +65,41 @@ def _unfenced(words: str) -> str:
 def read(said: str) -> Slip:
     """Part a text into its slips and its words, with good will: a fence is allowed, words before or behind it too.
 
-    A slip that was cut off is neither: nobody is shown a half, and none is taken. Every sign is looked at a fixed number
-    of times, whatever the text is.
+    Nobody is shown a slip that was cut off or that is no valid JSON, and none is taken. Every sign is looked at a fixed
+    number of times, whatever the text is.
     """
-    slips, words, at, broken = [], [], 0, False
-    while opening := _OPENS.search(said, at):
+    slips, words, broken = [], [], False
+    at = begin = 0  # Where the words begin that are not parted yet, and where to look on.
+    while opening := _OPENS.search(said, begin):
         start = opening.start()
-        before, end = said[at:start], _behind(said, start)
+        if not _SLIP.match(said, start):
+            if (end := _behind(said, start, len(said))) is None:
+                break  # Words to the end, with all that stands in them.
+            begin = end
+            continue
+        before = said[at:start]
+        fenced = (inside := _unfenced(before)) != before
+        fence = said.find("\n```", start) if fenced else -1  # A fence bounds what stands in it, also without its last bracket.
+        end = _behind(said, start, len(said) if fence < 0 else fence)
         if end is None:
-            words.append(_unfenced(before))
-            at = len(said)
-            break
-        try:
-            # Models write line breaks in a string, and halves of an emoji that nothing can store.
-            whole = json.loads(said[start:end], strict=False)
-            slips.append(_known(json.loads(json.dumps(whole, ensure_ascii=False).encode("utf-8", "replace"))))
-        except (ValueError, RecursionError):
             broken = True
-        if (closing := _FENCED_END.match(said, end)) and (inside := _unfenced(before)) != before:
-            before, end = inside, closing.end()
-        words.append(before)
-        at = end
+            end = len(said) if fence < 0 else fence + 4
+            words.append(inside)
+        else:
+            try:
+                # Models write line breaks in a string, and halves of an emoji that nothing can store.
+                whole = json.loads(said[start:end], strict=False)
+                slips.append(_known(json.loads(json.dumps(whole, ensure_ascii=False).encode("utf-8", "replace"))))
+            except (ValueError, RecursionError):
+                broken = True
+            if fenced and (closing := _FENCED_END.match(said, end)):
+                before, end = inside, closing.end()
+            words.append(before)
+        at = begin = end
     rest = said[at:]
     cut = rest.rfind("{")
     if cut >= 0 and len(rest) - cut < 40 and any(f'{{"{key}":'.startswith("".join(rest[cut:].split())) for key in KEYS):
-        rest = _unfenced(rest[:cut])  # Cut inside its first key.
+        rest, broken = _unfenced(rest[:cut]), True  # Cut inside its first key.
     words.append(rest)
     return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken)
 
@@ -155,9 +166,9 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 
     types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
     last = conn.execute(sql(
-        f"SELECT context_seq, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
+        f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
         f"AND type IN ({types}) AND id NOT LIKE 'stop:%' ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    return last[0] if last and last[1] == NET and last[2] == turn_id else None
+    return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
 
 
 def asked_at(conn: Connection, session_id: str, turn_id: str) -> str:
@@ -222,18 +233,18 @@ def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any
             who.set_line(conn, session_id, doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…", now)
 
 
-def untold(engine: Any, session_id: str, delivery_id: str) -> list[str]:
-    """Those lines, for the first input that asks: from then on they are its own, also when it is read again."""
-    with engine.connect() as conn:
-        row = conn.execute(sql(
-            f"SELECT id, json_extract(metadata_json, '$.{TAKEN}.told'), json_extract(metadata_json, '$.{TAKEN}.told_with') FROM messages "
-            "WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    if not row or not row[1] or row[2] not in (None, delivery_id):
-        return []
-    if row[2] is None:
-        with engine.begin() as conn:
-            if not conn.execute(sql(
-                f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told_with', :input) "
-                f"WHERE id = :row AND json_extract(metadata_json, '$.{TAKEN}.told_with') IS NULL"), {"input": delivery_id, "row": row[0]}).rowcount:
-                return []
-    return json.loads(row[1])
+def untold(conn: Connection, session_id: str, delivery_ids: list[str], *, accepted: bool) -> list[str]:
+    """Those lines, for the next input: until one is accepted for any, then for that one, also when it is read again."""
+    row = conn.execute(sql(
+        f"SELECT json_extract(metadata_json, '$.{TAKEN}.told'), json_extract(metadata_json, '$.{TAKEN}.told_with') FROM messages "
+        "WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
+    return json.loads(row[0]) if row and row[0] and (row[1] in delivery_ids if accepted else row[1] is None) else []
+
+
+def told_with(conn: Connection, session_id: str, delivery_id: str) -> None:
+    """In the transaction that accepts the input."""
+    conn.execute(sql(
+        f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told_with', :input) WHERE id = ("
+        " SELECT id FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"
+        f") AND json_type(metadata_json, '$.{TAKEN}.told') = 'array' AND json_extract(metadata_json, '$.{TAKEN}.told_with') IS NULL"),
+        {"input": delivery_id, "sid": session_id})

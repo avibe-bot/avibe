@@ -1459,7 +1459,7 @@ class VibeyAgent(BaseAgent):
 
         with invocation_authority(cli._cli_invocation_authority(env)):
             return session_plans.keep(
-                self._engine, run.session_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
+                self._engine, run.session_id, run.turn_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
                 add=lambda **plan: command(("task", "add"), timezone=zone, **plan),
                 change=lambda **plan: command(("task", "update"), timezone=zone, **plan),
                 remove=lambda task_id: command(("task", "remove"), task_id=task_id))

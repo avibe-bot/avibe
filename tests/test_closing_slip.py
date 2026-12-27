@@ -36,8 +36,6 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     # Two in one text: the later key counts, of the plans each for itself.
     ('{"doing": "a", "next": {"x": null, "y": {"at": "1"}}}\n{"doing": "b", "next": {"y": {"at": "2"}}}',
      {'doing': 'b', 'next': {'x': None, 'y': {'at': '2'}}}, ''),
-    # Cut off: nobody is shown a half, and none is taken.
-    ('{"doing": ', {}, ''), ('Sent.\n{"doing": "the quo', {}, 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', {}, 'Sent.'),
     # A broken key takes nothing else with it.
     ('{"doing": 3, "did": "two\\nlines", "next": {"a": {"at": "10:00"}, "b": null, "c": 4, " ": {}}, "mood": "good"}',
      {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None}}, ''),
@@ -49,22 +47,29 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     ('\n'.join(f'{n}\n{{"did": "private {n}"}}' for n in range(12)), {'did': 'private 11'}, '\n'.join(map(str, range(12)))),
     ('{"did": "one\ntwo"}', {'did': 'one two'}, ''),
     ('{"did": "half \\ud83d", "next": {"\\ud83d": null}}', {'did': 'half ?', 'next': {'?': None}}, ''),
-    # Cut inside its first key.
-    ('Sent.\n{"doi', {}, 'Sent.'), ('Sent.\n```json\n{', {}, 'Sent.'), ('Is {this} it? {"a', {}, 'Is {this} it? {"a'),
+    # What stands inside an answer is the answer's. Behind it a slip is one again.
+    ('{"answer": {"next": {"a": null}}, "did": "x"}', {}, '{"answer": {"next": {"a": null}}, "did": "x"}'),
+    ('[{"did": "x"}, {"next": {"a": null}}]', {}, '[{"did": "x"}, {"next": {"a": null}}]'),
+    ('{"answer": {"did": "y"}}\n{"did": "x"}', {'did': 'x'}, '{"answer": {"did": "y"}}'),
+    ('Is {this} it? {"a', {}, 'Is {this} it? {"a'), ('Look: {"a": [1, {"did": "x"}', {}, 'Look: {"a": [1, {"did": "x"}'),
+    ('Sent.\n{}', {}, 'Sent.'), ('```json\n{}\n```', {}, ''), ('An empty {} here', {}, 'An empty {} here'),
 ])
 def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
     assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
 
 
 @pytest.mark.parametrize('said,prose', [
-    ('{"did": "a",}\nIt is 42.', 'It is 42.'), ('It is 42.\n```json\n{"did": "a" "next": {"x": null}}\n```', 'It is 42.'), ('{"did": "a",}', ''),
+    # Cut off, also inside its first key: nobody is shown a half, and none is taken.
+    ('{"doing": ', ''), ('Sent.\n{"doing": "the quo', 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', 'Sent.'), ('Sent.\n{"doi', 'Sent.'), ('Sent.\n```json\n{', 'Sent.'),
+    # A fence bounds what stands in it, also without its last bracket.
+    ('```json\n{"did": "a"\n```\nIt is 42.', 'It is 42.'), ('{"did": "a",}\nIt is 42.', 'It is 42.'), ('It is 42.\n```json\n{"did": "a" "next": {"x": null}}\n```', 'It is 42.'), ('{"did": "a",}', ''),
 ])
 def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
     assert closing_slip.read(said) == closing_slip.Slip({}, prose, broken=True)
 
 
 @pytest.mark.parametrize('final', [
-    '```json' + '\n' * 100_000 + 'x', '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
+    '```json' + '\n' * 100_000 + 'x', '```json\n{"did":\n```\n' * 40_000, '{"a":\n' * 100_000, '[[' * 200_000, '{"a": {"did": 1}}\n' * 50_000, '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
     ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
     '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
@@ -267,11 +272,19 @@ async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatc
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"next": {"a": {"at": "1", "message": "x"}}}\n{"did": "a",}'))], [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     broken = 'Your last slip was not read: it is not valid JSON.'
-    assert closing_slip.untold(engine, SID, 'dlv_1') == [broken, why]
-    # The first input keeps it, also when a restart reads it again. One that joins the same Turn hears nothing of it.
-    assert closing_slip.untold(engine, SID, 'dlv_joined') == [] and closing_slip.untold(engine, SID, 'dlv_1') == [broken, why]
+
+    def told(*ids, accepted=False):
+        with engine.connect() as conn:
+            return closing_slip.untold(conn, SID, list(ids), accepted=accepted)
+
+    # For the next input, until a Turn accepts one. Then that one keeps it, also when a restart reads it again, and no other.
+    assert told('dlv_1') == told('dlv_2') == [broken, why]
+    with engine.begin() as conn:
+        closing_slip.told_with(conn, SID, 'dlv_1')
+        closing_slip.told_with(conn, SID, 'dlv_joined')
+    assert told('dlv_joined') == told('dlv_joined', accepted=True) == [] and told('dlv_1', accepted=True) == [broken, why]
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
-    assert closing_slip.untold(engine, SID, 'dlv_1') == []
+    assert told('dlv_1', accepted=True) == told('dlv_3') == []
 
 
 class _Held:
@@ -299,10 +312,11 @@ async def _joins(harness, request, words, **how):
     harness.accept_steer(delivery, attempt, tid)
 
 
-@pytest.mark.parametrize('kind,retryable,asked', [('rate_limit', True, 3), ('authentication', False, 2)])
-async def test_his_message_beside_the_line_is_new_work(engine, slip, tmp_path, published, kind, retryable, asked):  # noqa: F811
+@pytest.mark.parametrize('kind,retryable,continuable', [('rate_limit', True, False), ('server', False, True), ('authentication', False, False)])
+async def test_his_message_beside_the_line_is_new_work(engine, slip, tmp_path, published, monkeypatch, kind, retryable, continuable):  # noqa: F811
     """The request that failed had only the line to answer. His message came meanwhile: it is asked for, or he hears that it failed."""
-    net = _Held(ProviderError(kind, 'refused', retryable))
+    monkeypatch.setattr('core.agent_core.agent.models.RetryPolicy.delay', lambda self, error, *, retries, **_: 0 if error.retryable and not retries else None)
+    net = _Held(ProviderError(kind, 'refused', retryable, continuable=continuable))
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], net, [Done(assistant('It is 43.'))], [Done(assistant(''))]], session_id=SID)
     request = harness.request('What is it?', **ASKED)
     running = asyncio.create_task(harness.agent.handle_message(request))
@@ -311,12 +325,12 @@ async def test_his_message_beside_the_line_is_new_work(engine, slip, tmp_path, p
     net.go.set()
     await asyncio.wait_for(running, 20)
     [terminal] = harness.controller.terminals
-    if retryable:
+    if retryable or continuable:
         # Answered, and since those words reached nobody either, they come back too: once for what came in.
-        assert len(harness.provider.requests) == asked + 1 and _inputs(harness)[-3:] == [unheard_line('main'), 'And plus one?', unheard_line('main')]
+        assert len(harness.provider.requests) == 4 and _inputs(harness)[-3:] == [unheard_line('main'), 'And plus one?', unheard_line('main')]
         assert not terminal['is_error'] and not harness.rows('notify')
     else:
-        assert len(harness.provider.requests) == asked and terminal['is_error'] and harness.rows('notify')
+        assert len(harness.provider.requests) == 2 and terminal['is_error'] and harness.rows('notify')
 
 
 async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkeypatch):  # noqa: F811
@@ -341,7 +355,7 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
 
 
 @pytest.mark.parametrize('stopped', [False, True])
-@pytest.mark.parametrize('died', ['the line was asked for', 'a command had answered it', 'the final was there'])
+@pytest.mark.parametrize('died', ['the line was asked for', 'a command had answered it', 'the final was there', 'refusal', 'length', 'safety'])
 async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp_path, published, monkeypatch, died, stopped):  # noqa: F811
     """No request, no notice, no work a second time, and the slip counts once."""
     from core.restart_resume import restart_resume_plan
@@ -350,11 +364,13 @@ async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp
     call = (ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)
     scripts = {'the line was asked for': [[Done(assistant(f'It is 42.\n{SLIP}'))], hanging],
                'a command had answered it': [[Done(assistant(f'It is 42.\n{SLIP}'))], [Done(assistant('', calls=call))], hanging],
-               'the final was there': [[Done(assistant(SLIP))]]}[died]
+               'the final was there': [[Done(assistant(SLIP))]]}
+    # The line was answered with one of the ends that are explained to a person elsewhere.
+    scripts = scripts.get(died) or [[Done(assistant(f'It is 42.\n{SLIP}'))], [Done(assistant('No.', stop_reason=died))]]
     harness = _Harness(engine, tmp_path, 'avibe', scripts, session_id=SID)
     request = harness.request('What is it?', **ASKED)
     tid = _turn(request.context)
-    if died == 'the final was there':
+    if hanging not in scripts:
         async def dies(run):
             hanging.begun.set()
             await hanging.go.wait()

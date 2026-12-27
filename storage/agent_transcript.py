@@ -1538,7 +1538,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
     response = last_response(conn, session_id)
     # The line for words that nobody was told is no work. Where nothing came of it, the answer they stood in is the final.
     line = came_back(conn, session_id, turn_id)
-    if line is not None and not ends(response):
+    if line is not None and not (ends(response) and response.stop_reason in ("stop", "tool_use")):
         response = last_response(conn, session_id, before=line)
     if not ends(response):
         return None
