@@ -176,11 +176,12 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 
 
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
-    """The last input of this Turn that a person said. A chat app's is kept as a Harness input that names its room."""
+    """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
+    kept as a Harness input that names its room."""
     return conn.execute(sql(
         "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
-        "AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
+        "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
         "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
 
