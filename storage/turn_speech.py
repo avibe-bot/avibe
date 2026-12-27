@@ -217,11 +217,14 @@ def _runs_on(conn: Connection, session_id: str) -> bool:
     return any(row.record_type == ACTIVITY_RECORD_TYPE and json.loads(row.payload_json or '{}').get('phase') == 'active' for row in rows)
 
 
+#: One step back in ix_session_turns_session_created: it runs while the writer's lock is held, and a chat has thousands of Turns.
+LAST_TURN = ("SELECT id FROM session_turns WHERE session_id=? AND +state IN ('active','terminal') AND +started_at IS NOT NULL "
+             "ORDER BY created_at DESC, id DESC LIMIT 1")
+
+
 def _as_before(conn: Connection, session_id: str) -> str:
     """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
-    t = session_turns.c
-    last = conn.scalar(select(t.id).where(t.session_id == session_id, t.started_at.is_not(None), t.state.in_(('active', 'terminal')))
-                       .order_by(t.started_at.desc()).limit(1))
+    last = conn.exec_driver_sql(LAST_TURN, (session_id,)).scalar()
     return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
 
 

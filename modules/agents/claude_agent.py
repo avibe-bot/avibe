@@ -4229,6 +4229,8 @@ class ClaudeAgent(BaseAgent):
             "task_execution_id",
             "accepted_agent_run_ids",
             "close_after",
+            "delivery_override",
+            "posts_final",
         )
         current_payload = getattr(context, "platform_specific", None) or {}
         updates_attribution = any(

@@ -7114,6 +7114,8 @@ class ScheduledTaskService:
             target_info=target_info,
             metadata=metadata,
         )
+        if post_to or deliver_key:
+            context.platform_specific["posts_final"] = True
 
         gate = getattr(self.controller, "session_turn_gate", None)
         raw_delivery_intent = str(
@@ -8739,6 +8741,8 @@ class ScheduledTaskService:
             # echo depends on being handed the user-authored instruction.
             metadata=metadata,
         )
+        if post_to or deliver_key:
+            context.platform_specific["posts_final"] = True
         # A scheduled avibe turn drives the sidebar dot through the SAME two
         # chokepoints as any other turn — inbound AgentService.handle_message
         # (running) and the outbound terminal result (idle/failed) — because its

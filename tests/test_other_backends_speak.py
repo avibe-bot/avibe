@@ -2,6 +2,7 @@
 has no step of ours, a word belongs to the Turn its Session has running."""
 import json
 import re
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -52,6 +53,11 @@ def asks(address, key=None, **more):
 
 async def submit(request):
     return (await handle_control_request(SimpleNamespace(config=None), request.to_payload()))['payload']
+
+
+def while_it_waits(monkeypatch, happens):
+    """Only this module's clock: another thread sleeps too."""
+    monkeypatch.setattr('core.speech_route.time', SimpleNamespace(monotonic=time.monotonic, sleep=happens))
 
 
 def said(chat):
@@ -270,6 +276,13 @@ def test_what_its_program_found_by_itself_is_his_too(chat):
     assert line['dispatch_text'] == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}]'
 
 
+def test_the_way_of_the_turn_before_is_one_step(chat):
+    """It is looked up while the writer's lock is held, and a chat has thousands of Turns."""
+    with chat.engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + turn_speech.LAST_TURN, (chat.sid,))]
+    assert len(plan) == 1 and 'ix_session_turns_session_created (session_id=?)' in plan[0]
+
+
 def test_it_is_asked_for_no_slip(chat):
     with chat.engine.begin() as conn:
         turn_speech.set_slip(conn, True)
@@ -339,7 +352,7 @@ async def test_nothing_is_said_in_a_turn_that_may_never_have_begun(chat, monkeyp
         with chat.engine.begin() as conn:
             assert accept(conn, tid)
 
-    monkeypatch.setattr(speech_route.time, 'sleep', slept)  # Its first command was quicker than the record of its start.
+    while_it_waits(monkeypatch, slept)  # Its first command was quicker than the record of its start.
     assert (await submit(asks(chat.sid)))['ok'] and waits == [1]
 
 
@@ -360,7 +373,7 @@ async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat,
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
                                      **({'speaks_by_send': True} if spoke else {}))
     if spoke:  # Its first command can come before its Turn is open, and nothing else runs.
-        monkeypatch.setattr('core.speech_route.time.sleep', lambda _: manager.register_agent_initiated_turn(context))
+        while_it_waits(monkeypatch, lambda _: manager.register_agent_initiated_turn(context))
         assert (await submit(asks(chat.sid)))['ok'] and ('agent', 'Two things') in said(chat)
     else:
         assert manager.register_agent_initiated_turn(context) is True
@@ -412,7 +425,7 @@ async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(cha
             turn_speech.set_backend(conn, chat.backend, speaks)
         begin(chat, 'New', 'turn_new')
 
-    monkeypatch.setattr(speech_route.time, 'sleep', slept)
+    while_it_waits(monkeypatch, slept)
     refused = await submit(asks(chat.sid))
     assert not refused['ok'] and refused['code'] == 'room_no_live_turn'  # And no letter to itself either.
     assert said(chat) == [('user', 'Old'), ('user', 'New')]
@@ -422,7 +435,7 @@ async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(cha
 async def test_where_nothing_runs_a_command_does_not_wait_for_what_he_writes_next(chat, monkeypatch):
     from core import speech_route
 
-    monkeypatch.setattr(speech_route.time, 'sleep', lambda _: begin(chat, 'New', 'turn_new'))
+    while_it_waits(monkeypatch, lambda _: begin(chat, 'New', 'turn_new'))
     assert not (await submit(asks(chat.sid)))['ok'] and said(chat) == [('user', 'New')]
 
 
@@ -504,7 +517,8 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
     context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
                                      task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_script'],
-                                     **({'delivery_override': {'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'}} if posts else {}))
+                                     # Every Run has a place its result would go to; only one that was told to posts it there.
+                                     delivery_override={'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'}, **({'posts_final': True} if posts else {}))
     before = said(chat)
     await h.controller.emit_agent_message(context, 'result', 'It is up.', output=terminal_turn_output())
     assert said(chat)[len(before):] == ([('agent', 'It is up.')] if posts else [])
