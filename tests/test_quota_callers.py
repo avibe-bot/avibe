@@ -99,7 +99,7 @@ def test_only_the_waiting_sender_gets_the_quota_successor(callers):
     assert not events(h, "stopped")
     assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
     receipt, = _notices(h)
-    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "sesB is idle, your 1 has no answer."
+    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "It is idle now and has not answered the message from here."
 
 
 @pytest.mark.parametrize("kind", ["scheduled", "letter"])
@@ -167,7 +167,7 @@ def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
     assert not h.requests.get_run(run.id)["result_text"] and not events(h, "stopped")
     assert h.lane._notify(_pair(h))
     receipt, = _notices(h)
-    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "sesB is idle, your 1 has no answer."
+    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "It is idle now and has not answered the message from here."
 
 
 def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
@@ -249,7 +249,7 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     finish(h, successor)
     assert _pair(h)["state"] == "answered"
     assert h.lane._notify(_pair(h, sender="sesC"))
-    assert len(_notices(h)) == 1 and _notices(h)[0]["prompt"] == "sesB is idle, your 2 has no answer."
+    assert len(_notices(h)) == 1 and _notices(h)[0]["prompt"] == "It is idle now and has not answered the message from here."
     assert not h.lane._notify(_pair(h, sender="sesC"))
     assert all(h.requests.get_run(rid)["result_text"] == "successor reply" for rid in ids)
 
