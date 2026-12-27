@@ -672,6 +672,39 @@ def test_private_show_page_requires_remote_login(monkeypatch, tmp_path):
     assert response.headers["Location"] == "/auth/login?next=%2Fshow%2Fses123%2F"
 
 
+def _assert_page_policy(response):
+    assert 'no-store' in response.headers['Cache-Control']
+    assert {'accept', 'sec-fetch-dest', 'sec-fetch-mode'} <= {
+        name.strip().lower() for name in response.headers['Vary'].split(',')
+    }
+
+
+@pytest.mark.parametrize(('headers', 'login'), [
+    ({'Accept': 'application/xml, TEXT/HTML, */*'}, True),
+    ({'Sec-Fetch-Mode': 'navigate'}, True),
+    ({'Sec-Fetch-Dest': 'document'}, True),
+    ({'Sec-Fetch-Dest': 'iframe'}, True),
+    ({'Accept': '*/*'}, False),
+    ({'Accept': 'text/html;q=0, */*', 'Sec-Fetch-Mode': 'navigate'}, False),
+    ({'Accept': 'application/json, */*', 'Sec-Fetch-Dest': 'document'}, False),
+    ({'Accept': 'image/png', 'Sec-Fetch-Mode': 'navigate'}, False),
+    ({'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty'}, False),
+    ({'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'script'}, False),
+])
+def test_signed_out_document_or_fetch(monkeypatch, tmp_path, headers, login):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    _save_config(tmp_path)
+    client = app.test_client()
+    for path in ('/show/ses123/point?view=b', '/api/files/content?download=1'):
+        response = client.get(path, base_url='https://alex.avibe.bot', environ_base=_remote_peer(), headers=headers)
+        _assert_page_policy(response)
+        if login:
+            assert response.status_code == 302
+            assert response.headers['Location'] == '/auth/login?' + urllib.parse.urlencode({'next': path})
+        else:
+            assert response.status_code == 401 and response.get_json()['error'] == 'remote_access_login_required'
+
+
 def test_retry_now_html_request_preserves_remote_login_redirect(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
@@ -724,9 +757,11 @@ def _configure_show_identity(config):
     config.save()
 
 
+@pytest.mark.parametrize('accept_headers', [{'Accept': 'text/html'}, {'Sec-Fetch-Dest': 'document'}])
 def test_limited_show_page_uses_editor_route_and_redirects_guest_to_identity(
     monkeypatch,
     tmp_path,
+    accept_headers,
 ):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_config(tmp_path)
@@ -738,16 +773,17 @@ def test_limited_show_page_uses_editor_route_and_redirects_guest_to_identity(
         base_url="http://127.0.0.1:5123",
     )
     shared = app.test_client().get(
-        f"/p/{share_id}/",
+        f"/p/{share_id}/reports/daily?tab=1",
         base_url="https://alex.avibe.bot",
         environ_base=_remote_peer(),
-        headers={"Accept": "text/html"},
+        headers=accept_headers,
         follow_redirects=False,
     )
 
     assert editor.status_code == 200
     assert b"Show Page" in editor.content
     assert shared.status_code == 302
+    _assert_page_policy(shared)
     authorization_url = urllib.parse.urlsplit(shared.headers["Location"])
     assert authorization_url.path == (
         "/api/v1/instances/inst_123/show-identity/authorize"
@@ -762,7 +798,7 @@ def test_limited_show_page_uses_editor_route_and_redirects_guest_to_identity(
         callback_origin="https://alex.avibe.bot",
     )
     assert state.share_id == share_id
-    assert state.return_target == f"/p/{share_id}/"
+    assert state.return_target == f"/p/{share_id}/reports/daily?tab=1"
     assert query["nonce"] == [state.nonce]
 
     editor_client = app.test_client()
@@ -792,9 +828,10 @@ def test_limited_show_page_uses_editor_route_and_redirects_guest_to_identity(
         f"/p/{share_id}/reports/daily?tab=1",
         base_url="https://alex.avibe.bot",
         environ_base=_remote_peer(),
-        headers={"Accept": "text/html"},
+        headers=accept_headers,
         follow_redirects=False,
     )
+    _assert_page_policy(editor_shared)
     assert editor_shared.status_code == 302
     assert editor_shared.headers["Location"] == "/show/ses123/reports/daily?tab=1"
     assert editor_resolution_was_offloaded
@@ -1241,11 +1278,12 @@ def test_show_identity_callback_does_not_charge_denied_identity_to_replay_ledger
     assert "Set-Cookie" not in denied.headers
 
 
-def test_show_identity_not_found_is_a_generic_html_page_for_browsers():
+@pytest.mark.parametrize('headers', [{'Accept': 'text/html'}, {'Sec-Fetch-Mode': 'navigate'}])
+def test_show_identity_not_found_is_a_generic_html_page_for_browsers(headers):
     with app.test_request_context(
         show_identity.CALLBACK_PATH,
         method="POST",
-        headers={"Accept": "text/html", "Accept-Language": "zh-CN,zh;q=0.9"},
+        headers={**headers, "Accept-Language": "zh-CN,zh;q=0.9"},
     ):
         response = ui_server._show_identity_not_found_response()
 
@@ -1693,6 +1731,12 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
         assert "You do not have access to this page" in authenticated_revoked_navigation.text
         assert "Please contact the page owner" in authenticated_revoked_navigation.text
         assert "Location" not in authenticated_revoked_navigation.headers
+        revoked_inner = client.get(
+            f'/p/{share_id}/reports/daily', base_url='https://alex.avibe.bot', environ_base=_remote_peer(),
+            headers={'Sec-Fetch-Mode': 'navigate'},
+        )
+        assert revoked_inner.status_code == 403 and revoked_inner.content == authenticated_revoked_navigation.content
+        _assert_page_policy(revoked_inner)
 
         for entry_path in (f"/p/{share_id}/", f"/p/{share_id}/index.html"):
             non_html_entry = client.get(
@@ -3430,8 +3474,9 @@ def test_show_live_005_protocol_context_crosses_non_ascii_avibe_request_boundary
 
 
 @pytest.mark.parametrize("surface", ["private", "public"])
+@pytest.mark.parametrize('headers', [{'Accept': 'text/html'}, {'Sec-Fetch-Mode': 'navigate'}])
 @pytest.mark.parametrize("route_path", ["reports/daily", "users/alice@example.com"])
-def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, surface, route_path):
+def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, surface, route_path, headers):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     if surface == "private":
@@ -3461,7 +3506,7 @@ def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, 
     try:
         response = app.test_client().get(
             f"{public_path}?vibe-embed=1",
-            headers={"Accept": "text/html"},
+            headers=headers,
             **request_kwargs,
         )
     finally:
@@ -3476,7 +3521,8 @@ def test_show_page_history_route_requests_entry_directly(monkeypatch, tmp_path, 
     expected_context = "private" if surface == "private" else "shared"
     assert all(call[2]["X-Avibe-Show-Protocol"] == "1" for call in manager.calls)
     assert all(call[2]["X-Avibe-Show-Context"] == expected_context for call in manager.calls)
-    assert manager.calls[0][2]["accept"] == "text/html"
+    _assert_page_policy(response)
+    assert manager.calls[0][2]["accept"] == headers.get('Accept', '*/*')
     assert all("x-vibe-show-base" not in call[2] for call in manager.calls)
 
 
@@ -13102,7 +13148,7 @@ def test_show_opening_outcomes_and_files(monkeypatch, tmp_path, caplog):
     set_show_runtime_manager_for_tests(manager)
     try:
         assert client.get('/show/opening/route', headers={'Accept': 'text/html'}, **remote).status_code == 302
-        assert client.get('/show/opening/route', headers={'Sec-Fetch-Mode': 'navigate'}, **remote).status_code == 401
+        assert client.get('/show/opening/route', headers={'Sec-Fetch-Mode': 'navigate'}, **remote).status_code == 302
         assert client.get('/show/closedpage/').status_code == 401
         assert client.get('/p/unknown-share/').status_code == 404
         assert client.get(f'/p/{share}/point?form=private', headers={'User-Agent': 'Mozilla/5.0'}, **remote).status_code == 200
@@ -13113,7 +13159,7 @@ def test_show_opening_outcomes_and_files(monkeypatch, tmp_path, caplog):
     finally:
         set_show_runtime_manager_for_tests(None)
     lines = _opening_lines(caplog)
-    assert [int(re.search(r'status=(\d+)', line)[1]) for line in lines] == [302, 401, 401, 404, 200, 200]
+    assert [int(re.search(r'status=(\d+)', line)[1]) for line in lines] == [302, 302, 401, 404, 200, 200]
     assert 'accept=any mode=navigate' in lines[1] and 'via=tunnel' in lines[1]
     assert 'name=point ' in lines[4] and 'client=browser via=tunnel' in lines[4]
     assert not any(value in ''.join(lines) for value in (share, 'unknown-share', 'private', 'NOTICE'))
