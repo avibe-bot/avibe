@@ -1244,6 +1244,9 @@ class MessageHandler(BaseHandler):
         from core.im_input import im_address, im_origin
         from .im_delivery import register_im_files
 
+        # The display copy also sets the length used when replaying a merged steer.
+        display_text = message_deliveries.human_text(display_text)
+        dispatch_text = message_deliveries.human_text(dispatch_text)
         author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
