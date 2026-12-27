@@ -119,21 +119,25 @@ def test_that_the_way_has_changed_stands_above_the_first_input(chat):
 
 
 @pytest.mark.asyncio
-async def test_its_final_message_is_kept_once_as_a_step(chat, tmp_path):
+async def test_its_final_message_and_what_stands_beside_its_work_are_steps_however_long(chat, tmp_path):
     from core.message_output import terminal_turn_output
     from tests.test_vibey_agent import _context, _Harness
 
     h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
-    for tid, speaks, author in (('turn_one', True, 'assistant'), ('turn_two', False, 'result')):
+    for tid, speaks in (('turn_one', True), ('turn_two', False)):
         begin(chat, tid, tid)
         context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
         context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
                                          **({'speaks_by_send': True} if speaks else {}))
         before = said(chat)
-        await h.controller.emit_agent_message(context, 'result', f'Done with {tid}', output=terminal_turn_output())
-        kept = [(kind, row['content_text']) for kind in ('assistant', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
-        assert kept == [(author, f'Done with {tid}')]
-        assert said(chat)[len(before):] == ([] if speaks else [('agent', f'Done with {tid}')])
+        # Long enough that the Web would keep a copy of it for everybody to see.
+        beside, final = (f'{what} {tid}. ' + 'It goes on and on. ' * 40 for what in ('Beside', 'Done with'))
+        await h.controller.emit_agent_message(context, 'assistant', beside)
+        await h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
+        kept = [(kind, row['content_text'].strip()) for kind in ('assistant', 'interim', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
+        shown = [('interim', beside.strip()), ('result', final.strip())]
+        assert kept == [('assistant', beside.strip()), *([('assistant', final.strip())] if speaks else shown)]
+        assert said(chat)[len(before):] == ([] if speaks else [('agent', text) for _, text in shown])
         end(chat.engine, tid)
 
 
