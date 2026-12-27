@@ -17997,12 +17997,23 @@ def _show_page_not_found_html_response():
 
 
 def _show_page_not_found_response():
-    if (
-        request.method in {"GET", "HEAD"}
-        and _show_page_accepts_html()
-    ):
-        return _show_page_not_found_html_response()
-    return jsonify({"error": "not_found"}), 404
+    accept = request.headers.get("Accept", "").strip()
+    wildcard = not accept or (
+        all(item.partition(";")[0].strip() == "*/*" for item in accept.split(","))
+        and _show_page_accept_quality(accept, "text/html") > 0
+    )
+    navigation = request.headers.get("Sec-Fetch-Dest") in {"document", "iframe"} or request.headers.get("Sec-Fetch-Mode") == "navigate"
+    if request.method in {"GET", "HEAD"} and (_show_page_accepts_html() or (wildcard and navigation)):
+        response = _show_page_not_found_html_response()
+    else:
+        response = _show_page_file_not_found_response()
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Accept, Sec-Fetch-Dest, Sec-Fetch-Mode"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.method == "HEAD":
+        response.body = b""
+    return response
 
 
 def _show_page_access_denied_html_response(*, include_back_link: bool = True):
@@ -19436,7 +19447,7 @@ async def show_runtime_vendor_asset(vendor_path: str):
     session routes. Vendor files never use dot-prefixed segments, so reject them all.
     """
     if _is_show_page_dot_path(vendor_path):
-        return FastAPIResponse(status_code=404)
+        return _show_page_not_found_response()
     runtime_path = f"{_SHOW_RUNTIME_VENDOR_PREFIX}/{quote(vendor_path, safe='/@:-._~')}"
     if request._request.url.query:
         runtime_path = f"{runtime_path}?{request._request.url.query}"
@@ -19452,6 +19463,8 @@ async def show_runtime_vendor_asset(vendor_path: str):
         )
     except ShowRuntimeUnavailableError as exc:
         return _show_page_runtime_unavailable_response(exc.reason)
+    if proxied.status_code == 404 and not proxied.headers.get("content-type"):
+        return _show_page_not_found_response()
     response_headers = {
         key: value
         for key, value in proxied.headers.items()
@@ -19801,6 +19814,8 @@ async def _show_page_runtime_response(
             proxied.status_code,
             proxy_duration_ms,
         )
+    if proxied.status_code == 404 and not proxied.headers.get("content-type"):
+        return _show_page_not_found_response()
     response_headers = {
         key: value
         for key, value in proxied.headers.items()
@@ -20717,7 +20732,7 @@ async def serve_private_show_page(session_id, asset_path):
     ):
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
-        return _show_page_file_not_found_response()
+        return _show_page_not_found_response()
     show_author = _show_request_author()
     can_annotate = _show_annotation_capability(
         author=show_author,
@@ -20908,11 +20923,7 @@ def _with_limited_show_policy(response: Response) -> Response:
 
 
 def _show_limited_not_found_response():
-    result = _show_page_not_found_response()
-    if isinstance(result, tuple):
-        response, status = result
-        return _with_limited_show_policy(response), status
-    return _with_limited_show_policy(result)
+    return _with_limited_show_policy(_show_page_not_found_response())
 
 
 @app.route("/auth/show-identity/callback", methods=["POST"])
@@ -21349,7 +21360,7 @@ async def serve_public_show_page(share_id, asset_path):
     if runtime_path_denied:
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
-        return _show_page_file_not_found_response()
+        return _show_page_not_found_response()
     if markdown_requested:
         return await _show_page_markdown_runtime_response(
             page.session_id,
