@@ -1,6 +1,6 @@
 // 「邮件」 joined to its data: the list of `useLettersList`, the open letter in the view it always had, and the
 // way back. `LettersListView` draws; everything here only decides what is shown and where a tap leads.
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { Bot } from '@/lib/bots';
@@ -71,7 +71,8 @@ export function ContactsMail({
 }: ContactsMailProps) {
   const { t } = useTranslation();
   const { tab, card, bot, like = null, open } = selection;
-  const list = useLettersList({ tab, card, bot, like });
+  const [search, setSearch] = useState('');
+  const list = useLettersList({ tab, card, bot, like, q: search });
 
   const friend = card ? friends.friends.find((item) => item.id === card) : undefined;
   const blocked = card ? friends.blocked.find((item) => item.id === card) : undefined;
@@ -160,6 +161,8 @@ export function ContactsMail({
       onTab={(next) => onGo({ ...selection, tab: next, open: null }, { replace: true })}
       narrowed={writer ?? (narrowedName ? { kind: blocked ? 'blocked' : other ? 'friend' : 'partner', name: narrowedName } : null)}
       onClearNarrowed={() => onGo({ ...selection, card: null, bot: null, like: null, open: null }, { replace: true })}
+      search={search}
+      onSearch={setSearch}
       rows={rows}
       hasMore={list.hasMore}
       loadingMore={list.loadingMore}
