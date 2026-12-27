@@ -7,6 +7,7 @@ import clsx from 'clsx';
 
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { InfoHint } from '../ui/info-hint';
 import { SettingsPageShell } from './SettingsPageShell';
 import {
   platformHasCapability,
@@ -198,12 +199,13 @@ export const SettingsMessagingPage: React.FC = () => {
             <span className="inline-flex items-center gap-1.5">
               {t('dashboard.audioTranscription')}
               {!vibeCloudPaired && (
-                <span className="group relative inline-flex">
-                  <HelpCircle className="size-3.5 cursor-help text-muted/60" />
-                  <span className="pointer-events-none absolute bottom-full left-0 z-20 mb-2 w-64 whitespace-normal rounded bg-text px-3 py-2 text-[11px] font-normal text-bg opacity-0 shadow-elevation-2 transition-opacity group-hover:opacity-100">
-                    {t('dashboard.audioTranscriptionRequiresRemoteAccessTooltip')}
-                  </span>
-                </span>
+                <InfoHint
+                  hover
+                  collisionPadding={8}
+                  label={t('dashboard.audioTranscription')}
+                  trigger={<HelpCircle className="size-3.5 cursor-help text-muted/60" />}
+                  content={t('dashboard.audioTranscriptionRequiresRemoteAccessTooltip')}
+                />
               )}
             </span>
           }

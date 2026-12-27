@@ -10859,19 +10859,14 @@
       "loadFailed": "暂时读不到名单，稍后会再试。"
     },
     "header": {
-      "nothingNew": "没有新的事。",
-      "problemWaits_one": "{{count}} 个定时出了问题。",
-      "problemWaits_other": "{{count}} 个定时出了问题。",
       "waitingRequests_one": "{{count}} 份好友申请在等你。",
-      "waitingRequests_other": "{{count}} 份好友申请在等你。",
-      "bothParts": "{{first}}{{second}}"
+      "waitingRequests_other": "{{count}} 份好友申请在等你。"
     },
     "partner": {
       "lastTurnFailed": "上一轮出错了"
     },
     "waitsRow": {
-      "label": "定时和等待",
-      "problem": "{{count}} 个出了问题"
+      "label": "定时和等待"
     },
     "card": {
       "openConversation": "打开对话",

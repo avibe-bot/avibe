@@ -75,6 +75,23 @@ describe('LanguageSwitcher keeps only what the reader picks', () => {
   });
 });
 
+describe('LanguageSwitcher menu', () => {
+  it('stands outside the box it was opened from, above a phone sheet, and Escape closes it', async () => {
+    const user = userEvent.setup();
+    const { container } = renderSwitcher();
+    const trigger = screen.getByRole('button', { name: 'language.en' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    await user.click(trigger);
+    const menu = screen.getByRole('listbox');
+    // A sheet that scrolls would cut a menu drawn inside it.
+    expect(container.contains(menu)).toBe(false);
+    expect(menu.className).toContain('z-[70]');
+    expect(screen.getByRole('option', { name: 'language.en' }).getAttribute('aria-selected')).toBe('true');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+});
+
 describe('LanguageSwitcher role-aware persistence', () => {
   it('keeps a member browser preference without reading or writing the instance default', async () => {
     authorization.capabilities.can_manage_instance = false;
