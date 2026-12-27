@@ -2563,15 +2563,12 @@ def _watch_add_examples_text() -> str:
 def _agent_run_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         """\
-        Failed, canceled, or interrupted runs still notify the sender.
-        --no-reply rejects --sync and new/forked Sessions.
-        --model, --reasoning-effort, --speed, --title, --visible, --same-scope,
-          --scope-id, and --close-after apply only to a new or forked Session.
+        You are told at once if it could not start, broke off or was stopped.
 
         Examples:
-          vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
-          vibe agent run --bot reviewer --no-reply --message-file - <<'MSG_END'
-          Record this: `make test` passed on $HOME/repo.
+          vibe agent run --agent vibey --title 'Release notes' --message 'Update docs next.'
+          vibe agent run --fork-self --message-file - <<'MSG_END'
+          Check whether `make test` passes on $HOME/repo, and write to me.
           MSG_END
         """
     ))
@@ -4662,7 +4659,6 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
 
 def _cli_run_result_payload(
     store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
-    require_settled: bool = False, wait_for_inputs: bool = True,
 ) -> dict:
     """Project a Run for the CLI, which does not authenticate a human at the terminal."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result, private_turn_result_message
@@ -4671,12 +4667,10 @@ def _cli_run_result_payload(
     if brief and not run.get("error"):
         return _run_payload(run, brief=True)
     status = normalize_run_status(run.get("status"))
-    privacy = classify_turn_result(store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs)
+    privacy = classify_turn_result(store, run, require_settled=False)
     if privacy is TurnResultPrivacy.SHAREABLE:
         if not brief:
-            run = _filter_cli_run_output_ledger(
-                store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
-            )
+            run = _filter_cli_run_output_ledger(store, run)
         return _run_payload(run, brief=brief)
     # A reply can appear in the output ledger, provider diagnostics or other
     # free-form fields. Build the private view from status and identity only.
@@ -4718,7 +4712,7 @@ def _letters_of_run(store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: 
 
 
 def _filter_cli_run_output_ledger(
-    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, require_settled: bool, wait_for_inputs: bool,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict,
 ) -> dict:
     """Carried Runs can keep interim outputs from a different Turn."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result
@@ -4740,7 +4734,7 @@ def _filter_cli_run_output_ledger(
                 "completed_at": run.get("completed_at"), "metadata": {"turn_id": turn_id},
             }
             private_by_turn[turn_id] = classify_turn_result(
-                store, output_run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
+                store, output_run, require_settled=False,
             ) is not TurnResultPrivacy.SHAREABLE
         if not private_by_turn.get(turn_id):
             shareable.append(entry)
@@ -4920,7 +4914,7 @@ def cmd_who(args) -> int:
                         changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
             if changed:
-                publish_bots_changed(handle)
+                publish_bots_changed(handle, order_only=True)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -5816,16 +5810,6 @@ def _session_anchor_with_suffix(target, *, suffix: str) -> str:
     return f"{session_anchor_for_target(target)}:{suffix}_{uuid4().hex[:12]}"
 
 
-def _sync_run_detached(run_payload: dict) -> bool:
-    from storage.background import normalize_run_status
-
-    return (
-        run_payload.get("wait_state") == "detached"
-        or run_payload.get("handoff_reason") == "wait_limit_reached"
-        or normalize_run_status(run_payload.get("status")) not in {"succeeded", "failed", "canceled"}
-    )
-
-
 def _reserve_forked_cli_session(
     *,
     source_session_id: str,
@@ -5977,7 +5961,7 @@ def _bot_examples_text() -> str:
         """\
         A Bot is an enabled Vibey Agent with one permanent Session and its own directory,
           ~/.avibe/bots/<handle>/, which is its memory. Its role is the Agent's description.
-        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'MSG_END'`.
+        Message a Bot with `vibe send <handle> <<'MSG_END'`.
 
         Examples:
           vibe bot list
@@ -5989,22 +5973,6 @@ def _bot_examples_text() -> str:
     )
 
 
-_BOT_RUN_CONFLICTS = (
-    ("agent", "--agent"),
-    ("session_id", "--session-id"),
-    ("fork_session", "--fork-session"),
-    ("fork_after_message", "--fork-after-message"),
-    ("fork_self", "--fork-self"),
-    ("model", "--model"),
-    ("reasoning_effort", "--reasoning-effort"),
-    ("speed", "--speed"),
-    ("same_scope", "--same-scope"),
-    ("scope_id", "--scope-id"),
-    ("project", "--project"),
-    ("visibility", "--visible"),
-    ("cwd", "--cwd"),
-    ("close_after", "--close-after"),
-)
 def _projects_cli_engine(*, read_only: bool = False):
     _ensure_cli_sqlite_state()
     from storage.db import create_sqlite_engine
@@ -6062,23 +6030,6 @@ def _enqueue_agent_run(
         request_store=request_store,
         run_id=run_id,
         hub_agent_reader=hub_agent_reader,
-    )
-
-
-async def _wait_for_run_result(
-    store: TaskExecutionStore,
-    run_id: str,
-    *,
-    wait_timeout: Optional[float],
-    on_terminal_read: Callable[[], None] | None = None,
-) -> dict:
-    from vibe.cli_agent import _wait_for_run_result as _impl
-
-    return await _impl(
-        store,
-        run_id,
-        wait_timeout=wait_timeout,
-        on_terminal_read=on_terminal_read,
     )
 
 
@@ -17281,21 +17232,14 @@ def build_parser(*, account_browser: bool = False):
         help="Run an Avibe Agent",
         usage="%(prog)s [options] (--message TEXT | --message-file PATH)",
         description=(
-            "New background Session, existing Session, or a fork. Runs are async. "
-            "Needs Avibe running."
+            "Bring in somebody new: a background Session, or a fork of one. It answers with a letter. "
+            "To write to a Bot or a Session that is there: vibe send. Needs Avibe running."
         ),
         epilog=_agent_run_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe agent run --help",
     )
     agent_run_parser.add_argument("--agent", metavar="NAME", help="Agent for a new Session (a fork: same backend only)")
-    agent_run_parser.add_argument(
-        "--bot", metavar="BOT", help="Message a Bot's Session"
-    )
-    agent_run_parser.add_argument(
-        "--session-id", metavar="ID", help="Join this Session's running turn, or start one if idle"
-    )
-    agent_run_parser.add_argument("--queue", action="store_true", help="With --session-id/--bot: wait for the running turn")
     agent_run_parser.add_argument("--fork-session", metavar="ID", help="Fork this Session's context, backend, scope, and cwd")
     agent_run_parser.add_argument(
         "--fork-after-message", metavar="ID",
@@ -17317,21 +17261,18 @@ def build_parser(*, account_browser: bool = False):
     agent_run_parser.add_argument("--reasoning-effort", metavar="EFFORT", help="Its reasoning effort")
     agent_run_parser.add_argument("--speed", choices=SESSION_SPEED_CHOICES, metavar="SPEED", help="fast or standard")
     agent_run_parser.add_argument("--cwd", metavar="DIR", help="Working directory for a new, unforked Session")
-    agent_run_parser.add_argument("--callback", action="store_true", help="Deprecated no-op")
-    agent_run_parser.add_argument("--callback-session-id", metavar="ID", help="Deprecated no-op")
-    agent_run_parser.add_argument("--no-callback", action="store_true", help="Deprecated no-op (the default)")
-    agent_run_parser.add_argument(
-        "--no-reply",
-        action="store_true",
-        help="Existing Session/Bot: no delegation or read receipt",
-    )
     agent_run_parser.add_argument(
         "--close-after",
         action="store_true",
         help="Release the new Session's runtime at the end",
     )
-    agent_run_parser.add_argument("--sync", dest="sync_run", action="store_true", help="Wait and print the finished run")
-    agent_run_parser.add_argument("--wait-timeout", metavar="SEC", type=float, help="With --sync: maximum seconds to wait")
+    # Gone, and still understood: each answers with the command to use now (``vibe.cli_agent.old_form``).
+    for flag in ("--bot", "--session-id", "--callback-session-id"):
+        agent_run_parser.add_argument(flag, help=argparse.SUPPRESS)
+    for flag in ("--queue", "--no-reply", "--callback", "--no-callback"):
+        agent_run_parser.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    agent_run_parser.add_argument("--sync", dest="sync_run", action="store_true", help=argparse.SUPPRESS)
+    agent_run_parser.add_argument("--wait-timeout", type=float, help=argparse.SUPPRESS)
     agent_message_group = agent_run_parser.add_mutually_exclusive_group(required=True)
     _add_message_args(agent_message_group, "Message for the Agent")
     _add_json_noop(agent_run_parser)
@@ -19478,7 +19419,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "remove"): "member",
     ("agent", "import"): "member",
     ("agent", "default"): "member",
-    # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
+    # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},

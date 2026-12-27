@@ -1,4 +1,4 @@
-"""``vibe bot`` and ``vibe agent run --bot`` (``docs/plans/bots.md`` D4)."""
+"""``vibe bot`` and messages to a Bot (``docs/plans/bots.md`` D4)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from unittest.mock import patch
 import pytest
 
 import vibe.cli as cli
+
+from tests.send_existing import send_existing  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
 from storage.importer import ensure_sqlite_state
@@ -97,18 +99,21 @@ def test_bot_commands_are_for_who_manages_the_instance():
         assert cli._CLI_COMMAND_FLOORS[("bot", leaf)] == "member"
 
 
-def _agent_run(home, capsys, argv):
+def _agent_run(home, capsys, argv, *, to=None):
+    """A new Session with ``argv``; ``to``: a message to somebody who is there."""
     request_store = scheduled_tasks.TaskExecutionStore(home / "task_requests")
-    args = cli.build_parser().parse_args(["agent", "run", *argv])
     with patch("vibe.cli._task_request_store", return_value=request_store):
-        result = cli.cmd_agent_run(args)
+        if to:
+            result = send_existing(to, "hello", queue="--queue" in argv, no_reply="--no-reply" in argv)
+        else:
+            result = cli.cmd_agent_run(cli.build_parser().parse_args(["agent", "run", *argv]))
     captured = capsys.readouterr()
     return result, json.loads(captured.out or captured.err), request_store
 
 
 @pytest.mark.parametrize("extra, intent", [([], "steer"), (["--queue"], "queue"), (["--no-reply"], "steer"), (["--queue", "--no-reply"], "queue")])
-def test_agent_run_bot_uses_session_delivery_policy(home, capsys, extra, intent):
-    result, payload, store = _agent_run(home, capsys, ["--bot", "main", *extra, "--no-callback", "--message", "hello"])
+def test_a_message_to_a_bot_uses_session_delivery_policy(home, capsys, extra, intent):
+    result, payload, store = _agent_run(home, capsys, extra, to="main")
     assert result == 0, payload
     assert payload["run"]["session_id"] == "ses_main"
     stored = store.get_run(payload["run"]["id"])
@@ -116,21 +121,11 @@ def test_agent_run_bot_uses_session_delivery_policy(home, capsys, extra, intent)
     assert stored["metadata"]["delivery_intent"] == intent
     assert (home / "bots" / "main" / ".git").is_dir()
 
-    result, payload, _store = _agent_run(home, capsys, ["--bot", "ghost", "--no-callback", "--message", "hi"])
-    assert (result, payload["code"]) == (1, "bot_not_found")
+    result, payload, _store = _agent_run(home, capsys, [], to="ghost")
+    assert result and payload["code"] == "unknown_address"
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [["--model", "m"], ["--reasoning-effort", "low"], ["--agent", "vibey"], ["--session-id", "ses_main"], ["--fork-self"]],
-)
-def test_agent_run_bot_refuses_flags_that_pick_or_shape_a_session(home, capsys, extra):
-    result, payload, _store = _agent_run(home, capsys, ["--bot", "main", *extra, "--no-callback", "--message", "hi"])
-    assert (result, payload["code"]) == (1, "bot_run_conflict")
-
-
-@pytest.mark.parametrize("flag, target", [("--bot", "main"), ("--session-id", "ses_main")])
-def test_send_and_agent_run_share_numbered_admission(home, monkeypatch, flag, target):
+def test_every_message_is_numbered_at_admission(home, monkeypatch):
     from core.bots import BotService
     from core.control_requests import new_request
     from vibe.internal_client import control_request_sync
@@ -149,7 +144,7 @@ def test_send_and_agent_run_share_numbered_admission(home, monkeypatch, flag, ta
     assert submit("message.send", address=f"receiver/{first['number']}")["code"] == "wrong_answer"
     assert submit("message.send", address="receiver", sender="ses_other")["code"] == "invalid_control_request"
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_receiver")
-    second = submit("agent.run", **{flag[2:].replace("-", "_"): f"{target}/{first['number']}"})["run"]
+    second = submit("message.send", address=f"main/{first['number']}")["run"]
     third = submit("message.send", address=f"main/{first['number']}")["run"]
     assert first["number"] < second["number"] < third["number"]
     store = scheduled_tasks.TaskExecutionStore()
@@ -196,10 +191,7 @@ def test_control_keeps_without_enqueue_and_guards_numbered_answers(home, monkeyp
     first = submit('message.send', address='receiver', **send)
     assert [r['number'] for r in first['waiting']] == [n]
     k = first['run']['number']
-    assert [r['number'] for r in submit('agent.run', bot='receiver', **send)['run']['waiting']] == [n, k]
-    with patch('vibe.cli._wait_for_run_result', return_value={'id': 'done', 'status': 'succeeded'}):
-        sync = submit('agent.run', bot='receiver', sync_run=True, **send)['run']
-    assert sync['status'] == 'succeeded' and [r['number'] for r in sync['waiting']][:2] == [n, k]
+    assert [r['number'] for r in submit('message.send', address='receiver', **send)['waiting']] == [n, k]
     assert submit('outbox.withdraw', number=k)['already'] is False
     assert submit('outbox.list', address=None, q=None, all=True)['items'][1]['state'] == 'withdrawn'
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_receiver')
@@ -210,7 +202,7 @@ def test_control_keeps_without_enqueue_and_guards_numbered_answers(home, monkeyp
     assert submit('message.send', address=f'main/{n}', **send)['run']['number'] > k
 
 
-def test_card_advice_is_shared_by_the_two_spellings_but_not_persisted(home, monkeypatch):
+def test_card_advice_is_given_once_and_not_persisted(home, monkeypatch):
     # A second projection after commit could repeat advice or accidentally store
     # the recipient's text with a Run. Exercise the real control admission paths.
     from core.bots import BotService
@@ -225,7 +217,7 @@ def test_card_advice_is_shared_by_the_two_spellings_but_not_persisted(home, monk
     engine = scheduled_tasks.TaskExecutionStore().sqlite_backend.engine
 
     def submit(op, **fields):
-        request = new_request(op, dict(message='hello', no_reply=not fields.get('sync_run'), **fields))
+        request = new_request(op, dict(message='hello', no_reply=True, **fields))
         return control_request_sync(request.to_payload())['payload']
 
     with engine.begin() as conn:
@@ -234,15 +226,7 @@ def test_card_advice_is_shared_by_the_two_spellings_but_not_persisted(home, monk
     assert 'when' not in submit('message.send', address='receiver', later=True)
     with engine.begin() as conn:
         set_when(conn, 'ses_receiver', 'card changed')
-    assert submit('agent.run', bot='receiver', queue=True)['run']['when'] == 'card changed'
-    assert 'when' not in submit('message.send', address='receiver', queue=True)
-    # Sync reserves a Run id, then reloads the row. Neither that reload nor
-    # the terminal result has the admission-only advice to give back.
-    with engine.begin() as conn:
-        set_when(conn, 'ses_receiver', 'card sync')
-    with patch('vibe.cli._wait_for_run_result', return_value={'id': 'done', 'status': 'succeeded'}):
-        sync = submit('agent.run', bot='receiver', sync_run=True, queue=True)['run']
-    assert sync['status'] == 'succeeded' and sync['when'] == 'card sync'
+    assert submit('message.send', address='receiver', queue=True)['when'] == 'card changed'
     assert 'when' not in submit('message.send', address='receiver', queue=True)
     with engine.connect() as conn:
         assert 'card ' not in str(conn.exec_driver_sql('SELECT * FROM agent_runs').all())
@@ -264,7 +248,7 @@ def test_advisory_failure_never_changes_a_committed_send(home, monkeypatch):
             patch.object(cli.logger, 'warning') as logged:
         for op, fields in [('message.send', dict(address='receiver', queue=True)),
                            ('message.send', dict(address='receiver', later=True)),
-                           ('agent.run', dict(bot='receiver', queue=True))]:
+                           ('message.send', dict(address='ses_receiver', queue=True))]:
             response = control_request_sync(new_request(op, dict(message='private', no_reply=False, **fields)).to_payload())
             payload = response['payload']
             assert payload['ok'] and 'waiting' not in payload and 'waiting' not in payload.get('run', {})
@@ -388,15 +372,15 @@ def test_cli_reference_bot_examples_parse(doc):
     from pathlib import Path
 
     text = (Path(__file__).resolve().parents[1] / doc).read_text(encoding="utf-8")
-    examples = [line for line in text.splitlines() if line.startswith("vibe bot ") or line.startswith("vibe agent run") and "--bot" in line]
+    examples = [line for line in text.splitlines() if line.startswith("vibe bot ") or line.startswith("vibe agent run")]
     assert len(examples) >= 7
     parser = cli.build_parser()
     for example in examples:
         parser.parse_args(shlex.split(re.sub(r"\s*<<'MSG_END'$", "", example))[1:])
 
 
-def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, capsys, monkeypatch):
-    """bots.md D4 (2026-11-03): `--bot` asks for no callback; a failure still returns to the sender, and the
+def test_a_message_to_a_bot_tells_it_where_to_report(home, capsys, monkeypatch):
+    """bots.md D4 (2026-11-03): a failure returns to the sender, and the
     Bot's input names the sender, the request, and the command to report back with."""
     import asyncio
     from types import SimpleNamespace
@@ -409,7 +393,7 @@ def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, c
         bots.ensure_main_bot()
         bots.create_bot(display_name="Security", handle="cso")
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_main")
-    result, payload, store = _agent_run(home, capsys, ["--bot", "cso", "--message", "Review the login flow."])
+    result, payload, store = _agent_run(home, capsys, [], to="cso")
     assert result == 0, payload
     assert "callback_session_id" not in payload["run"] and "callback_notice" not in payload
     stored = store.get_run(payload["run"]["id"])
@@ -447,45 +431,21 @@ def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, c
 
 
 @pytest.mark.parametrize(
-    ("caller", "argv", "route"),
+    ("caller", "to", "argv", "route"),
     [
-        # From an Agent shell: no callback for a Bot unless asked; a failure always returns.
-        ("ses_main", ["--bot", "cso"], ("ses_main", "failure")),
-        ("ses_main", ["--bot", "cso", "--no-callback"], ("ses_main", "failure")),
-        ("ses_main", ["--bot", "cso", "--callback"], ("ses_main", "failure")),
-        ("ses_main", ["--bot", "cso", "--callback-session-id", "ses_cso"], ("ses_main", "failure")),
-        ("ses_main", ["--bot", "cso", "--sync", "--wait-timeout", "0.01"], ("ses_main", "failure")),
-        # The same rule for every other target.
-        ("ses_main", ["--session-id", "ses_cso"], ("ses_main", "failure")),
-        ("ses_main", ["--session-id", "ses_cso", "--no-callback"], ("ses_main", "failure")),
-        ("ses_main", ["--session-id", "ses_cso", "--callback"], ("ses_main", "failure")),
-        ("ses_main", ["--agent", "main"], ("ses_main", "failure")),
-        ("ses_main", ["--agent", "main", "--callback"], ("ses_main", "failure")),
-        # A run on the caller's own Session lands there already.
-        ("ses_main", ["--bot", "main"], (None, None)),
+        # From an Agent shell a failure returns to whoever gave the work, whomever he gave it to.
+        ("ses_main", "cso", [], ("ses_main", "failure")),
+        ("ses_main", "ses_cso", [], ("ses_main", "failure")),
+        ("ses_main", None, ["--agent", "main"], ("ses_main", "failure")),
+        ("ses_main", "cso", ["--no-reply"], ("ses_main", "failure")),
         # A caller Session Avibe cannot post to drops the failure notice it added; it does not refuse the run.
-        ("ses_gone", ["--bot", "cso"], (None, None)),
-        ("ses_gone", ["--session-id", "ses_cso", "--no-callback"], (None, None)),
+        ("ses_gone", "cso", [], (None, None)),
         # Outside an Agent shell there is no sender to tell.
-        (None, ["--bot", "cso"], (None, None)),
-        (None, ["--session-id", "ses_cso", "--no-callback"], (None, None)),
-        (None, ["--session-id", "ses_cso"], (None, None)),
-        (None, ["--agent", "main"], (None, None)),
-        # Deprecated flags are ignored, including combined flags and unusable targets.
-        ("ses_main", ["--bot", "cso", "--callback", "--no-callback"], ("ses_main", "failure")),
-        (None, ["--bot", "cso", "--callback"], (None, None)),
-        ("ses_gone", ["--bot", "cso", "--callback"], (None, None)),
-        ("ses_main", ["--bot", "cso", "--callback-session-id", "missing"], ("ses_main", "failure")),
-        # No-reply is durable but retains the failure notice.
-        ("ses_main", ["--bot", "cso", "--no-reply"], ("ses_main", "failure")),
-        ("ses_main", ["--session-id", "ses_cso", "--no-reply"], ("ses_main", "failure")),
-        ("ses_main", ["--bot", "cso", "--no-reply", "--sync"], "invalid_no_reply_policy"),
-        ("ses_main", ["--agent", "vibey", "--no-reply"], "invalid_no_reply_policy"),
-        ("ses_main", ["--fork-self", "--no-reply"], "invalid_no_reply_policy"),
-        ("ses_main", ["--fork-session", "ses_cso", "--no-reply"], "invalid_no_reply_policy"),
+        (None, "cso", [], (None, None)),
+        (None, None, ["--agent", "main"], (None, None)),
     ],
 )
-def test_the_callback_flag_matrix(home, capsys, monkeypatch, caller, argv, route):
+def test_who_is_told_of_a_failure(home, capsys, monkeypatch, caller, to, argv, route):
     from core.bots import BotService
 
     with BotService() as bots:
@@ -493,10 +453,7 @@ def test_the_callback_flag_matrix(home, capsys, monkeypatch, caller, argv, route
         bots.create_bot(display_name="Security", handle="cso")
     if caller:
         monkeypatch.setenv("AVIBE_SESSION_ID", caller)
-    result, payload, store = _agent_run(home, capsys, [*argv, "--message", "hi"])
-    if isinstance(route, str):
-        assert (result, payload["code"]) == (1, route)
-        return
+    result, payload, store = _agent_run(home, capsys, [*argv, *([] if to else ["--message", "hi"])], to=to)
     assert result == 0, payload
     stored = store.get_run(payload["run"]["id"])
     assert (stored["callback_session_id"], (stored["metadata"] or {}).get("callback_mode")) == route

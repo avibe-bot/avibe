@@ -207,8 +207,7 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
                       "message_number": 50414, "no_reply": True},
                      "No reply needed. If you do not do it, tell the sender.", id="numbered-no-reply"),
         pytest.param({"source_kind": "cli", "no_reply": True}, "No reply needed.", id="no-reply-from-cli"),
-        pytest.param({"source_kind": "agent", "source_actor": "seschild01", "no_reply": True,
-                      "suppress_report_hint": True}, "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-own-delegate"),
+        pytest.param({"source_kind": "agent", "source_actor": "seschild01", "no_reply": True}, "No reply needed. If you do not do it, tell the sender.", id="no-reply-from-own-delegate"),
         pytest.param(
             {"source_kind": "callback", "source_actor": "run-0", "parent_run_id": "run-0",
              "source_session_id": "seschild01", "callback_session_id": "sescaller01"},
@@ -242,8 +241,6 @@ def test_harness_hint_omits_reverse_dispatch_report_target():
         "Write back with `vibe send sescaller01 <<'MSG_END'` when the work is done, when you need a decision, "
         "or when a problem changes the plan; not for progress."
     )
-    spec["suppress_report_hint"] = True
-    assert harness_hint(spec, receiver="sesreceiver01") == ""
 
 
 def test_a_merged_batch_names_each_distinct_report_target_once():

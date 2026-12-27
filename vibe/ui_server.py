@@ -17306,7 +17306,9 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
     from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
 
     if event_type == "bots.changed" and context is not None and not manages(context):
-        return json.dumps({"type": event_type, "data": {}}, separators=(",", ":"))
+        data = _workbench_event_data(payload)
+        stripped = {"order_only": True} if isinstance(data, dict) and data.get("order_only") is True else {}
+        return json.dumps({"type": event_type, "data": stripped}, separators=(",", ":"))
 
     if event_type in {"message.new", "message.updated"}:
         from core.mention_resolution import (

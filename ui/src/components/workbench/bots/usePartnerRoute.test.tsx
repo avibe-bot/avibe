@@ -122,6 +122,7 @@ describe('usePartnerRoute live updates on Home', () => {
 
     act(() => {
       mocks.handlers?.onBotsChanged?.({ handle: 'cso' });
+      mocks.handlers?.onBotsChanged?.({ handle: 'main', order_only: true });
       mocks.handlers?.onSessionActivity?.({ event: 'updated', session_id: 'ses_other' } as never);
       mocks.handlers?.onSessionActivity?.({ event: 'message', session_id: 'ses_main' } as never);
       mocks.handlers?.onSessionActivity?.({ event: 'model_recovery', session_id: 'ses_main' } as never);

@@ -211,8 +211,9 @@ export type WorkbenchEventHandlers = {
   onConnected?: () => void;
   onProjectsChanged?: () => void;
   /** The Owner's Bots changed (created, set, edited, reordered, removed): refetch
-   *  ``GET /api/bots``. ``handle`` is a hint, not a filter. */
-  onBotsChanged?: (data: { handle?: string }) => void;
+   *  ``GET /api/bots``. ``handle`` is a hint, not a filter; ``order_only`` marks a
+   *  recency or status-line update where route and profile did not change. */
+  onBotsChanged?: (data: { handle?: string; order_only?: boolean }) => void;
   /** This account's notification switches changed, on this device or another.
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */

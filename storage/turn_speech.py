@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session, is_partner_topic
-from storage.models import agent_messages, agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
+from storage.models import agent_messages, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
 
@@ -294,21 +294,6 @@ def live_marked(conn: Connection, session_id: str) -> bool:
 
     turn = active_turn(conn, session_id)
     return turn is None or marked(conn, turn['id'])
-
-
-def run_outcome(conn: Connection, run_id: str) -> dict | None:
-    from storage.session_delegations import dispatched_turn_query
-
-    turn = conn.execute(dispatched_turn_query(run_id)).mappings().first()
-    if not turn or not json.loads(turn['terminal_evidence_json']).get('speaks_by_send'):
-        return None
-    from core.speech import spoken
-    from storage.rooms import address_of
-
-    run = conn.execute(select(agent_runs).where(agent_runs.c.id == run_id)).mappings().one()
-    sender = run['source_actor'] if run['source_kind'] == 'agent' else None
-    numbers = [s.number for s in spoken(conn, turn['id']) if sender and s.kind == 'session' and s.destination == sender]
-    return {'handle': address_of(run['session_id']), 'numbers': numbers, 'addressed': bool(sender)}
 
 
 # Only live calls are process-local. The controller runs the tools and the command

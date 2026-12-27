@@ -18,7 +18,7 @@ Send a message to a Bot or a Session of this Avibe. The text comes from standard
   --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
-  --no-reply        no answer and no read receipt wanted
+  --no-reply        no answer wanted
   --when now        joins the running Turn, or starts one (default)
   --when next       waits until the running Turn has ended
   --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody

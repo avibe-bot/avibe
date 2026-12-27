@@ -2755,7 +2755,7 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
 
 def quiet_end(turn: dict, evidence: dict) -> None:
     if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
-        evidence.update(speaks_by_send=True, result_text='', delegation_receipt_eligible=False)
+        evidence.update(speaks_by_send=True, result_text='')
 
 
 def terminalize_turn(

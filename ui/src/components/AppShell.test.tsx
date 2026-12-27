@@ -80,7 +80,7 @@ const notifyStatus = () => {
   statusVersion += 1;
   for (const listener of statusListeners) listener();
 };
-const inbox = vi.hoisted(() => ({ totalUnread: 0 }));
+const inbox = vi.hoisted(() => ({ totalUnread: 0, badgeTotal: 0 }));
 const inboxListeners = vi.hoisted(() => new Set<() => void>());
 let inboxVersion = 0;
 const notifyInbox = () => {
@@ -316,6 +316,7 @@ beforeEach(() => {
   });
   api.signOut.mockResolvedValue(undefined);
   inbox.totalUnread = 0;
+  inbox.badgeTotal = 0;
   workbenchSidebarMockState.renders = 0;
   workbenchSidebarMockState.lastOnOpenSearch = undefined;
   api.getVaultRequests.mockResolvedValue({ ok: true, requests: [] });
@@ -2114,6 +2115,7 @@ it('isolates totalUnread and pending vault/device request updates from AppShell,
 
   await act(async () => {
     inbox.totalUnread = 4;
+    inbox.badgeTotal = 4;
     notifyInbox();
     for (const listener of [...eventListeners]) {
       listener.onVaultsUpdated?.();
@@ -2130,9 +2132,10 @@ it('isolates totalUnread and pending vault/device request updates from AppShell,
   expect(workbenchSidebarMockState.lastOnOpenSearch).toBe(initialOnOpenSearch);
 });
 
-it('shows the combined totalUnread + pending vault + pending device badge on the mobile Inbox tab', async () => {
+it('shows the combined badgeTotal + pending vault + pending device badge on the mobile Inbox tab, ignoring muted unread', async () => {
   viewport.isDesktop = false;
-  inbox.totalUnread = 3;
+  inbox.totalUnread = 7;
+  inbox.badgeTotal = 3;
   api.getVaultRequests.mockResolvedValue({
     ok: true,
     requests: [
@@ -2157,16 +2160,28 @@ it('shows the combined totalUnread + pending vault + pending device badge on the
 
   await screen.findByTestId('mobile-home');
   const inboxTab = screen.getByRole('link', { name: /nav\.inbox/ });
+  // 3 loud unread + 2 vault + 1 device = 6 (4 muted unread excluded)
   await waitFor(() => {
     expect(inboxTab.textContent).toContain('6');
   });
 
   await act(async () => {
-    inbox.totalUnread = 5;
+    inbox.totalUnread = 9;
+    inbox.badgeTotal = 5;
     notifyInbox();
   });
   await waitFor(() => {
     expect(inboxTab.textContent).toContain('8');
+  });
+
+  // Muted-only unread leaves only the pending request count (0 + 2 + 1 = 3).
+  await act(async () => {
+    inbox.totalUnread = 4;
+    inbox.badgeTotal = 0;
+    notifyInbox();
+  });
+  await waitFor(() => {
+    expect(inboxTab.textContent).toContain('3');
   });
 });
 

@@ -78,6 +78,7 @@ from storage import message_revisions, messages_service
 from storage import message_deliveries as delivery_store
 from storage import quota_continuations as quota
 from storage import quota_notices
+from storage import session_delegations
 from storage.rooms import room_of, shown_id, topic_of
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
@@ -96,7 +97,6 @@ from storage.background import (
     run_update_event_transaction,
 )
 from storage.session_reclaim import reconcile_explicit_overrides
-from storage.session_delegations import has_dispatch_pair
 from storage.models import (
     DELIVERY_SESSION_ORDER_PREDICATE,
     agent_runs,
@@ -4192,21 +4192,12 @@ class SessionTurnManager:
                     for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
                 )
             )
+            authors = {str(spec.get("source_actor") or "") for spec in harness_sources if spec.get("source_kind") == "agent"}
+            waited_for = session_delegations.waited_for(conn, receiver_session_id, authors) if authors else set()
             for spec in harness_sources:
-                hint_spec = spec
-                if (
-                    "suppress_report_hint" not in spec
-                    and str(spec.get("source_kind") or "").strip() == "agent"
-                ):
-                    hint_spec = {
-                        **spec,
-                        "suppress_report_hint": has_dispatch_pair(
-                            conn,
-                            sender_session_id=receiver_session_id,
-                            recipient_session_id=str(spec.get("source_actor") or "").strip(),
-                        ),
-                    }
-                harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
+                author = spec.get("source_actor") if spec.get("source_kind") == "agent" else None
+                harness_hints.append(harness_hint({**spec, "settles": author in waited_for}, receiver=receiver_session_id))
+                waited_for.discard(author)  # One word settles it. The next one of the same author can open something.
             late, whose = {}, {}
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_facts, whose_note
@@ -11203,7 +11194,8 @@ class SessionTurnManager:
                 handle = bot_handle_for_session_id(person)
                 if handle:
                     # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
-                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle})
+                    # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.
+                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         except Exception:
             logger.exception("accepted Delivery publish failed for %s", delivery_id)
 

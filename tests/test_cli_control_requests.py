@@ -10,7 +10,6 @@ import json
 import os
 import sqlite3
 import sys
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -248,7 +247,7 @@ async def test_deleted_invocation_cwd_only_refuses_operations_that_need_it(warm_
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "getcwd", unavailable)
-        request = new_request("agent.run", {"session_id": session_id, "message": "hi"})
+        request = new_request("message.send", {"address": session_id, "message": "hi", "queue": False, "no_reply": False})
         relative = new_request("agent.run", {"agent": "worker", "cwd": ".", "message": "hi"})
     assert request.cwd == ""
     response = await handle_control_request(warm_controller, request.to_payload())
@@ -335,32 +334,3 @@ async def test_concurrent_requests_keep_caller_cwd_message_and_warm_store_isolat
     assert dict(os.environ) == env_before
     assert os.getcwd() == cwd_before
     assert warm_controller.vibe_agent_store.require("worker").id == agent.id
-
-
-@pytest.mark.asyncio
-async def test_sync_wait_does_not_pin_loop_or_worker(monkeypatch):
-    """A waiting CLI must leave the controller able to complete the awaited Run."""
-    loop_thread = threading.get_ident()
-    finished = False
-    reads = []
-    acknowledgements = []
-
-    class Store:
-        def get_run(self, run_id):
-            reads.append(threading.get_ident())
-            return {"id": run_id, "status": "succeeded" if finished else "running"}
-
-        def record_sync_return(self, run_id):
-            acknowledgements.append((run_id, threading.get_ident()))
-
-    async def finish():
-        nonlocal finished
-        await asyncio.sleep(0.01)
-        finished = True
-
-    waiter, _ = await asyncio.gather(cli._wait_for_run_result(Store(), "run-1", wait_timeout=1), finish())
-    assert waiter["status"] == "succeeded"
-    assert len(reads) >= 2
-    assert all(thread != loop_thread for thread in reads)
-    assert len(acknowledgements) == 1
-    assert acknowledgements[0][0] == "run-1" and acknowledgements[0][1] != loop_thread
