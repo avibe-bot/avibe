@@ -15,8 +15,11 @@ A model copy must be smaller **than the fitted upload**, not just the source.
   copy and commits one decision before sending. Reused tokens keep their decision;
   older readers see the unmodified original. The copy shares the original's scope
   and sweep. Verify both files; fall back to ordinary fitting on a copy failure.
-- A Source refusing the copy gets the ordinary PNG where available, within the
-  same two image retries. A count refusal still removes images for this run only.
+- On an image refusal naming a copy or naming nothing when copies went out,
+  switch the whole run back to ordinary fits once. This costs at most one extra
+  pre-output request, not one per picture. Preserve both ordinary omission retries.
+  Remember the switch for that Source only on an immediate answer with the
+  originals present. Count limits and named non-copy refusals keep their old path.
 - Check wire bytes across adapters, cold replay, old-token reuse, refused images,
   missing and damaged files, and scratch-only cleanup. Existing fitting tests
   do not exercise the durable token boundary. No new prompt or UI; no change to

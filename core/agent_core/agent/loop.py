@@ -279,6 +279,7 @@ class _Refusals:
     then kept (``unsaved`` until the loop persists it). A refusal of a kind already demoted stands as the error.
     """
 
+    ordinary_images: bool = False  # one reversion per run, outside the existing omission ladder
     image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
     confirmed_images: dict[tuple, set[str]] = field(default_factory=dict)
     resolves: int = 0
@@ -289,9 +290,12 @@ class _Refusals:
     # on-disk payload vocabulary that older releases cannot load after a rollback.
     search_history: set[Optional[str]] = field(default_factory=set)
 
-    def answer(self, refusal: Refusal) -> Optional[Literal["resolve", "portable", "same"]]:
+    def answer(self, refusal: Refusal, trial: ImageTrial | None = None) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
         if refusal.kind == "image":
+            if trial and trial.switch and not self.ordinary_images:
+                self.ordinary_images = True
+                return "same"
             if self.image_retries >= 2:
                 return None
             self.image_retries += 1
@@ -1170,6 +1174,7 @@ class Agent:
             # context (invariant 4). A second refusal is the Turn's answer.
             refusal_retried = False
             omitted: dict[tuple, set[str]] = {}
+            switched: tuple[tuple, set[str]] | None = None
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1248,7 +1253,10 @@ class Agent:
                 if request.supports_images:
                     ep = request.endpoint
                     source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
-                    trial = ImageTrial(omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()))
+                    trial = ImageTrial(
+                        omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()),
+                        ordinary=self._refusals.ordinary_images,
+                    )
                     request = replace(request, image_trial=trial)
                 if purpose == "conversation" and (inputs := self._inputs_unanswered()):
                     await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
@@ -1319,7 +1327,7 @@ class Agent:
                             and (terminal.partial is None or not terminal.partial.content)):
                         await trial.confirm(identity, trial.named)
                     rerender = (
-                        self._refusals.answer(terminal.refusal)
+                        self._refusals.answer(terminal.refusal, trial)
                         if isinstance(terminal, ProviderError)
                         and terminal.refusal is not None
                         and (terminal.refusal.kind != "image" or trial is not None)
@@ -1388,10 +1396,15 @@ class Agent:
                                 self._attempts[-1].request_facts = request_facts(request, measured_tokens=measured_tokens)
                                 if self._carry_projection:
                                     self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
-                        if (trial and trial.skipped and isinstance(terminal, Done)
+                        if (trial and isinstance(terminal, Done)
                                 and terminal.message.stop_reason in ("stop", "tool_use", "length")
                                 and (has_reply(terminal.message) or terminal.message.tool_calls)):
-                            await trial.confirm(identity, trial.skipped)
+                            if trial.skipped:
+                                await trial.confirm(identity, trial.skipped)
+                            elif switched and switched[0] == source:
+                                # Only an immediate success with the originals still present implicates the copies.
+                                if switched[1].issubset(set().union(*trial.sent.values())):
+                                    await trial.confirm(identity, {f"copy:{key}" for key in switched[1]})
                         yield terminal, tools
                         return
                 finally:
@@ -1405,6 +1418,7 @@ class Agent:
                 # the audit. A retried request goes out again unchanged; one refused as overflow is rebuilt after a
                 # ladder step (section 8).
                 await self._settle_attempts(first)
+                switched = None
                 if refusal_retry:
                     refusal_retried = True
                     retries, started, retry_error = 0, time.monotonic(), None
@@ -1430,7 +1444,10 @@ class Agent:
                     await self._save_refusals()
                 if rerender == "same":
                     if terminal.refusal.kind == "image":
-                        trial.omitted.update(terminal.refusal.images)
+                        if trial.switch:
+                            switched = source, trial.switch
+                        else:
+                            trial.omitted.update(terminal.refusal.images)
                     selected = route
                     continue
                 if rerender == "portable":

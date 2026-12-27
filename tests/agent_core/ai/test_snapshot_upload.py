@@ -15,9 +15,9 @@ from core.agent_core.cancel import CancelToken
 from core.agent_core.ai.image_recovery import _pictures
 from core.agent_core.messages import ImageBlock, UserMessage
 from modules.agents.vibey.media import SWEEP_GRACE_S, MediaSnapshots
-from tests.agent_core.ai.test_image_recovery import PROTOCOLS, media, run  # noqa: F401
+from tests.agent_core.ai.test_image_recovery import PROTOCOLS, GOOD, media, picture, run  # noqa: F401
 from tests.agent_core.ai.test_lossless_webp import _apng, _noise_png, _png_16bit_rgb, _ui_png
-from tests.agent_core.fakes import InMemoryTranscriptStore
+from tests.agent_core.fakes import InMemoryTranscriptStore, assistant
 from tests.test_transcript_store_contract import SESSION
 
 
@@ -111,6 +111,55 @@ async def test_copy_refusal_tries_png_before_omission_and_remembers_per_source(m
     assert only_picture(other[0]) == only_picture(bodies[0])
 
 
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("old", ["unreadable", "copy", "lossless"])
+async def test_switch_to_ordinary_fit_leaves_both_omissions_available(media, protocol, old):
+    store = InMemoryTranscriptStore()
+    raw = {"unreadable": lambda: GOOD, "copy": lambda: _noise_png((200, 220)), "lossless": _ui_png}[old]()
+    previous = await picture(media, raw)
+    await store.consume_input(SESSION, "history", UserMessage((previous,)))
+    await store.append_response(SESSION, assistant(), final=True)
+    new = await picture(media, _noise_png((250, 230)))
+
+    def refuse(body):
+        for _, mime, data in _pictures(body):
+            if old == "unreadable" and base64.b64decode(data) == GOOD:
+                return "Could not process image"
+            if old != "unreadable" and mime == "image/webp":
+                return "unsupported image format"
+
+    bodies, reason = await run(protocol, media, store, refuse, blocks=(new,))
+    assert reason == "completed"
+    assert [len(list(_pictures(body))) for body in bodies] == ([2, 2] if old == "copy" else [2, 2, 1, 0])
+    assert list(_pictures(bodies[1]))[-1][1] == "image/png"
+    if old != "copy":
+        # The switch alone didn't work. A healthy copy must not be blamed for the other picture.
+        assert not any(key.startswith("copy:") for key in media.refused_images("first"))
+
+
+async def test_switch_reverts_all_three_copies_even_when_only_one_is_named(media):
+    originals = [_noise_png((width, 200)) for width in (170, 210, 250)]
+    blocks = tuple([await picture(media, raw) for raw in originals])
+
+    def refuse(body):
+        for path, mime, _ in _pictures(body):
+            if mime == "image/webp":
+                return f"{path}: unsupported image format"
+
+    bodies, reason = await run("anthropic", media, InMemoryTranscriptStore(), refuse, blocks=blocks)
+    assert reason == "completed" and len(bodies) == 2
+    assert len({data for _, mime, data in _pictures(bodies[0]) if mime == "image/webp"}) == 3
+    assert [base64.b64decode(data) for _, _, data in _pictures(bodies[1])] == originals
+
+
+async def test_named_noncopy_does_not_switch_other_images(media):
+    blocks = (await picture(media, GOOD), await picture(media, _noise_png()))
+    bodies, reason = await run("anthropic", media, InMemoryTranscriptStore(),
+                               ["messages.0.content.1: Could not process image"], blocks=blocks)
+    assert reason == "completed" and len(bodies) == 2
+    assert only_picture(bodies[1])[0] == "image/webp"
+
+
 async def test_count_limit_never_substitutes_a_bigger_png_or_persists_a_refusal(media):
     block = ImageBlock("image/png", await media.snapshot(_noise_png(), "image/png", session_id=SESSION))
     first, second = await wire(media, block, errors=["Too many images"])
@@ -126,7 +175,8 @@ async def test_read_copy_keeps_downscale_note_alpha_and_profile_and_respects_ref
     raw = out.getvalue()
     token = await media.image_sink(SESSION)(raw, "image/png", "large.png")
     block = ImageBlock("image/png", token, "large.png")
-    sent, repaired = await wire(media, block, errors=["Could not process image"])
+    sent, ordinary, repaired = await wire(media, block, errors=["Could not process image"] * 2)
+    assert only_picture(ordinary)[1] == base64.b64decode(image_limits.fit_image(raw, "image/png").data)
     mime, encoded = only_picture(sent)
     assert mime == "image/webp" and len(encoded) < len(raw) // 2
     with Image.open(io.BytesIO(encoded)) as shown:
