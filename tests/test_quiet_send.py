@@ -30,8 +30,11 @@ def says(address, words="Two things.", more=""):
 @pytest.mark.parametrize(("command", "to"), [
     (says("main"), "main"), (says("main/17"), "main"), (says("ses_main", more=" --no-reply"), "ses_main"), (says("top8w9dtxqmbt/6201", "a\n\nb `c` $d"), "top8w9dtxqmbt"),
     ('vibe send main/3 <<"MSG_END"\nhi\nMSG_END\n', "main"), ("vibe send --no-reply main <<'M'\nM", "main"), ("vibe send main --text-file /work/answer.md", "main"),
+    # As partners really write it: with a shorter output.
+    ("vibe send main/10674 <<'MSG_END' 2>&1 | tail -1\nhi\nMSG_END", "main"), ("vibe send main <<'M' | head -n 2\nhi\nM\n", "main"),
+    ("vibe send main --text-file /tmp/p.md 2>&1 | tail -1", "main"), ("vibe send main <<'M' | tee log\nhi\nM", None), ("vibe send main <<'M' 2>&1 | tail -1; make\nhi\nM", None),
     # Whatever else a command does is work, or can be.
-    (says("main") + "\nrm -rf build", None), (says("main") + "\nrm -rf build\nM", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None),
+    (says("main") + "\nrm -rf build", None), (says("main") + "\nrm -rf build\nM", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None), ("vibe send main < words.md", "main"), ("vibe send main < words.md; make", None),
     ("vibe send --edit main/17 <<'M'\nhi\nM", None), ("vibe send --withdraw main/17", None), ("vibe send --react 👍 main/17", None),
     ("vibe send main --when later <<'M'\nhi\nM", None), ("vibe send main --text-file $(make)", None), ("vibe send main", None), ("echo vibe send main", None),
 ])

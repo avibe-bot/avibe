@@ -54,10 +54,12 @@ def private_topic_reply(name, arguments):
     return room.startswith('avibe::channel::') and is_partner_topic(room.split('::')[2])
 
 
-#: One ``vibe send`` to a room or Session, its words in a quoted here-document or a file, and nothing else in the command.
+#: One ``vibe send`` to a room or Session, its words in a quoted here-document or a file, and nothing else in the command
+#: but a shorter output.
+_CUT = r"(?:\ 2>&1)?(?:\ *\|\ *(?:head|tail)\ -(?:n\ ?)?[0-9]+)?\ *"
 _SAYS = re.compile(
-    r"""\s*vibe\ send\ (?:--no-reply\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?:\ --no-reply)?
-    (?:\ --text-file\ [\w./~-]+\s*|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q)\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end)\s*)""", re.X)
+    rf"""\s*vibe\ send\ (?:--no-reply\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?:\ --no-reply)?
+    (?:(?:\ --text-file\ |\ *<\ *)[\w./~-]+{_CUT}\s*|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q){_CUT}\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end)\s*)""", re.X)
 
 
 def says_to(name: str, arguments: Mapping[str, Any]) -> str | None:
