@@ -370,7 +370,7 @@ export function fenceWindowAgainstHeld(
   if (held.length === 0 || incoming.length === 0) return incoming;
   let guarded: Map<string, WorkbenchMessage> | null = null;
   for (const row of held) {
-    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn') {
+    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn' || row.reactions_count) {
       guarded ??= new Map();
       guarded.set(row.id, row);
     }

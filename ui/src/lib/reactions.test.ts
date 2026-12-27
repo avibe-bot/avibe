@@ -89,18 +89,18 @@ describe('his taps on one message', () => {
   });
 });
 
-describe('a copy of a row from before a change', () => {
+describe.each([['its words may change', 1], ['a message of his', null]])('a copy of a row from before a change, %s', (_kind, revision) => {
   const row = (reactions: MessageReaction[], reactions_count?: number, over: Partial<WorkbenchMessage> = {}) => ({
     id: 'm', session_id: 's', author: 'agent', type: 'result', text: 'Now?', content: {}, metadata: {}, created_at: '2026-12-27T01:00:00Z', reactions, reactions_count, ...over,
   }) as unknown as WorkbenchMessage;
-  const held = row([his('✅')], 3, { revision: 1 } as Partial<WorkbenchMessage>);
+  const same = (revision === null ? { author: 'user', type: 'user' } : { revision }) as Partial<WorkbenchMessage>;
+  const held = row([his('✅')], 3, same);
   it.each<[string, (next: WorkbenchMessage) => WorkbenchMessage]>([
     ['an event', (next) => applyMessageUpdateById([held], next)[0]],
     ['a read', (next) => mergeById([held], [next])[0]],
     ['what a read adds', (next) => patchReadProvenance(held, next)],
     ['a window swapped in', (next) => fenceWindowAgainstHeld([held], [next])[0]],
   ])('brings no emoji back and takes none away: %s', (_, put) => {
-    const same = { revision: 1 } as Partial<WorkbenchMessage>;
     for (const old of [row([], undefined, same), row([his('👍')], 2, same)]) expect(put(old)).toMatchObject({ reactions: [his('✅')], reactions_count: 3 });
     expect(put(row([], 4, same)).reactions).toEqual([]);
     // Nothing changed but the count: a copy older than that one is still told apart.
