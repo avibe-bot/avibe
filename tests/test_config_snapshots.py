@@ -496,13 +496,11 @@ def test_hot_config_revision_windows_replace_retry_policy_unit(monkeypatch: pyte
     """Cross-platform unit check: retries 32/5 on open, rename, and 87/50 fallback; skips retry on other codes and on-loop."""
     import asyncio
     import ctypes
-    import types
+    import ctypes.wintypes  # noqa: F401
 
     from core.agent_core.tools import windows_files
 
-    if not hasattr(ctypes, "wintypes"):
-        pytest.skip("ctypes.wintypes unavailable on this platform")
-
+    invalid_handle = ctypes.c_void_p(-1).value
     src = str(tmp_path / "src.tmp")
     dst = str(tmp_path / "dst.json")
     sleeps: list[float] = []
@@ -510,7 +508,7 @@ def test_hot_config_revision_windows_replace_retry_policy_unit(monkeypatch: pyte
 
     # 1. Fallback (87 -> os.replace) retries sharing violation (32) and succeeds.
     last_err = [0]
-    monkeypatch.setattr(windows_files.ctypes, "get_last_error", lambda: last_err[0])
+    monkeypatch.setattr(windows_files.ctypes, "get_last_error", lambda: last_err[0], raising=False)
     monkeypatch.setattr(windows_files, "_error", lambda p: PermissionError(13, f"winerr {last_err[0]}", p))
     closed: list[int] = []
 
@@ -547,7 +545,7 @@ def test_hot_config_revision_windows_replace_retry_policy_unit(monkeypatch: pyte
     class FailFastKernel:
         def CreateFileW(self, *_a):
             last_err[0] = 2
-            return -1
+            return invalid_handle
 
     monkeypatch.setattr(windows_files, "_kernel32", lambda: FailFastKernel())
     with pytest.raises(PermissionError):
@@ -562,7 +560,7 @@ def test_hot_config_revision_windows_replace_retry_policy_unit(monkeypatch: pyte
         def CreateFileW(self, *_a):
             attempts[0] += 1
             last_err[0] = windows_files._ERROR_SHARING_VIOLATION
-            return -1
+            return invalid_handle
 
     monkeypatch.setattr(windows_files, "_kernel32", lambda: TransientKernel())
 
