@@ -620,7 +620,9 @@ export function ContactsPage({
     (mail: MailSelection, { replace = false, from }: { replace?: boolean; from?: string } = {}) => {
       if (from) letterTriggerSelectorRef.current = from;
       // Beside the list there is one step for the open letter, whichever it is: Back never walks through all he read.
-      if (replace || (isDesktop && mailDepth > 0)) {
+      // Another list is another step.
+      const sameList = (['tab', 'card', 'bot', 'like'] as const).every((key) => (activeMail?.[key] ?? null) === (mail[key] ?? null));
+      if (replace || (isDesktop && mailDepth > 0 && sameList)) {
         navigate(mailPath(mail), { replace: true, state: location.state });
         return;
       }
@@ -633,7 +635,7 @@ export function ContactsPage({
         },
       });
     },
-    [currentListDepth, isDesktop, location.state, mailDepth, navigate, savePhoneScroll],
+    [activeMail, currentListDepth, isDesktop, location.state, mailDepth, navigate, savePhoneScroll],
   );
   const closeLetter = useCallback(() => {
     if (!activeMail) return;

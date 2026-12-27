@@ -173,9 +173,16 @@ def test_narrowed_to_whoever_wrote_one_letter(homes, post):  # noqa: F811
     someone = next(r["id"] for r in boxes["strangers"] if r["who"]["address"] == "someone@else.example")
     assert [r["who"]["address"] for r in _all(homes, box="strangers", like=someone)] == ["someone+shop@else.example", "Someone@else.example", "someone@else.example"]
     assert _all(homes, box="strangers", like=someone, bot="nobody") == []
-    junk, friend = boxes["junk"][0]["id"], next(r["id"] for r in _all(homes) if r["box"] == "letters")
-    for box, uid in (("strangers", junk), ("junk", someone), ("all", someone), ("strangers", friend), ("strangers", "nothing")):
-        assert _api(homes, "Two", "letters", 409, box=box, like=uid) == dict(error="changed")
+    assert _api(homes, "Two", "letters", box="strangers", like=someone)["of"] == "someone@else.example" and "of" not in _api(homes, "Two", "letters")
+    for box, uid in (("all", someone), ("strangers", "nothing"), ("junk", "")):
+        assert _api(homes, "Two", "letters", 409 if uid else 422, box=box, like=uid)["error"]
+    # The letter it is narrowed by leaves the box: the others of the same address stay, and it still says whose they are.
+    _contact(homes, "other@else.example")
+    _api(homes, "Two", "block", id=someone)
+    assert _api(homes, "Two", "letters", box="strangers", like=someone) == dict(letters=[], next=None, of="someone@else.example")
+    assert len(_all(homes, box="junk", like=someone)) == 3
+    _write(homes, refs.delete().where(refs.c.row_id == someone))
+    assert _api(homes, "Two", "letters", 409, box="junk", like=someone) == dict(error="changed")
     assert _api(homes, "Two", "letters", 422, box="strangers", like=someone, card="x") == dict(error="invalid_request")
 
 

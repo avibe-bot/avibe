@@ -79,12 +79,15 @@ export function ContactsMail({
   const otherName = other ? (other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
   const partnerName = bot ? resolvePartnerDisplayName(bot, null, resolveBotName) : null;
   const narrowedName = [otherName, partnerName].filter(Boolean).join(' · ');
-  // Its address, which every row of it says. Before the first answer there is none, and no tabs either.
-  const writer = like ? { kind: 'friend' as const, name: list.rows[0]?.who.address ?? '' } : null;
+  const writer = like ? { kind: 'friend' as const, name: list.of ?? '…' } : null;
 
   // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
-  const elsewhere = list.cardGone
-    ? { ...selection, card: null, bot: home === 'partner' ? bot : null, like: null, open: null }
+  // Of one address nothing is left there, or its letter is gone: the whole box, and the letter he reads stays open.
+  const nothingLeft = list.of !== null && list.rows.length === 0 && !open;
+  const elsewhere = like && (list.cardGone || nothingLeft)
+    ? { ...selection, like: null }
+    : list.cardGone
+    ? { ...selection, card: null, bot: home === 'partner' ? bot : null, open: null }
     : tab === 'strangers' && list.reason === 'not_offered'
       ? { ...selection, tab: 'all' as const }
       : null;
