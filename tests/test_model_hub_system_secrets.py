@@ -964,3 +964,21 @@ def test_running_engine_reload_keeps_previous_projection_when_key_is_unreadable(
         assert old_secret not in caplog.text
     finally:
         supervisor.stop()
+
+def test_unsafe_credential_permissions_and_invalid_refs_stay_refusals(custody):
+    from tests.test_model_hub_runtime import _binding
+
+    ref = custody.store_api_key(
+        "sk-fixture-unsafe-permissions",
+        vendor="custom",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+    )
+    with pytest.raises(EngineStateError, match=r"^invalid credential reference$"):
+        custody.read_api_key("not-a-credential-ref")
+    if os.name != "nt":
+        _record(custody, ref).chmod(0o644)
+        with pytest.raises(EngineStateError, match=r"^credential permissions are unsafe$"):
+            custody.read_api_key(ref)
+        with pytest.raises(EngineStateError, match=r"^credential permissions are unsafe$"):
+            custody.sync_sources([_binding(ref)])

@@ -999,17 +999,29 @@ class EngineStateStore:
             raise EngineStateError("credential is unavailable")
         return payload
 
+    @staticmethod
+    def _credential_metadata_refusal(message: str) -> bool:
+        return (
+            message.endswith("permissions are unsafe")
+            or message.endswith("path is unsafe")
+            or message in {
+                "invalid credential reference",
+                "unsupported credential reference authentication scheme",
+            }
+        )
+
     def read_credential_metadata(self, credential_ref: str) -> dict[str, Any]:
         """Read one credential record for runtime use, naming unreadable custody as storage."""
         try:
             return self.credential_metadata(credential_ref)
-        except (EngineStateError, OSError) as exc:
-            code = (
-                "credential_missing"
-                if isinstance(exc, FileNotFoundError) or str(exc) == "credential is unavailable"
-                else "credential_damaged"
-            )
+        except EngineStateError as exc:
+            message = str(exc)
+            if self._credential_metadata_refusal(message):
+                raise
+            code = "credential_missing" if message == "credential is unavailable" else "credential_damaged"
             self._raise_credential_read_failure(code, exc)
+        except OSError as exc:
+            self._raise_credential_read_failure("credential_damaged", exc)
 
     def credential_metadata_if_present(
         self,
