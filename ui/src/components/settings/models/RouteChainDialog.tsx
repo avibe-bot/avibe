@@ -47,6 +47,7 @@ import {
   createRouteChainInteraction,
   type RouteChainInteractionAction,
 } from "./routeChainInteraction";
+import { PointerSortableList, PointerSortableRow } from "./SortableOrderList";
 import type {
   AgentChainMutation,
   AgentSupply,
@@ -151,6 +152,7 @@ export const RouteChainDialog: React.FC<{
   const submittedOverride = React.useRef<ManualRouteOverride | null>(null);
   const interactionRef = React.useRef(createRouteChainInteraction());
   const [interaction, setInteraction] = React.useState(interactionRef.current);
+  const pointerDraggingRef = React.useRef(false);
   const [chain, setChain] = React.useState<AgentChainMutation["chain"] | null>(
     null,
   );
@@ -204,6 +206,7 @@ export const RouteChainDialog: React.FC<{
   // predates backend catalogs sends no list to answer from.
   const catalogRow = agent?.catalog_models?.find((model) => model.id === modelId) ?? null;
   const draft = interaction.draft;
+  const rowIds = interaction.rowIds;
   const rovingIndex = interaction.focusIndex;
   const grabbed = interaction.grab?.index ?? null;
   const advanceInteraction = React.useCallback(
@@ -849,11 +852,108 @@ export const RouteChainDialog: React.FC<{
   // Follow-default rows are the inherited route, read only; editing starts from
   // the Custom switch, so no row gesture can pin a route by accident.
   const editable = manualDraft;
+  const canReorderHops = editable && phase === "ready" && draft.length > 1;
   const actionsDisabled = phase === "saving";
   const recordedHopIndex = recordedTurn.record
     ? draft.findIndex((hop) => recordedOn(recordedTurn.record, hop))
     : -1;
+  const renderHopCopy = (hop: RouteHop, index: number, displayedSource: string, missing: boolean, joined: boolean, showInvalid: boolean) => (
+    <span className="model-hub-route-hop-copy flex min-w-0 flex-1 flex-col">
+      <span
+        className="model-hub-route-hop-name font-semibold text-foreground"
+        title={displayedSource}
+      >
+        {missing ? (
+          <>
+            {t("settings.models.routeDialog.sourceMissing")}
+            <span className="font-mono"> · {hop.source_id}</span>
+          </>
+        ) : !joined ? (
+          <span className="font-mono">{hop.source_id}</span>
+        ) : (
+          sourceName(sources, hop.source_id)
+        )}
+      </span>
+      <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span
+          className="model-hub-route-hop-model model-hub-ink-muted-b3 font-mono"
+          title={hop.model_id}
+        >
+          {hop.model_id}
+        </span>
+        {hop.model_id === modelId && Boolean(relayFamilyMembers?.[hop.source_id]?.length) && (
+          <span className="model-hub-route-effort-tag model-hub-accent-pill--neutral shrink-0 border font-sans">
+            {t("settings.models.routeDialog.followsEffort")}
+          </span>
+        )}
+      </span>
+      {showInvalid && valid.invalidIndexes.includes(index) && (
+        <span
+          id={`model-hub-route-invalid-${index}`}
+          className="model-hub-route-invalid"
+        >
+          {t("settings.models.routeDialog.invalidAfterRefresh")}
+        </span>
+      )}
+    </span>
+  );
+  const renderHopOverlay = (hop: RouteHop, index: number) => {
+    const visibleChain = preview ?? chain;
+    const chainLink = visibleChain?.chain.find((entry) => equalHopIdentity(entry, hop));
+    const missing = chainLink?.reason === "source_missing";
+    const joined = sources.some((source) => hopBelongsToSource(hop, source.id));
+    const displayedSource = missing
+      ? `${t("settings.models.routeDialog.sourceMissing")} · ${hop.source_id}`
+      : joined
+        ? sourceName(sources, hop.source_id)
+        : hop.source_id;
+    const actionClass = "model-hub-route-action grid shrink-0 place-items-center text-muted";
+    return (
+      <div
+        aria-hidden="true"
+        data-editable=""
+        className="model-hub-route-hop model-hub-drag-overlay flex items-center"
+      >
+        <span className="model-hub-route-grip">
+          <GripVertical aria-hidden="true" />
+          <span
+            className={cn(
+              "model-hub-route-ordinal grid shrink-0 place-items-center font-mono font-medium",
+              index === 0
+                ? "model-hub-accent-pill--mint"
+                : "model-hub-fill-0a text-muted",
+            )}
+          >
+            {index + 1}
+          </span>
+        </span>
+        {renderHopCopy(hop, index, displayedSource, missing, joined, true)}
+        {index === recordedHopIndex && recordedTurn.record && (
+          <RecordedTurnBadge record={recordedTurn.record} />
+        )}
+        <span className="model-hub-route-actions flex shrink-0 items-center">
+          {isMobile ? (
+            <span className="model-hub-route-menu-anchor">
+              <span className={cn(actionClass, "model-hub-route-more")}>
+                <MoreHorizontal aria-hidden="true" />
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className={cn(actionClass, "model-hub-route-edit")}>
+                <Pencil aria-hidden="true" />
+              </span>
+              <span className={cn(actionClass, "model-hub-route-remove")}>
+                <X aria-hidden="true" />
+              </span>
+            </>
+          )}
+        </span>
+      </div>
+    );
+  };
   const renderHop = (hop: RouteHop, index: number) => {
+    const rowId = rowIds[index] ?? `route-hop-fallback-${index}`;
     const visibleChain = preview ?? chain;
     const chainLink = visibleChain?.chain.find((entry) =>
       equalHopIdentity(entry, hop),
@@ -893,6 +993,18 @@ export const RouteChainDialog: React.FC<{
       );
     };
     const actionClass = "model-hub-route-action grid shrink-0 place-items-center text-muted";
+    const ordinal = (
+      <span
+        className={cn(
+          "model-hub-route-ordinal grid shrink-0 place-items-center font-mono font-medium",
+          index === 0
+            ? "model-hub-accent-pill--mint"
+            : "model-hub-fill-0a text-muted",
+        )}
+      >
+        {index + 1}
+      </span>
+    );
     // Phones fold both row actions into one menu; the picker then hangs from
     // that menu's button instead of a pencil of its own.
     const mobileActions = (
@@ -943,150 +1055,105 @@ export const RouteChainDialog: React.FC<{
       </ResponsiveMenu>
     );
     return (
-      <div
-        key={`${hop.source_id}:${hop.model_id}:${index}`}
-        onDragOver={editable ? (event) => event.preventDefault() : undefined}
-        onDrop={editable ? (event) => {
-          event.preventDefault();
-          if (grabbed !== null) {
-            advanceInteraction({
-              type: "move-grab-to",
-              index,
-            });
-            advanceInteraction({ type: "drop-grab" });
-          }
-        } : undefined}
-        data-current={current || undefined}
-        data-editable={editable || undefined}
+      <PointerSortableRow
+        key={rowId}
+        id={rowId}
+        as="div"
+        disabled={!canReorderHops}
+        rowAttrs={{
+          "data-current": current || undefined,
+          "data-editable": editable || undefined,
+        }}
         className="model-hub-route-hop flex items-center"
       >
-        {editable && <button
-          ref={(node) => {
-            gripRefs.current[index] = node;
-          }}
-          type="button"
-          aria-label={t("settings.models.routeDialog.grip") as string}
-          aria-grabbed={grabbed === index}
-          onMouseDown={(event) => event.currentTarget.focus()}
-          onClick={(event) => event.currentTarget.focus()}
-          draggable={phase === "ready"}
-          onDragStart={() => {
-            advanceInteraction({ type: "begin-grab", index });
-          }}
-          onDragEnd={() => {
-            advanceInteraction({ type: "drop-grab" });
-          }}
-          onFocus={() => advanceInteraction({ type: "focus", index })}
-          onKeyDown={(event) => onGripKeyDown(event, index)}
-          tabIndex={
-            grabbed === index || (grabbed === null && rovingIndex === index)
-              ? 0
-              : -1
-          }
-          className="model-hub-route-grip grid shrink-0 place-items-center"
-        >
-          <GripVertical aria-hidden="true" />
-        </button>}
-        <span
-          className={cn(
-            "model-hub-route-ordinal grid shrink-0 place-items-center font-mono font-medium",
-            index === 0
-              ? "model-hub-accent-pill--mint"
-              : "model-hub-fill-0a text-muted",
-          )}
-        >
-          {index + 1}
-        </span>
-        <span className="model-hub-route-hop-copy flex min-w-0 flex-1 flex-col">
-          <span
-            className="model-hub-route-hop-name font-semibold text-foreground"
-            title={displayedSource}
-          >
-            {missing ? (
-              <>
-                {t("settings.models.routeDialog.sourceMissing")}
-                <span className="font-mono"> · {hop.source_id}</span>
-              </>
-            ) : !joined ? (
-              <span className="font-mono">{hop.source_id}</span>
-            ) : (
-              sourceName(sources, hop.source_id)
-            )}
-          </span>
-          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span
-              className="model-hub-route-hop-model model-hub-ink-muted-b3 font-mono"
-              title={hop.model_id}
-            >
-              {hop.model_id}
-            </span>
-            {hop.model_id === modelId && Boolean(relayFamilyMembers?.[hop.source_id]?.length) && (
-              <span className="model-hub-route-effort-tag model-hub-accent-pill--neutral shrink-0 border font-sans">
-                {t("settings.models.routeDialog.followsEffort")}
-              </span>
-            )}
-          </span>
-          {valid.invalidIndexes.includes(index) && (
-            <span
-              id={`model-hub-route-invalid-${index}`}
-              className="model-hub-route-invalid"
-            >
-              {t("settings.models.routeDialog.invalidAfterRefresh")}
-            </span>
-          )}
-        </span>
-        {index === recordedHopIndex && recordedTurn.record && (
-          <RecordedTurnBadge record={recordedTurn.record} onOpen={() => setRecordDetails(true)} />
-        )}
-        {editable && <span className="model-hub-route-actions flex shrink-0 items-center">
-          <RouteCandidatePopover
-            key={`edit:${selectorEpoch}:${index}`}
-            candidates={replacementCandidates}
-            sources={targetSources}
-            confirmLabel={t("settings.models.routeDialog.edit.confirm") as string}
-            initialHop={hop}
-            menuModel={modelId}
-            relayFamilyMembers={relayFamilyMembers}
-            label={editLabel}
-            width="route"
-            onReturnFocus={() => editRefs.current[index]?.focus()}
-            onApply={replaceHop}
-            {...(isMobile ? {
-              open: replacing === index,
-              onOpenChange: (open: boolean) => setReplacing(open ? index : null),
-            } : {})}
-            trigger={isMobile ? <span className="model-hub-route-menu-anchor">{mobileActions}</span> : (
+        {(handle) => (
+          <>
+            {editable ? (
               <button
                 ref={(node) => {
-                  editRefs.current[index] = node;
+                  handle.ref(node);
+                  gripRefs.current[index] = node;
                 }}
                 type="button"
-                aria-label={editLabel}
-                title={editLabel}
+                aria-label={t("settings.models.routeDialog.grip") as string}
+                aria-grabbed={grabbed === index}
+                aria-disabled={!canReorderHops || undefined}
+                data-drag-handle={handle["data-drag-handle"]}
+                onMouseDown={(event) => {
+                  handle.onMouseDown?.(event);
+                  event.currentTarget.focus();
+                }}
+                onTouchStart={handle.onTouchStart}
+                onPointerDown={handle.onPointerDown}
+                onClick={(event) => event.currentTarget.focus()}
+                onFocus={() => advanceInteraction({ type: "focus", index })}
+                onKeyDown={(event) => onGripKeyDown(event, index)}
+                tabIndex={
+                  grabbed === index || (grabbed === null && rovingIndex === index)
+                    ? 0
+                    : -1
+                }
+                className="model-hub-route-grip"
+              >
+                <GripVertical aria-hidden="true" />
+                {ordinal}
+              </button>
+            ) : ordinal}
+            {renderHopCopy(hop, index, displayedSource, missing, joined, true)}
+            {index === recordedHopIndex && recordedTurn.record && (
+              <RecordedTurnBadge record={recordedTurn.record} onOpen={() => setRecordDetails(true)} />
+            )}
+            {editable && <span className="model-hub-route-actions flex shrink-0 items-center">
+              <RouteCandidatePopover
+                key={`edit:${selectorEpoch}:${index}`}
+                candidates={replacementCandidates}
+                sources={targetSources}
+                confirmLabel={t("settings.models.routeDialog.edit.confirm") as string}
+                initialHop={hop}
+                menuModel={modelId}
+                relayFamilyMembers={relayFamilyMembers}
+                label={editLabel}
+                width="route"
+                onReturnFocus={() => editRefs.current[index]?.focus()}
+                onApply={replaceHop}
+                {...(isMobile ? {
+                  open: replacing === index,
+                  onOpenChange: (open: boolean) => setReplacing(open ? index : null),
+                } : {})}
+                trigger={isMobile ? <span className="model-hub-route-menu-anchor">{mobileActions}</span> : (
+                  <button
+                    ref={(node) => {
+                      editRefs.current[index] = node;
+                    }}
+                    type="button"
+                    aria-label={editLabel}
+                    title={editLabel}
+                    tabIndex={roving}
+                    disabled={actionsDisabled}
+                    className={cn(actionClass, "model-hub-route-edit")}
+                  >
+                    <Pencil aria-hidden="true" />
+                  </button>
+                )}
+              />
+              {!isMobile && <button
+                ref={(node) => {
+                  removeRefs.current[index] = node;
+                }}
+                type="button"
+                aria-label={removeLabel}
+                title={removeLabel}
                 tabIndex={roving}
                 disabled={actionsDisabled}
-                className={cn(actionClass, "model-hub-route-edit")}
+                onClick={() => remove(index)}
+                className={cn(actionClass, "model-hub-route-remove")}
               >
-                <Pencil aria-hidden="true" />
-              </button>
-            )}
-          />
-          {!isMobile && <button
-            ref={(node) => {
-              removeRefs.current[index] = node;
-            }}
-            type="button"
-            aria-label={removeLabel}
-            title={removeLabel}
-            tabIndex={roving}
-            disabled={actionsDisabled}
-            onClick={() => remove(index)}
-            className={cn(actionClass, "model-hub-route-remove")}
-          >
-            <X aria-hidden="true" />
-          </button>}
-        </span>}
-      </div>
+                <X aria-hidden="true" />
+              </button>}
+            </span>}
+          </>
+        )}
+      </PointerSortableRow>
     );
   };
 
@@ -1192,7 +1259,25 @@ export const RouteChainDialog: React.FC<{
         </div>
         {!unresolvedPreview && <div inert={previewPending} className="model-hub-route-list flex flex-col">
           {draft.length ? (
-            draft.map(renderHop)
+            <PointerSortableList
+              items={rowIds}
+              draggingRef={pointerDraggingRef}
+              onDragStart={() => {
+                if (interactionRef.current.grab) advanceInteraction({ type: "drop-grab" });
+              }}
+              onReorder={(from, to) => {
+                if (!canReorderHops) return;
+                advanceInteraction({ type: "begin-grab", index: from });
+                advanceInteraction({ type: "move-grab-to", index: to });
+                advanceInteraction({ type: "drop-grab" });
+              }}
+              renderOverlay={(activeId) => {
+                const activeIndex = rowIds.indexOf(activeId);
+                return activeIndex >= 0 ? renderHopOverlay(draft[activeIndex], activeIndex) : null;
+              }}
+            >
+              {draft.map(renderHop)}
+            </PointerSortableList>
           ) : (
             <div className="model-hub-route-empty text-xs text-muted">
               <p>{t(manualDraft ? 'settings.models.routing.draftEmpty' : 'settings.models.routing.noDefaults')}</p>
@@ -1333,7 +1418,9 @@ export const RouteChainDialog: React.FC<{
             focusDismiss();
           }}
           onEscapeKeyDown={(event) => {
-            if (phase === "ready" && interactionRef.current.grab) {
+            if (pointerDraggingRef.current) {
+              event.preventDefault();
+            } else if (phase === "ready" && interactionRef.current.grab) {
               event.preventDefault();
               cancelGrab();
             }
