@@ -31,6 +31,7 @@ import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { Check, CircleX, KeyRound, LoaderCircle, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { AvaultAuthorizationNotice } from '@/components/ui/avault-authorization-notice';
 import { Button } from '@/components/ui/button';
 import { DialogOverlay } from '@/components/ui/dialog';
 import { keepOpenOnOutsideClick } from '@/components/ui/dialogOutsideClick';
@@ -55,7 +56,11 @@ import { apiFailure, modelsApi, type Adoption, type SourceCreated } from '@/comp
 import { OAuthConnectDialog } from '@/components/settings/models/OAuthConnectDialog';
 import { SubscriptionTermsNote } from '@/components/settings/models/SubscriptionTermsNote';
 import { reconcileUnknownWrite } from '@/components/settings/models/reconcileUnknownWrite';
-import { serverText } from '@/components/settings/models/serverCopy';
+import {
+  avaultAuthorizationFailure,
+  credentialStorageFailureKey,
+  serverText,
+} from '@/components/settings/models/serverCopy';
 import { SUBSCRIPTION_VENDORS, subscriptionChooser } from '@/components/settings/models/subscriptionOptions';
 import type { Source } from '@/components/settings/models/types';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
@@ -224,6 +229,11 @@ export const AddSourceDialog: React.FC<{
   // A method that stopped existing — the last detected candidate was taken over
   // while the dialog was open — falls back rather than rendering nothing.
   const active = methods.includes(method) ? method : methods[0];
+  const needsAvaultAuthorization = phase.kind === 'failed'
+    && avaultAuthorizationFailure(phase.messageKey);
+  const storageFailureKey = phase.kind === 'failed'
+    ? credentialStorageFailureKey(phase.messageKey)
+    : null;
 
 
   const land = React.useCallback(async (seq: ContinuationTicket, created: SourceCreated | null) => {
@@ -515,6 +525,7 @@ export const AddSourceDialog: React.FC<{
                 onSubmit={() => { if (!keyBlocked) void submitKey(); }}
               />
             )}
+            {needsAvaultAuthorization && <AvaultAuthorizationNotice forceVisible />}
           </div>
 
           <footer className="setup-add-foot">
@@ -525,13 +536,16 @@ export const AddSourceDialog: React.FC<{
                   {t(progressKey)}
                 </>
               )}
-              {phase.kind === 'failed' && (
+              {phase.kind === 'failed' && !needsAvaultAuthorization && (
                 <>
                   <CircleX className="setup-add-status-icon setup-add-status-icon--error" aria-hidden="true" />
-                  {/* A refused key is named, so nobody retries the same key; anything else keeps the generic line. */}
+                  {/* A refused key is named, so nobody retries the same key; a credential
+                      that could not be stored keeps its own sentence; anything else stays generic. */}
                   <span className="setup-add-status-error">{phase.messageKey === 'modelHub.errors.authentication_failed'
                     ? serverText(t, phase.messageKey, 'onboarding.providers.addErrorPreserved')
-                    : t('onboarding.providers.addErrorPreserved')}</span>
+                    : storageFailureKey
+                      ? t(storageFailureKey)
+                      : t('onboarding.providers.addErrorPreserved')}</span>
                 </>
               )}
             </span>

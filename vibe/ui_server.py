@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from enum import Enum
 from html.parser import HTMLParser
@@ -34,7 +34,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlspli
 
 import psutil
 from fastapi import Request as FastAPIRequest, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response as FastAPIResponse
+from fastapi.responses import Response as FastAPIResponse
 from fastapi.exception_handlers import http_exception_handler
 from starlette.datastructures import MutableHeaders, UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
@@ -2969,6 +2970,8 @@ def enforce_remote_access_cookie():
     if _remote_access_public_url_invalid(config) and not (local_request or docker_probe_request):
         return jsonify({"ok": False, "error": "remote_access_public_url_invalid"}), 503
     remote_request = _is_remote_access_request(config)
+    if _is_show_page_response_path(request.path):
+        request._request.state.show_remote = remote_request
     if not remote_request:
         if binding_state(config) is BindingState.UNBOUND and _is_loopback_origin_proxy_request():
             g.authorization_context = instance_owner_context()
@@ -3062,7 +3065,7 @@ def enforce_remote_access_cookie():
         return None
     if markdown_show_request:
         return _show_page_markdown_error_response("authentication_required", 401)
-    if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
+    if _wants_page(request._request):
         target = request.full_path if request.query_string else request.path
         return redirect(f"/auth/login?{urlencode({'next': _safe_remote_redirect_target(target)})}")
     return _browser_compatible_guard_refusal("error", "remote_access_login_required", status=401)
@@ -3682,8 +3685,17 @@ def compress_materialized_api_response(response: Response) -> Response:
     return _compress_materialized_api_response(response)
 
 
+def _page_response_policy(conn, response):
+    if getattr(conn.state, 'varies_page', False):
+        if not _answer_is_never_stored(response):
+            response.headers['Cache-Control'] = 'private, no-store'
+        for header in ('Accept', 'Sec-Fetch-Dest', 'Sec-Fetch-Mode'):
+            response.headers['Vary'] = _append_vary_header(response.headers.get('Vary'), header)
+
+
 @app.after_request
 async def add_public_show_representation_vary(response: Response) -> Response:
+    _page_response_policy(request._request, response)
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -4174,13 +4186,11 @@ def _is_retired_setup_document(conn, config, name) -> bool:
         or "/__show/" in path
     ):
         return False
-    accept = conn.headers.get("accept", "").lower()
-    if "text/html" not in accept and not (path == "/" and accept in {"", "*/*"}):
+    page = _wants_page(conn)
+    if not page and not (path == '/' and conn.headers.get('accept', '') in {'', '*/*'}):
         return False
-    # A declared custom origin selects presentation only, never a principal.
-    # Unlike the legacy private-IP root fallback, a wildcard Accept is not
-    # enough for a machine client to receive this document.
-    if ('text/html' in accept and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
+    # Custom origins, unlike private IPs, require a top-level document; no iframe or bare wildcard.
+    if (page and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
             and conn.headers.get('sec-fetch-dest', 'document') == 'document'):
         if _websocket_has_forwarded_metadata(conn):
             identity = _websocket_trusted_forwarded_origin_identity(conn)
@@ -4307,6 +4317,7 @@ class _SetupNetworkMiddleware:
                 code = "remote_access_config_unavailable" if config is None else "remote_access_host_mismatch"
                 response = JSONResponse({"ok": False, "error": code}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
+        _page_response_policy(conn, response)
         await response(scope, receive, send)
 
 
@@ -4420,6 +4431,77 @@ class _DirectIngressLiveHostMiddleware:
 
 
 app.add_middleware(_DirectIngressLiveHostMiddleware)
+
+
+class _ShowOpeningLog:
+    """Observe the final HTTP outcome, independently of page admission and routing."""
+
+    def __init__(self, app):
+        self.app, self.windows, self.lock = app, OrderedDict(), threading.Lock()
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or scope['method'] not in ('GET', 'HEAD') or not scope['path'].startswith(('/show/', '/p/')):
+            return await self.app(scope, receive, send)
+        started, status = time.monotonic(), 'no_response'
+
+        async def capture(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            await self.app(scope, receive, capture)
+        finally:
+            with suppress(Exception):  # A diagnostic must not replace the application's outcome.
+                await self.observe(scope, status, time.monotonic() - started)
+
+    async def observe(self, scope, status, elapsed):
+        from core.show_runtime_address import accept_kind, decoded_path, is_page_file
+
+        surface, _, rest = scope['path'][1:].partition('/')
+        page, _, name = rest.partition('/')
+        if not page or _is_show_page_non_document_path(name):
+            return
+        headers, state = FastAPIRequest(scope).headers, scope.get('state', {})
+        mode, dest = (headers.get('sec-fetch-' + k, '').strip().lower() for k in ('mode', 'dest'))
+        accept = accept_kind(','.join(headers.getlist('accept')))
+        if dest in ('script', 'image', 'style', 'font', 'worker'):
+            return
+        if not _is_show_page_entry_asset(name) and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
+            session = state.get('show_session') if status != 'no_response' else None
+            if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
+                                    and await is_page_file(paths.get_show_page_dir(session), name)):
+                return
+        key = surface + ':' + hashlib.sha256(page.encode()).hexdigest()[:12]
+        with self.lock:
+            now = time.monotonic()
+            until, count = self.windows.get(key, (0, 0))
+            skipped = max(0, count - 10) if now >= until else 0
+            if now >= until:
+                if len(self.windows) >= 1024 and key not in self.windows:
+                    if next(iter(self.windows.values()))[0] > now:
+                        return
+                    self.windows.popitem(last=False)
+                self.windows.pop(key, None)
+                until, count = now + 60, 0
+            self.windows[key] = until, count + 1
+            if count >= 10:
+                return
+        ua = headers.get('user-agent', '')[:1024]
+        client = direct_path_use.client_from_user_agent(ua) or ('browser' if _SHOW_PAGE_BROWSER_USER_AGENT_RE.search(ua) else 'other')
+        remote = state.get('show_remote', instance_address.is_managed_name(instance_address.normalize_host(headers.get('host'))))
+        via = 'direct' if scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None else 'tunnel' if remote else 'local'
+        mode = mode if mode in ('navigate', 'cors', 'no-cors', 'same-origin') else 'other' if mode else 'none'
+        dest = dest if dest in ('document', 'iframe', 'empty') else 'other' if dest else 'none'
+        sensitive = page in name or re.search(r'[@%?#:]|(?:\d{1,3}\.){3}\d{1,3}|(?:^|/)p/', name)
+        safe = '<redacted>' if sensitive else repr(name[:120])[1:-1][:120]
+        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d',
+                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped)
+
+
+app.add_middleware(_ShowOpeningLog)
+
 
 _request_counters = RequestCounters()
 
@@ -15453,7 +15535,8 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
 
 @app.route("/api/sessions/<session_id>/messages/<message_id>/reaction", methods=["PUT"])
 async def sessions_message_reaction(session_id: str, message_id: str):
-    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person.
+    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person. With ``words``
+    (``text``, and ``nth``, which of the places where it stands) on these words of a partner's message.
 
     Whoever may write in the chat may do it. It stands there at once; the partner is told a little later.
     On a message of an ended topic too, which it does not bring back.
@@ -15469,7 +15552,9 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     payload = request.json
     if not isinstance(payload, dict) or "emoji" not in payload:
         return jsonify({"error": "emoji is required"}), 400
-    wished, seen = payload["emoji"], payload.get("revision")
+    wished, seen, words = payload["emoji"], payload.get("revision"), payload.get("words")
+    if words is not None and not (isinstance(words, dict) and isinstance(words.get("text"), str) and type(words.get("nth")) is int):
+        return jsonify({"error": "words need text and nth"}), 400
     emoji = known(wished) if wished is not None else None
     if wished is not None and emoji is None:
         return _coded_error_response("unknown_emoji", "This emoji cannot be put on a message.", 400)
@@ -15499,7 +15584,13 @@ async def sessions_message_reaction(session_id: str, message_id: str):
                 metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
                 speaker = {"scope_id": answers["scope_id"], "author_id": author_id, "metadata": metadata,
                            "steer": _steer_session_messages_enabled()}
-            changed = reactions.put(conn, where, session_id, message_id, message_reactions.person(authorization), emoji, speaker=speaker)
+            who = message_reactions.person(authorization)
+            if words is None:
+                changed = reactions.put(conn, where, session_id, message_id, who, emoji, speaker=speaker)
+            elif target["author"] != "agent":
+                return None
+            else:
+                changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
         with engine.connect() as conn:
             return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed
 
@@ -15514,13 +15605,16 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
     row, changed = done
+    if changed is None:
+        return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
         _reaction_teller.wake()
         try:
             broker.publish("message.updated", row)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
-    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "reactions_count": row.get("reactions_count", 0)})
+    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],
+                    "reactions_count": row.get("reactions_count", 0)})
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
@@ -15575,6 +15669,7 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata.pop('answers_message', None)
     incoming_metadata.pop('_answer_reference', None)
     incoming_metadata.pop(revision_replies.FACTS, None)
+    incoming_metadata.pop(message_reactions.TICKED, None)
     held = incoming_metadata.pop('held_revision', None)
     payload['metadata'] = incoming_metadata
     try:
@@ -15760,9 +15855,13 @@ async def sessions_messages_create(session_id: str):
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer, quota_wake, message_kind, reopened
 
+        from dataclasses import replace
+
+        from core import reactions
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+        from storage.optional_step import StepFailed, optional_step
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
@@ -15928,10 +16027,24 @@ async def sessions_messages_create(session_id: str):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
+                ticked, bind = [], None
+                try:
+                    with optional_step(conn):  # Nothing about an emoji keeps his words back.
+                        ticked, bind = reactions.along(conn, session_id, message_reactions.person(authorization))
+                except StepFailed:
+                    logger.warning("Could not tell of the emojis with the words", exc_info=True)
+                if ticked:
+                    envelope = replace(envelope, metadata={**(envelope.metadata or {}), message_reactions.TICKED: ticked})
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
                     admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
+                if ticked and row["id"] == delivery_id:
+                    try:
+                        with optional_step(conn):
+                            bind(delivery_id)
+                    except StepFailed:
+                        logger.warning("Emojis told with the words are still owed", exc_info=True)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)
@@ -16988,7 +17101,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
-        if data.pop('reactions', None) is not None:
+        if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
             with _projects_engine().connect() as conn:
                 message_reactions.attach(conn, [data], context)
@@ -17459,7 +17572,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         )
                     frame = f"event: {event_type}\ndata: {payload}\n\n"
                     await check()
-                    yield frame
+                    yield event_chunk(frame)
                 except asyncio.TimeoutError:
                     # Nothing to forward. Loop round so the heartbeat is emitted
                     # by the one branch that owns it, after a fresh auth check.
@@ -17546,6 +17659,10 @@ def inbox_list():
         )
         span.rows = len(result.get("sessions") or ())
         result["unread_by_session"] = per_session
+        result["seen_by_session"] = messages_service.seen_by_session(
+            conn, topics=topics, scope_ids=accessible_scope_ids,
+            include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
+        )
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
         category_counts = split_unread_counts(
@@ -17858,14 +17975,26 @@ def _show_page_accept_quality(accept: str, target: str) -> float:
     return best_quality
 
 
-def _show_page_accepts_html() -> bool:
-    """Choose HTML only when it is preferred and explicitly acceptable."""
-    accept = request.headers.get("Accept", "").strip()
-    if not accept:
+def _wants_page(conn: HTTPConnection, *, form_post: bool = False) -> bool:
+    """Negotiate a representation, never identity, access or session renewal."""
+    method = conn.scope['method']
+    if method not in {'GET', 'HEAD'} and not (form_post and method == 'POST'):
         return False
-    html_quality = _show_page_accept_quality(accept, "text/html")
-    json_quality = _show_page_accept_quality(accept, "application/json")
-    return html_quality > 0.0 and html_quality > json_quality
+    conn.state.varies_page = True
+    accept = ','.join(conn.headers.getlist('accept')).strip()
+    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
+    quality = _show_page_accept_quality(accept, 'text/html')
+    if 'text/html' in media or 'application/xhtml+xml' in media:
+        if 'application/xhtml+xml' in media and 'text/html' not in media:
+            quality = _show_page_accept_quality(accept, 'application/xhtml+xml')
+        return (quality > 0 and not _show_page_accepts_markdown_value(accept)
+                and ('application/json' not in media or quality > _show_page_accept_quality(accept, 'application/json')))
+    if accept and (media != {'*/*'} or not quality):
+        return False
+    dest = conn.headers.get('sec-fetch-dest', '').strip().lower()
+    if dest:
+        return dest in {'document', 'iframe'}
+    return conn.headers.get('sec-fetch-mode', '').strip().lower() == 'navigate'
 
 
 def _show_page_accepts_markdown_value(accept: str) -> bool:
@@ -17997,12 +18126,17 @@ def _show_page_not_found_html_response():
 
 
 def _show_page_not_found_response():
-    if (
-        request.method in {"GET", "HEAD"}
-        and _show_page_accepts_html()
-    ):
-        return _show_page_not_found_html_response()
-    return jsonify({"error": "not_found"}), 404
+    if _wants_page(request._request):
+        response = _show_page_not_found_html_response()
+    else:
+        response = _show_page_file_not_found_response()
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Accept, Sec-Fetch-Dest, Sec-Fetch-Mode"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.method == "HEAD":
+        response.body = b""
+    return response
 
 
 def _show_page_access_denied_html_response(*, include_back_link: bool = True):
@@ -18041,10 +18175,7 @@ def _show_page_access_denied_html_response(*, include_back_link: bool = True):
 
 
 def _show_page_access_denied_response(*, include_back_link: bool = True):
-    if (
-        request.method in {"GET", "HEAD"}
-        and _show_page_accepts_html()
-    ):
+    if _wants_page(request._request):
         return _show_page_access_denied_html_response(include_back_link=include_back_link)
     response = jsonify({"error": "show_access_forbidden"})
     response.status_code = 403
@@ -18115,16 +18246,11 @@ def _is_show_page_spa_route_request(asset_path: str, starlette_request: FastAPIR
     relative = _decode_show_page_asset_path(asset_path)
     if relative in {"", "index.html"}:
         return True
-    accept = starlette_request.headers.get("accept", "")
-    if "text/html" not in accept.lower():
-        if not _show_page_accepts_markdown_value(accept):
-            return False
-        if _is_show_page_non_document_path(relative):
-            return False
-    segments = [segment for segment in relative.split("/") if segment]
-    if not segments or segments[0] in {"api", "__show"}:
-        return False
-    return True
+    accept = starlette_request.headers.get('accept', '')
+    if _is_show_page_non_document_path(relative):
+        # Keep the existing explicit-HTML behavior for asset URLs, not a new metadata fallback.
+        return relative.strip('/').partition('/')[0] not in {'api', '__show'} and 'text/html' in accept.lower()
+    return _show_page_accepts_markdown_value(accept) or _wants_page(starlette_request)
 
 
 def _is_public_show_page_document_candidate(
@@ -19327,10 +19453,10 @@ async def _show_events_stream(
         finally:
             broker.unsubscribe(sub_id)
 
-    def _sse_frame(event_type: str, data: Any) -> str:
+    def _sse_frame(event_type: str, data: Any) -> str | bytes:
         event_id = data.get("id") if isinstance(data, dict) else None
         prefix = f"id: {event_id}\n" if isinstance(event_id, str) and event_id else ""
-        return f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        return event_chunk(f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n")
 
     async def check_accept():
         try:
@@ -19436,7 +19562,7 @@ async def show_runtime_vendor_asset(vendor_path: str):
     session routes. Vendor files never use dot-prefixed segments, so reject them all.
     """
     if _is_show_page_dot_path(vendor_path):
-        return FastAPIResponse(status_code=404)
+        return _show_page_not_found_response()
     runtime_path = f"{_SHOW_RUNTIME_VENDOR_PREFIX}/{quote(vendor_path, safe='/@:-._~')}"
     if request._request.url.query:
         runtime_path = f"{runtime_path}?{request._request.url.query}"
@@ -19452,6 +19578,8 @@ async def show_runtime_vendor_asset(vendor_path: str):
         )
     except ShowRuntimeUnavailableError as exc:
         return _show_page_runtime_unavailable_response(exc.reason)
+    if proxied.status_code == 404 and not proxied.headers.get("content-type"):
+        return _show_page_not_found_response()
     response_headers = {
         key: value
         for key, value in proxied.headers.items()
@@ -19740,6 +19868,7 @@ async def _show_page_runtime_response(
         get_show_runtime_manager,
     )
 
+    starlette_request.state.show_session = session_id
     session_part = quote(session_id, safe="")
 
     def runtime_app_path(relative_asset_path: str) -> str:
@@ -19752,15 +19881,13 @@ async def _show_page_runtime_response(
         return path
 
     forwarded_headers = _show_runtime_forwarded_headers(starlette_request.headers)
-    history_route_candidate = (
-        not _is_show_page_entry_asset(asset_path)
-        and not _is_show_page_non_document_path(asset_path)
-        and _is_show_page_spa_route_request(asset_path, starlette_request)
-    )
-    served_entry_fallback = history_route_candidate and not _show_page_runtime_asset_exists(
-        session_id,
-        asset_path,
-    )
+    # Files retain their own cache policy. Only history fallback depends on document negotiation.
+    history_path = (starlette_request.method in {'GET', 'HEAD'} and not _is_show_page_entry_asset(asset_path)
+                    and not _is_show_page_non_document_path(asset_path))
+    if history_path and await asyncio.to_thread(_show_page_runtime_asset_exists, session_id, asset_path):
+        history_path = False
+        starlette_request.state.varies_page = False
+    served_entry_fallback = history_path and _is_show_page_spa_route_request(asset_path, starlette_request)
     runtime_path = runtime_app_path("" if served_entry_fallback else asset_path)
     context = ShowRuntimeContext.SHARED if external_prefix else ShowRuntimeContext.PRIVATE
     envelope = ShowRuntimeProtocolEnvelope(context)
@@ -19787,20 +19914,12 @@ async def _show_page_runtime_response(
         **request_options,
     )
     proxy_duration_ms = int((time.monotonic() - request_started) * 1000)
-    if (
-        proxy_duration_ms >= SHOW_RUNTIME_SLOW_REQUEST_MS
-        or _is_show_page_entry_asset(asset_path)
-        or served_entry_fallback
-    ):
-        logger.info(
-            "Show Runtime proxy %s %s session=%s asset=%s status=%s duration_ms=%s",
-            starlette_request.method,
-            runtime_path.split("?", 1)[0],
-            session_id,
-            asset_path or "<entry>",
-            proxied.status_code,
-            proxy_duration_ms,
-        )
+    if proxy_duration_ms >= SHOW_RUNTIME_SLOW_REQUEST_MS and _is_show_page_non_document_path(asset_path):
+        logger.info("Show Runtime proxy %s %s session=%s asset=%s status=%s duration_ms=%s",
+                    starlette_request.method, runtime_path.split("?", 1)[0], session_id, asset_path,
+                    proxied.status_code, proxy_duration_ms)
+    if proxied.status_code == 404 and not proxied.headers.get("content-type"):
+        return _show_page_not_found_response()
     response_headers = {
         key: value
         for key, value in proxied.headers.items()
@@ -20717,7 +20836,7 @@ async def serve_private_show_page(session_id, asset_path):
     ):
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
-        return _show_page_file_not_found_response()
+        return _show_page_not_found_response()
     show_author = _show_request_author()
     can_annotate = _show_annotation_capability(
         author=show_author,
@@ -20805,7 +20924,7 @@ def _show_identity_error_response(error: str, status: int):
 
 def _show_identity_not_found_response():
     """Hide whether a share exists when identity admission is denied."""
-    if _show_page_accepts_html():
+    if _wants_page(request._request, form_post=True):
         return _show_page_not_found_html_response()
     response = jsonify({"error": "not_found"})
     response.status_code = 404
@@ -20908,11 +21027,7 @@ def _with_limited_show_policy(response: Response) -> Response:
 
 
 def _show_limited_not_found_response():
-    result = _show_page_not_found_response()
-    if isinstance(result, tuple):
-        response, status = result
-        return _with_limited_show_policy(response), status
-    return _with_limited_show_policy(result)
+    return _with_limited_show_policy(_show_page_not_found_response())
 
 
 @app.route("/auth/show-identity/callback", methods=["POST"])
@@ -21267,7 +21382,7 @@ async def serve_public_show_page(share_id, asset_path):
                     authenticated_context is not None
                     and admission_navigation_method
                     and is_spa_navigation
-                    and (_show_page_accepts_html() or markdown_requested)
+                    and (markdown_requested or _wants_page(request._request))
                 ):
                     if not _show_limited_viewer_is_allowed(
                         authenticated_context,
@@ -21349,7 +21464,7 @@ async def serve_public_show_page(share_id, asset_path):
     if runtime_path_denied:
         if markdown_requested:
             return _show_page_markdown_error_response("session_unknown", 404)
-        return _show_page_file_not_found_response()
+        return _show_page_not_found_response()
     if markdown_requested:
         return await _show_page_markdown_runtime_response(
             page.session_id,

@@ -9,9 +9,10 @@ from sqlite3 import Error as SQLiteError
 from anyio import CancelScope
 from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import StreamingResponse
 
 from core import browser_channel_runtime, device_channel_release
+from core.json_response import JSONResponse, event_chunk
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
@@ -72,7 +73,7 @@ async def _events(service, ticket):
 
 
 def _frame(data):
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return event_chunk(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 def _text(data, key):

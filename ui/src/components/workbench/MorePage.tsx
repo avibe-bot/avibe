@@ -33,7 +33,7 @@ export const MoreAppearanceSection: React.FC = () => {
       <div className="flex items-center gap-3 px-4 py-3">
         <span className="flex-1 text-sm font-medium">{t('more.appearance')}</span>
         <ThemeToggle />
-        <LanguageSwitcher openUpward />
+        <LanguageSwitcher />
       </div>
     </div>
   );

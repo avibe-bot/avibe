@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 from functools import partial
 import hashlib
 import json
 import os
 import socket
 import stat
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -445,6 +447,83 @@ def test_ordered_publication_retries_same_payload_and_preserves_receipt(paired_c
         identity.register_browser_identity(generation=lifetime, publish_sequence=2, loopback_port=19112)
     assert calls[1:] == [{**calls[0], "publish_sequence": 2, "loopback_port": 19112}] * 2
     assert identity._key_path().read_bytes() == receipt
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="Directory sync fault injection needs POSIX")
+@pytest.mark.parametrize("failure", [
+    "unsupported", "directory_open", "directory_sync",
+    pytest.param("drive_flush", marks=pytest.mark.skipif(sys.platform != "darwin", reason="Darwin full sync")),
+])
+def test_unconfirmed_pending_marker_never_sends_a_put(paired_config, monkeypatch, failure, tmp_path):
+    from storage import browser_publication
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
+    calls = []
+
+    def put(_config, method, suffix, fields, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.append(fields)
+        return {"binding_id": "publication-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", put)
+    identity.register_browser_identity(generation=lifetime, publish_sequence=1)
+    receipt = identity._key_path().read_bytes()
+    calls.clear()
+    pending = browser_publication._attempt_path(lifetime.scope)
+    assert pending.is_relative_to(tmp_path) and not pending.exists()
+
+    faults_seen = []
+
+    def fail():
+        faults_seen.append(failure)
+        raise OSError(errno.EIO, "synthetic pending directory durability failure")
+
+    with monkeypatch.context() as faults:
+        if failure == "unsupported":
+            faults.delattr(os, "O_DIRECTORY")
+        elif failure == "directory_open":
+            original_open = os.open
+
+            def open_file(path, flags, *args, **kwargs):
+                if flags & os.O_DIRECTORY and Path(path) == pending.parent and pending.exists():
+                    fail()
+                return original_open(path, flags, *args, **kwargs)
+
+            faults.setattr(os, "open", open_file)
+        elif failure == "directory_sync":
+            original_fsync = os.fsync
+
+            def sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode) and pending.exists():
+                    fail()
+                original_fsync(fd)
+
+            faults.setattr(os, "fsync", sync)
+        else:
+            import fcntl
+
+            original_fcntl = fcntl.fcntl
+
+            def flush(fd, command, *args):
+                if command == fcntl.F_FULLFSYNC and stat.S_ISDIR(os.fstat(fd).st_mode) and pending.exists():
+                    fail()
+                return original_fcntl(fd, command, *args)
+
+            faults.setattr(fcntl, "fcntl", flush)
+        with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+            identity.register_browser_identity(generation=lifetime, publish_sequence=2)
+    assert faults_seen == ([] if failure == "unsupported" else [failure])
+    assert not calls and identity._key_path().read_bytes() == receipt
+    assert pending.is_file()
+    successor = device_channel_release.start_browser_controller()
+    with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+        identity.register_browser_identity(generation=successor, publish_sequence=1)
+    assert not calls and identity._key_path().read_bytes() == receipt
 
 
 @pytest.mark.parametrize("rebind_on_server", [False, True])
