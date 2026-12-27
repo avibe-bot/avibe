@@ -42,8 +42,8 @@ if sys.argv[1] == "compare":
         for before, after in zip(side["clock"], side["clock"][1:]):
             if None not in (before[1], after[1]) and before[1] > after[1]:
                 print(f"    {which}, by the clock otherwise than in the memory: {before} / {after}")
-        receipt = next(n for n, row in enumerate(side["clock"]) if "ended without writing back" in row[4])
-        print(f"    {which}, around the receipt by the clock: " + " | ".join(str(row) for row in side["clock"][max(0, receipt - 2):receipt + 3]))
+        print(f"    {which}, around the receipt by the clock: " + " | ".join(
+            str(row) for n, row in enumerate(side["clock"]) if any("[The dispatched Turn ended" in near[4] for near in side["clock"][max(0, n - 2):n + 3])))
     for name in old["pages"]:
         must(old["pages"][name] == new["pages"][name], f"the page reads the same: {name}" + ("" if old["pages"][name] == new["pages"][name] else f"\n    old {json.dumps(old['pages'][name])[:900]}\n    new {json.dumps(new['pages'][name])[:900]}"))
     must(old["numbers"] == new["numbers"] == 0, f"no message of an ordinary chat has a number: {old['numbers']}, {new['numbers']}")
