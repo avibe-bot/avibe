@@ -70,6 +70,11 @@ export const PointerSortableList: React.FC<{
   const sensors = usePointerSortableSensors();
   const ids = useSortableItems(items);
   const [activeId, setActiveId] = React.useState<string | null>(null);
+  // Detached off-DOM portal target so dnd-kit's built-in live region never adds a
+  // second status announcer to the document alongside the dialog's own live region.
+  const [detachedAccessibility] = React.useState<HTMLDivElement | undefined>(() => (
+    typeof document !== 'undefined' ? document.createElement('div') : undefined
+  ));
   const dragCursor = useWindowDragCursor(cancelActivePointerSensors);
 
   React.useEffect(() => () => {
@@ -82,7 +87,7 @@ export const PointerSortableList: React.FC<{
       collisionDetection={closestCenter}
       modifiers={[verticalOnly]}
       accessibility={{
-        container: typeof document !== 'undefined' ? document.body : undefined,
+        container: detachedAccessibility,
         announcements: SILENT_DND_ANNOUNCEMENTS,
         screenReaderInstructions: { draggable: '' },
         restoreFocus: false,

@@ -298,8 +298,9 @@ describe('Model Hub dialogs pointer drag integration', () => {
     dropMouse(1);
     expect(screen.getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(false);
     expect(screen.getByRole('button', { name: 'Cancel changes' }).hasAttribute('disabled')).toBe(false);
-    const names = [...document.querySelectorAll('.model-hub-route-hop-name')].map((el) => el.textContent);
+    const names = [...document.querySelectorAll('[role="dialog"] .model-hub-route-list .model-hub-route-hop-name')].map((el) => el.textContent);
     expect(names).toEqual(['Beta', 'Alpha']);
+    await waitFor(() => expect(document.querySelector('.model-hub-drag-overlay')).toBeNull());
   });
 
   it('RouteChainDialog marks a single-hop handle aria-disabled so it shows no hand and cannot drag', async () => {
@@ -390,8 +391,9 @@ describe('Model Hub dialogs pointer drag integration', () => {
     dropMouse(2);
     expect(saveButton.hasAttribute('disabled')).toBe(false);
     expect(put).not.toHaveBeenCalled();
-    const names = [...document.querySelectorAll('.model-hub-order-row--ordered .model-hub-order-name')].map((el) => el.textContent);
+    const names = [...document.querySelectorAll('[role="dialog"] .model-hub-order-row--ordered .model-hub-order-name')].map((el) => el.textContent);
     expect(names).toEqual(['Backup', 'Third', 'Primary']);
+    await waitFor(() => expect(document.querySelector('.model-hub-drag-overlay')).toBeNull());
   });
 
   it('BackendModelCatalogDialog disables dragging for a single movable model, while saving, and leaves locked rows without a handle', async () => {
