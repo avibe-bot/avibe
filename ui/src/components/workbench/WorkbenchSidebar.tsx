@@ -1014,6 +1014,7 @@ const SidebarInboxControl: React.FC<{
     markRead,
     markAllRead,
     unreadBySession,
+    categoryBySession,
   } = useWorkbenchInbox({
     feed: surfaceActive,
   });
@@ -1130,6 +1131,7 @@ const SidebarInboxControl: React.FC<{
         <InboxHoverPopover
           sessions={inboxSessions}
           unreadBySession={unreadBySession}
+          categoryBySession={categoryBySession}
           unreadSessions={unreadSessions}
           totalUnread={totalUnread}
           pendingRequests={waitingRequests}

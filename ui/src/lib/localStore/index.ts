@@ -25,7 +25,7 @@
 
 import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
-import { isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
+import { BOT_SESSION_ID_PREFIX, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
@@ -1244,12 +1244,42 @@ export function applyLocalStoreSessionActivity(data: SessionActivity): void {
 }
 
 /** Patch a cached session's route fields immediately (e.g. after saving partner
- *  settings on this device) so "Open conversation" paints the new route at 0ms. */
+ *  settings on this device) so "Open conversation" and every cached topic of
+ *  that partner paint the new route at 0ms. */
 export function patchLocalStoreSessionRoute(
   sessionId: string,
   route: { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null; speed?: SessionSpeed },
 ): void {
+  if (isBotSessionId(sessionId)) {
+    void writePartnerRoutePatch(sessionId.slice(BOT_SESSION_ID_PREFIX.length), route);
+    return;
+  }
   void writeStoredSessionPatch(sessionId, route);
+}
+
+/** Clear stale cached route fields for a partner (or every partner when no
+ *  handle is named) after ``bots.changed`` so neither its main chat nor any of
+ *  its cached topics paints an old model first. */
+export function applyLocalStoreBotsChanged(handle?: string): void {
+  const normalized = typeof handle === 'string' && handle.trim() ? handle.trim() : undefined;
+  void writePartnerRoutePatch(normalized, {
+    agent_name: null,
+    model: null,
+    reasoning_effort: null,
+    speed: null,
+  });
+}
+
+function matchesPartnerSession(
+  sessionId: string,
+  row: WorkbenchSession | null | undefined,
+  handle?: string,
+): boolean {
+  if (!handle) {
+    return isBotSessionId(sessionId) || row?.visibility === 'topic' || Boolean(row?.partner);
+  }
+  const partnerSessionId = `${BOT_SESSION_ID_PREFIX}${handle}`;
+  return sessionId === partnerSessionId || row?.partner === handle || row?.person_id === partnerSessionId;
 }
 
 function applyHotSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): void {
@@ -1263,21 +1293,58 @@ async function patchStoredSession(sessionId: string, data: SessionActivity): Pro
   const patch: Partial<WorkbenchSession> = {};
   if (typeof data.pinned === 'boolean') patch.pinned = data.pinned;
   if (Object.prototype.hasOwnProperty.call(data, 'title')) patch.title = data.title ?? null;
-  if (data.visibility === 'foreground' || data.visibility === 'system') patch.visibility = data.visibility;
+  if (data.visibility === 'foreground' || data.visibility === 'system' || data.visibility === 'topic') {
+    patch.visibility = data.visibility;
+  }
   const hasModel = Object.prototype.hasOwnProperty.call(data, 'model');
   const hasEffort = Object.prototype.hasOwnProperty.call(data, 'reasoning_effort');
   const hasSpeed = Object.prototype.hasOwnProperty.call(data, 'speed');
-  if (hasModel) patch.model = data.model ?? null;
-  if (hasEffort) patch.reasoning_effort = data.reasoning_effort ?? null;
-  if (hasSpeed) patch.speed = data.speed ?? null;
+  const routePatch: Partial<WorkbenchSession> = {};
+  if (hasModel) routePatch.model = data.model ?? null;
+  if (hasEffort) routePatch.reasoning_effort = data.reasoning_effort ?? null;
+  if (hasSpeed) routePatch.speed = data.speed ?? null;
   if (!hasModel && !hasEffort && !hasSpeed && isBotSessionId(sessionId)) {
-    patch.agent_name = null;
-    patch.model = null;
-    patch.reasoning_effort = null;
-    patch.speed = null;
+    routePatch.agent_name = null;
+    routePatch.model = null;
+    routePatch.reasoning_effort = null;
+    routePatch.speed = null;
   }
-  if (Object.keys(patch).length === 0) return;
-  await writeStoredSessionPatch(sessionId, patch);
+  if (isBotSessionId(sessionId) && Object.keys(routePatch).length > 0) {
+    const handle = sessionId.slice(BOT_SESSION_ID_PREFIX.length);
+    if (Object.keys(patch).length > 0) await writeStoredSessionPatch(sessionId, patch);
+    await writePartnerRoutePatch(handle, routePatch);
+    return;
+  }
+  const combined = { ...patch, ...routePatch };
+  if (Object.keys(combined).length === 0) return;
+  await writeStoredSessionPatch(sessionId, combined);
+}
+
+async function writePartnerRoutePatch(
+  handle: string | undefined,
+  patch: Partial<WorkbenchSession>,
+): Promise<void> {
+  for (const [id, entry] of hot) {
+    if (matchesPartnerSession(id, entry.session, handle)) applyHotSessionPatch(id, patch);
+  }
+  const anchorId = handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : MAIN_BOT_SESSION_ID;
+  const ticket = ticketFor(anchorId, Date.now());
+  const writer = await writerFor(ticket);
+  if (!writer) return;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const updatedIds: string[] = [];
+  await transact('readwrite', [META, SESSIONS], async (tx) => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const all = await settle(sessions.getAll() as IDBRequest<StoredSession[]>);
+    for (const stored of all) {
+      if (!stored?.row || stored.observedAt > ticket.observedAt) continue;
+      if (!matchesPartnerSession(stored.id, stored.row, handle)) continue;
+      sessions.put({ ...stored, row: { ...stored.row, ...patch }, observedAt: ticket.observedAt } satisfies StoredSession);
+      updatedIds.push(stored.id);
+    }
+  });
+  for (const id of updatedIds) refreshHot(id);
 }
 
 async function writeStoredSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): Promise<void> {

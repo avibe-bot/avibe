@@ -179,3 +179,97 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
     assert event["badge_total"] == 1
     with engine.connect() as conn:
         assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 1
+
+
+def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
+    """Partner topics carry server-declared ``category_by_session`` = 'bot' across API and SSE."""
+    from core.bots import BotService
+    from core.notification_preferences import set_notification_preferences
+    from storage import messages_service
+    from storage.db import create_sqlite_engine
+    from storage.models import agent_sessions
+    from storage.projects_service import create_project
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.sse_broker import broker
+    from vibe.ui_server import app
+
+    with BotService() as service:
+        service.ensure_main_bot()
+        cso = service.create_bot(display_name="CSO", handle="cso")
+
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        project_dir = isolated_state / "project"
+        project_dir.mkdir()
+        project = create_project(conn, str(project_dir), display_name="Project")
+        _seed_ordinary_session(conn, "ordinary", project["scope_id"])
+        now = messages_service._utc_now_iso()
+        conn.execute(
+            agent_sessions.insert().values(
+                id="top_parity_1",
+                scope_id=project["scope_id"],
+                agent_backend="vibey",
+                agent_variant="default",
+                session_anchor="anchor_top_parity_1",
+                native_session_id="",
+                title="Audit topic",
+                status="active",
+                visibility="topic",
+                metadata_json=json.dumps({"partner": "cso", "partner_agent_id": cso.agent_id}),
+                created_at=now,
+                updated_at=now,
+                last_active_at=now,
+            )
+        )
+        for index in range(2):
+            messages_service.append(
+                conn,
+                scope_id=project["scope_id"],
+                session_id="top_parity_1",
+                platform="avibe",
+                author="agent",
+                source="agent",
+                message_type="result",
+                text=f"topic reply {index}",
+            )
+        messages_service.append(
+            conn,
+            scope_id=project["scope_id"],
+            session_id="ordinary",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="ordinary reply",
+        )
+    engine.dispose()
+
+    read_events = []
+    monkeypatch.setattr(broker, "publish", lambda topic, payload: read_events.append((topic, payload)))
+    monkeypatch.setattr("core.web_push_notifications.schedule_badge_reconciliation", lambda *_args: None)
+
+    client = app.test_client()
+    set_notification_preferences("local", {"enabled": True, "bots": True, "sessions": False})
+    bots_only = client.get("/api/inbox?platform=avibe", base_url="http://127.0.0.1:5123").get_json()
+    assert bots_only["category_by_session"] == {"top_parity_1": "bot", "ordinary": "session"}
+    assert bots_only["unread_by_category"] == {"bot": 2, "session": 1}
+    assert bots_only["badge_total"] == 2
+    rows_by_id = {row["session_id"]: row for row in bots_only["sessions"]}
+    assert rows_by_id["top_parity_1"]["category"] == "bot"
+    assert rows_by_id["ordinary"]["category"] == "session"
+
+    set_notification_preferences("local", {"enabled": True, "bots": False, "sessions": True})
+    sessions_only = client.get("/api/inbox?platform=avibe", base_url="http://127.0.0.1:5123").get_json()
+    assert sessions_only["category_by_session"] == {"top_parity_1": "bot", "ordinary": "session"}
+    assert sessions_only["badge_total"] == 1
+
+    response = client.post(
+        "/api/sessions/ordinary/mark-read",
+        json={},
+        base_url="http://127.0.0.1:5123",
+        headers=csrf_headers(client, "http://127.0.0.1:5123"),
+    )
+    assert response.status_code == 200
+    assert response.get_json()["category_by_session"] == {"top_parity_1": "bot"}
+    [event] = [payload for topic, payload in read_events if topic == "inbox.unread.changed"]
+    assert event["category_by_session"] == {"top_parity_1": "bot"}

@@ -1070,6 +1070,48 @@ describe('ArchivedChatsPage (/archived)', () => {
     expect(removedRow.querySelector('img, svg')).toBeNull();
   });
 
+  it('offers inline Bring back on restorable ordinary chats and ended topics without navigating', async () => {
+    const restoreSession = vi.fn().mockResolvedValue({ id: 'top_ended', status: 'active' });
+    const api = {
+      listArchivedChats: vi.fn().mockResolvedValue({
+        total: 3,
+        rows: [
+          row({ id: 'top_ended', title: '已结束话题', partner: 'product', restorable: true }),
+          row({ id: 'ses_restorable', title: '普通归档', restorable: true }),
+          row({ id: 'top_locked', title: '不可找回', restorable: false }),
+        ],
+        next: null,
+      }),
+      restoreSession,
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={api}>
+          <MemoryRouter initialEntries={['/archived']}>
+            <Routes>
+              <Route path="/archived" element={<ArchivedChatsPage />} />
+              <Route path="/chat/:id" element={<div data-testid="navigated-chat">chat</div>} />
+            </Routes>
+          </MemoryRouter>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('已结束话题')).toBeTruthy());
+    const topicRestoreBtn = document.querySelector<HTMLButtonElement>('[data-archived-restore="top_ended"]');
+    const chatRestoreBtn = document.querySelector<HTMLButtonElement>('[data-archived-restore="ses_restorable"]');
+    expect(topicRestoreBtn?.textContent).toContain('找回');
+    expect(chatRestoreBtn?.textContent).toContain('找回');
+    expect(document.querySelector('[data-archived-restore="top_locked"]')).toBeNull();
+
+    fireEvent.click(topicRestoreBtn!);
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledExactlyOnceWith('top_ended'));
+    await waitFor(() => expect(screen.queryByText('已结束话题')).toBeNull());
+    expect(screen.queryByTestId('navigated-chat')).toBeNull();
+  });
+
   it('Finding H: keeps the Project as small word while partner roster is not listed yet, and drops it once listed confirms removal', async () => {
     const baseBots: BotsState = {
       enabled: true,

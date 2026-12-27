@@ -448,6 +448,7 @@ export const ChatPage: React.FC = () => {
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
   const endedTopic = isEndedTopic(session);
+  const endedTopicRef = useLatestRef(endedTopic);
   const closed = readOnly && !endedTopic;
   const writable = canChat && !closed;
   // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
@@ -1399,7 +1400,11 @@ export const ChatPage: React.FC = () => {
   sessionIdRef.current = sessionId;
   // A room of a partner shows its own words, but the work, the queue and the model are the partner's:
   // their events carry the id of its Session.
-  const personIdRef = useLatestRef(session?.id === sessionId ? session?.person_id ?? sessionId : sessionId);
+  const personIdRef = useLatestRef(
+    session?.id === sessionId
+      ? session?.person_id ?? (session?.partner ? `${BOT_SESSION_ID_PREFIX}${session.partner}` : sessionId)
+      : sessionId,
+  );
   // Until the row of a topic is here the page cannot tell whose it is. Whom else it was told of since it asked is kept:
   // if that is its partner, the answer may be older than what was told (see ``refresh``).
   const toldOfOthersRef = useRef(new Set<string>());
@@ -1461,12 +1466,16 @@ export const ChatPage: React.FC = () => {
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
-    const bot = isBotSessionId(id) ? botForSession(id) : undefined;
+    const bot = inboxRow?.partner
+      ? botForHandle(inboxRow.partner)
+      : isBotSessionId(id)
+        ? botForSession(id)
+        : undefined;
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
-      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
+      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null, bot?.session_id ?? null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
-  }, [inboxRef, getProjectsTree, botForSession]);
+  }, [inboxRef, getProjectsTree, botForHandle, botForSession]);
   const unpaintChatSnapshot = useCallback((rows: ReadonlySet<WorkbenchMessage>) => {
     setMessages((prev) => prev.filter((row) => !rows.has(row)));
     setOlderCursor(null);
@@ -2935,6 +2944,9 @@ export const ChatPage: React.FC = () => {
       void refreshQueue();
       void syncTurnState({ quiet: true });
     },
+    onError: (message) => {
+      if (endedTopicRef.current) showToast(message, 'error');
+    },
   });
 
   const hasSessionId = Boolean(sessionId);
@@ -3216,9 +3228,13 @@ export const ChatPage: React.FC = () => {
       onConnected: catchUpAfterGap,
       onBotsChanged: ({ handle }) => {
         const currentSessionId = sessionIdRef.current;
-        if (!currentSessionId || !isBotSessionId(currentSessionId)) return;
+        if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;
-        if (handle && currentSessionId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        const personId = personIdRef.current;
+        if (!personId || !isBotSessionId(personId)) return;
+        if (handle && personId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        sessionRowRefreshGateRef.current.invalidate();
+        void workbenchEventsCallbacksRef.current.refreshSessionRow();
         void workbenchEventsCallbacksRef.current.reconcile();
       },
       onAuthorizationChanged: (data) => {
@@ -5435,6 +5451,8 @@ export const ChatPage: React.FC = () => {
           onOpenContextRewrite={canUseContextRewrite ? openContextRewrite : undefined}
           onStop={canStop ? stopMessage : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
+          onRestoreTopic={endedTopic && archivedRestore.canRestore ? () => void archivedRestore.restore() : undefined}
+          restoringTopic={archivedRestore.restoring}
           titleFieldRef={titleFieldRef}
         />
 
@@ -5596,10 +5614,10 @@ export const ChatPage: React.FC = () => {
         {readOnlyReason === 'archived' && !endedTopic ? (
           <ArchivedChatBar
             topic={partnerTopic}
-            canRestore={archivedRestore.canRestore && !partnerTopic}
+            canRestore={archivedRestore.canRestore}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}
-            projectArchived={archivedRestore.projectArchived || partnerTopic}
+            projectArchived={archivedRestore.projectArchived}
             projectName={archivedRestore.projectName}
             refused={archivedRestore.refused}
             notFound={archivedRestore.notFound}

@@ -147,7 +147,7 @@ export const derivePetState = (inputs: PetStateInputs): PetState => {
  */
 export const conversationAgentWorking = (result: RunningAgentsResult): boolean =>
   result.ok === true
-  && result.agents.some((agent) => agent.state === 'active' && agent.visibility === 'foreground');
+  && result.agents.some((agent) => agent.state === 'active' && (agent.visibility === 'foreground' || agent.visibility === 'topic'));
 
 /**
  * What the avatar draws. The bound session's state wins; when it has nothing

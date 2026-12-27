@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
+import { ChevronDown, ChevronLeft, Loader2, RotateCw } from 'lucide-react';
 
+import { Button } from '@/components/ui/button';
 import { SkeletonShimmer } from '@/components/ui/skeleton';
 import { useApi, type ArchivedChatRow } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
+import { ToastContext } from '@/context/ToastContext';
 import {
   appShellScrollElement,
   holdArchivedForChatReturn,
@@ -71,6 +73,7 @@ export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
   const api = useApi();
   const { botForHandle, displayName, listed: botsListed } = useBots();
+  const toast = useContext(ToastContext);
   const navigate = useNavigate();
 
   const [rows, setRows] = useState<ArchivedChatRow[] | null>(null);
@@ -80,6 +83,8 @@ export function ArchivedChatsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
+  const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const restoringIdsRef = useRef(new Set<string>());
 
   const generationRef = useRef(0);
   const loadMoreGenRef = useRef(0);
@@ -338,6 +343,46 @@ export function ArchivedChatsPage() {
     holdArchivedForChatReturn(readAppShellScrollTop(appShellScrollElement()), loadedCountRef.current);
   }, []);
 
+  const handleRestoreRow = useCallback(
+    async (row: ArchivedChatRow) => {
+      if (typeof api.restoreSession !== 'function' || restoringIdsRef.current.has(row.id)) return;
+      restoringIdsRef.current.add(row.id);
+      setRestoringIds(new Set(restoringIdsRef.current));
+      try {
+        await api.restoreSession(row.id);
+        restoredAtSeqRef.current.set(row.id, readSeqRef.current);
+        setRows((prev) => {
+          if (!prev) return prev;
+          const next = prev.filter((item) => item.id !== row.id);
+          loadedCountRef.current = next.length;
+          rememberArchivedLoadedCount(next.length);
+          return next;
+        });
+      } catch (err) {
+        const code = (err as { code?: unknown } | null | undefined)?.code;
+        const status = (err as { status?: unknown } | null | undefined)?.status;
+        const projectName = row.project_name?.trim() || null;
+        const message =
+          code === 'project_archived'
+            ? projectName
+              ? t('chat.archived.projectArchived', { name: projectName })
+              : t('chat.archived.projectArchivedUnnamed')
+            : code === 'archive_unfinished'
+              ? t('chat.archived.archiveUnfinished')
+              : code === 'forbidden' || code === 'not_chat' || code === 'reserved_session'
+                ? t('chat.archived.cannotRestore')
+                : code === 'not_found' || status === 404
+                  ? t('chat.archived.notFound')
+                  : t('chat.archived.restoreFailed');
+        toast?.showToast(message, 'error');
+      } finally {
+        restoringIdsRef.current.delete(row.id);
+        setRestoringIds(new Set(restoringIdsRef.current));
+      }
+    },
+    [api, t, toast],
+  );
+
   const listRows = rows ?? [];
   const showSkeleton = loading && listRows.length === 0;
   const listFormatter = new Intl.ListFormat(i18n?.resolvedLanguage ?? i18n?.language ?? 'en', {
@@ -404,37 +449,57 @@ export function ArchivedChatsPage() {
                 (part): part is string => Boolean(part),
               ),
             );
+            const restoring = restoringIds.has(row.id);
+            const canRestore = row.restorable === true;
             return (
-              <Link
+              <div
                 key={row.id}
-                to={`/chat/${encodeURIComponent(row.id)}`}
-                state={{ archivedChat: row }}
-                data-archived-row={row.id}
-                aria-label={ariaLabel}
-                onClick={captureForChatReturn}
-                className="press press-surface flex min-h-[3.375rem] min-w-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash active:bg-wash-press"
+                className="flex min-w-0 items-center gap-1 rounded-lg transition-colors hover:bg-wash"
               >
-                {partnerBot && partnerName ? (
-                  <span aria-hidden="true" className="inline-grid size-6 shrink-0 place-items-center">
-                    <BotFace avatar={partnerBot.avatar} name={partnerName} size={24} inList />
-                  </span>
-                ) : null}
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
-                      {displayTitle}
-                    </span>
-                    <span className="shrink-0 text-scope-meta leading-4 text-muted">
-                      {relativeTime}
-                    </span>
-                  </span>
-                  {secondary ? (
-                    <span className="truncate text-scope-body leading-4 text-muted">
-                      {secondary}
+                <Link
+                  to={`/chat/${encodeURIComponent(row.id)}`}
+                  state={{ archivedChat: row }}
+                  data-archived-row={row.id}
+                  aria-label={ariaLabel}
+                  onClick={captureForChatReturn}
+                  className="press press-surface flex min-h-[3.375rem] min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-2 text-left active:bg-wash-press"
+                >
+                  {partnerBot && partnerName ? (
+                    <span aria-hidden="true" className="inline-grid size-6 shrink-0 place-items-center">
+                      <BotFace avatar={partnerBot.avatar} name={partnerName} size={24} inList />
                     </span>
                   ) : null}
-                </span>
-              </Link>
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+                        {displayTitle}
+                      </span>
+                      <span className="shrink-0 text-scope-meta leading-4 text-muted">
+                        {relativeTime}
+                      </span>
+                    </span>
+                    {secondary ? (
+                      <span className="truncate text-scope-body leading-4 text-muted">
+                        {secondary}
+                      </span>
+                    ) : null}
+                  </span>
+                </Link>
+                {canRestore ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-archived-restore={row.id}
+                    disabled={restoring}
+                    onClick={() => void handleRestoreRow(row)}
+                    className="mr-2 shrink-0"
+                  >
+                    {restoring ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : null}
+                    {t('chat.archived.restore')}
+                  </Button>
+                ) : null}
+              </div>
             );
           })}
 
