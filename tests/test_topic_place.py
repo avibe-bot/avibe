@@ -81,6 +81,29 @@ def test_an_input_the_model_never_got_has_told_it_nothing(topic):
     assert topic.hear(read=False) == topic.hear(read=False) == f"now in Project \"avibe\" ({topic.folder}/avibe)"
 
 
+def test_what_avibe_writes_into_the_memory_itself_has_told_nothing(topic):
+    """He moves the topic while it works, and stops it: that it was stopped stands in the memory, later than the move."""
+    from storage import messages_service
+
+    assert topic.hear() is None
+    topic.move("docs")
+    with topic.engine.begin() as conn:
+        row = messages_service.append(conn, scope_id=None, session_id=topic.sid, platform="avibe", author="harness", message_type="agent_initiated",
+                                      text="Stopped.", source="harness")
+        conn.execute(text("UPDATE messages SET id = 'stop:turn_0' WHERE id = :id"), {"id": row["id"]})
+    assert topic.hear() == f"now in Project \"docs\" ({topic.folder}/docs)" and topic.hear() is None
+
+
+def test_a_chat_from_before_deliveries_goes_by_when_it_was_written(topic):
+    assert topic.hear() is None
+    with topic.engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        conn.exec_driver_sql("DELETE FROM message_deliveries")
+    assert topic.hear(read=False) is None
+    topic.move("docs")
+    assert topic.hear() == f"now in Project \"docs\" ({topic.folder}/docs)"
+
+
 def test_an_input_that_waited_does_not_hide_a_move(topic):
     """Written before the move and taken after it, it tells; the next one, written after it, does not again."""
     topic.hear()

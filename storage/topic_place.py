@@ -53,12 +53,12 @@ def _prepared(conn: Connection, room: str, own: str) -> datetime:
         "SELECT d.id, d.turn_role, d.delivery_history_json, t.created_at FROM json_each(:ids) i "
         "CROSS JOIN message_deliveries d ON d.id = i.value JOIN session_turns t ON t.id = d.turn_id"),
         {"ids": json.dumps([heard_id(room, mid) for mid, _ in asked])})}
-    return max(_line_of(given.get(heard_id(room, mid)), at) for mid, at in asked)
+    # What Avibe writes into the memory itself, that a Turn was stopped, has no Delivery and told nothing. Only where nothing
+    # else is left, in a chat from before Deliveries, does the time count at which a row was written.
+    return max((_line_of(row) for row in given.values()), default=None) or max(_instant(at) for _, at in asked)
 
 
-def _line_of(row, written: str) -> datetime:
-    if row is None:
-        return _instant(written)  # An input of a time before Deliveries, or one that Avibe wrote itself.
+def _line_of(row) -> datetime:
     if row.turn_role != "steer":
         return _instant(row.created_at)
     opened = [event["at"] for event in json.loads(row.delivery_history_json)["events"] if event.get("outcome") == "opened"]
