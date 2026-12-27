@@ -1297,10 +1297,15 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
         </ToastProvider>,
       );
 
-      const box = (await screen.findByRole('textbox')) as HTMLTextAreaElement;
-      await waitFor(() => expect(box.disabled).toBe(false));
+      const box = await screen.findByRole('textbox');
+      await waitFor(() => expect(box.getAttribute('aria-disabled')).not.toBe('true'));
 
-      fireEvent.change(box, { target: { value: words } });
+      if (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) {
+        fireEvent.change(box, { target: { value: words } });
+      } else {
+        box.textContent = words;
+        fireEvent.input(box);
+      }
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
       expect(fileInput).not.toBeNull();
       fireEvent.change(fileInput, {
@@ -1315,7 +1320,12 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
       expect(alert.textContent).toContain(message);
       // Still on the pending route (no real session created), and both the user's words AND staged file remain.
       expect(router.state.location.pathname).toMatch(/^\/chat\/__new_/);
-      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(words);
+      const currentBox = screen.getByRole('textbox');
+      const currentText =
+        currentBox instanceof HTMLTextAreaElement || currentBox instanceof HTMLInputElement
+          ? currentBox.value
+          : currentBox.textContent ?? '';
+      expect(currentText).toContain(words);
       expect(screen.getByText(fileName)).toBeTruthy();
     },
   );

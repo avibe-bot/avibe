@@ -191,9 +191,11 @@ export function markPendingTopicAdopted(pendingId: string): void {
 export function discardPendingTopic(
   pendingId: string,
   api: Pick<ApiContextType, 'discardEmptySession'>,
+  expectedEntry?: PendingTopicEntry | null,
 ): void {
   const entry = entries.get(pendingId);
   if (!entry || entry.adopted) return;
+  if (expectedEntry && entry !== expectedEntry) return;
   entry.discarded = true;
   if (entry.status === 'resolved' && entry.session) {
     adoptedKeyBySessionId.delete(entry.session.id);
@@ -212,6 +214,5 @@ export function resetPendingTopicsForTests(): void {
   adoptedKeyBySessionId.clear();
   adoptedSessionBySessionId.clear();
   initialDraftBySessionId.clear();
-  seq = 0;
   notify();
 }

@@ -3052,7 +3052,7 @@ export const ChatPage: React.FC = () => {
     markPendingTopicAdopted(sessionId);
     if (routePatch && Object.keys(routePatch).length > 0) {
       editedSessionIdRef.current = created.id;
-      const updatePayload: WorkbenchSessionUpdate = {
+      const updatePayload: Partial<WorkbenchSessionUpdate> = {
         ...(routePatch.agent_id !== undefined ? { agent_id: routePatch.agent_id } : {}),
         ...(routePatch.agent_name !== undefined ? { agent_name: routePatch.agent_name } : {}),
         ...(routePatch.agent_backend !== undefined ? { agent_backend: routePatch.agent_backend ?? undefined } : {}),
@@ -5278,12 +5278,13 @@ export const ChatPage: React.FC = () => {
       const hasComposerContent = Boolean(composerRef.current?.hasUnsentContent());
       const snapshot = emptyLeaveStateRef.current;
       const editedHere = editedSessionIdRef.current === leavingId;
+      const leavingPendingEntry = isPendingTopicId(leavingId) ? readPendingTopic(leavingId) : null;
       const timer = window.setTimeout(() => {
         scheduledEmptyTopicDiscards.delete(leavingId);
         if (isPendingTopicId(leavingId)) {
           const current = readPendingTopic(leavingId);
-          if (current && !current.adopted && !hasComposerContent && !snapshot.hasDraftQuote) {
-            discardPendingTopic(leavingId, api);
+          if (current && current === leavingPendingEntry && !current.adopted && !hasComposerContent && !snapshot.hasDraftQuote) {
+            discardPendingTopic(leavingId, api, leavingPendingEntry);
           }
           return;
         }

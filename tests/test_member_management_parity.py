@@ -351,7 +351,7 @@ def test_complete_registered_api_management_inventory():
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
     assert len(endpoints) == 530
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
-    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "viewer"
+    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
