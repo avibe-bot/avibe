@@ -833,6 +833,7 @@ def test_noop_mark_read_skips_write_lock_even_under_active_writer_and_cuts_queri
         "updated": 0,
         "unread_counts": {proj_b["scope_id"]: 1},
         "unread_by_session": {"ses_other": 1, main_bot.session_id: 1},
+        "category_by_session": {"ses_other": "session", main_bot.session_id: "bot"},
         "unread_by_category": {"bot": 1, "session": 1},
         "badge_total": 2,
     }
@@ -935,6 +936,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
         "updated": 2,
         "unread_counts": {proj["scope_id"]: 2},
         "unread_by_session": {"ses_cutoff": 2},
+        "category_by_session": {"ses_cutoff": "session"},
         "unread_by_category": {"bot": 0, "session": 2},
         "badge_total": 2,
     }
@@ -968,6 +970,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
         "updated": 1,
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_cutoff": 1},
+        "category_by_session": {"ses_cutoff": "session"},
         "unread_by_category": {"bot": 0, "session": 1},
         "badge_total": 1,
     }
@@ -1018,6 +1021,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
         "updated": 0,
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_cutoff": 1},
+        "category_by_session": {"ses_cutoff": "session"},
         "unread_by_category": {"bot": 0, "session": 1},
         "badge_total": 1,
     }
@@ -1053,6 +1057,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
         "updated": 1,
         "unread_counts": {},
         "unread_by_session": {},
+        "category_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},
         "badge_total": 0,
     }
