@@ -13,6 +13,7 @@ from core import closing_slip, speaking_texts
 from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
+from core.agent_core.messages import ToolCallBlock
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
     _Harness, _turn, continuation_policy, engine, published, session, speech_partner,
@@ -22,21 +23,26 @@ SID = 'ses_main'
 SLIP = '{"doing": "the quote", "did": "read the letter"}'
 
 
-@pytest.mark.parametrize('final,facts,prose', [
-    ('', {}, False), ('  \n', {}, False), ('{}', {}, False),
-    (SLIP, {'doing': 'the quote', 'did': 'read the letter'}, False),
-    (f'```json\n{SLIP}\n```', {'doing': 'the quote', 'did': 'read the letter'}, False),
-    ('Answered.', {}, True), ('["a", "list"]', {}, True), ('"words"', {}, True), ('{"doing": ', {}, True),
-    (f'It is done.\n\n{SLIP}', {'doing': 'the quote', 'did': 'read the letter'}, True),
-    (f'{SLIP}\nAnything else?', {'doing': 'the quote', 'did': 'read the letter'}, True),
-    ('See {this} and {"a": 1}.', {}, True),
+DOING = {'doing': 'the quote', 'did': 'read the letter'}
+
+
+@pytest.mark.parametrize('said,facts,prose', [
+    ('', {}, ''), ('  \n', {}, ''), ('{}', {}, ''), (SLIP, DOING, ''), (f'```json\n{SLIP}\n```', DOING, ''),
+    ('Answered.', {}, 'Answered.'), ('["a", "list"]', {}, '["a", "list"]'), ('See {this} and {"a": 1}.', {}, 'See {this} and {"a": 1}.'),
+    (f'It is done.\n\n{SLIP}', DOING, 'It is done.'), (f'{SLIP}\nAnything else?', DOING, 'Anything else?'),
+    (f'Done.\n```json\n{SLIP}\n```\nBye.', DOING, 'Done.\nBye.'),
+    # Two in one text: the later key counts, of the plans each for itself.
+    ('{"doing": "a", "next": {"x": null, "y": {"at": "1"}}}\n{"doing": "b", "next": {"y": {"at": "2"}}}',
+     {'doing': 'b', 'next': {'x': None, 'y': {'at': '2'}}}, ''),
+    # Cut off: nobody is shown a half, and none is taken.
+    ('{"doing": ', {}, ''), ('Sent.\n{"doing": "the quo', {}, 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', {}, 'Sent.'),
     # A broken key takes nothing else with it.
     ('{"doing": 3, "did": "two\\nlines", "next": {"a": {"at": "10:00"}, "b": null, "c": 4, " ": {}}, "mood": "good"}',
-     {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None}}, False),
-    ('{"next": ["a list"]}', {}, False),
+     {'did': 'two lines', 'next': {'a': {'at': '10:00'}, 'b': None}}, ''),
+    ('{"next": ["a list"]}', {}, ''),
 ])
-def test_a_slip_is_read_with_good_will(final, facts, prose):
-    assert closing_slip.read(final) == closing_slip.Slip(facts, prose)
+def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
+    assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
 
 
 @pytest.mark.parametrize('final', ['{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
@@ -50,6 +56,9 @@ def test_no_final_message_can_harm_the_end_of_a_turn(final):
 
 @pytest.fixture
 def slip(engine, speech_partner, monkeypatch):  # noqa: F811
+    from core.services import who
+
+    monkeypatch.setattr(who, 'hidden_bot_session_ids', lambda *_, **__: set())
     """On, for a partner that reads the words. These Sessions have no Bot, so what their prompt says is told here."""
     monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: True)
     with engine.begin() as conn:
@@ -151,3 +160,59 @@ async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE author_name=?", (closing_slip.NET,)).scalar() == 1
         assert json.loads(message_deliveries.get_turn(conn, _turn(request.context))['terminal_evidence_json'] or '{}').get('speaks_by_send') is True
+
+
+async def test_what_it_has_in_hand_and_what_it_did_are_kept_once(engine, slip, tmp_path):  # noqa: F811
+    long = 'x' * 500
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(json.dumps({'doing': f'the\nquote {long}', 'did': 'read it'})))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    [final] = harness.rows('assistant')
+    with engine.begin() as conn:
+        line = conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar()
+        assert line.startswith('the quote xxx') and line.endswith('…') and len(line) == 280
+        assert json.loads(final['metadata_json'])[closing_slip.TAKEN] == {'did': 'read it'} and final['content_text'] == ''
+        # A Turn that ends a second time after a restart does not take it again.
+        from datetime import datetime, timezone
+        assert not closing_slip.take(conn, SID, final['id'], {'doing': 'something else'}, datetime.now(timezone.utc))
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == line
+
+
+def _steps(harness):
+    return [row['content_text'] for row in harness.rows('assistant')]
+
+
+@pytest.mark.parametrize('last', ['', '{"did": "all of it"}'])
+async def test_a_slip_beside_a_command_is_no_step_and_is_not_lost(engine, slip, tmp_path, published, last):  # noqa: F811
+    """A model often writes it next to its last command, and ends with nothing."""
+    harness = _Harness(engine, tmp_path, 'avibe', [
+        [Done(assistant('I look first.\n{"doing": "the quote", "next": {"a": {"at": "1"}}}', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))],
+        [Done(assistant('{"doing": "the letter", "next": {"a": {"at": "2"}, "b": null}}', calls=(ToolCallBlock('c2', 'read', {'path': '/nowhere'}),)))],
+        [Done(assistant(last))]], session_id=SID)
+    request = harness.request('Go on', **FROM_A_TASK)
+    await harness.agent.handle_message(request)
+    assert _steps(harness) == ['I look first.', '', '']
+    assert '"doing"' not in repr(published) and 'the quote' not in repr(published)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the letter'
+        facts = closing_slip.of_turn(conn, SID, _turn(request.context))
+    assert facts['next'] == {'a': {'at': '2'}, 'b': None} and facts.get('did') == ('all of it' if last else None)
+
+
+async def test_a_slip_beside_prose_still_counts(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))], [Done(assistant('{"did": "told him"}'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
+    assert [json.loads(row['metadata_json']).get(closing_slip.TAKEN) for row in harness.rows('assistant')].count({'did': 'told him'}) == 1
+
+
+@pytest.mark.parametrize('broken', ['take', 'read', 'reached_nobody'])
+async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_path, monkeypatch, broken):  # noqa: F811
+    def fault(*args, **kwargs):
+        raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(closing_slip, broken, fault)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(SLIP if broken == 'take' else 'It is 42.'))], [Done(assistant(''))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')

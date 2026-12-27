@@ -228,6 +228,10 @@ class _Route:
     speed: Optional[str]
 
 
+def _final_text(message: AssistantMessage) -> str:
+    return "\n".join(block.text for block in message.content if isinstance(block, TextBlock) and block.text)
+
+
 @dataclass
 class _Run:
     """One Turn's state, published before its first await (``handle_message``)."""
@@ -278,6 +282,8 @@ class _Run:
     #: Words that nobody was told came back to the Session (``core.closing_slip``). Its work was done by then:
     #: whatever becomes of that one more request, the Turn has completed.
     came_back: bool = False
+    #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
+    slip: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
@@ -455,6 +461,8 @@ class VibeyAgent(BaseAgent):
                 turn.stop_event.set()
                 await self._settle_open_calls(runtime, stop=turn.stop_event, wait_for_legacy=True)
             raise
+        if resuming and await asyncio.to_thread(self._came_back, turn.turn_id):
+            turn.came_back = True
         if resuming and await self._take_committed_final(turn):
             # The run that died committed the Turn's final: this one ends where that one
             # would have, with no model call. A Stop now loses to it, as it does live.
@@ -504,6 +512,8 @@ class VibeyAgent(BaseAgent):
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
         )).state
         turn.instructions_notice = prompt_state.notice
+        if speaks_by_send:
+            turn.slip = await asyncio.to_thread(self._reads_slips, turn.turn_id, turn.agent.system)
         runtime.cwd = cwd
         # Prepared before anything is dispatched (``core.native_dispatch_phase``).
         message = await self._render_input(session_id, request.message, request.files, request.input_metadata)
@@ -1425,6 +1435,30 @@ class VibeyAgent(BaseAgent):
         )
         turn.cwd = cwd
 
+    def _came_back(self, turn_id: str) -> bool:
+        from core import closing_slip
+
+        with self._engine.connect() as conn:
+            return closing_slip.came_back(conn, turn_id)
+
+    def _reads_slips(self, turn_id: str, system: Any) -> bool:
+        from core.speaking_texts import asks_for_a_slip
+
+        with self._engine.begin() as conn:
+            return turn_speech.keep_slip(conn, turn_id, asks_for_a_slip(str(system)))
+
+    def _take_slip(self, run: _Run) -> None:
+        """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
+        from core import closing_slip
+
+        try:
+            with self._engine.begin() as conn:
+                if facts := closing_slip.of_turn(conn, run.session_id, run.turn_id):
+                    reserve_write_lock(conn)
+                    closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc))
+        except Exception:
+            logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
+
     def _bring_back(self, context: Any, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
@@ -1433,11 +1467,9 @@ class VibeyAgent(BaseAgent):
         spec = context.platform_specific or {}
         room = spec.get("room_input")
         address = f"{room.address}/{room.number}" if room and room.number else room.address if room else None
-        final = "\n".join(block.text for block in message.content if isinstance(block, TextBlock) and block.text)
+        final = _final_text(message)
         try:
             with self._engine.begin() as conn:
-                if turn_speech.facts(conn, turn_id).get("slip") is not True:
-                    return None
                 reserve_write_lock(conn)
                 person = bool(spec.get("bot_im_origins")) or turn_took_person_input(conn, turn_id)
                 return closing_slip.bring_back(conn, session_id, turn_id, final, address=address, person=person)
@@ -1469,9 +1501,7 @@ class VibeyAgent(BaseAgent):
 
         async def closing(message: AssistantMessage) -> Optional[AgentInput]:
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-            from core.speaking_texts import asks_for_a_slip
-
-            if run is None or run.came_back or run.stop_requested or not asks_for_a_slip(str(run.agent and run.agent.system)) or message.stop_reason not in {"stop", "tool_use"}:
+            if run is None or not run.slip or run.came_back or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
             line = await asyncio.to_thread(self._bring_back, request.context, session_id, run.turn_id, message)
             if line is None:
@@ -1797,6 +1827,8 @@ class VibeyAgent(BaseAgent):
                 self._log_failure(run, reason, kind, origin, diagnostic)
                 return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal,
                                         source=source, lost=lost, cause=run.refusal_cause if run.refusal else None)
+            if run.slip and run.final_row:
+                await asyncio.to_thread(self._take_slip, run)
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=terminal_output_for(request))
         if final is not None:
@@ -2751,6 +2783,10 @@ class VibeyAgent(BaseAgent):
     ) -> None:
         message = run.responses.get(row_id)
         body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
+        if run.slip and body:
+            from core.closing_slip import read
+
+            body = read(body).prose
         if not body.strip():
             return
         event: Reply | Narration

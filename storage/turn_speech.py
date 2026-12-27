@@ -150,6 +150,19 @@ def marked(conn: Connection, turn_id: str) -> bool:
     return facts(conn, turn_id).get('speaks_by_send') is True
 
 
+def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
+    """Whether the texts of this Turn are read for a slip: it is on, and the prompt this Turn really has asks for one.
+
+    A prompt still in the cache can be older than the switch. Then a Session's own JSON is its own.
+    """
+    on = facts(conn, turn_id).get('slip') is True
+    if on and not asked:
+        t = session_turns.c
+        conn.execute(update(session_turns).where(t.id == turn_id).values(
+            terminal_evidence_json=func.json_remove(t.terminal_evidence_json, '$.slip')))
+    return on and asked
+
+
 def read(engine, tid, key):
     with engine.connect() as conn:
         return facts(conn, tid).get(key) is True

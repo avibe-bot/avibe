@@ -598,7 +598,13 @@ class SQLiteTranscriptStore:
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             from storage import turn_speech
 
-            hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
+            spoken = turn_speech.facts(conn, origin.turn_id)
+            hidden = (final or superseded) and spoken.get("speaks_by_send") is True
+            shown = display_text
+            if spoken.get("slip") is True and shown and not hidden:
+                from core.closing_slip import read
+
+                shown = read(shown).prose  # A slip beside a command is for the system too, not a step.
             kind = 'assistant' if private or hidden else resolved_type
             row = messages_service.append(
                 conn,
@@ -613,7 +619,7 @@ class SQLiteTranscriptStore:
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
                 read_on_insert=kind == "assistant",
-                text='' if hidden else display_text,
+                text='' if hidden else shown,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )

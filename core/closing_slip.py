@@ -6,11 +6,13 @@ is told so once, and only when its words reached nobody. A silent Turn is left a
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from itertools import islice
 import json
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
@@ -18,18 +20,21 @@ from sqlalchemy.engine import Connection
 from storage.models import MESSAGE_TURN_ID_SQL
 
 KEYS = ("doing", "did", "next")
+DID_LIMIT = 2000
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
-_OPENS = re.compile(r"^[ \t]*\{", re.MULTILINE)
+#: Where a slip begins: a line of its own, perhaps behind a fence, that opens with one of its keys or with nothing.
+_OPENS = re.compile(r'^[ \t]*(?:```[A-Za-z]*[ \t]*\n[ \t]*)?(?=\{\s*(?:"(?:doing|did|next)"|\}))', re.MULTILINE)
+_FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 _FENCE = re.compile(r"\A```[A-Za-z]*\s*\n(.*?)\n?\s*```\Z", re.DOTALL)
 
 
 @dataclass(frozen=True)
 class Slip:
-    """``prose``: words meant for somebody, beside a slip or without one."""
+    """``prose``: what is left of a text without its slips. Where it is the last one, words meant for somebody."""
 
     facts: Mapping[str, Any] = field(default_factory=dict)
-    prose: bool = False
+    prose: str = ""
 
 
 def _object(raw: str) -> dict | None:
@@ -40,24 +45,33 @@ def _object(raw: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def read(final: str) -> Slip:
-    """With good will: a fence is allowed, and a slip behind or before prose still counts, as does the prose."""
-    body = final.strip()
+def read(said: str) -> Slip:
+    """Part a text into its slip and its words, with good will: a fence is allowed, words before or behind it too.
+
+    A slip that was cut off is neither: nobody is shown a half, and none is taken.
+    """
+    body = said.strip()
     if not body:
         return Slip()
     fenced = _FENCE.match(body)
     whole = _object(fenced.group(1) if fenced else body)
     if whole is not None:
         return Slip(_known(whole))
-    decoder = json.JSONDecoder()
-    for start in islice(_OPENS.finditer(body), 8):  # A slip begins a line. A few tries, whatever the text is.
-        try:
-            value, _ = decoder.raw_decode(body, start.end() - 1)
-        except (ValueError, RecursionError):
+    decoder, facts, words, at = json.JSONDecoder(), {}, [], 0
+    for opening in islice(_OPENS.finditer(body), 8):  # A few tries, whatever the text is.
+        if opening.start() < at:
             continue
-        if isinstance(value, dict) and set(value) & set(KEYS):
-            return Slip(_known(value), prose=True)
-    return Slip(prose=True)
+        try:
+            value, end = decoder.raw_decode(body, opening.end())
+        except (ValueError, RecursionError):
+            words.append(body[at:opening.start()])
+            at = len(body)
+            break
+        words.append(body[at:opening.start()])
+        facts = joined([facts, _known(value)])
+        at = closing.end() if (closing := _FENCED_END.match(body, end)) and "`" in opening.group() else end
+    words.append(body[at:])
+    return Slip(facts, "\n".join(part for word in words if (part := word.strip())))
 
 
 def _known(value: dict) -> dict:
@@ -67,6 +81,31 @@ def _known(value: dict) -> dict:
     if isinstance(plans, dict):
         facts["next"] = {name.strip(): plan for name, plan in plans.items() if name.strip() and (plan is None or isinstance(plan, dict))}
     return facts
+
+
+def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` each plan for itself."""
+    facts: dict[str, Any] = {}
+    for slip in slips:
+        plans = {**facts.get("next", {}), **slip.get("next", {})}
+        facts.update(slip)
+        if plans:
+            facts["next"] = plans
+    return facts
+
+
+def of_turn(conn: Connection, session_id: str, turn_id: str) -> dict[str, Any]:
+    """Everything the slips of this Turn said, also beside a command and also from before a restart."""
+    raw = conn.execute(sql(
+        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
+        "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next')) "
+        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars()
+    return joined(read(text_of(json.loads(row))).facts for row in raw)
+
+
+def text_of(content: Mapping[str, Any]) -> str:
+    blocks = ((content.get("model") or {}).get("message") or {}).get("content") or ()
+    return "\n".join(block["text"] for block in blocks if isinstance(block, dict) and block.get("type") == "text" and block.get("text"))
 
 
 def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
@@ -107,3 +146,27 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, final: str, *, a
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+#: What a slip said, in the metadata of the answer it stood in: ``did``, and that the slip was taken.
+TAKEN = "closing"
+
+
+def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any], now: datetime) -> bool:
+    """What the Session has in hand goes where ``vibe who`` reads it, what the Turn did stays with its answer.
+
+    Once: the mark is written with them, so a Turn that ends again after a restart finds it. False then.
+    """
+    from core.services import who
+
+    kept = {"did": facts["did"][:DID_LIMIT]} if facts.get("did") else {}
+    taken = conn.execute(sql(
+        f"UPDATE messages SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.{TAKEN}', json(:kept)) "
+        f"WHERE id = :row AND session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NULL"
+    ), {"kept": json.dumps(kept), "row": row_id, "sid": session_id})
+    if not taken.rowcount:
+        return False
+    if doing := "".join(c for c in facts.get("doing", "") if c.isprintable()).strip():
+        with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
+            who.set_line(conn, session_id, doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…", now)
+    return True
