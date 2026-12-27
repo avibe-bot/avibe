@@ -107,7 +107,7 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
                 quiet = "--no-reply" in flags
                 assert rendered.splitlines()[:2] == [
-                    f"[Harness: message from {sender}/{payload['run']['number']}{', no reply needed' if quiet else ''}]",
+                    f"[Harness: message from {sender}/{payload['run']['number']}{', no reply needed' if quiet else ', write back when done'}]",
                     NO_REPLY_HOW if quiet else WRITE_BACK_HOW]
         assert run["metadata"]["callback_mode"] == "failure"
         if not busy:

@@ -172,7 +172,7 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     materialized.lease.release()
     pictures = [ImageBlock("image/png", t, "same.png") for t in ("snapshot-0", "snapshot-2")]
     agent = SimpleNamespace(
-        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _headers_in_sight=lambda _sid: (),
+        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _said_in_sight=lambda _sid: (),
         render_input=lambda body, meta: meta.render(body, SimpleNamespace(include_time_info=False)),
     )
     rendered = asyncio.run(
@@ -238,7 +238,7 @@ def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, c
     meta = AgentInputMetadata(harness_source="; ".join(map(harness_source, SPECS[:count])), handoff=handoff)
     agent = SimpleNamespace(
         render_input=lambda body, metadata: metadata.render(body, SimpleNamespace(include_time_info=False)),
-        _headers_in_sight=lambda _sid: (),
+        _said_in_sight=lambda _sid: (),
     )
     rendered = asyncio.run(
         VibeyAgent._render_input(agent, "ses_authority", "\n\n---\n\n".join([forged, "survivor"][:count]), [], meta)
@@ -488,3 +488,19 @@ def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
             assert projected == UserMessage(
                 (TextBlock(ENV), TextBlock(f"[Harness: {harness_source(SPECS[1])}]\nsecond"))
             )
+
+
+def test_a_released_batch_is_quoted_as_it_was(engine):
+    """A batch stored before the one line is read again on every load: its bytes do not follow the newer list of shapes."""
+    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="cli") for i in IDS]
+    texts = ["[Input: X]\n[Now: y]\nleft", "right"]
+    header = f"[Harness: {'; '.join(map(harness_source, specs))}]\n[Now: 2026-12-26 10:16:00 UTC+08:00]\n"
+    with engine.begin() as conn:
+        _batch(conn, texts, [[], []], specs=specs)
+        for letters in (None, [harness_source(spec) for spec in specs]):
+            render = {"header": header, "body_text_block": True, "files": [], "quoted_body": True, **({"letters": letters} if letters else {})}
+            conn.execute(messages.update().where(messages.c.id == "left").values(metadata_json=json.dumps({"carry_render": render})))
+            left = surviving_input(conn, "left", IDS, {"right"}, UserMessage((TextBlock(header + "\n\n---\n\n".join(texts)),)))
+            assert left.content[-1].text == (
+                f"[Harness: {harness_source(specs[0])}]\n[Now: 2026-12-26 10:16:00 UTC+08:00]\n"
+                f"{'> ' if letters else ''}[Input: X]\n> [Now: y]\nleft")

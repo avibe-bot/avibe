@@ -930,9 +930,9 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
         "spoken one\nspoken two", "typed three\ntyped four", "spoken five",
     ]
     assert rendered_inputs == [
-        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
-        "[Input: from Alice <remote:alice>]\ntyped three\ntyped four",
-        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken five",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
+        "[Input: from \"Alice\" <remote:alice>]\ntyped three\ntyped four",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken five",
     ]
 
     with engine.connect() as conn:
@@ -8385,7 +8385,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     capture = restarted._run
 
     async def record_header(session_id, context, text, **kwargs):
-        hints.extend(context.platform_specific.get("harness_hints") or [])
+        hints.extend(late for _, _, late in context.platform_specific["harness_members"])
         await capture(session_id, context, text, **kwargs)
 
     restarted._run = record_header
@@ -8407,7 +8407,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     restarted.on_native_start(ctx, backend="codex", runtime_key="carry-key", runtime_turn_id=f"runtime-{carry_id}")
     assert asyncio.run(restarted.terminalize_turn(carry_id))
     assert len(starts) == 2 and "check status" in starts[1][1]
-    assert any("Scheduled for 2020-01-04T08:30:00+08:00; delivered " in hint for hint in hints)
+    assert any(hint.startswith("due 01-04 ") and hint.endswith(" late") for hint in hints)
     assert all("watch" not in text for _, text in starts)
 
 

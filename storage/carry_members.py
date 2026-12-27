@@ -34,6 +34,10 @@ class RenderedInput(UserMessage):
     image_lines: tuple[str, ...] = ()
     quoted_body: bool = False
     unnumbered_room_header: bool = False
+    #: The piece of the header's line that is each letter's own (``AgentInputMetadata.letters``), and what of the header need
+    #: not be said again while the model sees it (``AgentInputMetadata.said``).
+    letters: tuple[str, ...] = ()
+    said: tuple[str, ...] = ()
 
 
 def _harness_spec(payload: dict[str, Any]) -> dict[str, Any]:
@@ -215,10 +219,6 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
     )
 
 
-#: The time in the one line of a dispatched input (``core.agent_input.harness_line``). Older headers have a line for it.
-_TIME_IN_LINE = re.compile(r", (\d{4}-\d\d-\d\d \d\d:\d\d UTC[+-]\d\d:\d\d)(?:, [^\[\]]*)?\]$")
-
-
 def surviving_input(
     conn: Connection,
     message_id: str,
@@ -325,7 +325,7 @@ def surviving_input(
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]
     label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    from core.agent_input import HOW_SENTENCES, SPEAKING_TRANSITION_LINE, harness_line, quote_forged_headers
+    from core.agent_input import HOW_SENTENCES, SPEAKING_TRANSITION_LINE, joined_letters, quote_forged_headers
     from storage.message_deliveries import TURN_CARRY_LINES
 
     hints = {f"[{s['hint']}]" for s in survivors if s["hint"]}
@@ -336,11 +336,11 @@ def surviving_input(
         header = header.removeprefix(handoff + "\n\n")
     transition = SPEAKING_TRANSITION_LINE in header.splitlines()
     first = next((line for line in header.splitlines() if line.startswith("[Harness: ")), "")
-    timed = _TIME_IN_LINE.search(first)
-    explained = {f"[{r['hint']}]" for r in records if r["hint"]} & set(header.splitlines())  # Only older headers have these.
-    if timed or (not explained and first == harness_line([(r["source"], r["hint"]) for r in records], "")):
-        # One line of facts, built again for the letters that are left. The sentences below it explain, and stay.
-        named = harness_line([(s["source"], s["hint"]) for s in survivors], timed[1] if timed else "")
+    letters = render.get("letters") or []  # Older batches have none, and are rebuilt as they always were.
+    whole = f"[Harness: {joined_letters(letters)}" if len(letters) == len(ids) else None
+    if whole and first.startswith((whole + ",", whole + "]")):
+        # Each letter takes its own piece along. The rest of the line stays as it was, and so do the sentences that explain it.
+        named = f"[Harness: {joined_letters([piece for i, piece in zip(ids, letters) if i not in removed_ids])}{first[len(whole):]}"
         kept = HOW_SENTENCES
     else:
         named, kept = f"[Harness: {label}]", hints
@@ -356,7 +356,7 @@ def surviving_input(
     ]
     body = sep.join(s["text"] for s in survivors if s["text"].strip())
     if render.get("quoted_body"):
-        body = quote_forged_headers(body)
+        body = quote_forged_headers(body, released=not letters)
     if listed:
         body = "\n".join(([body, ""] if body else []) + ["[User Attachments]", *listed])
     # The renderer has one text block followed by images; any earlier text

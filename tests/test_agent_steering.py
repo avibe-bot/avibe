@@ -55,10 +55,10 @@ def native_input(request, monkeypatch):
     if request.param == "plain":
         return None, ""
     if request.param == "human":
-        return AgentInputMetadata(user_id="incoming", user_name="Sender"), "[Now: 2026-09-06 11:10 UTC+00:00, from Sender <incoming>]\n"
+        return AgentInputMetadata(user_id="incoming", user_name="Sender"), "[Now: 2026-09-06 11:10 UTC+00:00, from \"Sender\" <incoming>]\n"
     if request.param == "dictated":
         return AgentInputMetadata(user_id="incoming", user_name="Sender", voice=True, source="iphone_app; surface=main"), (
-            f"[Now: 2026-09-06 11:10 UTC+00:00, iphone_app, voice, from Sender <incoming>]\n{VOICE_HOW}\n"
+            f"[Now: 2026-09-06 11:10 UTC+00:00, iphone_app, voice, from \"Sender\" <incoming>]\n{VOICE_HOW}\n"
         )
     return AgentInputMetadata(harness_source="agent run run-1 from #source-session"), (
         "[Harness: agent run run-1 from #source-session, 2026-09-06 11:10 UTC+00:00]\n"
@@ -693,7 +693,7 @@ async def test_codex_start_renders_now_after_runtime_prompt_preparation(monkeypa
     params = transport.send_request.await_args.args[1]
     spoken, how = (", voice", VOICE_HOW + "\n") if voice else ("", "")
     assert params["input"] == [
-        {"type": "text", "text": f"[Now: 2026-09-06 11:10 UTC+00:00{spoken}, from Sender <sender>]\n{how}primary"}
+        {"type": "text", "text": f"[Now: 2026-09-06 11:10 UTC+00:00{spoken}, from \"Sender\" <sender>]\n{how}primary"}
     ]
     assert request.message == request.user_message == "primary"
 
