@@ -466,7 +466,10 @@ def _person_input_query(turn_id: str, *, pinned: bool = True, own: bool = False)
         f"SELECT messages.id FROM message_deliveries{hint} "
         "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
         "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
-        "AND (messages.author = 'user' OR (messages.author = 'harness' AND (messages.author_name IN :names "
+        # An emoji on a message is a person's too, but holds no words of his and is owed no answer.
+        "AND ((messages.author = 'user' AND NOT (messages.type = 'agent_initiated' AND json_valid(messages.metadata_json) "
+        "AND json_extract(messages.metadata_json, '$.reaction') IS 1)) "
+        "OR (messages.author = 'harness' AND (messages.author_name IN :names "
         "OR (messages.author_name = 'failure_continuation' AND :inherited AND instr(message_deliveries.delivery_history_json, :private_carry) > 0) "
         "OR (messages.author_name = 'quota_continuation' AND :inherited AND instr(message_deliveries.delivery_history_json, :private_quota) > 0) "
         "OR CASE WHEN instr(message_deliveries.delivery_history_json, :topic) > 0 THEN "

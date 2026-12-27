@@ -8,13 +8,17 @@ import pytest
 
 from core import reactions
 from core.reaction_emojis import AT_HAND, GROUPS, known
+from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, message_reactions, messages_service
+from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
-from tests.test_partner_topic_talk import accept, create, end, start, talk  # noqa: F401
+from storage.rooms import Place
+from tests.test_partner_topic_talk import accept, accept_with_topic_steer, create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say, _spoken
 from tests.test_room_revisions import _call
 from tests.test_rooms import PERSON, here, page, shown, waiting  # noqa: F401
+from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin, step
@@ -186,6 +190,92 @@ async def test_an_ended_topic_takes_his_emoji_and_stays_ended_and_an_archived_pr
         projects_service.archive_project(conn, project["id"])
     assert _react(owner, room, said["id"], None).status_code == 403
     assert [each["emoji"] for each in _on(owner, room, said["id"])] == ["✅"] and _on(owner, room, his["id"]) == []
+
+
+@pytest.mark.parametrize("told", [False, True])
+async def test_an_emoji_is_not_a_word_below_the_partners_latest_one(talk, here, clock, teller, vibe, told):  # noqa: F811
+    engine, owner, wakes = talk
+    older = await _spoken(engine, owner, wakes, here, "An older word.")
+    _say(owner, here, "And now?", "now")
+    turn = await begin(engine, wakes[-1], "turn_now")
+    _, word = await step(engine, turn, "latest", address=here, words="The latest word.")
+    _react(owner, here, older["id"], "👍")
+    if told:
+        clock(6)
+        await teller()
+    ref = f"{'main' if here == PERSON else here}/{word.number}"
+    assert (await vibe("send", "--edit", ref, words="A better one.")).startswith(f"Changed {ref}.")
+    _say(owner, here, "Wait.", "wait")
+    assert "the user has written below it" in await vibe("send", "--edit", ref, words="Too late.")
+
+
+@pytest.mark.parametrize("what", ["emoji", "word"])
+async def test_an_emoji_does_not_make_the_work_for_another_session_private(talk, clock, teller, what):  # noqa: F811
+    from storage.session_delegations import turn_took_person_input
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, PERSON)
+    if what == "word":
+        _say(owner, PERSON, "A word", "word")
+    else:
+        _react(owner, PERSON, said["id"], "👍")
+        clock(6)
+        await teller()
+    turn = await begin(engine, wakes[-1], "turn_works")
+    with engine.connect() as conn:
+        assert turn_took_person_input(conn, turn) is turn_took_person_input(conn, turn, own=True) is (what == "word")
+
+
+async def test_a_card_stands_where_he_spoke_not_where_he_put_an_emoji(talk, clock, teller):  # noqa: F811
+    from storage.rooms import card_topic_unnamed
+    from vibe.authorization import instance_owner_context
+
+    engine, owner, wakes = talk
+    spoke, elsewhere = create(owner, "main"), create(owner, "main")
+    said = await _spoken(engine, owner, wakes, elsewhere)
+    _say(owner, spoke, "Please publish it.", "publish")
+    word = wakes[-1]
+    _react(owner, elsewhere, said["id"], "👍")
+    clock(6)
+    await teller()
+    turn = accept_with_topic_steer(engine, word, wakes[-1])
+    with engine.connect() as conn:
+        assert card_topic_unnamed(conn, instance_owner_context(), PERSON) == spoke
+    assert end(engine, turn)
+    _react(owner, elsewhere, said["id"], "✅")
+    clock(6)
+    await teller()
+    await begin(engine, wakes[-1], "turn_yes")
+    with engine.connect() as conn:  # He said nothing else: the ✅ is what the partner acts on.
+        assert card_topic_unnamed(conn, instance_owner_context(), PERSON) == elsewhere
+
+
+@pytest.mark.parametrize("waits", ["emojis", "a word", "only an emoji"])
+def test_his_message_behind_an_emoji_can_be_sent_now(managers, waits):  # noqa: F811
+    """No page shows that the emoji waits, so his message is the first one there."""
+    manager, _, engine, *_ = managers
+    asyncio.run(_activate(manager, text="at work"))
+
+    def words(text):
+        return asyncio.run(manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content=text), context=_context())).delivery_id
+
+    if waits == "a word":
+        words("an earlier word")
+    else:
+        for emoji in ("👍", "🎉"):
+            with engine.begin() as conn:
+                reserve_write_lock(conn)
+                row = reactions._admit(conn, Place("ses_fsm", "ses_fsm"), "ses_fsm", f'The user put {emoji} on your message: "x".',
+                                       {"scope_id": None, "author_id": "person", "metadata": {}, "steer": False})
+                assert store.cas_delivery(conn, row["id"], expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"})
+    mine = words("my message") if waits != "only an emoji" else "msg_gone"
+    with engine.connect() as conn:
+        assert [row["text"] for row in store.list_queued(conn, "ses_fsm", include_steering=True)][-1:] == (["my message"] if mine != "msg_gone" else [])
+    result = asyncio.run(asyncio.wait_for(manager.send_now("ses_fsm", expected_delivery_id=mine), 20))
+    assert (result.get("code") == "stale_head") is (waits != "emojis"), result
+    with engine.connect() as conn:
+        waiting_now = [row["text"] for row in store.list_queued(conn, "ses_fsm")]
+        assert sum(text.startswith("The user put") for text in waiting_now) == (0 if waits == "a word" else 2)
 
 
 async def test_a_request_that_names_no_emoji_takes_none_back(talk):  # noqa: F811
