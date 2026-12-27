@@ -190,6 +190,24 @@ async def test_where_nothing_came_of_it_the_eyes_are_over_when_the_turn_ends(cha
         assert [row["text"] for row in ends()] == ["and now?"] == _over(engine, topic)
 
 
+async def test_a_turn_that_ended_leaves_alone_what_the_next_one_has_sent_again(chats, ends, monkeypatch):
+    """A Stop put it back, and it goes out anew before the look at the Turn before is done."""
+    engine, topic = chats  # noqa: F811
+    late = []
+    monkeypatch.setattr(seen, "Thread", lambda target, args, **_: SimpleNamespace(start=lambda: late.append(lambda: target(*args))))
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "topic one")
+    await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    ends()
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    late.pop()()
+    assert _signed(engine, topic) == ["topic one"] and not _over(engine, topic)
+    ends()
+    late.pop()()
+    assert _over(engine, topic) == ["topic one"]
+
+
 async def test_after_a_crash_nothing_is_known_and_the_eyes_stay(chats, ends):
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:

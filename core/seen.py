@@ -42,10 +42,10 @@ def _waited(row: dict) -> float:
 def _turn_ended(event: str, data: Any) -> None:
     """Every Turn of every backend says so on the bus, however it ends."""
     if event == "turn.end" and (taken := _taken.pop(data.get("session_id"), None)):
-        Thread(target=over, args=taken, name="seen-over", daemon=True).start()
+        Thread(target=over, args=(data["session_id"], *taken), name="seen-over", daemon=True).start()
 
 
-def over(engine: Engine, said: dict[str, str]) -> None:
+def over(session_id: str, engine: Engine, said: dict[str, str]) -> None:
     from core.inbox_events import bus
 
     try:
@@ -55,7 +55,9 @@ def over(engine: Engine, said: dict[str, str]) -> None:
         now = messages_service.canonical_message_timestamp(datetime.now(timezone.utc).isoformat())
         with engine.begin() as conn:
             reserve_write_lock(conn)
-            quiet = [mid for chat, mid in said.items() if seen_messages.over(conn, chat, mid, now)]
+            # What a Stop put back may have gone out again by now. The next Turn notes it before it asks for the lock.
+            again = _taken.get(session_id, (engine, {}))[1]
+            quiet = [mid for chat, mid in said.items() if again.get(chat) != mid and seen_messages.over(conn, chat, mid, now)]
         with engine.connect() as conn:
             rows = [row for mid in quiet if (row := messages_service.get_message(conn, mid))]
         for row in rows:
