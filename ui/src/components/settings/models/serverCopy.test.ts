@@ -360,7 +360,10 @@ describe('pasted OAuth callback value', () => {
 
 describe('credential storage failures', () => {
   it.each(['en', 'zh'] as const)('has both new credential storage sentences in %s', (lng) => {
-    for (const key of ['modelHub.errors.credential_storage_keychain', 'modelHub.errors.credential_storage_unavailable']) {
+    for (const key of [
+      'modelHub.errors.credential_storage_keychain',
+      'modelHub.errors.credential_storage_unavailable',
+    ] as const) {
       expect(t(lng)(key)).not.toBe(key);
       expect(t(lng)(key)).not.toBe('');
     }
