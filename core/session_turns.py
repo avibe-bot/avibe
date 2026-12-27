@@ -7446,15 +7446,15 @@ class SessionTurnManager:
         outage_trial = any(delivery_store.is_outage_trial(row, turn_id) for row in deliveries)
         guarded_start = outage_trial or any(delivery_store.no_automatic_unknown_start_replay(row, turn_id) for row in deliveries)
         if outage_trial:
-            def read_route() -> tuple[str, str] | None:
+            def read_route():
                 with self._sqlite_engine().connect() as conn:
-                    return delivery_store.outage_route(conn, deliveries[0])
+                    return delivery_store.outage_route(conn, deliveries[0]), self._held_quota_cut(conn, deliveries[0])
 
-            route = await self._run_off_loop(read_route)
+            route, cut = await self._run_off_loop(read_route)
             inactive_wait = route is None and deliveries[0].get("dedupe_key") == f"quota:{session_id}"
             wait = quota.native_wait(deliveries[0])
             if inactive_wait or quota.deferred(deliveries[0], False) or (route is not None and (
-                not await self._trial_eligible(session_id, route, wait)
+                not await self._trial_eligible(session_id, route, wait, cut)
             )):
                 await self._terminalize_durable_turn_async(
                     turn_id, "not_written", settled_by="pre_write_failure",
@@ -12227,11 +12227,19 @@ class SessionTurnManager:
             self._retire_delivery_not_written(conn, sid, owner["id"], reason="native_binding_changed")
         quota_notices.publish(self._sqlite_engine(), owner["id"], retired_only=True)
 
-    async def _trial_eligible(self, sid, route, wait) -> bool:
+    @staticmethod
+    def _held_quota_cut(conn, owner):
+        if not owner or not delivery_store.is_quota_row(owner) or quota.native_wait(owner):
+            return None
+        # The pre-dispatch read can see its own starting trial.
+        ending = quota.current_ending(conn, owner, for_notice=True)
+        return ending[1] if ending else None
+
+    async def _trial_eligible(self, sid, route, wait, cut) -> bool:
         if wait.get("native_channel") == "direct":
             return await quota.native_selection(self.controller, sid, route, "direct") is True
         return (await self._outage_binding_matches(sid, route)
-                and await self.controller.model_hub_service.route_eligible_for_held_trial(*route))
+                and await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut))
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""
@@ -12243,9 +12251,10 @@ class SessionTurnManager:
             with self._sqlite_engine().connect() as conn:
                 head = (delivery_store.get_delivery(conn, observation.delivery_id)
                         if str(observation.delivery_id).startswith("~quota_") else None)
-                return head, delivery_store.quota_trial_deferred(conn, route)
+                spaced = delivery_store.quota_trial_deferred(conn, route)
+                return head, spaced, None if spaced else self._held_quota_cut(conn, head)
 
-        owner, spaced = await self._run_off_loop(observe)
+        owner, spaced, cut = await self._run_off_loop(observe)
         channel = quota.native_wait(owner or {}).get("native_channel")
         direct = channel == "direct"
         if channel:
@@ -12265,7 +12274,7 @@ class SessionTurnManager:
                 quota.try_wake(self.controller)
             return False
         if not direct and ((owner and quota.deferred(owner, spaced))
-                           or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)):
+                           or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)):
             return False
         generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
         binding_cache = {observation.session_id: True}

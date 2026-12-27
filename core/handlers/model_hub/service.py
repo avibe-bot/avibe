@@ -111,6 +111,7 @@ from .adapter import (
     ObservationOutcome,
     MODEL_PROTOCOLS,
     SignInRequired,
+    SubscriptionRecovery,
     SourceObservation,
     SearchCredentialCheck,
     SourceBinding,
@@ -1147,6 +1148,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
+        self._subscription_check: asyncio.Task[None] | None = None
         self._viewed_discovery_task: asyncio.Task[None] | None = None
         # Per Source, the discovered rows it refused as models it does not serve,
         # filed under the identity (key, base URL, protocol) that refused them.
@@ -1442,7 +1444,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             self.migration_reconcile_auth(snapshot)
 
     async def _save_config(
-        self, config: ModelHubConfig, *, fence_test: str | None = None,
+        self, config: ModelHubConfig, *, fence_test: str | None = None, expected: ModelHubConfig | None = None,
     ) -> ModelHubConfig:
         """Persist the Model Hub section; the one door every config write goes through.
 
@@ -1459,7 +1461,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._latest_manual_test.pop(fence_test, None)
             return self._publish_saved(canonical)
 
-        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload()))
+        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload(), expected))
         try:
             canonical = await asyncio.shield(worker)
         except asyncio.CancelledError as cancelled:
@@ -1503,7 +1505,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("migration_item_conflict", status=409)
         return pending
 
-    def _persist_config(self, payload: dict) -> ModelHubConfig:
+    def _persist_config(self, payload: dict, expected: ModelHubConfig | None = None) -> ModelHubConfig:
         """``_save_config``'s blocking half, run off the loop: canonicalize and write."""
         canonical = ModelHubConfig.from_payload(payload)
         pending = self._permitted_takeover(canonical)
@@ -1519,6 +1521,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     (pending.get("terminal") or {}).get("config"),
                 ) if value is not None),
             )
+        elif expected is not None and isinstance(self.store, V2ModelHubConfigStore):
+            from config.v2_config import config_file_lock
+
+            with config_file_lock():
+                if self.store.load() != expected:
+                    raise ModelHubError("config_recovery", status=409)
+                self.store.save(canonical)
         else:
             self.store.save(canonical)
         return canonical
@@ -1532,7 +1541,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if self._bindings(previous) != self._bindings(updated):
             raise AssertionError("projection-neutral mutation changed engine bindings")
-        return await self._save_config(updated)
+        # A settings writer can commit even while the controller holds its own lock.
+        renewal = any(a.subscription_times != b.subscription_times for a, b in zip(previous.sources, updated.sources))
+        return await self._save_config(updated, expected=previous if renewal else None)
 
     def _save_projection_neutral_blocking(self, previous: ModelHubConfig, updated: ModelHubConfig) -> ModelHubConfig:
         """``_save_projection_neutral`` for a synchronous hook; it blocks the loop for the write.
@@ -1960,7 +1971,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # is cancelled outright. An engine listing's worker is owned and
         # bounded, so these return only once nothing still uses the engine
         # that `adapter.stop()` retires.
-        retiring = [task for task in (discovery, viewed, balance, *self._search_reenable_checks.values())
+        retiring = [task for task in (discovery, viewed, balance, self._subscription_check, *self._search_reenable_checks.values())
                     if task is not None and not task.done()]
         for task in retiring:
             task.cancel()
@@ -2895,6 +2906,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     def _source_account_payload(self, payload: dict) -> dict:
         payload.pop("manual_test_identity", None)
+        payload.pop("subscription_times", None)
         payload.pop("model_states", None)
         # Resolve from the current binding on every presentation, including
         # pre-existing subscriptions and grants changed by re-authentication.
@@ -3694,8 +3706,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     ) -> bool:
         if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
             return False
-        if source.manual_test_identity == identity_digest(source):
-            return False  # A passive warning has no settlement authority for this tested grant.
+        if not confirm and source.manual_test_identity == identity_digest(source):
+            return False  # A manual recovery supersedes an older grant mark.
         if not confirm and not check_grant and (
             source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
         ):
@@ -3714,52 +3726,99 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         return await reader() if reader is not None else None
 
     async def read_sources(self, *, include_model_health: bool = False) -> list[dict]:
-        await self._reconcile_subscription_sign_in()
+        if check := self._request_subscription_check():
+            await asyncio.shield(check)
         self.request_inventory_refresh()
         return await asyncio.to_thread(
             self.list_sources, registered=await self.picker_registrations(), include_model_health=include_model_health,
         )
 
+    def _request_subscription_check(self) -> asyncio.Task[None] | None:
+        if self._runtime_resume_stopped or not callable(getattr(self.adapter, "subscription_sign_in_required", None)):
+            return None
+        if self._subscription_check is None or self._subscription_check.done():
+            self._subscription_check = asyncio.create_task(
+                self._reconcile_subscription_sign_in(), name="model-hub-subscription-inventory",
+            )
+        return self._subscription_check
+
     async def _reconcile_subscription_sign_in(self) -> None:
-        reader = getattr(self.adapter, "subscription_sign_in_required", None)
-        if not callable(reader):
-            return
-        sources = [
-            s for s in self.store.load().sources
-            if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref
-            and s.manual_test_identity != identity_digest(s)
-        ]
-        if not sources:
-            return
-        # Capture the generation *before* requesting a fresh inventory. OAuth may complete
-        # while that read is in flight, even reusing the same file and credential ref.
-        identities = {s.id: source_identity(s) for s in sources}
         try:
-            reports = await reader({s.id: (s.vendor, s.credential_ref) for s in sources})
-        except Exception:
-            # v0-only, stopped or temporarily unreachable: no evidence either way.
-            return
-        if not reports:
-            return
-        async with self._mutation_lock:
-            for source_id, report in reports.items():
-                config = self.store.load()
-                current = next((s for s in config.sources if s.id == source_id), None)
-                try:
-                    if (
-                        current is not None and identities.get(source_id) == source_identity(current)
-                        and await self._confirmed_subscription_expiry(current, confirm=True)
+            sources = {
+                s.id: s for s in (await asyncio.to_thread(self.store.load)).sources
+                if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref
+            }
+            if not sources:
+                return
+            # Never hold admission or the mutation lock over the local management GET.
+            identities = {sid: source_identity(s) for sid, s in sources.items()}
+            reports = await self.adapter.subscription_sign_in_required({
+                sid: (s.vendor, s.credential_ref) for sid, s in sources.items()
+            })
+            for sid, report in reports.items():
+                source = sources.get(sid)
+                if source is None or not self._subscription_change(source, report):
+                    continue
+                async with self._mutation_lock:
+                    config = await asyncio.to_thread(self.store.load)
+                    current = next((s for s in config.sources if s.id == sid), None)
+                    if (current is None or identities[sid] != source_identity(current)
+                            or source.subscription_times != current.subscription_times
+                            or not self._subscription_change(current, report)):
+                        continue
+                    if isinstance(report, SignInRequired) and not (
+                        current.state.detail_key == "models.source.needs_action.oauth_expired" and "blocked_at" in current.subscription_times
                     ):
+                        if not await self._confirmed_subscription_expiry(current, confirm=True):
+                            continue
                         persisted = await self._write_source_blocker_locked(
                             config, current, backend="system", model_id=None, reason="credential_expired",
                             detail_key="models.source.needs_action.oauth_expired", renewal=report,
                         )
                         if persisted:
                             self._fence_source_attempts(current, self._mint_settlement_generation())
-                except (OSError, ModelHubError) as exc:
-                    if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
-                        raise
-                    logger.warning("Could not persist Model Hub subscription warning")
+                    else:
+                        await self._recover_subscription(config, current, report)
+        except Exception:
+            # This task also runs without a waiter. Never log a body, binding or exception text.
+            logger.warning("Model Hub subscription inventory check failed")
+
+    def _subscription_change(
+        self, source: ModelHubSourceConfig, report: SignInRequired | SubscriptionRecovery,
+    ) -> bool:
+        times = source.subscription_times
+        blocked = source.state.detail_key == "models.source.needs_action.oauth_expired"
+        if isinstance(report, SignInRequired):
+            if blocked and "blocked_at" in times:
+                return bool(report.inference_at and report.inference_at > datetime.fromisoformat(times["blocked_at"]))
+            if source.manual_test_identity != identity_digest(source) and "served_at" not in times:
+                return True
+            # Legacy Tests have no date. Never infer a refusal from the clock,
+            # or expire an undated proof based on a missing or local timestamp.
+            proof = times.get("tested_at") or times.get("served_at")
+            return bool(
+                (report.access_token_expires_at and report.access_token_expires_at <= self.now())
+                or (report.occurred_at and proof and report.occurred_at > datetime.fromisoformat(proof))
+            )
+        if not blocked or "blocked_at" not in times:
+            return False
+        since = datetime.fromisoformat(times["blocked_at"])
+        return bool(
+            (report.renewed_at and report.renewed_at > since)
+            or (report.inference_at and report.inference_at > since)
+            or (report.access_token_expires_at and "expires_at" in times
+                and report.access_token_expires_at > datetime.fromisoformat(times["expires_at"]))
+        )
+
+    async def _recover_subscription(
+        self, config: ModelHubConfig, source: ModelHubSourceConfig, report: SignInRequired | SubscriptionRecovery,
+    ) -> None:
+        times = {"served_at": report.inference_at.isoformat()} if report.inference_at else {}
+        ready = replace(source, state=ModelHubSourceStateConfig(status="standby"), subscription_times=times)
+        if await self._save_runtime_config(config, self._replace_source(config, ready)):
+            self._fence_source_attempts(source, self._mint_settlement_generation())
+            await run_owned_in_thread(self._record_event, agent="system", kind="recover", model_id=None,
+                                      reason="recovery", to_source=source.id, to_label=source.display_name, now=self.now())
 
     def list_sources(
         self, *, registered: RegisteredModels | None = None, include_model_health: bool = False,
@@ -8246,6 +8305,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 blocked = source.state.status in {"needs_action", "error", "cooldown"}
                 updated_source = replace(
                     source, manual_test_identity=identity_digest(source), verification_pending=None, model_states={},
+                    subscription_times={"tested_at": self.now().isoformat()} if source.kind == "subscription" else {},
                     state=ModelHubSourceStateConfig(status="standby") if blocked else source.state,
                 )
                 if updated_source != source:
@@ -8728,6 +8788,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source.verification_pending = marker
         source.credential_generation = marker
         source.manual_test_identity = None
+        source.subscription_times = {}
         source.model_states = {}
 
     async def _verify_successful_source(
@@ -9434,6 +9495,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ``at`` is when the call ended, when its caller settles it later than that.
         """
 
+        if outcome is not None and outcome.engine_auth_unavailable:
+            self._request_subscription_check()
         usage = _call_usage(outcome, observed)
         # The tier the response named prices its tokens; Avibe never assumes one.
         tier = outcome.served_tier if outcome is not None else None

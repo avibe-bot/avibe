@@ -8675,10 +8675,10 @@ async def test_manual_pass_owns_grant_across_restart_and_snapshots(tmp_path, ini
     snapshot = store.config.to_payload()
     service, store, _ = _service(tmp_path, adapter)
     store.config = ModelHubConfig.from_payload(snapshot)
-    for report in (None, SignInRequired("refresh_token_expired", datetime.now(timezone.utc))):
+    for report in (None, SignInRequired("refresh_token_expired", service.now())):
         row, = await service.read_sources()
         assert row["state"]["status"] == "standby" and "manual_test_identity" not in row
-    assert len(reads) == int(initially_blocked)  # No Test admission or later inventory read.
+    assert len(reads) == int(initially_blocked) + 2  # Both views check for dated terminal evidence.
     assert len([e for e in service.events.list() if e["kind"] == "recover"]) == int(initially_blocked)
     service._mark_source_unverified(store.config.sources[0])  # Same credential_ref, different generation.
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
