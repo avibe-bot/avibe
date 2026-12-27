@@ -202,14 +202,19 @@ def _looks_for_words(statement: str) -> bool:
 
 #: ``at`` from a time on, and that time where it is written out.
 _SINCE = re.compile(r"""\bat["`\]]?\s*(?:>=?|\bbetween\b)\s*('[^']*'|\S)|('[^']*')\s*<=?\s*(?:\w+\s*\.\s*)?["`\[]?at\b""", re.IGNORECASE)
+_ORDERED = re.compile(r"\b(?:order|group)\s+by\b|\bcount\s*\(", re.IGNORECASE)
 #: What was said since long ago is much, and reading the whole table in its own order becomes the shorter way. On a
 #: database of 21 GB: 28 minutes 1.4 s instead of 82, two weeks 41 s, a month as long as all.
 _LONG_AGO = timedelta(days=14)
 
 
 def _looks_for_a_time(statement: str) -> bool:
-    """Whether ``transcript`` is asked what was said since some recent time, in all Sessions. A wrong answer costs time, never a row."""
-    if _ADDRESSED.search(re.sub(r"'[^']*'", "''", statement)):
+    """Whether ``transcript`` is asked what was said since some recent time, in all Sessions. A wrong answer costs time, never a row.
+
+    The statement must say its order, or count: without that it had the rows as they were written, and a limit cut them there.
+    """
+    bare = re.sub(r"'[^']*'", "''", statement)
+    if _ADDRESSED.search(bare) or not _ORDERED.search(bare):
         return False
     for right, left in _SINCE.findall(re.sub(r"'(?!\d{4}-\d\d)[^']*'", "''", statement)):  # Of what is quoted only the times.
         try:

@@ -84,3 +84,6 @@ NOW, EDGE, OLD = ((date.today() - timedelta(days=days)).isoformat() for days in 
 ])
 def test_when_it_goes_this_way(where, chosen):
     assert read_only_query._looks_for_a_time(f"SELECT * FROM transcript t WHERE {where} ORDER BY at DESC LIMIT 20") is chosen
+    assert read_only_query._looks_for_a_time(f"SELECT role, count(*) FROM transcript t WHERE {where}") is chosen
+    # Without an order the rows came as they were written. They still do.
+    assert not read_only_query._looks_for_a_time(f"SELECT * FROM transcript t WHERE {where} LIMIT 20")
