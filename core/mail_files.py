@@ -106,7 +106,7 @@ def picture(data) -> tuple[str, int, int] | None:
         if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
             kind, size = "image/png", struct.unpack_from(">II", head, 16)
         elif head[:6] in (b"GIF87a", b"GIF89a"):
-            kind, size = "image/gif", struct.unpack_from("<HH", head, 6)
+            kind, size = "image/gif", _gif(data, head)
         elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
             kind, size = "image/webp", _webp(head)
         elif head[:3] == b"\xff\xd8\xff":
@@ -116,6 +116,26 @@ def picture(data) -> tuple[str, int, int] | None:
     except struct.error:
         return None
     return (kind, *size) if size and 0 < size[0] * size[1] <= PIXELS else None
+
+
+def _gif(data, head: bytes):
+    """The screen, or the first picture on it where that is larger: decoders make the screen fit."""
+    wide, high, flags = struct.unpack_from("<HHB", head, 6)
+    data.seek(13 + (6 << (flags & 7) if flags & 0x80 else 0))
+    inside = False
+    for _ in range(1000):  # Each step is one block. What stands before the picture is a few notes.
+        step = data.read(1)
+        if inside and step:
+            inside = step != b"\0"
+            data.seek(step[0], os.SEEK_CUR)
+        elif step == b"!":
+            inside = bool(data.read(1))
+        elif step == b",":
+            left, top, width, height = struct.unpack("<HHHH", data.read(8))
+            return max(wide, left + width), max(high, top + height)
+        else:
+            return None
+    return None
 
 
 def _webp(head: bytes):
@@ -138,6 +158,8 @@ def _jpeg(data):
         if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
             _, high, wide = struct.unpack(">BHH", data.read(5))
             return wide, high
+        if kind not in (0xC4, 0xCC, 0xDB, 0xDD, 0xFE) and not 0xE0 <= kind <= 0xEF:
+            return None  # A marker without a length, or a byte to fill up: a decoder goes on elsewhere than we would.
         data.seek(length - 2, os.SEEK_CUR)
     return None
 

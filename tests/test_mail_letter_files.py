@@ -2,6 +2,7 @@
 import io
 import json
 import random
+import struct
 from pathlib import Path
 
 import pytest
@@ -57,16 +58,60 @@ def test_a_picture_is_one_by_its_own_bytes(data, seen):
     assert mail_files.picture(io.BytesIO(data)) == seen
 
 
-def test_no_beginning_of_a_file_breaks_it_or_makes_it_read_on():
-    dice = random.Random(7)
-    for whole in (_image("PNG"), _image("GIF"), _image("JPEG"), _image("WEBP"), _image("WEBP", lossless=True), b"\xff\xd8" + b"\xff\xe0\0\2" * 5000):
-        for _ in range(300):
-            broken = bytearray(whole[:dice.randrange(len(whole) + 1)])
-            for _ in range(dice.randrange(4)):
-                if broken:
-                    broken[dice.randrange(min(len(broken), 40))] = dice.randrange(256)
-            found = mail_files.picture(io.BytesIO(bytes(broken)))
-            assert found is None or 0 < found[1] * found[2] <= mail_files.PIXELS
+def _hidden(lead: bytes) -> bytes:
+    """A JPEG whose large frame a decoder finds, and which a reader that takes `lead` for a segment jumps over to a small one."""
+    def frame(width, height):
+        return b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    data = b"\xff\xd8" + lead + frame(23_000, 23_000) + b"\xff\xdb" + struct.pack(">H", 67) + b"\0" + b"\x01" * 64 + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00" + b"\0" * 64
+    land = 4 + int.from_bytes(data[4:6], "big")
+    return data[:land].ljust(land, b"\0") + frame(40, 30) + b"\0" * 30
+
+
+@pytest.mark.parametrize("data", [
+    *(_hidden(lead) for lead in (b"\xff\xd0", b"\xff\x01", b"\xff\x00", b"\xff")),
+    b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + b"\0\0\0\xff\xff\xff\x2c" + struct.pack("<HHHHB", 0, 0, 23_000, 23_000, 0) + b"\x02\x02\x44\x01\0\x3b" + b"\0" * 20,
+], ids=["jpeg-d0", "jpeg-01", "jpeg-00", "jpeg-fill", "gif-frame"])
+def test_a_picture_that_is_small_for_us_and_huge_for_a_browser_is_no_picture(data):
+    """Drawn, it would take the page down each time he opens the letter."""
+    assert mail_files.picture(io.BytesIO(data)) is None
+
+
+def _animated() -> bytes:
+    out, frames = io.BytesIO(), [Image.new("P", (64, 48), n) for n in range(3)]
+    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], loop=0, comment=b"c" * 700)
+    return out.getvalue()
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_whatever_a_stranger_breaks_no_decoder_finds_more_than_we_said(monkeypatch):
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", None)
+    small = (64, 48)
+    whole = [_image("PNG", small), _image("GIF", small), _animated(), _image("JPEG", small), _image("JPEG", small, progressive=True, exif=b"Exif\0\0" + b"x" * 3000),
+             _image("WEBP", small), _image("WEBP", small, lossless=True), _image("WEBP", small, exif=b"Exif\0\0")]
+    assert all(mail_files.picture(io.BytesIO(data))[1:] == small for data in whole)
+    dice, seen = random.Random(6694), 0
+    for _ in range(6000):
+        broken, reach = bytearray(dice.choice(whole)), dice.choice([40, 80, 800])
+        for _ in range(dice.randint(1, 5)):
+            at, act = dice.randrange(min(len(broken), reach)), dice.random()
+            if act < .5:
+                broken[at] = dice.choice([0, 0xFF, 0xD0, 0xC0, 0xC2, 1, 0x2C, 0x21, dice.randrange(256)])
+            elif act < .75:
+                broken[at:at] = bytes([dice.choice([0xFF, 0, 0xD0, 1, dice.randrange(256)])]) * dice.randint(1, 2)
+            else:
+                del broken[at]
+        if dice.random() < .2:
+            del broken[dice.randrange(len(broken) + 1):]
+        ours = mail_files.picture(io.BytesIO(bytes(broken)))
+        if not ours:
+            continue
+        seen += 1
+        try:
+            theirs = Image.open(io.BytesIO(bytes(broken))).size
+        except Exception:
+            continue
+        assert theirs[0] * theirs[1] <= ours[1] * ours[2] <= mail_files.PIXELS, bytes(broken[:80])
+    assert seen > 1000
 
 
 def test_a_page_learns_which_files_are_pictures_and_never_where_they_lie(homes, post):  # noqa: F811
