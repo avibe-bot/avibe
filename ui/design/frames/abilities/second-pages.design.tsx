@@ -29,7 +29,7 @@ const book: WorkbenchFixtures = workbenchFixtures(
 const agents: WorkbenchFixtures = workbenchFixtures({ ...agentsApi(), ...anyLanguage });
 const waits = workbenchFixtures(anyLanguage, { bots: [...demoBots, researchBot] });
 
-const CONTACTS = '/agents';
+const CONTACTS = '/contacts';
 const window_ = (name: string, title: string, width: number, height: number, route: string, fixtures: WorkbenchFixtures, page: ReactNode): FrameSpec => ({
   name,
   title,
