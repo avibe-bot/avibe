@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from alembic import command
 import pytest
 
-from storage import message_search_words, migrations, read_only_query
+from storage import message_search_words, messages_service, migrations, read_only_query
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.migration_policy import classify_migration, classify_migration_source
@@ -226,6 +226,32 @@ async def test_a_search_gives_the_same_rows_from_both(talk, monkeypatch):  # noq
     assert {sql: ask(sql) for sql in searches} == before
     assert chosen == list(searches.values())
     in_step(engine)
+
+
+def test_his_own_search_finds_a_rare_short_word_through_the_copy(engine, monkeypatch):
+    """The same hits as from the messages themselves: only chats he sees, only what a chat shows, letters as typed."""
+    monkeypatch.setattr(messages_service, "_SEARCH_KWAY_MAX_SCAN_ROWS", 0)  # As on a database where the newest rows have none.
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        for sid in ("open", "archived"):
+            _seed_session(conn, scope, sid)
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='archived'")
+        for n, (sid, kind, words) in enumerate((("open", "user", "蘑菇 today"), ("open", "result", "no such word"), ("open", "assistant", "蘑菇 note"),
+                                                ("archived", "user", "蘑菇 put away"), ("open", "user", "Ab% c"), ("open", "user", "aB_ c"))):
+            _insert_msg(conn, scope, sid, "agent" if kind != "user" else "user", words, f"2026-11-01T00:00:0{n}Z", msg_id=f"m{n}", msg_type=kind)
+
+    def found(query, **options):
+        with engine.connect() as conn:
+            result = messages_service.search_messages(conn, query=query, **options)
+        return [match["id"] for session in result["sessions"] for match in session["matches"]]
+
+    asked = [("蘑菇", {}), ("蘑菇", {"include_archived": True}), ("aB", {}), ("b%", {}), ("b_", {}), ("鸡", {})]
+    before = [found(query, **options) for query, options in asked]
+    assert before[0] == ["m0"] and before[2] == ["m5", "m4"] and before[3:] == [["m4"], ["m5"], []]
+    assert fill(engine) == "idle"
+    through, plain = [], message_search_words.messages_with
+    monkeypatch.setattr(message_search_words, "messages_with", lambda *a: through.append(1) or plain(*a))
+    assert [found(query, **options) for query, options in asked] == before and len(through) == len(asked)
 
 
 @pytest.mark.parametrize("table", ["message_search_words", "main.message_search_words", "message_search_words_state"])
