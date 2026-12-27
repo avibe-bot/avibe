@@ -2599,14 +2599,18 @@ final class WebViewController: UIViewController {
         } else {
             rootControllers = []
         }
-        for controller in rootControllers {
-            controller.dismiss(animated: animated)
-        }
+        // Cancel dialogs first so UIKit dismisses each popup's alert before
+        // dismissing the navigation controller itself (otherwise dismissing a
+        // controller with an active alert only dismisses the alert and leaves
+        // a dead popup window behind).
         for (identifier, record) in popupRecords {
             cancelPendingDialogs(for: identifier)
             record.controller.invalidateForAccountTransition()
         }
         popupRecords.removeAll()
+        for controller in rootControllers {
+            controller.dismiss(animated: animated)
+        }
     }
 
     private func downloadContext(
@@ -3176,10 +3180,13 @@ extension WebViewController: WKNavigationDelegate {
                         isStaleReplacement: isStale,
                         receivedHTTPResponse: true
                     )
-                } else {
-                    popupRecords[ObjectIdentifier(webView)]?.controller.showLoadFailure(
-                        for: navigationResponse.response.url ?? webView.url
-                    )
+                } else if let record = popupRecords[ObjectIdentifier(webView)] {
+                    let failedURL = navigationResponse.response.url ?? webView.url
+                    if record.controller.hasCommittedDocument {
+                        presentPopupLoadFailureAlert(for: failedURL, in: webView)
+                    } else {
+                        record.controller.showLoadFailure(for: failedURL)
+                    }
                 }
             }
             decisionHandler(.cancel)
@@ -3600,6 +3607,23 @@ extension WebViewController: WKUIDelegate {
         }
     }
 
+    private func presentPopupLoadFailureAlert(for url: URL?, in webView: WKWebView) {
+        var dialogID: UUID?
+        let alert = PopupLoadFailureAlert.make(for: url) { [weak self] in
+            guard let dialogID else {
+                return
+            }
+            self?.resolveDialog(dialogID, completion: {})
+        }
+        let identifier = registerDialog(for: webView, alert: alert, cancel: {})
+        dialogID = identifier
+        guard let presenter = dialogPresenter(for: webView) else {
+            resolveDialog(identifier, completion: {})
+            return
+        }
+        presenter.present(alert, animated: true)
+    }
+
     private func presentVoiceUpdateRequired(for webView: WKWebView) {
         let alert = UIAlertController(
             title: String(localized: "voice.update_required.title"),
@@ -3959,6 +3983,7 @@ struct PopupLoadFailureView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(AvibeStyle.accent)
                             .foregroundStyle(AvibeStyle.onAccent)
+                            .padding(.top, 16)
                             .accessibilityIdentifier("popup-load-failure-retry")
                     }
                 }
@@ -3973,6 +3998,51 @@ struct PopupLoadFailureView: View {
     }
 }
 
+enum PopupLoadFailureAlert {
+    static func displayTarget(for url: URL?) -> String {
+        if let host = url?.host, !host.isEmpty {
+            return host
+        }
+        return url?.absoluteString ?? ""
+    }
+
+    @MainActor
+    static func make(
+        for url: URL?,
+        locale: Locale = .current,
+        onDismiss: @escaping () -> Void
+    ) -> UIAlertController {
+        let targetName = displayTarget(for: url)
+        let title = String(
+            format: String(
+                localized: LocalizedStringResource(
+                    "runtime.open.phase.failed.named",
+                    locale: locale
+                )
+            ),
+            locale: locale,
+            targetName
+        )
+        let dismissTitle = String(
+            localized: LocalizedStringResource(
+                "runtime.open.timeout.dismiss",
+                locale: locale
+            )
+        )
+        let alert = UIAlertController(
+            title: title,
+            message: nil,
+            preferredStyle: .alert
+        )
+        alert.addAction(
+            UIAlertAction(title: dismissTitle, style: .cancel) { _ in
+                onDismiss()
+            }
+        )
+        return alert
+    }
+}
+
 private final class PopupWebViewController: UIViewController {
     private var webView: WKWebView?
     private var webViewFactory: WebViewFactory?
@@ -3980,12 +4050,10 @@ private final class PopupWebViewController: UIViewController {
     private let onOpenInSafari: (URL) -> Void
     private var didRequestClose = false
     private var urlObservation: NSKeyValueObservation?
-    private var hasCommittedDocument = false
+    private(set) var hasCommittedDocument = false
     private var failedURL: URL?
     private var showsLoadFailure = false
     private var isRetryingFailedURL = false
-    private var pendingAlertRetryURL: URL?
-    private weak var loadFailureAlert: UIAlertController?
     private var failureHostingController: UIHostingController<PopupLoadFailureView>?
     private lazy var openInSafariButton = UIBarButtonItem(
         title: String(localized: "browser.open_in_safari"),
@@ -4075,11 +4143,6 @@ private final class PopupWebViewController: UIViewController {
         guard webView != nil, !didRequestClose else {
             return
         }
-        if hasCommittedDocument {
-            pendingAlertRetryURL = nil
-            presentCommittedPageFailureAlert(for: url)
-            return
-        }
         failedURL = url
         showsLoadFailure = true
         isRetryingFailedURL = false
@@ -4091,82 +4154,16 @@ private final class PopupWebViewController: UIViewController {
         failedURL = nil
         showsLoadFailure = false
         isRetryingFailedURL = false
-        pendingAlertRetryURL = nil
-        if let alert = loadFailureAlert {
-            loadFailureAlert = nil
-            alert.dismiss(animated: false)
-        }
         failureHostingController?.view.isHidden = true
         webView?.accessibilityElementsHidden = false
         updateNavigationItem(for: displayURL)
     }
 
     func handleRetryFailureIfNeeded() {
-        if let retryURL = pendingAlertRetryURL {
-            pendingAlertRetryURL = nil
-            showLoadFailure(for: retryURL)
-            return
-        }
         guard isRetryingFailedURL else {
             return
         }
         showLoadFailure(for: failedURL)
-    }
-
-    private func presentCommittedPageFailureAlert(for url: URL?) {
-        guard
-            webView != nil,
-            !didRequestClose,
-            !isBeingDismissed,
-            navigationController?.isBeingDismissed != true,
-            viewIfLoaded?.window != nil,
-            presentedViewController == nil
-        else {
-            return
-        }
-        let targetName = Self.displayTarget(for: url)
-        let title = String(
-            format: String(localized: "runtime.open.phase.failed.named"),
-            locale: .current,
-            targetName
-        )
-        let alert = UIAlertController(
-            title: title,
-            message: nil,
-            preferredStyle: .alert
-        )
-        alert.addAction(
-            UIAlertAction(
-                title: String(localized: "runtime.open.timeout.dismiss"),
-                style: .cancel
-            ) { [weak self] _ in
-                self?.loadFailureAlert = nil
-                self?.pendingAlertRetryURL = nil
-            }
-        )
-        if let url {
-            let retryAction = UIAlertAction(
-                title: String(localized: "browser.error.retry"),
-                style: .default
-            ) { [weak self] _ in
-                self?.loadFailureAlert = nil
-                self?.retryFromCommittedPageAlert(url)
-            }
-            alert.addAction(retryAction)
-            alert.preferredAction = retryAction
-        }
-        loadFailureAlert = alert
-        present(alert, animated: true)
-    }
-
-    private func retryFromCommittedPageAlert(_ url: URL) {
-        guard let webView, !didRequestClose else {
-            return
-        }
-        pendingAlertRetryURL = url
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        webView.load(request)
     }
 
     private func retryFailedLoad() {
@@ -4233,10 +4230,7 @@ private final class PopupWebViewController: UIViewController {
     }
 
     private static func displayTarget(for url: URL?) -> String {
-        if let host = url?.host, !host.isEmpty {
-            return host
-        }
-        return url?.absoluteString ?? ""
+        PopupLoadFailureAlert.displayTarget(for: url)
     }
 
     @objc
@@ -4273,11 +4267,6 @@ private final class PopupWebViewController: UIViewController {
         failedURL = nil
         showsLoadFailure = false
         isRetryingFailedURL = false
-        pendingAlertRetryURL = nil
-        if let alert = loadFailureAlert {
-            loadFailureAlert = nil
-            alert.dismiss(animated: false)
-        }
         if let hostingController = failureHostingController {
             hostingController.willMove(toParent: nil)
             hostingController.view.removeFromSuperview()
