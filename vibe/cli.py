@@ -4920,7 +4920,7 @@ def cmd_who(args) -> int:
                         changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
             if changed:
-                publish_bots_changed(handle)
+                publish_bots_changed(handle, order_only=True)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
