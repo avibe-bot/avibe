@@ -96,15 +96,6 @@ def owed(conn: Connection) -> Iterator[tuple[str, str, str, dict]]:
                 yield chat, mid.removeprefix(_KEY), who, entry
 
 
-def told_with(conn: Connection, chat: str, delivery: str) -> list[tuple[str, str, dict]]:
-    """(message, key, entry) of all this chat's entries that went to the partner in one input."""
-    r = runtime_records.c
-    rows = conn.execute(select(r.id, r.payload_json).where(
-        r.record_type.in_(("reaction", "reaction_owed")), r.record_key >= f"{chat}/", r.record_key < f"{chat}0")).all()
-    return [(mid.removeprefix(_KEY), key, entry) for mid, raw in rows if delivery in raw
-            for key, entry in _people(raw)[0].items() if entry.get("delivery") == delivery]
-
-
 def of_a_person(conn: Connection, message_id: str) -> str | None:
     """An emoji a person has put on this message or on some of its words: his answer to it as it stands."""
     return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")), None)

@@ -11,7 +11,7 @@ export type Words = { text: string; units: Unit[]; letters: Letter[] };
 export type Passage = { text: string; nth: number };
 
 /** What stands in or on a bubble and is not the message's words. A face in a mention is drawn, also when it is a letter. */
-const NOT_WORDS = '[data-not-words], [data-message-quote], [data-message-marks], [data-message-beside], [data-word-marks], [data-since-line], .bot-avatar, .sr-only, button';
+const NOT_WORDS = '[data-not-words], [data-message-quote]:not(blockquote), [data-message-marks], [data-message-beside], [data-word-marks], [data-since-line], .bot-avatar, .sr-only, button';
 const WRITTEN = '[data-bot-mention], [data-agent-mention], [data-session-mention], [data-citation-label]';
 
 /** A mention or a source as the message writes it. */
@@ -23,13 +23,15 @@ export function writtenOf(chip: HTMLElement): string {
 
 /** Written words for comparing. */
 export const bare = (written: string) => written.replace(/([@#])<(?:(?:agent|bot):)?([^<>\n]+)>/g, '$1$2').replace(/[\s|]+/g, '');
+/** What the message itself quotes are its words too, but nobody means them who quotes from it. */
+const NOT_MEANT = `${NOT_WORDS}, blockquote[data-message-quote]`;
 /** The same as they are read, mentions by their names. The `#` before the name of a chat may be missing there. */
 const read = (words: string) => words.replace(/[\s|#]+/g, '');
 
 export function wordsOf(bubble: HTMLElement, by: 'written' | 'read' = 'written'): Words {
-  const bareOf = by === 'written' ? bare : read;
+  const [bareOf, not] = by === 'written' ? [bare, NOT_WORDS] : [read, NOT_MEANT];
   const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, {
-    acceptNode: (node) => (node.parentElement?.closest(NOT_WORDS) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    acceptNode: (node) => (node.parentElement?.closest(not) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
   const words: Words = { text: '', units: [], letters: [] };
   let chip: HTMLElement | null = null;

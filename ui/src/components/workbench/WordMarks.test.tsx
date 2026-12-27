@@ -197,6 +197,21 @@ describe('the words he has selected', () => {
     expect(select([bubble(), 0], [bubble(), 0])).toBeNull();
   });
 
+  it('count what the message quotes, as the instance does, but not the quote at its top', () => {
+    render(
+      <div data-message-bubble="">
+        <button type="button" data-message-quote="">slow</button>
+        <Markdown content={'> slow\n\nslow'} sentences={[{ line: 0, lines: 1, text: 'slow', message_id: 'his' }]} />
+      </div>,
+    );
+    expect(document.querySelectorAll('blockquote[data-message-quote]')).toHaveLength(1);
+    const all = wordsOf(bubble()).letters;
+    const last = all[all.length - 1];
+    expect(select([last.node, last.at - 3], [last.node, last.at + 1])).toEqual({ text: 'slow', nth: 1 });
+    // Who quotes from it means what it says itself.
+    expect(wordsOf(bubble(), 'read').text).toBe('slow');
+  });
+
   it('take a mention as a whole, by whom it names', () => {
     render(
       <div data-message-bubble="">

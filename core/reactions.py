@@ -51,17 +51,23 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
     if entry.get("delivery") and where.person and deliveries.retire_not_written(
             conn, where.person, entry["delivery"], reason="reaction_changed"):
         # It was still waiting: the partner never heard of it, nor of what stood in the same input. That is told anew.
-        for mid, key, other in reactions.told_with(conn, chat, entry["delivery"]):
-            if (mid, key) != (message_id, who):
+        for mid, key in entry.pop("with", ()):
+            other = reactions.held(conn, mid, key)
+            if (mid, key) != (message_id, who) and other.get("delivery") == entry["delivery"]:
                 other["heard"], other["delivery"] = other.pop("before", None), None
-                other["owed"] = {"due": (now + timedelta(seconds=HOLD_SECONDS)).isoformat(), "speaker": speaker} if speaker else None
+                other["owed"] = _owed(now, speaker) if speaker else None
                 reactions.write(conn, chat, mid, key, other, other["at"])
         entry["heard"], entry["delivery"] = entry.pop("before", None), None
-    entry["owed"] = None
+    first, entry["owed"] = (entry.get("owed") or {}).get("since"), None
     if speaker is not None and where.person and emoji != entry.get("heard"):
-        entry["owed"] = {"due": (now + timedelta(seconds=HOLD_SECONDS)).isoformat(), "speaker": speaker}
+        entry["owed"] = _owed(now, speaker, first)
     reactions.write(conn, chat, message_id, who, entry, entry["at"])
     return True
+
+
+def _owed(now: datetime, speaker: dict, since: str | None = None) -> dict:
+    """To be told once it has been his for a while. ``since``: from when on the partner might have heard something of it."""
+    return {"due": (now + timedelta(seconds=HOLD_SECONDS)).isoformat(), "since": since or now.isoformat(), "speaker": speaker}
 
 
 def put_on_words(conn: Connection, where: Place, chat: str, row: dict, who: str, emoji: str | None, text: str, nth: int, *,
@@ -78,6 +84,8 @@ def put_on_words(conn: Connection, where: Place, chat: str, row: dict, who: str,
     exact = " ".join(shown.split())[start:end]
     mine = reactions.on_words(who, nth, message_quotes.letters(exact))
     changed = False
+    if (old := reactions.held(conn, row["id"], mine)).get("emoji") and not reactions.place(shown, old):
+        reactions.write(conn, chat, row["id"], mine, {}, old["at"])  # The words around it have changed since: this is a new one.
     for key, other in reactions.marks(conn, row["id"], who).items() if emoji else ():
         place_ = reactions.place(shown, other)
         if key != mine and place_ and place_[0] < end and start < place_[1]:
@@ -105,7 +113,8 @@ def _waiting(conn: Connection) -> list[tuple[datetime, str, list[tuple[str, str,
     out = []
     for (chat, _), entries in groups.items():
         dues = [datetime.fromisoformat(entry["owed"]["due"]) for *_, entry in entries]
-        out.append((min(max(dues), min(dues) + timedelta(seconds=TOGETHER_SECONDS)), chat, sorted(entries, key=lambda one: one[2]["at"])))
+        since = [datetime.fromisoformat(entry["owed"].get("since") or entry["owed"]["due"]) for *_, entry in entries]
+        out.append((min(max(dues), min(since) + timedelta(seconds=TOGETHER_SECONDS)), chat, sorted(entries, key=lambda one: one[2]["at"])))
     return out
 
 
@@ -124,17 +133,19 @@ def tell_due(conn: Connection) -> tuple[list[dict], float | None]:
             wait = left if wait is None else min(wait, left)
             continue
         where, lines, heard = place(conn, chat), [], []
-        for message_id, _, entry in entries:
+        for message_id, key, entry in entries:
             speaker = entry.pop("owed")["speaker"]
             row = target(conn, chat, message_id)
             if row and where.person:
                 entry["before"] = entry.get("heard")
                 lines.append(line(conn, chat, row, entry.get("emoji"), entry["before"], entry.get("text")))
-                heard.append(entry)
+                heard.append((message_id, key, entry))
         if lines:
             delivery = _admit(conn, where, chat, "\n".join(lines), speaker)
-            for entry in heard:
+            together = [[message_id, key] for message_id, key, _ in heard]
+            for *_, entry in heard:
                 entry["heard"], entry["delivery"] = entry.get("emoji"), delivery["id"]
+                entry["with"] = together
             told.append(delivery)
         for message_id, key, entry in entries:
             reactions.write(conn, chat, message_id, key, entry, entry["at"])

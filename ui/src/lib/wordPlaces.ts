@@ -40,16 +40,25 @@ function groundOf(node: Node, bubble: HTMLElement): string {
 }
 
 /** Between which edges the box is seen that some words stand in: nothing is drawn beyond them. */
-function cutOf(node: Node, bubble: HTMLElement, origin: number) {
-  const cut = { left: -Infinity, right: Infinity };
+function cutOf(node: Node, bubble: HTMLElement, [x, y]: [number, number]): Line {
+  const cut = { left: -Infinity, right: Infinity, top: -Infinity, bottom: Infinity };
   for (let el = node.parentElement; el && el !== bubble; el = el.parentElement) {
-    if (getComputedStyle(el).overflowX === 'visible') continue;
-    const from = el.getBoundingClientRect().left + el.clientLeft - origin;
-    cut.left = Math.max(cut.left, from);
-    cut.right = Math.min(cut.right, from + el.clientWidth);
+    const { overflowX, overflowY } = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    const [left, top] = [box.left + el.clientLeft - x, box.top + el.clientTop - y];
+    if (overflowX !== 'visible') {
+      cut.left = Math.max(cut.left, left);
+      cut.right = Math.min(cut.right, left + el.clientWidth);
+    }
+    if (overflowY !== 'visible') {
+      cut.top = Math.max(cut.top, top);
+      cut.bottom = Math.min(cut.bottom, top + el.clientHeight);
+    }
   }
   return cut;
 }
+/** Whether a line of words is seen between these edges, its better half at least. */
+const seen = (line: Line, cut: Line) => (line.top + line.bottom) / 2 > cut.top && (line.top + line.bottom) / 2 < cut.bottom;
 
 export function placesIn(bubble: HTMLElement, marks: readonly MessageMark[]): Place[] {
   const words = wordsOf(bubble);
@@ -63,7 +72,7 @@ export function placesIn(bubble: HTMLElement, marks: readonly MessageMark[]): Pl
   )));
   const passages = [...new Map(stand.map((each) => [each.key, each])).values()].sort((one, other) => one.span.start - other.span.start);
   const home = bubble.getBoundingClientRect();
-  const origin = home.left + bubble.clientLeft;
+  const [x, y] = [home.left + bubble.clientLeft, home.top + bubble.clientTop];
   const pill = bubble.querySelector(':scope > [data-message-marks]')?.getBoundingClientRect();
   return passages.flatMap(({ key, span }, index) => {
     const lines = linesOf(bubble, words, span);
@@ -71,13 +80,13 @@ export function placesIn(bubble: HTMLElement, marks: readonly MessageMark[]): Pl
     const last = lines[lines.length - 1];
     if (!last || !range) return [];
     const each = counted(stand.filter((one) => one.key === key).map(({ mark }) => mark));
-    const cut = cutOf(range.endContainer, bubble, origin);
+    const cut = cutOf(range.endContainer, bubble, [x, y]);
     const width = each.length * SIZE;
     const top = last.top - UP - SIZE / 2;
     let left = last.right + RIGHT - SIZE / 2;
     // The bubble's corner is the whole message's: beside its pill, never under it.
-    if (pill && top - RING < pill.bottom - home.top - bubble.clientTop + 1 && left + width + RING > pill.left - origin - 1) {
-      left = pill.left - origin - 2 - RING - width;
+    if (pill && top - RING < pill.bottom - y + 1 && left + width + RING > pill.left - x - 1) {
+      left = pill.left - x - 2 - RING - width;
     }
     const touches = passages[index - 1]?.span.end === span.start;
     return [{
@@ -85,8 +94,8 @@ export function placesIn(bubble: HTMLElement, marks: readonly MessageMark[]): Pl
       words: range.toString().replace(/\s+/g, ' ').trim(),
       lines: lines
         .map((line, row) => ({ ...line, left: Math.max(line.left + (touches && row === 0 ? APART : 0), cut.left), right: Math.min(line.right, cut.right) }))
-        .filter((line) => line.right - line.left > 1),
-      emojis: last.right > cut.right + 1 || last.right < cut.left ? null : { left, top, each, ground: groundOf(range.endContainer, bubble) },
+        .filter((line) => line.right - line.left > 1 && seen(line, cut)),
+      emojis: last.right > cut.right + 1 || last.right < cut.left || !seen(last, cut) ? null : { left, top, each, ground: groundOf(range.endContainer, bubble) },
     }];
   });
 }

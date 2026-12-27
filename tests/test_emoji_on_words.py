@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from storage import message_reactions
+from storage import message_deliveries as store, message_reactions
 from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say, _spoken
@@ -76,14 +76,19 @@ async def test_a_list_answered_by_taps_wakes_the_partner_once(talk, here, said, 
 
 
 async def test_the_first_of_many_waits_half_a_minute_at_most(talk, here, said, clock, teller):  # noqa: F811
+    """He cannot make up his mind about two of them, and never leaves five seconds between."""
     engine, owner, wakes = talk
-    since = len(wakes)
-    for n in range(12):
-        assert _mark(owner, here, said, ("✅", "👍")[n % 2], "the title").status_code == 200
-        assert _mark(owner, here, said, ("✅", "👍")[n % 2], ("The hint", "Keep the end")[n % 2]).status_code == 200
+    since, told = len(wakes), []
+    for n in range(9):
+        for words in ("the title", "The hint"):
+            assert _mark(owner, here, said, ("✅", "👍")[n % 2], words).status_code == 200
         clock(4)
         await teller()
-    assert 1 <= len(wakes) - since <= 2
+        if len(wakes) - since > len(told):
+            told.append((n + 1) * 4)
+            start(engine, wakes[-1:], f"turn_{n}")
+            assert end(engine, f"turn_{n}")
+    assert told == [32]
 
 
 async def test_changed_and_taken_back(talk, here, said, clock, teller):  # noqa: F811
@@ -173,26 +178,39 @@ async def test_changed_by_an_earlier_version_it_stands_on_its_words_or_nowhere(t
     assert _call(engine, ref)["withdrawn"] and not _marks(owner, here, said)
 
 
-async def test_what_was_told_together_and_still_waits_is_told_without_the_one_he_takes_back(talk, here, said, clock, teller):  # noqa: F811
+async def test_the_same_emoji_on_words_that_have_become_others_is_a_new_one(talk, here, clock, teller, monkeypatch):  # noqa: F811
+    """Under an earlier version the words came to stand there twice. It is hidden, and he puts it there again."""
     engine, owner, wakes = talk
-    _say(owner, here, "Work on", "on")
-    start(engine, wakes[-1:], "turn_busy")
+    said, ref = await _said_now(talk, here)
+    _mark(owner, here, said, "✅", "only two words")
+    clock(6)
+    await teller()
+    monkeypatch.setattr(message_reactions, "of_a_person", lambda *_: None)
+    assert _call(engine, ref, LIST + "\n\nAgain: only two words.")["ok"] and not _marks(owner, here, said)
+    since = len(wakes)
+    assert _mark(owner, here, said, "✅", "only two words").status_code == 200
+    assert _marks(owner, here, said) == [("✅", "only two words", 0)]
+    clock(6)
+    await teller()
+    assert [line for lines in await _heard(engine, wakes, since) for line in lines] == [f'The user put ✅ on "only two words" in your message {said["number"]}.']
+
+
+async def test_what_waits_with_others_is_told_without_the_one_he_takes_back(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
     since = len(wakes)
     _mark(owner, here, said, "✅", "The hint")
     _mark(owner, here, said, "👍", "Keep the end")
+    owner("PUT", f"/api/sessions/{here}/messages/{said['id']}/reaction", payload={"emoji": "🎉"})
     clock(6)
     await teller()
-    with engine.begin() as conn:  # Nobody has read it yet.
-        waits = conn.exec_driver_sql("SELECT id, state FROM message_deliveries WHERE dispatch_text LIKE '%The hint%'").all()
+    assert len(wakes) == since + 1  # Nobody has read it yet.
     _mark(owner, here, said, None, "The hint")
     clock(6)
     await teller()
     with engine.connect() as conn:
-        rows = conn.exec_driver_sql("SELECT dispatch_text, state FROM message_deliveries WHERE dispatch_text LIKE 'The user %' ORDER BY rowid").all()
-    live = [text for text, state in rows if state != "retired"]
-    assert len(waits) == 1 and since <= len(wakes)
-    assert "\n".join(live).count("Keep the end") == 1
-    assert ("The hint" in "\n".join(live)) is (waits[0].state == "accepted")
+        assert store.get_delivery(conn, wakes[since]["id"])["state"] == "retired"
+    [[words, whole]] = await _heard(engine, wakes, since + 1)
+    assert words == f'The user put 👍 on "Keep the end" in your message {said["number"]}.' and whole.startswith(f'The user put 🎉 on your message {said["number"]}: ')
 
 
 @pytest.mark.parametrize("words, status", [({"text": "not there", "nth": 0}, 409), ({"text": "", "nth": 0}, 409), ({"text": "the title", "nth": -1}, 409),
