@@ -657,6 +657,22 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     };
   };
 
+  /** 「邮件」 over the two boxes. Letters with friends are counted here and not kept, so none of them is listed. */
+  const getLettersPage = async (box: string, card: string | null) => {
+    rt.checkRefusal('quiet', makeQuietError);
+    if (!state.available) return { available: false, reason: state.reason ?? 'not_paired' };
+    if (box === 'strangers' && !state.strangerLetters) return { available: false, reason: 'not_offered' };
+    const of = (letters: FakeQuietLetter[] | undefined, at: 'strangers' | 'junk') =>
+      (letters ?? []).filter((l) => !card || l.senderId === card).map((l) => ({
+        id: l.id, at: l.at, mine: false, box: at,
+        who: { kind: l.reason === undefined ? 'friend' : 'stranger', id: at === 'junk' ? l.senderId : null, name: l.name, address: l.address },
+        partner: { bot: l.to.bot || null, name: l.to.name }, title: l.subject, first: l.text.slice(0, 140), files: 0, read: false,
+        state: null, reason: l.reason ?? 'blocked', uncertain: false,
+      }));
+    const letters = box === 'junk' ? of(state.quietLetters, 'junk') : of(state.strangerLetters, 'strangers');
+    return { letters: letters.sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1)), next: null };
+  };
+
   const handOverQuietLetter = async (id: string): Promise<void> => {
     rt.checkRefusal('hand_over', makeQuietError);
     const letters = state.quietLetters ?? [];
@@ -677,6 +693,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     }
     if (method === 'GET' && url.pathname === '/api/mail/friends') {
       return rt.execute('list', () => client.getFriends(), { holdAfterCompute: true });
+    }
+    if (method === 'GET' && url.pathname === '/api/mail/letters') {
+      return rt.execute('quiet', () => getLettersPage(url.searchParams.get('box') ?? 'all', url.searchParams.get('card')), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/quiet') {
       if (Array.from(url.searchParams.keys()).length > 0) {

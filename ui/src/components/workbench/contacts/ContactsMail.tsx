@@ -1,6 +1,6 @@
 // 「邮件」 joined to its data: the list of `useLettersList`, the open letter in the view it always had, and the
 // way back. `LettersListView` draws; everything here only decides what is shown and where a tap leads.
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { Bot } from '@/lib/bots';
@@ -62,6 +62,8 @@ export function ContactsMail({
   const { t } = useTranslation();
   const { tab, card, bot, open } = selection;
   const list = useLettersList({ tab, card, bot });
+  // Gone on the way to an older one: back to the list, without a page that says so.
+  const [viaOlder, setViaOlder] = useState<string | null>(null);
 
   const friend = card ? friends.friends.find((item) => item.id === card) : undefined;
   const blocked = card ? friends.blocked.find((item) => item.id === card) : undefined;
@@ -98,6 +100,7 @@ export function ContactsMail({
       key={`${open.box}:${open.id}`}
       box={open.box === 'junk' ? 'quiet' : 'strangers'}
       letterId={open.id}
+      redirectToListOnGone={viaOlder === open.id}
       now={now}
       botsListed={botsListed}
       isPartnerActive={(handle) => Boolean(botForHandle(handle))}
@@ -107,7 +110,10 @@ export function ContactsMail({
       onAddFriend={onAddFriend}
       onAddPerson={friends.addPerson && ((address) => friends.addPerson!({ address }))}
       onBlockStranger={friends.blockFriend}
-      onOpenOlderLetter={(older) => openLetter({ ...open, id: older }, true)}
+      onOpenOlderLetter={(older) => {
+        setViaOlder(older);
+        openLetter({ ...open, id: older }, true);
+      }}
       onOpenSender={(address) => {
         const match = friends.blocked.find((item) => item.address === address) ?? friends.friends.find((item) => item.address === address);
         if (match) onOpenCard(match.id);
