@@ -1749,9 +1749,7 @@ def open_steer_attempt(
         and current.get("current_attempt_id") != attempt_id
     ):
         return None
-    if leads:  # The first of a batch becomes the Message.
-        _number_ahead(conn, get_turn(conn, turn_id), delivery_id)
-    return cas_delivery(
+    opened = cas_delivery(
         conn,
         delivery_id,
         expected_version=expected_version,
@@ -1774,6 +1772,9 @@ def open_steer_attempt(
             "outcome": "opened",
         },
     )
+    if opened and leads:  # The first of a batch becomes the Message.
+        _number_ahead(conn, get_turn(conn, turn_id), delivery_id)
+    return opened
 
 
 def open_steer_attempt_batch(
