@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  CANDIDATE_SHA: '6b7bd4764d201122328207adcb154bb614d46c71'
+  CANDIDATE_SHA: 'd890c3fad96ad90d478e42beb3bdf886eca32bdf'
   OLD_WHEEL: 'avibe_os-3.2.15rc30-py3-none-any.whl'
   OLD_SHA256: 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a'
 jobs:
