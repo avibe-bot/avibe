@@ -11,6 +11,7 @@ from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock, text
 from core.inbox_events import bus
 from storage import message_deliveries as store, message_reactions, messages_service, seen_messages
+from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -208,8 +209,10 @@ async def test_a_turn_that_ended_leaves_alone_what_the_next_one_has_sent_again(c
     assert _over(engine, topic) == ["topic one"]
 
 
-@pytest.mark.parametrize("kind, answers", [("result", True), ("output", True), ("interim", True), ("notify", False), ("error", False)])
-async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, answers):
+@pytest.mark.parametrize("kind, event, answers", [
+    ("result", None, True), ("output", None, True), ("interim", None, True), ("notify", None, False), ("error", None, False),
+    ("notify", "quota_wait", False), *((kind, event, True) for kind in TRANSCRIPT_TYPES for event in spec_for(kind)["agentRenderWhenEvents"])])
+async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, event, answers):
     """It is written as the Agent's, and the page draws it as a small line and not as its words (``chatRowKind``)."""
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:
@@ -217,7 +220,9 @@ async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, answers):
     await begin(engine, row)
     await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
     with engine.begin() as conn:
-        messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words")
+        messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words",
+                                metadata={"event": event} if event else None)
+        assert (topic in seen_messages.standing(conn)) is not answers
     assert bool(ends()) is not answers and _over(engine, topic) == ["topic one"]
 
 

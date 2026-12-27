@@ -14,6 +14,8 @@ const standing = new Map<string, string>();
 const closed = new Map<string, number>();
 /** Chat -> when an event last spoke of it, by this device's clock. A read that was asked for before that is older. */
 const heard = new Map<string, number>();
+/** When the newest read that was taken had been asked for. */
+let newest = 0;
 const listeners = new Set<() => void>();
 
 const changed = () => listeners.forEach((listener) => listener());
@@ -30,7 +32,8 @@ export const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'age
 export const seenChats = {
   /** The whole map of a read that was asked for at `asked`. */
   read(map: Record<string, string> | undefined, asked: number, epoch = getLocalSnapshotEpoch()) {
-    if (!map || epoch !== getLocalSnapshotEpoch()) return;
+    if (!map || asked < newest || epoch !== getLocalSnapshotEpoch()) return;
+    newest = asked;
     for (const chat of new Set([...standing.keys(), ...Object.keys(map)])) {
       if ((heard.get(chat) ?? 0) <= asked) put(chat, map[chat] ?? null);
     }
@@ -55,6 +58,7 @@ export const seenChats = {
     }
   },
   clear() {
+    newest = 0;
     closed.clear();
     heard.clear();
     if (!standing.size) return;

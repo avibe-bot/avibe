@@ -51,5 +51,9 @@ describe('the chats whose eyes stand', () => {
     expect(stands()).toBe(true);
     seenChats.read(undefined, 14_000); // An instance that does not tell.
     expect(stands()).toBe(true);
+    // Two reads that overtake each other: the one asked for later counts, whichever comes first.
+    seenChats.read({}, 16_000);
+    seenChats.read({ chat: at(5) }, 15_000);
+    expect(stands()).toBe(false);
   });
 });

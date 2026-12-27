@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection
 
 from storage.models import message_deliveries, messages, runtime_records
@@ -83,10 +83,15 @@ def _answered(conn: Connection, chat: str, at: str) -> bool:
     """Whether the partner has said something in the chat since."""
     from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 
-    # A notice about the Turn is written as the Agent's too. It is no answer, and the page does not take it for one.
+    # A notice about the Turn is written as the Agent's too. It is no answer, and the page does not take it for one, but
+    # for what the partner tells him that way, by a script.
     words = [each for each in TRANSCRIPT_TYPES if spec_for(each)["render"] in ("agent", "muted")]
+    told = {each: spec_for(each)["agentRenderWhenEvents"] for each in TRANSCRIPT_TYPES if spec_for(each)["agentRenderWhenEvents"]}
     m = messages.c
-    said = select(m.id).where(m.session_id == chat, m.created_at >= at, m.author == "agent", m.type.in_(words))
+    event = case((func.json_valid(m.metadata_json), func.json_extract(m.metadata_json, "$.event")))
+    said = select(m.id).where(
+        m.session_id == chat, m.created_at >= at, m.author == "agent", m.type.in_([*words, *told]),
+        or_(m.type.in_(words), *((m.type == each) & event.in_(events) for each, events in told.items())))
     return conn.scalar(said.limit(1)) is not None
 
 
