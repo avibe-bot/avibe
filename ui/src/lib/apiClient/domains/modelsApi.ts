@@ -1,7 +1,6 @@
 import type { PickerAgentCatalog } from '../../../components/settings/models/types';
 import type { WebOAuthBackend } from '../../agentBackends';
 import { withApiDeadline } from '../../apiFetch';
-import { isAuthorizationRefusal } from '../authRefusal';
 import { ApiError, type ApiTransport } from '../transport';
 import { createInitialModelsApi } from './initialCoreApi';
 import type {
@@ -349,9 +348,11 @@ export function createModelsApi(transport: ApiTransport) {
       catalog_refresh_pending?: boolean;
       error?: string;
     }> => getJson('/api/antigravity/models', options?.quiet ? { quiet: true } : undefined),
-    // Direct mode, rolling upgrades, and a temporarily unreadable Hub catalog
-    // all keep the existing native picker behavior without surfacing a toast.
-    // An authorization refusal (401/403) is rethrown so callers drop revoked rows.
+    // Direct mode, rolling upgrades, a temporarily unreadable Hub catalog, and
+    // a 401/403 from a user who may chat without Hub read access all fall back
+    // to the native list in silence without surfacing a toast; `handleError: false`
+    // returns non-2xx bodies instead of throwing, and any transport failure
+    // maps to null as well so native models remain reachable.
     readModelHubAgentCatalogForModelPicker: (backend: string): Promise<PickerAgentCatalog | null> =>
       getJson(`/api/models/agents/${encodeURIComponent(backend)}/models`, { handleError: false })
         .then((payload) => {
@@ -360,10 +361,7 @@ export function createModelsApi(transport: ApiTransport) {
             ? (agent as PickerAgentCatalog)
             : null;
         })
-        .catch((err) => {
-          if (isAuthorizationRefusal(err)) throw err;
-          return null;
-        }),
+        .catch(() => null),
     // Per-partner effective model & routing status (`GET /api/models/bots`).
     // A 404 means the endpoint is not on the server yet: return `available: false`
     // without raising a toast so callers fall back without claiming "all well".

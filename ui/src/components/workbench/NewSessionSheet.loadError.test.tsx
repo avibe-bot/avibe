@@ -134,8 +134,41 @@ describe('NewSessionSheet Agents read load-error states', () => {
     expect(screen.getByTestId('composer').getAttribute('data-disabled')).toBe('true');
     expect(showToast).not.toHaveBeenCalled();
 
-    // 2. Retry succeeds -> agents loaded and Composer enabled.
-    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    // 2. Retry disables while in flight, then succeeds -> agents loaded and Composer enabled.
+    let resolveRetry!: (res: Response) => void;
+    apiFetch
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      )
+      .mockImplementationOnce(async () => jsonResponse({ detail: 'transient-500' }, 500))
+      .mockImplementationOnce(async () => jsonResponse({ detail: 'forbidden' }, 403));
+
+    const retryButton = screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(retryButton.disabled).toBe(true));
+
+    await act(async () => {
+      resolveRetry(
+        jsonResponse({
+          ok: true,
+          agents: [
+            {
+              id: 'agt-1',
+              name: 'vibey',
+              display_name: 'Vibey',
+              backend: 'vibey',
+              enabled: true,
+              archived: false,
+            },
+          ],
+          default_agent_name: 'vibey',
+        }),
+      );
+    });
     await waitFor(() => {
       expect(screen.getByTestId('agent-route-picker').getAttribute('data-count')).toBe('1');
       expect(screen.getByTestId('composer').getAttribute('data-disabled')).toBe('false');

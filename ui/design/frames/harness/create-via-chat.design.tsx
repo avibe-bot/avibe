@@ -5,14 +5,15 @@ import { frames } from '../../frame';
 import { workbenchFixtures } from '../workbench/fixtures';
 
 const fixtures = workbenchFixtures();
-const readFailedFixtures = {
-  ...fixtures,
-  'GET /api/projects': () =>
-    new Response(JSON.stringify({ detail: 'projects unavailable' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    }),
-};
+const readFailedFixtures = workbenchFixtures({
+  api: {
+    '/api/projects': () =>
+      new Response(JSON.stringify({ detail: 'projects unavailable' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+  },
+});
 const dialog = (kind: 'task' | 'watch') => () => <CreateViaChatDialog kind={kind} onClose={() => {}} />;
 
 const designFrames = frames([

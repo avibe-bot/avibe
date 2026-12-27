@@ -69,6 +69,16 @@ const VIBEY_AGENT: VibeAgentBrief = {
   enabled: true,
 } as VibeAgentBrief;
 
+const ANTIGRAVITY_AGENT: VibeAgentBrief = {
+  id: 'agt-ag',
+  name: 'antigravity',
+  display_name: 'Antigravity',
+  backend: 'antigravity',
+  model: null,
+  reasoning_effort: null,
+  enabled: true,
+} as VibeAgentBrief;
+
 const wireRealModelsApi = () => {
   const transport = createApiTransport({
     showToast,
@@ -102,11 +112,13 @@ afterEach(() => {
 });
 
 describe('AgentRoutePickerMenu model catalog load-error states', () => {
-  it('shows quiet inline error + Retry on HTTP 400 (never chat.picker.noModels or raw toast), then recovers', async () => {
+  it('Claude: keeps active model row and effort ladder on HTTP 400 (quiet, no toast), then recovers on Retry', async () => {
+    const onChange = vi.fn();
     let claudeAttempt = 0;
     apiFetch.mockImplementation(async (path: string) => {
       if (path.includes('/api/models/agents/claude/models')) {
-        return jsonResponse({ ok: false }, 404);
+        // 403 on Hub is normal for chat-only users; must fall back silently to native list.
+        return jsonResponse({ ok: false, detail: 'forbidden' }, 403);
       }
       if (path === '/api/claude/models') {
         claudeAttempt += 1;
@@ -122,9 +134,9 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
       <MemoryRouter>
         <AgentRoutePickerMenu
           initialOpen
-          value={{ agent_name: 'claude', agent_backend: 'claude' }}
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'claude-sonnet-4' }}
           agents={[CLAUDE_AGENT]}
-          onChange={vi.fn()}
+          onChange={onChange}
         />
       </MemoryRouter>,
     );
@@ -135,29 +147,35 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
     expect(screen.queryByText(/raw-400-claude-models/)).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
 
+    // Current model stands as the active row and the backend's effort ladder stays usable.
+    const activeModelRow = screen.getByRole('button', { name: /claude-sonnet-4/i });
+    expect(activeModelRow.className).toContain('text-cyan-ink');
+    const highEffort = screen.getByRole('radio', { name: 'chat.picker.effortOptions.high' });
+    fireEvent.click(highEffort);
+    expect(onChange).toHaveBeenCalledWith({ reasoning_effort: 'high' });
+
     fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
 
     expect(await screen.findByRole('button', { name: /claude-opus-5/i })).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('shows error + Retry on unreadable Hub for non-CLI vibey backend, keeps rows on transient refresh failure, and drops rows on 403 refusal', async () => {
+  it('Vibey: keeps active model row and effort ladder when Hub is unread, and retains models on transient refresh failure', async () => {
     const user = userEvent.setup();
+    const onChange = vi.fn();
     let hubCall = 0;
     apiFetch.mockImplementation(async (path: string) => {
       if (path.includes('/api/models/agents/vibey/models')) {
         hubCall += 1;
         if (hubCall === 1) {
-          // Initial Hub failure: must NOT show chat.picker.noModels.
           return jsonResponse({ detail: 'hub-down' }, 500);
         }
         if (hubCall === 2) {
-          // Retry succeeds with a Hub catalog.
           return jsonResponse({
             ok: true,
             agent: {
-              agent: 'vibey',
-              mode: 'gateway',
+              backend: 'vibey',
+              mode: 'hub',
               cli_present: false,
               catalog_models: [
                 {
@@ -165,17 +183,65 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
                   display_name: 'Vibey Alpha',
                   locked: false,
                   routeable: true,
-                  supports_reasoning: false,
+                  supports_reasoning: true,
+                  reasoning_efforts: ['low', 'high'],
                 },
               ],
             },
           });
         }
-        if (hubCall === 3) {
-          // Transient later-read failure: prior model stays with inline waits.loadError + Retry.
-          return jsonResponse({ detail: 'transient-500' }, 500);
+        return jsonResponse({ detail: 'transient-500' }, 500);
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    render(
+      <MemoryRouter>
+        <AgentRoutePickerMenu
+          initialOpen
+          value={{ agent_name: 'vibey', agent_backend: 'vibey', model: 'vibey-current' }}
+          agents={[VIBEY_AGENT]}
+          onChange={onChange}
+        />
+      </MemoryRouter>,
+    );
+
+    // 1. Initial unread Hub shows waits.loadErrorInitial + Retry, never noModels,
+    //    while keeping the current model row active and the effort ladder selectable.
+    expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
+    expect(screen.queryByText('chat.picker.noModels')).toBeNull();
+    expect(showToast).not.toHaveBeenCalled();
+
+    const activeRow = screen.getByRole('button', { name: /vibey-current/i });
+    expect(activeRow.className).toContain('text-cyan-ink');
+    fireEvent.click(screen.getByRole('radio', { name: 'chat.picker.effortOptions.high' }));
+    expect(onChange).toHaveBeenCalledWith({ reasoning_effort: 'high' });
+
+    // 2. Retry succeeds and shows Vibey Alpha.
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    expect(await screen.findByRole('button', { name: /Vibey Alpha/i })).toBeTruthy();
+
+    // 3. Close and reopen: Hub hits transient 500 -> keeps Vibey Alpha + shows waits.loadError + Retry.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Vibey Alpha/i })).toBeNull());
+
+    await user.click(screen.getByRole('button', { name: /Vibey/i }));
+    expect(await screen.findByText('waits.loadError')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Vibey Alpha/i })).toBeTruthy();
+  });
+
+  it('drops previously loaded native models on HTTP 403 refusal through real transport', async () => {
+    const user = userEvent.setup();
+    let agCall = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path.includes('/api/models/agents/antigravity/models')) {
+        return jsonResponse({ ok: false }, 404);
+      }
+      if (path === '/api/antigravity/models') {
+        agCall += 1;
+        if (agCall === 1) {
+          return jsonResponse({ ok: true, models: ['ag-model-1'] });
         }
-        // Authorization refusal (403): must drop previously loaded models immediately.
         return jsonResponse({ detail: 'forbidden' }, 403);
       }
       return jsonResponse({ ok: true });
@@ -185,34 +251,21 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
       <MemoryRouter>
         <AgentRoutePickerMenu
           initialOpen
-          value={{ agent_name: 'vibey', agent_backend: 'vibey' }}
-          agents={[VIBEY_AGENT]}
+          value={{ agent_name: 'antigravity', agent_backend: 'antigravity' }}
+          agents={[ANTIGRAVITY_AGENT]}
           onChange={vi.fn()}
         />
       </MemoryRouter>,
     );
 
-    // 1. Initial failure for non-CLI vibey backend shows waits.loadErrorInitial + Retry, not noModels.
-    expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
-    expect(screen.queryByText('chat.picker.noModels')).toBeNull();
-    expect(showToast).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: /ag-model-1/i })).toBeTruthy();
 
-    // 2. Retry succeeds and shows Vibey Alpha.
-    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
-    expect(await screen.findByRole('button', { name: /Vibey Alpha/i })).toBeTruthy();
-
-    // 3. Close and reopen: Hub re-reads and hits transient 500 -> keeps Vibey Alpha + shows waits.loadError + Retry.
     await user.keyboard('{Escape}');
-    await waitFor(() => expect(screen.queryByRole('button', { name: /Vibey Alpha/i })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: /ag-model-1/i })).toBeNull());
 
-    await user.click(screen.getByRole('button', { name: /Vibey/i }));
-    expect(await screen.findByText('waits.loadError')).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Vibey Alpha/i })).toBeTruthy();
-
-    // 4. Retry hits 403 refusal -> drops Vibey Alpha immediately and shows waits.loadErrorInitial.
-    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    await user.click(screen.getByRole('button', { name: /Antigravity/i }));
     expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Vibey Alpha/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /ag-model-1/i })).toBeNull();
     expect(screen.queryByText('chat.picker.noModels')).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
   });

@@ -162,7 +162,7 @@ export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose,
               className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
             >
               <span>{ns.agentsLoaded ? t('waits.loadError') : t('waits.loadErrorInitial')}</span>
-              <Button type="button" variant="outline" size="xs" onClick={ns.retryAgents}>
+              <Button type="button" variant="outline" size="xs" disabled={ns.agentsLoading} onClick={ns.retryAgents}>
                 {t('common.retry')}
               </Button>
             </div>

@@ -73,6 +73,7 @@ export interface NewSessionState {
   // the selected project's default, else empty (= global default).
   agents: VibeAgentBrief[];
   agentsLoaded: boolean;
+  agentsLoading: boolean;
   agentsError: boolean;
   projectsLoadError: boolean;
   retryAgents: () => void;
@@ -634,6 +635,7 @@ export function useNewSession({
     needsProject,
     agents,
     agentsLoaded: agentsLoadedOnce,
+    agentsLoading: partner === null && !agentProjectionLoaded,
     agentsError: agentsLoadFailed,
     projectsLoadError,
     retryAgents,

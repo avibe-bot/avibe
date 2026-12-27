@@ -102,9 +102,10 @@ describe('AppsFileBrowserPage search failure and count honesty', () => {
     const searchInput = screen.getByPlaceholderText('apps.fileBrowser.searchPlaceholder') as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: 'notes' } });
 
-    // Search failure: never shows noMatches or searchCount:0, preserves typed query, offers Retry.
+    // Search failure: never shows noMatches, searchCount:0, or duplicate page-level searchFailed banner.
     expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
     expect(screen.queryByText('apps.fileBrowser.noMatches')).toBeNull();
+    expect(screen.queryByText('apps.fileBrowser.errors.searchFailed')).toBeNull();
     expect(screen.queryByText(/apps\.fileBrowser\.searchCount/)).toBeNull();
     expect(searchInput.value).toBe('notes');
 

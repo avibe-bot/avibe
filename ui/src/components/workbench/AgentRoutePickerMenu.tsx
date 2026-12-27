@@ -386,6 +386,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         const hubOnlyUnread = result.hubUnread === true && !getBackendUiMeta(backend).capabilities.supports_cli;
         if (hubOnlyUnread) {
           loadedBackends.delete(backend);
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
           setModelsErrorByBackend((prev) => ({ ...prev, [backend]: true }));
           setSettledBackends((prev) => (prev[backend] ? prev : { ...prev, [backend]: true }));
           return;
@@ -437,6 +438,11 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         loadedBackends.delete(backend);
         if (isAuthorizationRefusal(err)) {
           clearBackendCatalog(backend);
+          // No catalog to consult: keep the backend's own effort ladder and current active row.
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: {} }));
+        } else {
+          // No catalog to consult: keep any known ladder or fall back to the backend's own.
+          setReasoningByBackend((prev) => ({ ...prev, [backend]: prev[backend] ?? {} }));
         }
         setModelsErrorByBackend((prev) => ({ ...prev, [backend]: true }));
         setSettledBackends((prev) => (prev[backend] ? prev : { ...prev, [backend]: true }));
@@ -1043,18 +1049,21 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           {t('common.loading')}
         </div>
       ) : backendModelsFailed && !backendModelsLoaded ? (
-        <div role="alert" className="flex flex-col gap-1.5 px-2 py-3 text-[11px] text-destructive-ink">
-          <span>{t('waits.loadErrorInitial')}</span>
-          <div>
-            <button
-              type="button"
-              onClick={retryModelLoad}
-              className="inline-flex items-center rounded border border-edge bg-surface px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-wash"
-            >
-              {t('common.retry')}
-            </button>
+        <>
+          <div role="alert" className="flex flex-col gap-1.5 px-2 py-2.5 text-[11px] text-destructive-ink">
+            <span>{t('waits.loadErrorInitial')}</span>
+            <div>
+              <button
+                type="button"
+                onClick={retryModelLoad}
+                className="inline-flex items-center rounded border border-edge bg-surface px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-wash"
+              >
+                {t('common.retry')}
+              </button>
+            </div>
           </div>
-        </div>
+          {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
+        </>
       ) : models.length === 0 && !showStaleSelectedModel ? (
         <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModels')}</div>
       ) : filteredModels.length === 0 && !showStaleSelectedModel ? (

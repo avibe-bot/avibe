@@ -345,14 +345,12 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
               failed: true,
             };
           });
-          const msg = fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.searchFailed'));
-          setError((cur) => (preserveError && cur ? cur : msg));
         })
         .finally(() => {
           if (seq === searchSeq.current) setSearchBusy(false);
         });
     },
-    [cwd, showHidden, searchMode, t],
+    [cwd, showHidden, searchMode],
   );
 
   // Debounce the search as the user types; also re-fires when cwd/showHidden change (runSearch
