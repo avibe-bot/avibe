@@ -413,6 +413,7 @@ class EngineStateStore:
 
         if (
             sys.platform == "darwin"
+            and reason == "avault_unavailable"
             and isinstance(exc, api.AvaultError)
             and not isinstance(exc, api.AvaultPreHandoffError)
         ):
@@ -425,11 +426,17 @@ class EngineStateStore:
         try:
             return system_secrets._verify(key, value.encode("utf-8"))
         except Exception as exc:
+            from vibe import api
+
             reason = EngineStateStore._seal_failure_reason(exc)
-            detail = str(exc).replace(value, "[redacted]") if value else str(exc)
+            if isinstance(exc, api.AvaultError):
+                # avault errors carry fixed, secret-free text.
+                detail = f"{type(exc).__name__}: {str(exc)[:240]}"
+            else:
+                detail = f"{type(exc).__name__} code={system_secrets._error_code(exc)}"
             logger.warning(
-                "Model Hub API key credential could not be sealed reason=%s error=%s: %s",
-                reason, type(exc).__name__, detail[:300],
+                "Model Hub API key credential could not be sealed reason=%s error=%s",
+                reason, detail,
             )
             raise EngineCredentialStorageError(reason) from None
 

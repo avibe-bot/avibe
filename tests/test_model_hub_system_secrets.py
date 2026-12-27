@@ -13,7 +13,7 @@ import pytest
 
 from config import paths
 from vibe import api, system_secrets
-from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore
+from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateError, EngineStateStore
 
 
 @pytest.fixture
@@ -378,6 +378,52 @@ def test_create_source_keeps_existing_avault_authorization_or_session_refusal(
     assert (error.value.code, error.value.status, error.value.detail) == (code, 503, detail)
     assert store.config.sources == []
     assert not list((custody.root / "credentials").glob("*"))
+
+
+def test_credential_storage_log_never_echoes_a_non_avault_exception_text(
+    custody, monkeypatch, caplog,
+):
+    import base64
+
+    secret = "sk-fixture-log-secret-99"
+    encoded = base64.urlsafe_b64encode(secret.encode()).decode()
+
+    def fail_seal(*_args, **_kwargs):
+        raise RuntimeError(f"unseal payload rejected: {encoded}")
+
+    monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as error:
+            custody.store_api_key(secret)
+
+    assert error.value.reason == "credential_storage_unavailable"
+    assert encoded not in caplog.text
+    assert secret not in caplog.text
+    assert "RuntimeError code=avault_unavailable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        api.AvaultError("invalid system credential envelope"),
+        api.AvaultSystemEnvelopeError("key_mismatch"),
+        api.AvaultPreHandoffError("avault is required for system credentials"),
+    ],
+)
+def test_avault_wrong_answer_or_missing_helper_is_not_called_a_keychain_refusal(
+    custody, monkeypatch, failure,
+):
+    from vibe.model_hub_runtime import state as state_module
+
+    monkeypatch.setattr(state_module.sys, "platform", "darwin")
+
+    def fail_seal(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+    with pytest.raises(EngineCredentialStorageError) as error:
+        custody.store_api_key("sk-fixture-wrong-answer")
+    assert error.value.reason == "credential_storage_unavailable"
 
 
 def test_replace_credential_with_unstorable_key_keeps_the_old_key_working(
