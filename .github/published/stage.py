@@ -16,7 +16,7 @@ TMP = Path(os.environ['RUNNER_TEMP']).resolve()
 HEAD = os.environ['SOURCE_REVISION']
 DIGEST = os.environ['TARGET_DIGEST']
 BUNDLE = 'f9589924fdc046e6011bfb7ceb5d90ae8564125d'
-PIN = 'c255f1cd44ee7eb0f1cdbb30c1c98371f4b17a6c8c379d76ba7906b84f915305'
+PIN = 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a'
 ASSETS = {
     'linux-x64': ('17929039210', '8c6ceaeb92bd6659e4670cb20b61f4eff44c614cf28d81ddb5725755048edaa6'),
     'darwin-arm64': ('17929356174', 'f80f7fdf472d78cf95d80e9cfe4de3ad33fb9abcae5056d4dc2dfb9745577fc6'),
@@ -69,7 +69,7 @@ def build(root, old):
     data['runtime_version'] = data['runtime_source']['ref'] = BUNDLE
     (product / 'vibe/show_runtime_manifest.json').write_text(json.dumps(data))
     shutil.copyfile(ARCHIVE, root / 'bundles' / (digest + '.tgz'))
-    version = '3.2.15rc30+trial'
+    version = '3.2.15rc31+trial'
     env = dict(os.environ, PYTHONUTF8='1', SETUPTOOLS_SCM_PRETEND_VERSION=version, SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS=version)
     run(sys.executable, '-m', 'build', '--wheel', '--outdir', root, cwd=product, env=env)
     assert (root / f'avibe_os-{version}-py3-none-any.whl').is_file()
@@ -81,11 +81,11 @@ def check():
     for directory in ['home', 'state', 'work', 'tmp', 'bundles', 'home/config', 'home/data', 'home/cache']:
         (root / directory).mkdir()
     (root / 'isolated').touch(exist_ok=False)
-    old = published(root, 29, PIN)
+    old = published(root, 30, PIN)
     if DIGEST == 'trial':
         build(root, old)
     else:
-        published(root, 30, DIGEST)
+        published(root, 31, DIGEST)
     run(sys.executable, '-m', 'venv', root / 'env')
     bins = root / ('env/Scripts' if os.name == 'nt' else 'env/bin')
     python = bins / ('python.exe' if os.name == 'nt' else 'python')
@@ -93,7 +93,7 @@ def check():
     if os.name == 'nt':
         # Do not replace files loaded by a running Windows process. Swap wheel launchers, not homes.
         run(sys.executable, '-m', 'venv', root / 'next')
-        target, = root.glob('avibe_os-3.2.15rc30*-py3-none-any.whl')
+        target, = root.glob('avibe_os-3.2.15rc31*-py3-none-any.whl')
         run(root / 'next/Scripts/python.exe', '-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', target, 'psutil')
     script = root / 'drive.py'
     shutil.copyfile(REPO / '.github/published/drive.py', script)

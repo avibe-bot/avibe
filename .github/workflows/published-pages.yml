@@ -6,7 +6,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE_REVISION: eae2130edb5c5615556f064f1fa597008aee8227
+  SOURCE_REVISION: d890c3fad96ad90d478e42beb3bdf886eca32bdf
   TARGET_DIGEST: trial
 jobs:
   wheel:
