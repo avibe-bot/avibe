@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  HEAD_SHA: '784a457a535a5d508093ac8af7ea2670117b4a0e'
+  HEAD_SHA: '20585430365b46fd0b081a2c62b0925f14499fbb'
 jobs:
   scene:
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/pr6658-scene'
