@@ -126,16 +126,38 @@ async def show_browser_env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(show_runtime, "get_show_runtime_manager", lambda: manager)
 
+    last_nav_headers: dict[str, str] = {}
+
+    def _record_nav_headers(scope) -> None:
+        path = scope.get("path", "")
+        if not path.endswith(("/point", "/point/")):
+            return
+        hdrs = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", ())}
+        last_nav_headers.clear()
+        last_nav_headers.update(
+            {
+                "path": path,
+                "accept": hdrs.get("accept", ""),
+                "secFetchDest": hdrs.get("sec-fetch-dest", ""),
+                "secFetchMode": hdrs.get("sec-fetch-mode", ""),
+            }
+        )
+
     async def handle_control(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await reader.read(4096)
-            old_pid = manager._process.pid if manager._process is not None else None
-            await asyncio.to_thread(manager.stop)
-            ready = await manager.ensure()
-            new_pid = manager._process.pid if manager._process is not None else None
-            ok = bool(ready.available and new_pid is not None and new_pid != old_pid)
-            payload = json.dumps({"ok": ok}).encode("utf-8")
-            status = "200 OK" if ok else "500 Internal Server Error"
+            raw = await reader.read(4096)
+            first_line = raw.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            if " /last-nav-headers " in first_line:
+                payload = json.dumps(last_nav_headers).encode("utf-8")
+                status = "200 OK"
+            else:
+                old_pid = manager._process.pid if manager._process is not None else None
+                await asyncio.to_thread(manager.stop)
+                ready = await manager.ensure()
+                new_pid = manager._process.pid if manager._process is not None else None
+                ok = bool(ready.available and new_pid is not None and new_pid != old_pid)
+                payload = json.dumps({"ok": ok}).encode("utf-8")
+                status = "200 OK" if ok else "500 Internal Server Error"
             writer.write(
                 f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -149,8 +171,14 @@ async def show_browser_env(tmp_path, monkeypatch):
     control_server = await asyncio.start_server(handle_control, "127.0.0.1", 0)
     control_port = control_server.sockets[0].getsockname()[1]
 
+    async def local_app(scope, receive, send):
+        if scope["type"] == "http":
+            _record_nav_headers(scope)
+        await ui_server.app(scope, receive, send)
+
     async def remote_app(scope, receive, send):
         if scope["type"] == "http":
+            _record_nav_headers(scope)
             headers = [(k, v) for k, v in scope.get("headers", ()) if k.lower() != b"host"]
             headers.append((b"host", b"alex.avibe.bot"))
             scope = {**scope, "scheme": "https", "client": ("203.0.113.10", 54321), "headers": headers}
@@ -162,7 +190,7 @@ async def show_browser_env(tmp_path, monkeypatch):
         remote_listener.bind(("127.0.0.1", 0))
         remote_port = remote_listener.getsockname()[1]
         server = uvicorn.Server(
-            uvicorn.Config(ui_server.app, host="127.0.0.1", port=port, lifespan="off", log_level="error"),
+            uvicorn.Config(local_app, host="127.0.0.1", port=port, lifespan="off", log_level="error"),
         )
         remote_server = uvicorn.Server(
             uvicorn.Config(remote_app, host="127.0.0.1", port=remote_port, lifespan="off", log_level="error"),
@@ -183,6 +211,7 @@ async def show_browser_env(tmp_path, monkeypatch):
                 "origin": f"http://127.0.0.1:{port}",
                 "remote_origin": f"http://127.0.0.1:{remote_port}",
                 "restart_url": f"http://127.0.0.1:{control_port}/restart-runtime",
+                "headers_url": f"http://127.0.0.1:{control_port}/last-nav-headers",
                 "node": node,
                 "playwright_env": playwright_env,
                 "tmp_path": tmp_path,
@@ -570,6 +599,7 @@ async def test_every_kind_of_show_page_opens_in_browser(show_browser_env):
                 "origin": show_browser_env["origin"],
                 "remoteOrigin": show_browser_env["remote_origin"],
                 "restartUrl": show_browser_env["restart_url"],
+                "headersUrl": show_browser_env["headers_url"],
                 "pages": pages,
             },
             ensure_ascii=False,
