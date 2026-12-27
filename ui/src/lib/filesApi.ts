@@ -67,11 +67,13 @@ export class FilesApiError extends Error {
   code: string;
   onMacos: boolean;
   partial?: PartialReplaceOutcome;
-  constructor(code: string, message: string, onMacos = false, partial?: PartialReplaceOutcome) {
+  status?: number;
+  constructor(code: string, message: string, onMacos = false, partial?: PartialReplaceOutcome, status?: number) {
     super(message);
     this.code = code;
     this.onMacos = onMacos;
     this.partial = partial;
+    this.status = status;
     this.name = 'FilesApiError';
   }
 }
@@ -127,7 +129,7 @@ async function parse<T>(res: Response): Promise<T> {
           undo_token: typeof record.undo_token === 'string' ? record.undo_token : null,
         }
       : undefined;
-    throw new FilesApiError(err.code || String(res.status), msg || 'Request failed', err.on_macos === true, partial);
+    throw new FilesApiError(err.code || String(res.status), msg || 'Request failed', err.on_macos === true, partial, res.status);
   }
   if (data === undefined) {
     // 2xx but the body was empty or not valid JSON (truncated / upstream error page). Surface it as

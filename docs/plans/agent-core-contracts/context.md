@@ -350,13 +350,12 @@ applies them:
     The editorial measure counts bytes, so the floor reads the same in every language.
 
   The now's template (§11) is writing guidance and is not judged: headings at any level, in any language, or none
-  are accepted. Then the files, as §10 checks them: the mind's structure and its sections' limits, and that `memo.md`
-  changed only its checkboxes and its checked messages fit the memo's budget.
+  are accepted. Of the files, only the mind's structure and its sections' limits can trigger repair (§10).
+  The memo's checkboxes and budget are settled locally at fold time.
 - **One repair.** A final response the validator rejects gets exactly one corrective follow-up in the same side turn
   (C-10 §7 step 4): the user message in §11 naming every problem found, joined by "; " (no block, a block that is not
   closed, tags that do not form exactly one block, an empty block, a checkpoint under the floor; a mind that lost its
-  structure or a live Mission entry, or exceeds a section's limit by more than 10% (§10); a memo changed beyond its
-  checkboxes or past its budget). Its request takes
+  structure or a live Mission entry, or exceeds a section's limit by more than 10% (§10)). Its request takes
   the turn's pipeline, budget, policy, and admission like every other request of the turn, and its final response is
   validated again, now only for its block: a second reply without a valid block fails the turn, and files still
   rejected take their fallbacks (§10). Nothing else of the files ever fails the turn.
@@ -616,7 +615,8 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   after a conversation reset names the same place.
 - `ContextHost.render_state(StateRequest)`: the `state` texts (§7): the environment's core fields.
 - `ContextHost.user_messages(row_ids)`: for the input rows among them that a person typed, the text they typed, by
-  row id (Vibey: `messages.type = 'user'`, its `content_text`); every other input is absent. Only these are memo
+  row id (Vibey: `messages.type = 'user'`, its `content_text`, or `(a picture)` / `(a file)` for an attachment
+  without text, never the name or path); every other input is absent. Only these are memo
   candidates (§7). The stage asks it, off the event loop, about every input any cut could move out, before it builds
   a compaction; a message never changes, so the loop keeps the answer for the Agent's life. A host that fails here
   fails the checkpoint before any model call.
@@ -673,7 +673,7 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   cannot fit or was refused for overflow still gets relief (§8). Success, drop, reset or a changed key starts fresh.
   Missing, old, malformed or pruned audits contribute nothing. Fork Sessions inherit no retry state.
 - **The mind and the memo hold, whatever the model wrote.** The turn's files are checked when it gives a final reply
-  (§6). One repair names every problem; after it, a file still rejected takes its fallback and never fails the turn.
+  (§6). One repair names the block and mind problems; the memo never asks for a model call.
   Every check compares with what the harness wrote, or reads a box; nothing parses the model's free text:
 
   | What the file shows | After the one repair |
@@ -682,7 +682,7 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   | a mind section past its limit (§7) | the whole mind is kept in the row, and `summary` shows each such section cut to its limit: every heading line; in Goals, finished entries (`- [x]`, each with the indented lines under it and the blank lines between them) left out from the top, under Mission and then Workstreams, only until the section with that line under it is within its limit; then, unless what is left is within the limit but for that line (text within its limit is never cut to make room for the harness's own line), the head of what is under each heading while the section has room; and once, ending the section, `[Part of this section is left out: finished entries first, then its end. The whole of it is in <path>.]`. When a head cut is still needed and the heading lines and that one line already take the limit (a small route's, §7), they are all the section shows. The path is a read-only copy of the whole mind (`checkpoint_dir`, named by the SHA-256 of its text, published whole before the row commits: a private temporary file, synced, then renamed onto the name, so a failed write leaves nothing there); without `checkpoint_dir` the line is `[Part of this section is left out: finished entries first, then its end.]`. The next checkpoint request gives the whole mind (§11) |
   | the mind past twice its limits' sum (12,000 tokens; scaled below a 192,000-token route, §7), however its sections stand: piled up, not condensed | the latest checkpoint's mind is kept as it was |
   | the template untouched | no mind is kept (no repair is asked) |
-  | `memo.md` changed beyond its checkboxes: a line not one of the two the harness wrote for its candidate, a line added or missing, or not a readable file | every candidate is kept: more of the user's words, never fewer |
+  | `memo.md` | only an exact unchecked line (ignoring trailing whitespace) drops a candidate. A checked line wins a conflict. Missing or changed lines keep their original candidates. Ignore unrelated lines and order; an unreadable file keeps every candidate. Never take message text from this file |
   | `memo.md` as the harness wrote it, in a turn whose tool budget closed on a call (its room or rounds ran out, §6): it may never have had room to check it | every candidate is kept |
   | the checked messages past the memo's budget (3,000 tokens; scaled below a 192,000-token route, §7) | every checked message is kept, the longest cut to one common share, water-filling, each marked as cut. The entries' own lines count: when every message at a floor share of 10 tokens (about a preview) would still not fit, the first message and the newest that fit are kept, and the others stay in the earlier record under their `#<seq>` |
 
