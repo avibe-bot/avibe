@@ -11,6 +11,7 @@ from core.speech_route import TURN
 from storage import message_deliveries as store, turn_speech
 from storage.settings_service import upsert_scope
 from tests.test_other_backends_speak import asks, submit
+from tests.test_cli_send import invoke  # noqa: F401
 from tests.test_partner_topic_talk import accept, end, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import NOW, _Harness, _context, published  # noqa: F401
@@ -69,6 +70,8 @@ async def test_it_says_its_word_there_once_and_its_final_message_to_nobody(there
     word = await ask(there, first)
     assert word == dict(ok=True, kind='room', address=SID, number=word['number']) and word['number'] > 0
     assert there.app.sent == ['Two things.'] and kept(there) == [('result', 'Two things.', True)]
+    # It stands in its chat app, so no page is told of a new message, and no bell rings.
+    assert not [event for event in published if event[0] in ('session.message', 'message.new', 'session.activity', 'inbox.session.updated')]
     assert await ask(there, first) == word and len(there.app.sent) == 1  # Its receipt was lost: not said again.
     with there.engine.connect() as conn:
         assert [(each.destination, each.number) for each in spoken(conn, tid)] == [(SID, word['number'])]
@@ -114,10 +117,23 @@ def test_the_line_above_his_words_names_where_to_answer(there):
     assert first.startswith(f'[Topic {SID}') and f'{SID}/' not in first
 
 
-def test_what_the_command_says_when_the_app_is_silent(capsys):
-    from vibe.cli_send import _not_confirmed
+def test_the_line_says_who_wrote_and_where_and_how_to_answer():
+    from core.agent_input import AgentInputMetadata, RoomInputEntry
 
-    assert _not_confirmed('slack') == 1
-    assert capsys.readouterr().err.strip() == 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.'
+    origin = {'platform': 'slack', 'room': 'slack::channel::C1', 'channel_name': 'tea', 'message_id': '17.2', 'sender_name': 'Alex', 'sender_id': 'U7', 'role': 'member'}
+    config = SimpleNamespace(include_time_info=False, include_user_info=True)
+    line = AgentInputMetadata(room=RoomInputEntry(SID), im_origin=origin, user_id='U7', user_name='Alex', speaks_by_send=True).render('Hello', config)
+    assert line == f'[Topic {SID}, IM slack room=slack::channel::C1 channel="tea" message=17.2 sender="Alex"<U7> role=member]\nHello'
+
+
+def test_what_the_command_says_when_the_app_is_silent(invoke, monkeypatch):  # noqa: F811
+    from core.control_requests import result
+
+    monkeypatch.setenv('AVIBE_SPEECH_CALL', TURN)
+    monkeypatch.setenv('AVIBE_SESSION_ID', SID)
+    run, submit = invoke
+    submit.return_value = result({'ok': False, 'code': 'room_not_confirmed', 'app': 'slack'})
+    assert run(SID) == (1, 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.\n')
+    assert submit.call_count == 1
 
 
