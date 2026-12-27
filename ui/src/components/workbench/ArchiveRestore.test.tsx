@@ -1071,7 +1071,11 @@ describe('ArchivedChatsPage (/archived)', () => {
   });
 
   it('offers inline Bring back on restorable ordinary chats and ended topics without navigating', async () => {
-    const restoreSession = vi.fn().mockResolvedValue({ session: { id: 'top_ended', status: 'active' } });
+    let resolveRestore!: (value: unknown) => void;
+    let handlers: WorkbenchEventHandlers | undefined;
+    const restoreSession = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolveRestore = resolve; }),
+    );
     const api = {
       listArchivedChats: vi.fn().mockResolvedValue({
         total: 3,
@@ -1083,7 +1087,10 @@ describe('ArchivedChatsPage (/archived)', () => {
         next: null,
       }),
       restoreSession,
-      connectWorkbenchEvents: vi.fn(() => () => undefined),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
     } as unknown as ApiContextType;
 
     render(
@@ -1109,11 +1116,21 @@ describe('ArchivedChatsPage (/archived)', () => {
     expect(labelledIds.map((id) => document.getElementById(id)?.textContent).join(' ')).toContain('已结束话题');
     expect(document.querySelector('[data-archived-restore="top_locked"]')).toBeNull();
 
+    // Real server ordering: SSE `restored` removes the row before the POST answers.
+    topicRestoreBtn!.focus();
     fireEvent.click(topicRestoreBtn!);
     await waitFor(() => expect(restoreSession).toHaveBeenCalledExactlyOnceWith('top_ended'));
-    await waitFor(() => expect(screen.queryByText('已结束话题')).toBeNull());
+    await act(async () => {
+      handlers?.onSessionActivity?.({ session_id: 'top_ended', scope_id: null, event: 'restored' });
+    });
+    expect(screen.queryByText('已结束话题')).toBeNull();
+    await act(async () => {
+      resolveRestore({ session: { id: 'top_ended', status: 'active' } });
+    });
     expect(screen.queryByTestId('navigated-chat')).toBeNull();
-    expect(document.activeElement).toBe(document.querySelector('[data-archived-row="ses_restorable"]'));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-archived-row="ses_restorable"]'));
+    });
   });
 
   it('reloads /archived on terminal restore refusals, and keeps rows intact on generic network errors', async () => {

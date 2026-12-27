@@ -85,9 +85,15 @@ export function ArchivedChatsPage() {
   const [error, setError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [focusTick, setFocusTick] = useState(0);
   const restoringIdsRef = useRef(new Set<string>());
+  const rowsRef = useRef<ArchivedChatRow[]>([]);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const pendingFocusRef = useRef<{ nextId: string | null } | null>(null);
+  const pendingFocusRef = useRef<{ rowId: string; candidates: string[] } | null>(null);
+
+  useLayoutEffect(() => {
+    rowsRef.current = rows ?? [];
+  }, [rows]);
 
   const generationRef = useRef(0);
   const loadMoreGenRef = useRef(0);
@@ -349,21 +355,29 @@ export function ArchivedChatsPage() {
   const handleRestoreRow = useCallback(
     async (row: ArchivedChatRow) => {
       if (typeof api.restoreSession !== 'function' || restoringIdsRef.current.has(row.id)) return;
+      const snapshot = rowsRef.current;
+      const clickedIndex = snapshot.findIndex((item) => item.id === row.id);
+      const candidates =
+        clickedIndex >= 0
+          ? [
+              ...snapshot.slice(clickedIndex + 1).map((item) => item.id),
+              ...snapshot.slice(0, clickedIndex).reverse().map((item) => item.id),
+            ]
+          : [];
       restoringIdsRef.current.add(row.id);
       setRestoringIds(new Set(restoringIdsRef.current));
       try {
         await api.restoreSession(row.id);
         restoredAtSeqRef.current.set(row.id, readSeqRef.current);
+        pendingFocusRef.current = { rowId: row.id, candidates };
         setRows((prev) => {
           if (!prev) return prev;
-          const idx = prev.findIndex((item) => item.id === row.id);
           const next = prev.filter((item) => item.id !== row.id);
-          const nextId = idx >= 0 ? (next[idx]?.id ?? next[idx - 1]?.id ?? null) : null;
-          pendingFocusRef.current = { nextId };
           loadedCountRef.current = next.length;
           rememberArchivedLoadedCount(next.length);
-          return next;
+          return next.length === prev.length ? prev : next;
         });
+        setFocusTick((n) => n + 1);
       } catch (err) {
         const code = (err as { code?: unknown } | null | undefined)?.code;
         const status = (err as { status?: unknown } | null | undefined)?.status;
@@ -398,22 +412,30 @@ export function ArchivedChatsPage() {
   );
 
   // Move keyboard focus smoothly after a user-initiated row restore unmounts its
-  // button: focus the next row's link, or the page heading when the list empties.
+  // button (even if SSE `restored` removed the row before the POST returned):
+  // focus the first surviving neighbour without scrolling, or the heading when
+  // the list empties — and leave focus alone if the user moved elsewhere.
   useEffect(() => {
     const target = pendingFocusRef.current;
     if (!target) return;
     pendingFocusRef.current = null;
-    if (target.nextId) {
-      const nextLink = [...document.querySelectorAll<HTMLElement>('[data-archived-row]')].find(
-        (el) => el.dataset.archivedRow === target.nextId,
-      );
+    const active = document.activeElement;
+    const shouldMoveFocus =
+      !active
+      || active === document.body
+      || (active instanceof HTMLElement && active.dataset.archivedRestore === target.rowId);
+    if (!shouldMoveFocus) return;
+    const links = [...document.querySelectorAll<HTMLElement>('[data-archived-row]')];
+    const byId = new Map(links.map((el) => [el.dataset.archivedRow, el]));
+    for (const candidateId of target.candidates) {
+      const nextLink = byId.get(candidateId);
       if (nextLink) {
-        nextLink.focus();
+        nextLink.focus({ preventScroll: true });
         return;
       }
     }
-    headingRef.current?.focus();
-  }, [rows]);
+    if (links.length === 0) headingRef.current?.focus({ preventScroll: true });
+  }, [rows, focusTick]);
 
   const listRows = rows ?? [];
   const showSkeleton = loading && listRows.length === 0;

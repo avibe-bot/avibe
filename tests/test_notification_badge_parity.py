@@ -217,7 +217,7 @@ def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
                 title="Audit topic",
                 status="active",
                 visibility="topic",
-                metadata_json=json.dumps({"partner": "cso", "partner_agent_id": cso.agent_id}),
+                metadata_json=json.dumps({"partner": "cso", "partner_agent_id": cso.agent.id}),
                 created_at=now,
                 updated_at=now,
                 last_active_at=now,
