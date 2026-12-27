@@ -298,7 +298,7 @@ async def test_the_partner_is_told_which_of_several_places_he_means(talk, here, 
     clock(31)
     await teller()
     assert await _heard(engine, wakes, since) == [[
-        f'The user put ✅ on "可以" (2nd of 2, after "删日志：") {on}', f'The user put ✅ on "yes" (2nd of 4) {on}',
+        f'The user put ✅ on "可以" (2nd of 2, after "删日志：") {on}', f'The user put ✅ on "yes" (2nd of 4, after "keep the others") {on}',
         f'The user put ✅ on "yes" (4th of 4, after "and once more") {on}', f'The user put ✅ on "Yes" {on}']]
 
 
@@ -310,6 +310,14 @@ async def test_the_partner_is_told_which_of_several_places_he_means(talk, here, 
     ("可以，可以，可以", "可以", 2, "3rd of 3"),  # Never the words themselves, and no comma alone.
     ("a " * 12 + "a", "a", 11, "12th of 13"), ("a " * 22 + "a", "a", 20, "21st of 23"),
     ('Say "no" or no', "no", 1, '2nd of 2, after "\' or"'),
+    # What opens its line or row is known by what follows: a model took a figure alone for the number of the row.
+    ("写着“可以删”的，点了头我马上动手\n\n| 可以删 | 旧备份 |\n| --- | --- |\n| 可以删 | 旧日志 |", "可以删", 1, '2nd of 3, before "旧备份"'),
+    ("写着“可以删”的，点了头我马上动手\n\n| 可以删 | 旧备份 |\n| --- | --- |\n| 可以删 | 旧日志 |", "可以删", 2, '3rd of 3, before "旧日志"'),
+    ("- yes: delete the backups of last week\n- yes: the logs", "yes", 0, '1st of 2, before "delete the…"'),
+    ("- 可以：把上个星期的全部备份都一起删掉吧\n- 可以", "可以", 0, '1st of 2, before "把上个星期的全部备份都一起删掉…"'),
+    # A row is one line, up to the same words.
+    ("| 旧备份 | 3 GB | 可以 |\n| --- | --- | --- |\n| 旧日志 | 1 GB | 可以 |", "可以", 1, '2nd of 2, after "旧日志 | 1 GB"'),
+    ("| 可以 | 可以 |\n| --- | --- |\n| 删 | 留 |", "可以", 1, "2nd of 2"),
 ])
 def test_how_it_is_told(text, words, nth, told):
     from storage.message_quotes import places, shown, which

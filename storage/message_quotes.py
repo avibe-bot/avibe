@@ -144,30 +144,35 @@ def places(text):
     return standing
 
 
-#: How much is told at most of what stands before some words, to say which of several places is meant.
-_BEFORE = 15
+#: How much is told at most of what stands beside some words, to say which of several places is meant.
+_BESIDE = 15
 
 
 def which(text, start, end, nth, of):
     """Which of several places where the same words stand in a shown text, for the partner: `` (2nd of 2, after "…")``. The
-    figure decides; what stands before the words in their own line or cell lets him check it."""
+    figure decides; what stands beside the words in their own line or row lets him check it: before them, or else after."""
     if of < 2:
         return ''
-    words, at, before = _fold(text)[start:end], 0, ''
+    words, at, before, behind = _fold(text)[start:end], 0, '', ''
     for line in filter(None, map(_fold, text.split('\n'))):
         if start <= at + len(line):
-            # Without the same words before it: just these must not be taken for one another.
-            before = line[:start - at].rpartition('|')[2].rpartition(words)[2].strip().lstrip(',;.，、；。 ')
+            # Up to the same words: just these must not be taken for one another.
+            before = line[:start - at].rpartition(words)[2].rstrip(' |').lstrip(',;.，、；。 |')
+            behind = line[end - at:].partition(words)[0].rstrip(' |').lstrip(',;.，、；。 |:：')
             break
         at += len(line) + 1
-    if len(before) > _BEFORE:
-        cut = before[-_BEFORE:]
-        _, space, rest = cut.partition(' ')
-        whole = not (before[-_BEFORE - 1].isalnum() and cut[0].isascii() and cut[0].isalnum()) or not space
-        before = '…' + (cut if whole else rest).strip()
+    side, beside = ('after', before) if any(map(str.isalnum, before)) else ('before', behind)
+    if len(beside) > _BESIDE:
+        # Cut from the far end, and no word in two.
+        near = (lambda told: told[::-1]) if side == 'after' else str
+        far = near(beside)
+        cut, rest = far[:_BESIDE], far[_BESIDE]
+        if rest.isalnum() and cut[-1].isascii() and cut[-1].isalnum() and ' ' in cut:
+            cut = cut.rpartition(' ')[0]
+        beside = near(cut.rstrip() + '…')
     n = nth + 1
     told = f"{n}{'th' if n % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} of {of}"
-    return f" ({told}, after \"{before.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, before)) else f' ({told})'
+    return f" ({told}, {side} \"{beside.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, beside)) else f' ({told})'
 
 
 def capture(conn, sid, value, *, previous=None):
