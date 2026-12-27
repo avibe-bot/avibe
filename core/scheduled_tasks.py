@@ -7106,6 +7106,7 @@ class ScheduledTaskService:
         context = await self._build_context(
             target,
             delivery_target=delivery_target,
+            posts_final=bool(post_to or deliver_key),
             execution_id=execution_id,
             trigger_kind="agent_run",
             session_id=session_id,
@@ -7114,8 +7115,6 @@ class ScheduledTaskService:
             target_info=target_info,
             metadata=metadata,
         )
-        if post_to or deliver_key:
-            context.platform_specific["posts_final"] = True
 
         gate = getattr(self.controller, "session_turn_gate", None)
         raw_delivery_intent = str(
@@ -8727,6 +8726,7 @@ class ScheduledTaskService:
         context = await self._build_context(
             target,
             delivery_target=delivery_target,
+            posts_final=bool(post_to or deliver_key),
             execution_id=execution_id,
             task_id=task_id,
             trigger_kind=trigger_kind,
@@ -8741,8 +8741,6 @@ class ScheduledTaskService:
             # echo depends on being handed the user-authored instruction.
             metadata=metadata,
         )
-        if post_to or deliver_key:
-            context.platform_specific["posts_final"] = True
         # A scheduled avibe turn drives the sidebar dot through the SAME two
         # chokepoints as any other turn — inbound AgentService.handle_message
         # (running) and the outbound terminal result (idle/failed) — because its
@@ -8829,6 +8827,7 @@ class ScheduledTaskService:
         agent_id: Optional[str] = None,
         target_info: Optional[ResolvedSessionIdTarget] = None,
         metadata: Optional[dict[str, Any]] = None,
+        posts_final: bool = False,
     ) -> MessageContext:
         platform = target.platform
         self.validate_platform(platform)
@@ -8893,6 +8892,8 @@ class ScheduledTaskService:
                     "platform": platform,
                     "is_dm": delivery_target.is_dm,
                 },
+                # Told to post its result there (``post_to``, ``deliver_key``); every Run has a place it would go to.
+                **({"posts_final": True} if posts_final else {}),
                 "scheduled_delivery_alias": delivery_strategy,
                 "task_execution_id": execution_id,
                 "task_trigger_kind": trigger_kind,
