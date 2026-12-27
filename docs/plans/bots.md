@@ -116,40 +116,24 @@ own. A Session has none of these; a Bot has all three.
 
 ### D4. CLI, roster, and provenance
 
-- `vibe agent run --bot <handle> --message ...` sends to `ses_<handle>`, with
-  validation, and returns at once. Like `--session-id`, it joins the running Turn
-  (steer), or starts one when idle; only an explicit `--queue` requests queuing
-  (owner decision, 2026-11-15). `--no-reply` does not change delivery.
-- **Successful callbacks are retired; failures still return** (owner decision,
-  2026-11-09). One rule covers every `vibe agent run`: `--callback`,
-  `--callback-session-id`, and `--no-callback` remain accepted as deprecated
-  no-ops, while a delegated Run's successful result is represented by the
-  Harness read receipt when its recipient handles the message without writing
-  back. A run that fails, is canceled, or is interrupted still sends its sender
-  an immediate notice (`[Harness: agent run <run> did not complete in
-  @<bot:x>]`). Legacy pending callback rows are drained once for compatibility;
-  internal failure notices and Vault approval auto-resume keep their callback-
-  shaped delivery machinery.
-- **Progressive disclosure, not system prompt guidance.** The line after a
-  dispatched Run's `[Harness: ...]` label says where an answer goes: when the
-  receiver may need to answer, it says ``Write back with `vibe send
-  <address>/<number> <<'MSG_END'` when the work is done, when you need a decision,
-  or when a problem changes the plan; not for progress.``; a sender-Session's own dispatched
-  work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
-  Session or Bot and puts `no reply needed` in the letter's line; it opens no
-  delegation and sends no read receipt. It rejects `--sync` and new/forked
-  Sessions. Ordinary and no-reply Deliveries do not share a merged input batch,
-  so each keeps its own reply-policy hint; they may join the same running Turn.
-  Why: the receipt is now the one successful-result mechanism, while
-  an informational dispatch should not create a follow-up obligation.
-- **Delivery and compatibility.** The accepted-exchange projection records a
-  delegation only for ordinary Agent dispatches. The receipt carries the full
-  stored last reply up to the existing final-reply cap and points to
-  `vibe data query` beyond it. Old pending successful callbacks are honored once
-  through the legacy drain; same-epoch old binaries may cause at most one extra
-  hint or receipt around the new marker, which is an accepted compatibility
-  cost. The background-work banner and graph keep old callback provenance
-  readable, while new Runs expose only their failure-notice route.
+- `vibe send <handle>` writes to `ses_<handle>`: it joins the running Turn (steer), or
+  starts one when idle; only `--when next` asks for the queue (owner decision,
+  2026-11-15). `--no-reply` does not change delivery.
+- **A result is a letter its author writes** (owner decision, 2026-12-28). Nothing
+  carries a Session's last reply back, no command waits for one, and
+  `vibe agent run` only brings in somebody new: a Session or a fork. Its old forms
+  (`--bot`, `--session-id`, `--queue`, `--no-reply`, `--sync`, `--wait-timeout`,
+  `--callback`, `--callback-session-id`, `--no-callback`) print one line with the
+  command to use now, exit with 2 and start nothing. A run that could not start,
+  failed, was canceled or was interrupted still tells its sender at once;
+  `callback_session_id` and `callback_status` are the address and the state of that
+  notice, and of nothing else. Vault approval auto-resume is separate.
+- **Progressive disclosure, not system prompt guidance.** The line above a letter
+  says what is asked: `write back when done`, for one that answers `write back if
+  something is asked or still open`, for `--no-reply` `no reply needed`. It says so
+  to everybody: whoever is later said to owe an answer was told that one is wanted
+  (Product, 2026-12-28). Ordinary and no-reply Deliveries do not share a merged input
+  batch, so each keeps its own; they may join the same running Turn.
 - `vibe bot list | show | create | set | update | remove` manages Bots, so the
   main Bot can add a colleague when asked in conversation. `create` makes a
   Vibey Agent and its Bot; `set` makes an existing Vibey Agent a Bot; `remove`
@@ -185,8 +169,7 @@ own. A Session has none of these; a Bot has all three.
   reply-policy hints belong to each input, not to the Turn.
 - No hop limit between Bots (owner decision, 2026-11-01): Bots are meant to
   message each other, and run lineage is not reliable enough to enforce one.
-  Without automatic callbacks, a message between Bots is always one a Bot chose
-  to send.
+  A message between Bots is always one a Bot chose to send.
 - CLI examples in the prompts get parser-backed contract tests.
 - **"How you work" is resident; the Harness Skill is not.** Every Bot
   coordinates work frequently, so a short Bot-only section ("How you work"
@@ -195,7 +178,7 @@ own. A Session has none of these; a Bot has all three.
   self-contained Session briefs (`--project` or `--cwd`, `--title`, `--model`,
   `--reasoning-effort`, `--visible`). The `use-avibe-harness` Skill stays out
   of the resident prompt and is loaded on demand for full dispatch, fork,
-  queue, Task, Watch, and read receipt details.
+  queue, Task and Watch details.
 
 ### D5. Web surfaces
 
@@ -587,73 +570,31 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   writes it any more, and no migration removes it. `PATCH /api/bots/{handle}`
   and `vibe bot update` no longer take a position.
 
-### D14. Idle-delegate safety net (phase 2, owner decision 2026-11-08)
+### D14. Who owes an answer and is idle (owner decisions 2026-11-08 and 2026-12-28)
 
-- An accepted A→B Harness message opens a delegation unless A is answering B.
-  `--no-reply` is an exception for an existing Session or Bot: it is durable on
-  the Run and Delivery, opens no pair, and does not re-arm a reverse pair. It
-  still closes an existing reverse pair, just like any other Agent-authored
-  return. The receiver sees `no reply needed` in the line instead of a report hint, and the
-  safety net emits no read receipt for that input.
-  Any Agent-authored return, including progress and `--no-reply`, closes the reverse pair without
-  opening another delegation. Once B answers A, B's progress, final, and follow-up
-  messages stay answers until A sends again (orchestrator clarification,
-  2026-11-08); a previously notified pair is still answerable. Avibe never
-  attributes replies to turns. A later request from A re-arms A→B.
-  Trade-off: a genuine new request from B after answering A has no reverse
-  safety-net reminder; its message still reaches A normally. A's answer to that
-  question is indistinguishable from a new A→B request and re-arms the pair, so
-  A can receive a notice if B then stays quiet. Avoiding that would require the
-  reply attribution this rule intentionally excludes.
-- When the Turn that took A's message has ended and B has no pending input or
-  live Turn, Avibe sends A one Harness read receipt, even if B armed a Watch or
-  Task or delegated onward (those used to hold it back for hours; 11-15 stall
-  retro): its line says `read receipt from @<bot:handle>` for a Bot or
-  `read receipt from #<id> "<title>"` for an ordinary Session, and that the
-  dispatched Turn ended without writing back; its body has that Turn's last reply
-  (not B's latest one) up to the existing final-reply cap, and gives
-  a `vibe data query` pointer for anything longer. It gives a follow-up command
-  only if A was waiting on it. This pure notice costs its sender
-  one wake-up, usually answered silently. A visible Session asking its user
-  a question is idle too: its question is useful information for the dispatcher.
-  Bots use their permanent Sessions under the same rule.
-- A newer accepted ordinary message from A re-arms the pair. Explicit return messages,
-  accepted legacy callbacks, and failure notices suppress a redundant report. Pending
-  outgoing messages count before their recipient accepts them, and any pending
-  return from B to A defers a notice, including an earlier Run's callback. A
-  runtime notice is not a new delegation in the opposite direction. The queued
-  notice itself wakes the sender, so chains unwind one level at a time.
-- A `--sync` caller reading an accepted Run's terminal result is also a completed
-  return; a Run that never reached B cannot answer an older delegation. The
-  controller's live sync waiter prevents a poll-versus-idle race; the read marks
-  the pair answered durably. Waiters disappear on client disconnect,
-  cancellation, or restart, rather than leaving a persistent waiting flag.
-  Timeout, disconnect, and cancellation keep the existing callback fallback;
-  an in-flight enqueue lands before its callback handoff. If cancellation arrives
-  after the waiter read a terminal result, its receipt may still commit: that
-  already-requested sync return is handed off in full through the callback route,
-  including a success that would otherwise be failure-only. Before that read,
-  default successful Runs still use only the idle safety net. This recovery uses
-  the existing Run metadata, not a durable receipt/CAS protocol. A bookkeeping
-  failure leaves the pair open but never hides the finished result from the caller.
-- The shared acceptance transaction maintains `session_delegations`; a new
-  RuntimeWork lane checks its open pairs on queue/Run/definition events, with
-  startup and periodic reconciliation for missed events. The idle recheck, notice
-  outbox Run, and durable once marker commit together. Work stays off the controller
-  loop and uses indexed live-state/Session probes, not transcript scans.
-- This additive projection starts with messages accepted after upgrade; there is
-  no historical backfill or startup notice flood. Older binaries can use the
-  newer same-epoch schema but do not maintain this new projection.
-  Paused, removed, or retired definitions are not pending wake-ups. Task/Watch
-  targets, not unrelated Tasks that happen to have been created by B, decide what
-  will wake B. A callback only queued to A defers the safety net; actual acceptance
-  answers the pair. A return that failed before acceptance can still need a notice.
-- The mechanism needs no system prompt change, mandatory callbacks, or
-  long-silent-running-turn timeout policy. Bots are told of follow-through in
-  "How you work" and the shared roster. The
-  optional running-turn anomaly routing is deferred. Cycles are not broken:
-  an open delegate still blocks the upstream notice, even in a cycle;
-  recurring live definitions likewise keep their literal blocking rule.
+- Avibe tells the sender once, in one line and with nothing below it:
+  `[Harness: product is idle, your 50412 "Build the page…" has no answer, <time>]`.
+  It holds no word of the other one.
+- **Owes**: A's letter opened something (it does not itself answer) and wanted an
+  answer, B has accepted it, and B has sent A nothing since. Read from the letters,
+  in the transaction that accepts them (`session_delegations`, one row per directed
+  pair with the latest such letter). Any word back settles it, also `--no-reply`.
+- **Idle**: no live or waiting Turn, no queued input, no live Run for it, no Watch or
+  job, no one-time Task or plan that is due, no approval of the user it waits for, no
+  letter of its own that nobody has accepted yet. A recurring Task does not count: it
+  comes tomorrow as well.
+- **A letter of its own that waits for an answer** holds the line back while anybody
+  further on still moves. A chain therefore unwinds from its end: the dead end is named
+  to the one before it, who wakes. Where everybody in reach waits for each other, nobody
+  would ever wake, so they are named; between two that cannot happen, since any word
+  between two is an answer.
+- Limits (Product, 2026-12-28). B asks, A answers "the second way", B stops: A is not
+  told, because the record cannot tell that answer from a thank-you. A Watch that hangs
+  keeps its Session from being idle for as long; `vibe who` shows it.
+- The idle recheck, the notice Run and the once-marker commit together. The RuntimeWork
+  lane checks open pairs on queue, Run and definition events, with startup and periodic
+  reconciliation, by indexed probes and off the controller loop. A Turn that an older
+  version ended is history and is never answered.
 
 ## Prompt drafts
 
