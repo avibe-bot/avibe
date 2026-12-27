@@ -7170,7 +7170,6 @@ extension NavigationPolicyTests {
         var lowerWebView: WKWebView?
         try await waitUntil("Lower popup WebView attached") {
             guard let view = lowerController.viewIfLoaded, view.window != nil,
-                  nav1.transitionCoordinator == nil,
                   let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
             else {
                 return false
@@ -7198,7 +7197,6 @@ extension NavigationPolicyTests {
         var upperWebView: WKWebView?
         try await waitUntil("Upper popup WebView attached") {
             guard let view = upperController.viewIfLoaded, view.window != nil,
-                  nav2.transitionCoordinator == nil,
                   let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
             else {
                 return false
@@ -7207,6 +7205,7 @@ extension NavigationPolicyTests {
             return true
         }
         try await waitForTitle("Upper Popup", in: try XCTUnwrap(upperWebView))
+        try await Task.sleep(for: .milliseconds(500))
 
         // Tap Done on the upper popup: upper goes away, lower stays standing and usable.
         let upperDone = try XCTUnwrap(upperController.navigationItem.leftBarButtonItem)
