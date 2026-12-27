@@ -16,15 +16,16 @@ from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # no
 SET = "2026-11-28T04:15:00+00:00"  # 10:00 in Kathmandu.
 
 
-def task(engine, key, metadata, *, gone=False):
+def task(engine, key, metadata, *, gone=False, since=None):
+    """``since``: what the Task says of its words by now, where they were changed after this Run had taken them along."""
     row = _input(engine, key, "scheduled", "scheduler", "2026-11-29T12:10:14Z")
     with engine.begin() as conn:
         if not gone:
             conn.execute(run_definitions.insert().values(
                 id=f"def-{key}", definition_type="scheduled", name=key, session_id=SID, message="Delete the old drafts", schedule_type="at",
-                enabled=1, created_at=SET, updated_at="2026-11-29T00:00:00+00:00", metadata_json=json.dumps(metadata)))
+                enabled=1, created_at=SET, updated_at="2026-11-29T00:00:00+00:00", metadata_json=json.dumps(since or metadata)))
         conn.execute(agent_runs.update().where(agent_runs.c.id == key).values(
-            definition_id=f"def-{key}", metadata_json=json.dumps(metadata if gone else {})))
+            definition_id=f"def-{key}", metadata_json=json.dumps(metadata)))
     return row
 
 
@@ -47,6 +48,13 @@ def test_who_wrote_a_task_is_on_record(managers, metadata, says):  # noqa: F811
     task(engine, "one", metadata)
     with engine.connect() as conn:
         assert harness_delivery.whose_note(conn, ["one", "nothing"], SID) == ({"one": says} if says else {})
+
+
+@pytest.mark.parametrize("by_whom", [None, "ses_product"])
+def test_words_changed_while_a_run_waits_are_not_the_ones_it_brings(managers, by_whom):  # noqa: F811
+    task(managers[2], "one", by(SID), since={**by(SID), "words": {"by": by_whom, "at": "2026-11-29T12:12:00+00:00"}})
+    with managers[2].connect() as conn:
+        assert harness_delivery.whose_note(conn, ["one"], SID) == {"one": "written by you 11-28 10:00, not by the user"}
 
 
 def test_a_task_that_is_gone_still_names_its_writer(managers):  # noqa: F811
