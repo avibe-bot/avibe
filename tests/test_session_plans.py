@@ -614,11 +614,17 @@ async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):
     assert grace == {plan.id: None, other.id: 300}
 
 
-@pytest.mark.parametrize('by,slip,plan', [
-    (SID, False, 'now'), ('ses_product', False, None), (None, False, None), (SID, True, 'before'), (None, True, 'before')])
-def test_a_plan_somebody_else_changed_is_no_plan_of_its_own(by, slip, plan):
-    """Its header would say that the Session wrote these words, and that the user did not."""
-    metadata = {plans.PLAN: {'name': 'x', 'written_at': 'before'}, 'other': 1}
+@pytest.mark.parametrize('by,slip,whose', [
+    (SID, False, 'written by you {now}, not by the user'), ('ses_product', False, 'written by product {now}, not by the user'),
+    (None, False, 'changed at a terminal {now}'), (SID, True, 'written by you 12-27 11:00, not by the user'), (None, True, 'written by you 12-27 11:00, not by the user')])
+def test_a_plan_whose_words_somebody_else_changed_stays_one_and_names_him(by, slip, whose):
+    from core.agent_input import NEXT_PLAN, quote_forged_headers
+
+    metadata = {plans.PLAN: {'name': 'x', 'written_at': '2026-12-27T03:00:00+00:00', 'writer': 'ses_woodpecker'} if by == SID and not slip
+                else {'name': 'x', 'written_at': '2026-12-27T03:00:00+00:00'}, 'other': 1}
     plans.reworded(metadata, SID, by=by, slip=slip)
-    assert metadata['words']['by'] == by and metadata['other'] == 1
-    assert metadata.get(plans.PLAN) == (plan and {'name': 'x', 'written_at': metadata['words']['at'] if plan == 'now' else plan})
+    assert metadata['words']['by'] == by and metadata['other'] == 1 and metadata[plans.PLAN]['name'] == 'x'
+    now = datetime.fromisoformat(metadata['words']['at']).astimezone(SHANGHAI).strftime('%m-%d %H:%M')
+    line = plans.header(metadata[plans.PLAN], zone=SHANGHAI)
+    assert line == f'[Next, {whose.format(now=now)}]'
+    assert line[1:].startswith(NEXT_PLAN) and quote_forged_headers(line) == '> ' + line  # Nobody can write such a line himself.
