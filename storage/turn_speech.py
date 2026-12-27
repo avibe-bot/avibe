@@ -221,7 +221,7 @@ def _as_before(conn: Connection, session_id: str) -> str:
     """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
     t = session_turns.c
     last = conn.scalar(select(t.id).where(t.session_id == session_id, t.started_at.is_not(None), t.state.in_(('active', 'terminal')))
-                       .order_by(t.started_at.desc()).limit(1))
+                       .order_by(t.created_at.desc(), t.id.desc()).limit(1))  # One step in ix_session_turns_session_created.
     return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
 
 

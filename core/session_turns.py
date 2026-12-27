@@ -832,6 +832,12 @@ class _PendingNativeStart:
     turn_id: str
     runtime_turn_id: str
     task: asyncio.Task[None]
+    #: Somebody waits for it: a Stop, his next words, the end of the Turn. It is written once more at once, and not again.
+    awaited: asyncio.Event
+
+    def join(self) -> "asyncio.Future[None]":
+        self.awaited.set()
+        return asyncio.shield(self.task)
 
 
 @dataclass
@@ -985,6 +991,7 @@ class SessionTurnManager:
     RESTART_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
     RESTART_RECOVERY_RETRY_PERIOD: float = 600.0
     #: The start of a Turn is written again so long after a busy database refused it. Each attempt has waited for itself before.
+    #: Nobody waits for these pauses (``_PendingNativeStart.awaited``).
     NATIVE_START_RECORD_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0, 5.0)
     # Match one SQLite busy attempt, without making the controller loop wait.
     # A failed attempt retains its evidence for the runner / recovery's retry.
@@ -1150,7 +1157,7 @@ class SessionTurnManager:
         if entry is None or entry.task.done():
             return
         try:
-            await asyncio.shield(entry.task)
+            await entry.join()
         except Exception:
             pass
 
@@ -1170,7 +1177,7 @@ class SessionTurnManager:
             if entry is None:
                 return
             try:
-                await asyncio.shield(entry.task)
+                await entry.join()
             except Exception:
                 pass
 
@@ -1183,7 +1190,7 @@ class SessionTurnManager:
             if not entries:
                 return
             await asyncio.gather(
-                *(asyncio.shield(item.task) for item in entries),
+                *(item.join() for item in entries),
                 return_exceptions=True,
             )
 
@@ -11347,6 +11354,7 @@ class SessionTurnManager:
             from core.runtime_work import land_step
 
             result: tuple[list[dict[str, Any]], bool, bool] | None = None
+            last = False
             try:
                 for wait in (*self.NATIVE_START_RECORD_RETRY_DELAYS, None):
                     step, _cancelled = await land_step(
@@ -11369,10 +11377,14 @@ class SessionTurnManager:
                     except OperationalError:
                         # A busy database must not cost the Turn its voice: until its start is on record, no other program
                         # than Vibey may speak in it (``turn_speech.of_a_shell``).
-                        if wait is None:
+                        if wait is None or last:
                             raise
                         logger.warning("the start of Turn=%s is recorded again in %ss", logical_turn_id, wait, exc_info=True)
-                    await asyncio.sleep(wait)
+                    try:
+                        await asyncio.wait_for(awaited.wait(), wait)
+                        last = True
+                    except asyncio.TimeoutError:
+                        pass
             except Exception:
                 logger.exception(
                     "durable native start binding deferred to reconciliation for Turn=%s",
@@ -11410,12 +11422,14 @@ class SessionTurnManager:
                     delivery_ids=tuple(str(row["id"]) for row in materialized),
                 )
 
+        awaited = asyncio.Event()
         task = loop.create_task(_commit_off_loop(), name=f"durable-native-start:{logical_turn_id}")
         entry = _PendingNativeStart(
             session_id=session_id,
             turn_id=logical_turn_id,
             runtime_turn_id=runtime_turn_id,
             task=task,
+            awaited=awaited,
         )
         pending_map[logical_turn_id] = entry
 
