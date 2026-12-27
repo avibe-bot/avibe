@@ -6438,6 +6438,328 @@ extension NavigationPolicyTests {
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(requests.count, 0)
     }
+
+    func testNavigationResponseDispositionTable() {
+        struct Case {
+            let status: Int?
+            let isAttachment: Bool
+            let canShowMIMEType: Bool
+            let expected: NavigationResponseDisposition
+        }
+
+        let cases: [Case] = [
+            // 200 OK
+            Case(status: 200, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 200, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 200, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 200, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 204 No Content
+            Case(status: 204, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 204, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 204, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 204, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 399 / 400 boundary
+            Case(status: 399, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 400, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 400, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 400, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 404 Not Found
+            Case(status: 404, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 404, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 404, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 404, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 500 Internal Server Error
+            Case(status: 500, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 500, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 500, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 500, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // No HTTP response (blob:, data:, etc.)
+            Case(status: nil, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: nil, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: nil, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: nil, isAttachment: true, canShowMIMEType: false, expected: .download),
+        ]
+
+        for row in cases {
+            XCTAssertEqual(
+                NavigationPolicy.responseDisposition(
+                    httpStatusCode: row.status,
+                    isAttachment: row.isAttachment,
+                    canShowMIMEType: row.canShowMIMEType
+                ),
+                row.expected,
+                "status=\(String(describing: row.status)) attachment=\(row.isAttachment) canShow=\(row.canShowMIMEType)"
+            )
+        }
+    }
+
+    @MainActor
+    func testErrorResponseInPopupShowsFailureViewRetriesAndDoesNotDownload() async throws {
+        let attempts = LockedCounter()
+        let server = try LocalHTTPServer { request in
+            if request.path == "/show/123/point" {
+                let n = attempts.next()
+                if n == 1 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("Content-Type", "application/json"),
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data(#"{"error":"not_found"}"#.utf8)
+                    )
+                }
+                return .html(
+                    "<!doctype html><html><head><title>Recovered</title></head><body><h1>Recovered</h1></body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            }
+            return .html("""
+                <!doctype html>
+                <html>
+                <head><title>Workbench</title></head>
+                <body>
+                  <a id="open-missing" href="/show/123/point?form=b" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                </body>
+                </html>
+                """)
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-missing').click()"
+        )
+
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup navigation controller appears") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
+
+        let expectedHost = try XCTUnwrap(baseURL.host)
+        let expectedTitle = String(
+            format: String(
+                localized: LocalizedStringResource("runtime.open.phase.failed.named")
+            ),
+            expectedHost
+        )
+        let expectedRetry = String(localized: "browser.error.retry")
+        let forbiddenBody = String(localized: "browser.error.body")
+
+        var retryElement: NSObject?
+        try await waitUntil("Popup shows failure view with title and Retry button") {
+            nav.view.layoutIfNeeded()
+            let elements = self.accessibilityItems(in: nav.view)
+            let hasTitle = elements.contains { $0.label == expectedTitle }
+            retryElement = elements.first { $0.label == expectedRetry }?.object
+            return hasTitle && retryElement != nil
+        }
+
+        // Wait briefly to confirm no share sheet or external browser opens.
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(
+            nav.presentedViewController,
+            "An error response must not present a share sheet or external browser."
+        )
+        let childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        XCTAssertTrue(
+            childWebView.accessibilityElementsHidden,
+            "VoiceOver should not traverse the blank WebView under the failure view."
+        )
+        XCTAssertEqual(popupController.navigationItem.title, expectedHost)
+        XCTAssertEqual(
+            popupController.navigationItem.leftBarButtonItem?.title,
+            String(localized: "common.done")
+        )
+        XCTAssertEqual(
+            popupController.navigationItem.rightBarButtonItem?.title,
+            String(localized: "browser.open_in_safari")
+        )
+        XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
+
+        let shownLabels = accessibilityItems(in: nav.view).map(\.label)
+        XCTAssertFalse(
+            shownLabels.contains(forbiddenBody),
+            "Popup failure view must not show connection error copy: \(shownLabels)"
+        )
+
+        // Capture light and dark appearances of the presented popup sheet.
+        for (style, name) in [
+            (UIUserInterfaceStyle.light, "popup-load-failure-light"),
+            (UIUserInterfaceStyle.dark, "popup-load-failure-dark"),
+        ] {
+            window.overrideUserInterfaceStyle = style
+            nav.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            let attachment = XCTAttachment(image: snapshot(of: window))
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        window.overrideUserInterfaceStyle = .unspecified
+
+        // Trigger the real "Try Again" button through accessibility activation.
+        let retryButton = try XCTUnwrap(retryElement)
+        XCTAssertTrue(
+            retryButton.accessibilityTraits.contains(.button),
+            "Retry control must expose the .button VoiceOver trait."
+        )
+        XCTAssertTrue(retryButton.accessibilityActivate())
+
+        try await waitForTitle("Recovered", in: childWebView)
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertFalse(childWebView.accessibilityElementsHidden)
+        XCTAssertFalse(
+            accessibilityItems(in: nav.view).contains { $0.label == expectedTitle },
+            "Failure overlay should clear after retry commits."
+        )
+
+        // Verify both languages and Large Text (Dynamic Type) layout.
+        for (language, wantTitle, wantRetry) in [
+            ("en", "Couldn't open alice-app.avibe.bot", "Try Again"),
+            ("zh-Hans", "无法打开 alice-app.avibe.bot", "重试"),
+        ] {
+            let hosting = UIHostingController(
+                rootView: PopupLoadFailureView(
+                    targetName: "alice-app.avibe.bot",
+                    canRetry: true,
+                    retry: {}
+                )
+                .environment(\.locale, Locale(identifier: language))
+                .environment(\.dynamicTypeSize, .accessibility3)
+            )
+            let previewWindow = host(hosting)
+            defer {
+                previewWindow.rootViewController = nil
+                previewWindow.isHidden = true
+            }
+            try await waitUntil("[\(language)] PopupLoadFailureView renders localized labels") {
+                hosting.view.layoutIfNeeded()
+                let labels = self.accessibilityItems(in: hosting.view).map(\.label)
+                return labels.contains(wantTitle) && labels.contains(wantRetry)
+            }
+            XCTAssertGreaterThan(hosting.view.bounds.height, 0)
+        }
+    }
+
+    @MainActor
+    func testErrorResponseInPrimaryMainFrameSettlesAsFailedAndDoesNotDownload() async throws {
+        let server = try LocalHTTPServer { _ in
+            LocalHTTPResponse(
+                status: 404,
+                headers: [
+                    ("Content-Type", "application/json"),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data(#"{"error":"not_found"}"#.utf8)
+            )
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+
+        var events: [RuntimeNavigationEvent] = []
+        var failCallbacks = 0
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin]),
+            runtimeNavigationChanged: { event in
+                events.append(event)
+            },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: {
+                failCallbacks += 1
+            }
+        )
+        let window = host(controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        try await waitUntil("Primary navigation settles as failed") {
+            failCallbacks > 0 && events.contains(where: { $0.stage == .failed })
+        }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(failCallbacks, 1, "didFailLoading must fire exactly once.")
+        let failedEvents = events.filter { $0.stage == .failed }
+        XCTAssertEqual(failedEvents.count, 1, "Primary navigation must settle once as .failed: \(events)")
+        XCTAssertEqual(failedEvents.first?.destination, .instance)
+        XCTAssertNil(
+            controller.presentedViewController,
+            "Primary 404 response must not present a share sheet or external browser."
+        )
+    }
+
+    @MainActor
+    private func accessibilityItems(
+        in root: NSObject
+    ) -> [(label: String, object: NSObject)] {
+        var found: [(label: String, object: NSObject)] = []
+        var visited = Set<ObjectIdentifier>()
+        func visit(_ object: NSObject, depth: Int) {
+            guard
+                depth < 64,
+                !(object is WKWebView),
+                visited.insert(ObjectIdentifier(object)).inserted
+            else {
+                return
+            }
+            if let view = object as? UIView, view.isHidden || view.alpha < 0.01 {
+                return
+            }
+            if object.isAccessibilityElement {
+                found.append((object.accessibilityLabel ?? "", object))
+            }
+            if let children = object.accessibilityElements as? [NSObject], !children.isEmpty {
+                for child in children {
+                    visit(child, depth: depth + 1)
+                }
+            } else {
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound, count > 0 {
+                    for index in 0..<count {
+                        if let child = object.accessibilityElement(at: index) as? NSObject {
+                            visit(child, depth: depth + 1)
+                        }
+                    }
+                }
+            }
+            if let view = object as? UIView {
+                for subview in view.subviews {
+                    visit(subview, depth: depth + 1)
+                }
+            }
+        }
+        visit(root, depth: 0)
+        return found
+    }
 }
 
 @MainActor

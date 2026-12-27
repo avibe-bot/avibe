@@ -1,5 +1,6 @@
 import CryptoKit
 import SafariServices
+import SwiftUI
 import UIKit
 import WebKit
 
@@ -2407,6 +2408,21 @@ final class WebViewController: UIViewController {
         if let navigation {
             navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
         }
+        finishPrimaryLoadFailure(
+            in: webView,
+            destination: runtimeDestination(in: webView),
+            isStaleReplacement: navigation != nil && navigation === staleReplacementNavigation
+        )
+    }
+
+    private func finishPrimaryLoadFailure(
+        in webView: WKWebView,
+        destination: NavigationDestination?,
+        isStaleReplacement: Bool
+    ) {
+        if isPrimaryWebView(webView) {
+            primaryNavigationInProgress = false
+        }
         guard claimPrimaryNavigationSettlement(in: webView) else {
             return
         }
@@ -2416,7 +2432,7 @@ final class WebViewController: UIViewController {
         // The load that was to replace a stale cached page failed before
         // replacing it: that page stays as it was, with no failure shown (it
         // works; it is only an older build). Not tried again in this launch.
-        if navigation != nil, navigation === staleReplacementNavigation {
+        if isStaleReplacement {
             staleReplacementNavigation = nil
             // The cached page stays: its account fallback comes back as
             // after any load of it.
@@ -2433,7 +2449,7 @@ final class WebViewController: UIViewController {
         runtimeNavigationChanged(
             RuntimeNavigationEvent(
                 stage: .failed,
-                destination: runtimeDestination(in: webView)
+                destination: destination
             )
         )
     }
@@ -3128,11 +3144,36 @@ extension WebViewController: WKNavigationDelegate {
                 liveDocumentHeaders = nil
             }
         }
-        guard
-            isAttachment(navigationResponse.response) || !navigationResponse.canShowMIMEType
-        else {
+        let httpResponse = navigationResponse.response as? HTTPURLResponse
+        switch NavigationPolicy.responseDisposition(
+            httpStatusCode: httpResponse?.statusCode,
+            isAttachment: isAttachment(navigationResponse.response),
+            canShowMIMEType: navigationResponse.canShowMIMEType
+        ) {
+        case .allow:
             decisionHandler(.allow)
             return
+        case .fail:
+            if navigationResponse.isForMainFrame {
+                if isPrimaryMainFrame {
+                    let destination = navigationResponse.response.url.map {
+                        navigationPolicy.destination(for: $0)
+                    } ?? runtimeDestination(in: webView)
+                    finishPrimaryLoadFailure(
+                        in: webView,
+                        destination: destination,
+                        isStaleReplacement: staleReplacementNavigation != nil
+                    )
+                } else {
+                    popupRecords[ObjectIdentifier(webView)]?.controller.showLoadFailure(
+                        for: navigationResponse.response.url ?? webView.url
+                    )
+                }
+            }
+            decisionHandler(.cancel)
+            return
+        case .download:
+            break
         }
         guard let url = navigationResponse.response.url else {
             if isPrimaryMainFrame {
@@ -3354,6 +3395,8 @@ extension WebViewController: WKNavigationDelegate {
                 != instanceOrigin {
                 setPageColorScheme(nil)
             }
+        } else {
+            popupRecords[ObjectIdentifier(webView)]?.controller.clearLoadFailure()
         }
     }
 
@@ -3405,6 +3448,15 @@ extension WebViewController: WKNavigationDelegate {
                 navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
             }
             primaryNavigationInProgress = false
+        } else {
+            let nsError = error as NSError
+            let isCancelled = nsError.domain == NSURLErrorDomain
+                && nsError.code == NSURLErrorCancelled
+            let isFrameLoadInterrupted = nsError.domain == "WebKitErrorDomain"
+                && nsError.code == 102
+            if !isCancelled, !isFrameLoadInterrupted {
+                popupRecords[ObjectIdentifier(webView)]?.controller.handleRetryFailureIfNeeded()
+            }
         }
         reportLoadFailure(error, in: webView, navigation: navigation)
     }
@@ -3855,6 +3907,50 @@ extension WebViewController: WKDownloadDelegate {
     }
 }
 
+struct PopupLoadFailureView: View {
+    let targetName: String
+    let canRetry: Bool
+    let retry: () -> Void
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        let title = String(
+            format: String(
+                localized: LocalizedStringResource(
+                    "runtime.open.phase.failed.named",
+                    locale: locale
+                )
+            ),
+            locale: locale,
+            targetName
+        )
+        let content = ContentUnavailableView {
+            Label(title, systemImage: "exclamationmark.triangle")
+        } actions: {
+            if canRetry {
+                Button("browser.error.retry", action: retry)
+                    .buttonStyle(.borderedProminent)
+                    .tint(AvibeStyle.accent)
+                    .foregroundStyle(AvibeStyle.onAccent)
+                    .accessibilityIdentifier("popup-load-failure-retry")
+            }
+        }
+        ViewThatFits(in: .vertical) {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ScrollView {
+                content
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("popup-load-failure")
+    }
+}
+
 private final class PopupWebViewController: UIViewController {
     private var webView: WKWebView?
     private var webViewFactory: WebViewFactory?
@@ -3862,12 +3958,20 @@ private final class PopupWebViewController: UIViewController {
     private let onOpenInSafari: (URL) -> Void
     private var didRequestClose = false
     private var urlObservation: NSKeyValueObservation?
+    private var failedURL: URL?
+    private var showsLoadFailure = false
+    private var isRetryingFailedURL = false
+    private var failureHostingController: UIHostingController<PopupLoadFailureView>?
     private lazy var openInSafariButton = UIBarButtonItem(
         title: String(localized: "browser.open_in_safari"),
         style: .plain,
         target: self,
         action: #selector(openInSafari)
     )
+
+    private var displayURL: URL? {
+        failedURL ?? webView?.url
+    }
 
     init(
         webView: WKWebView,
@@ -3910,9 +4014,11 @@ private final class PopupWebViewController: UIViewController {
             action: #selector(close)
         )
         navigationItem.rightBarButtonItem = openInSafariButton
-        urlObservation = webView.observe(\.url, options: [.initial, .new]) { [weak self] webView, _ in
-            self?.updateNavigationItem(for: webView.url)
+        urlObservation = webView.observe(\.url, options: [.initial, .new]) { [weak self] _, _ in
+            guard let self else { return }
+            self.updateNavigationItem(for: self.displayURL)
         }
+        applyLoadFailureViewIfNeeded()
     }
 
     override func viewDidLayoutSubviews() {
@@ -3931,6 +4037,93 @@ private final class PopupWebViewController: UIViewController {
         webViewFactory?.refreshKeyboardViewportLayout(for: webView)
     }
 
+    func showLoadFailure(for url: URL?) {
+        guard webView != nil else {
+            return
+        }
+        failedURL = url
+        showsLoadFailure = true
+        isRetryingFailedURL = false
+        updateNavigationItem(for: displayURL)
+        applyLoadFailureViewIfNeeded()
+    }
+
+    func clearLoadFailure() {
+        failedURL = nil
+        showsLoadFailure = false
+        isRetryingFailedURL = false
+        failureHostingController?.view.isHidden = true
+        webView?.accessibilityElementsHidden = false
+        updateNavigationItem(for: displayURL)
+    }
+
+    func handleRetryFailureIfNeeded() {
+        guard isRetryingFailedURL else {
+            return
+        }
+        showLoadFailure(for: failedURL)
+    }
+
+    private func retryFailedLoad() {
+        guard let webView, let url = failedURL else {
+            return
+        }
+        isRetryingFailedURL = true
+        showsLoadFailure = false
+        failureHostingController?.view.isHidden = true
+        webView.accessibilityElementsHidden = false
+        webView.load(URLRequest(url: url))
+    }
+
+    private func applyLoadFailureViewIfNeeded() {
+        guard isViewLoaded, showsLoadFailure else {
+            return
+        }
+        let targetName = Self.displayTarget(for: failedURL)
+        let failureView = PopupLoadFailureView(
+            targetName: targetName,
+            canRetry: failedURL != nil,
+            retry: { [weak self] in
+                self?.retryFailedLoad()
+            }
+        )
+        webView?.accessibilityElementsHidden = true
+        if let hostingController = failureHostingController {
+            hostingController.rootView = failureView
+            hostingController.view.isHidden = false
+            view.bringSubviewToFront(hostingController.view)
+            return
+        }
+        let hostingController = UIHostingController(rootView: failureView)
+        hostingController.view.translatesAutoresizingMaskIntoConstraints = false
+        hostingController.view.backgroundColor = .systemBackground
+        addChild(hostingController)
+        view.addSubview(hostingController.view)
+        NSLayoutConstraint.activate([
+            hostingController.view.topAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor
+            ),
+            hostingController.view.leadingAnchor.constraint(
+                equalTo: view.leadingAnchor
+            ),
+            hostingController.view.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor
+            ),
+            hostingController.view.bottomAnchor.constraint(
+                equalTo: view.bottomAnchor
+            ),
+        ])
+        hostingController.didMove(toParent: self)
+        failureHostingController = hostingController
+    }
+
+    private static func displayTarget(for url: URL?) -> String {
+        if let host = url?.host, !host.isEmpty {
+            return host
+        }
+        return url?.absoluteString ?? ""
+    }
+
     @objc
     private func close() {
         requestClose()
@@ -3939,7 +4132,7 @@ private final class PopupWebViewController: UIViewController {
     @objc
     private func openInSafari() {
         guard
-            let url = webView?.url,
+            let url = displayURL,
             let scheme = url.scheme?.lowercased(),
             scheme == "http" || scheme == "https"
         else {
@@ -3961,7 +4154,17 @@ private final class PopupWebViewController: UIViewController {
     func invalidateForAccountTransition() {
         urlObservation?.invalidate()
         urlObservation = nil
+        failedURL = nil
+        showsLoadFailure = false
+        isRetryingFailedURL = false
+        if let hostingController = failureHostingController {
+            hostingController.willMove(toParent: nil)
+            hostingController.view.removeFromSuperview()
+            hostingController.removeFromParent()
+            failureHostingController = nil
+        }
         if let webView {
+            webView.accessibilityElementsHidden = false
             webView.stopLoading()
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
