@@ -127,10 +127,11 @@ def test_the_line_says_who_wrote_and_where_and_how_to_answer():
 
 
 @pytest.mark.asyncio
-async def test_what_stands_there_is_not_changed_and_the_reason_is_true(there, published, invoke):  # noqa: F811
+async def test_what_stands_there_is_not_changed_and_the_reason_is_true(there, published, invoke, monkeypatch):  # noqa: F811
     from core.control_requests import result
     from tests.test_room_revisions import _call
 
+    monkeypatch.setenv('AVIBE_SESSION_ID', SID)  # ``invoke`` is somebody else's shell.
     begin(there)
     word = await ask(there, asks(SID))
     refused = _call(there.engine, f"{SID}/{word['number']}", 'Three things', session=SID)
