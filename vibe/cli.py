@@ -4688,7 +4688,26 @@ def _cli_run_result_payload(
     payload = _run_payload(safe_run, brief=brief)
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
+    if privacy is TurnResultPrivacy.QUIET and not brief:
+        # Without a word an empty result looks as if nothing had been answered.
+        payload["note"] = "This Session answers with vibe send. Its Runs have no result."
+        if letters := _letters_of_run(store, run):
+            payload["answered_with"] = letters
     return payload
+
+
+def _letters_of_run(store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict) -> list[str]:
+    """The letters the Turn of this Run wrote to the Session that had started it, by their addresses."""
+    from core.send_address import sender_address
+
+    metadata, asker = run.get("metadata"), run.get("source_actor")
+    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not turn_id or not asker or run.get("source_kind") != "agent":
+        return []
+    with (getattr(store, "sqlite_backend", None) or store).engine.connect() as conn:
+        numbers = conn.exec_driver_sql(
+            "SELECT number FROM agent_messages WHERE sender_turn_id = ? AND receiver_session_id = ? ORDER BY number", (turn_id, asker)).scalars().all()
+        return [f"{sender_address(conn, str(run['session_id']))}/{number}" for number in numbers]
 
 
 def _filter_cli_run_output_ledger(

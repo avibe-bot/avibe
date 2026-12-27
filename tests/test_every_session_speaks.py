@@ -3,6 +3,8 @@
 Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
 key holds these Sessions back; with it off nothing about them is different.
 """
+from pathlib import Path
+
 import pytest
 
 from storage import message_deliveries as store, projects_service, room_numbers, rooms, topic_list_setting, turn_speech
@@ -251,3 +253,29 @@ async def test_what_he_hears_of_one_answer(chat):
     with engine.connect() as conn:
         shown = [row for row in rows(engine, sid) if row['author'] == 'agent' and row['type'] in messages_service.TRANSCRIPT_TYPES]
         assert [row['text'] for row in shown] == ['Two things.'] and messages_service.unread_counts_by_session(conn)[sid] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
+    """An empty result must not look as if nothing had been answered. Who asked has the letter; the Run names it."""
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe import cli
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'Do it', key='one')
+    tid = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        for number, (receiver, turn) in enumerate((('sesk8m4q2p7x', tid), ('sesother12345', tid), ('sesk8m4q2p7x', 'another')), 501):
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
+                                 "VALUES (?, ?, ?, 'now', 0, 'n', ?)", (number, sid, receiver, turn))
+    run = dict(id='run_1', run_type='agent_run', status='succeeded', session_id=sid, source_kind='agent', source_actor='sesk8m4q2p7x',
+               delivery_id=wakes[-1]['id'], metadata={'turn_id': tid}, result_text='')
+    assert end(engine, tid)
+    store_ = SQLiteBackgroundTaskStore(Path(engine.url.database))
+    try:
+        shown = cli._cli_run_result_payload(store_, run)
+        assert shown['answered_with'] == [f'{sid}/501'] and 'vibe send' in shown['note'] and 'result_text' not in shown
+        assert 'note' not in cli._cli_run_result_payload(store_, {**run, 'status': 'failed', 'error': 'x'})
+        assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
+    finally:
+        store_.close()
