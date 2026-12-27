@@ -5351,14 +5351,22 @@ export const ChatPage: React.FC = () => {
             return false;
           }
         }
+        const liveNextDraft = composerRef.current?.readText() ?? readPendingTopic(pendingId)?.draftText ?? '';
+        if (liveNextDraft.trim().length > 0 && sessionIdRef.current === pendingId) {
+          api.cacheSessionDraft(created.id, liveNextDraft);
+          void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+        }
         editedSessionIdRef.current = created.id;
         markPendingTopicAdopted(pendingId, adoptedRow);
         setPendingTopicSending(pendingId, false);
         if (sessionIdRef.current !== pendingId) {
           // User already left for another chat while creation/upload ran: never pull them back.
-          if (text.trim().length > 0) {
-            api.cacheSessionDraft(created.id, text);
-            void api.setSessionDraft(created.id, text).catch(() => undefined);
+          const recovered = liveNextDraft.trim().length > 0
+            ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
+            : text;
+          if (recovered.trim().length > 0) {
+            api.cacheSessionDraft(created.id, recovered);
+            void api.setSessionDraft(created.id, recovered).catch(() => undefined);
           }
           return false;
         }
