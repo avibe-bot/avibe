@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { markWords, markedPassages, passages, passagesOf, placed, type Passage } from './passages';
+import { markWords, markedPassages, passages, passagesOf, placed, type QuotedPassage } from './passages';
 
-const from = (message_id: string, text: string): Passage => ({ message_id, text });
+const from = (message_id: string, text: string): QuotedPassage => ({ message_id, text });
 
 describe('passages', () => {
   afterEach(() => passages.discardAll());

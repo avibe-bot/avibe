@@ -1,5 +1,5 @@
 import type { MentionReference } from '../../mentions';
-import type { Passage } from '../../passages';
+import type { QuotedPassage } from '../../passages';
 import type { InboxCategory } from '../../notificationPreferences';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
@@ -540,7 +540,7 @@ export type WorkbenchSessionBootstrap = {
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];
-  draft: { text: string; updated_at: string | null; quote?: MessageQuote; passages?: Passage[] };
+  draft: { text: string; updated_at: string | null; quote?: MessageQuote; passages?: QuotedPassage[] };
   turn_state: SessionRuntimeState;
   unread_count?: number;
   first_unread_message_id?: string | null;

@@ -5,9 +5,9 @@ import type { PlacedPassage, WorkbenchMessage } from '../context/ApiContext';
 
 /** `source`: how the message writes the words, where that is not how he sees them. A mention is a name to him.
  *  `nth`: which of the places where they stand in the message. */
-export type Passage = { message_id: string; text: string; source?: string; nth?: number };
+export type QuotedPassage = { message_id: string; text: string; source?: string; nth?: number };
 /** The same words, from the same place. */
-const same = (one: Passage, other: Passage) => one.message_id === other.message_id && one.text === other.text && one.nth === other.nth;
+const same = (one: QuotedPassage, other: QuotedPassage) => one.message_id === other.message_id && one.text === other.text && one.nth === other.nth;
 
 const MARKS = [['「', '」'], ['“', '”']] as const;
 const INSIDE = [{ '「': '『', '」': '』' }, { '“': '‘', '”': '’' }] as Record<string, string>[];
@@ -28,12 +28,12 @@ function places(text: string, words: string): number[] {
   return at.sort((one, other) => one - other);
 }
 
-const put = new Map<string, Passage[]>();
+const put = new Map<string, QuotedPassage[]>();
 
 export const passages = {
   /** He put it in, or it came back with its text at the end. `before` is what stood before it: the same words from two
    *  messages are told apart by their order. */
-  add(sessionId: string, passage: Passage, before?: string) {
+  add(sessionId: string, passage: QuotedPassage, before?: string) {
     const all = put.get(sessionId) ?? [];
     const alike = all.filter((each) => each.text === passage.text);
     const next = before === undefined ? undefined : alike[places(before, passage.text).length];
@@ -41,8 +41,8 @@ export const passages = {
   },
   /** What a draft says it holds, beside what this page knows already. */
   read(sessionId: string, saved: unknown) {
-    const held = Array.isArray(saved) ? (saved as Passage[]) : [];
-    const count = (list: readonly Passage[], one: Passage) => list.filter((other) => same(one, other)).length;
+    const held = Array.isArray(saved) ? (saved as QuotedPassage[]) : [];
+    const count = (list: readonly QuotedPassage[], one: QuotedPassage) => list.filter((other) => same(one, other)).length;
     for (const each of held) {
       const all = put.get(sessionId) ?? [];
       if (count(held, each) > count(all, each)) put.set(sessionId, [...all, each]);
@@ -50,7 +50,7 @@ export const passages = {
   },
   /** Those that stand in this text as they were put in. Of the same words from two places none, once one of them is gone:
    *  nobody can say which. */
-  in(sessionId: string, text: string): Passage[] {
+  in(sessionId: string, text: string): QuotedPassage[] {
     const all = put.get(sessionId) ?? [];
     return all.filter((each, index) => {
       const alike = all.filter((other) => other.text === each.text);
@@ -60,14 +60,14 @@ export const passages = {
     });
   },
   /** They went out with a message. The same words typed later are his own. */
-  sent(sessionId: string, gone: readonly Passage[]) {
+  sent(sessionId: string, gone: readonly QuotedPassage[]) {
     put.set(sessionId, (put.get(sessionId) ?? []).filter((each) => !gone.includes(each)));
   },
   discardAll: () => put.clear(),
 };
 
 /** Where each stands in the text, as the instance will say it (`WorkbenchMessage.passages`). */
-export function placed(text: string, found: readonly Passage[]): PlacedPassage[] {
+export function placed(text: string, found: readonly QuotedPassage[]): PlacedPassage[] {
   const taken = new Set<number>();
   return found.flatMap(({ message_id, text: words, nth }) => {
     const start = places(text, words).find((at) => !taken.has(at));
@@ -78,7 +78,7 @@ export function placed(text: string, found: readonly Passage[]): PlacedPassage[]
 }
 
 /** The passages of a message of his that comes back into the box. */
-export const passagesOf = (row: WorkbenchMessage): Passage[] => (row.passages ?? []).map(({ start, end, message_id, nth }) => (
+export const passagesOf = (row: WorkbenchMessage): QuotedPassage[] => (row.passages ?? []).map(({ start, end, message_id, nth }) => (
   { message_id, text: (row.text ?? '').slice(start + 1, end - 1), ...(nth === undefined ? {} : { nth }) }
 ));
 

@@ -56,7 +56,7 @@ import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryReques
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
-import { markWords, passages, passagesOf, placed, type Passage } from '../../lib/passages';
+import { markWords, passages, passagesOf, placed, type QuotedPassage } from '../../lib/passages';
 import type { SelectedWords } from './SelectionQuoteToolbar';
 import { sameQuote } from '../../lib/draftWithQuote';
 import { nativeHapticImpact } from '../../lib/native';
@@ -3318,7 +3318,7 @@ export const ChatPage: React.FC = () => {
       { fromComposer = false, onAccepted, keepDraft = false, clientId: fixedClientId, quote = null, inside = [] }: {
         fromComposer?: boolean;
         quote?: MessageQuote | null;
-        inside?: Passage[];
+        inside?: QuotedPassage[];
         onAccepted?: () => void;
         keepDraft?: boolean;
         clientId?: string;

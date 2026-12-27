@@ -6,7 +6,7 @@
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
-import { markWords, placed, type Passage } from '@/lib/passages';
+import { markWords, placed, type QuotedPassage } from '@/lib/passages';
 import { demoBots, demoProjects } from '../../shell/fixtures';
 import { agentsApi } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
@@ -49,7 +49,7 @@ const REPORT = agentSays(pick('七张图都换好了。\n\n还差两件：标题
 const DARK = pick('封面用浅色还是深色', 'whether the cover is light or dark');
 const TITLES = pick('标题要不要加日期', 'whether the headings carry the date');
 const marked = (words: string) => markWords(words, isEn ? 'en' : 'zh').marked;
-const quoting = (text: string, minutesAgo: number, words: Passage[]) => ({ ...userSays(text, minutesAgo), passages: placed(text, words) });
+const quoting = (text: string, minutesAgo: number, words: QuotedPassage[]) => ({ ...userSays(text, minutesAgo), passages: placed(text, words) });
 const DATE = quoting(
   pick(`${marked(TITLES)}不用，发的那天自然有日期。${marked(DARK)}你先两种都放着。`, `${marked(TITLES)}: no need, the day it goes out says it. ${marked(DARK)}: keep both for now.`), 24,
   [TITLES, DARK].map((text) => ({ message_id: REPORT.id, text })),

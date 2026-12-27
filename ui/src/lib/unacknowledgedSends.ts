@@ -5,7 +5,7 @@ import {
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
 import type { MessageQuote } from '../context/ApiContext';
-import type { Passage } from './passages';
+import type { QuotedPassage } from './passages';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -44,7 +44,7 @@ export type UnacknowledgedSend = {
   text: string;
   attachments: SessionDraftAttachment[];
   quote?: MessageQuote;
-  passages?: Passage[];
+  passages?: QuotedPassage[];
   sentAt: number;
 };
 

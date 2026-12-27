@@ -86,8 +86,9 @@ async def test_a_draft_keeps_which_of_them_he_picked(talk, here):  # noqa: F811
     said = await _spoken(engine, owner, wakes, here, "- 删备份：可以\n- 删日志：可以")
     kept = [{"message_id": said["id"], "text": "可以", "nth": 1}]
     url = f"/api/sessions/{here}/draft"
-    assert owner("PUT", url, payload={"text": "「可以」", "passages": kept}).status_code == 200
-    assert owner("GET", url).get_json()["draft"]["passages"] == kept
+    held = owner("GET", url).get_json()["updated_at"]
+    assert owner("PUT", url, payload={"text": "「可以」", "passages": kept, "expected_updated_at": held}).status_code == 200
+    assert owner("GET", url).get_json()["passages"] == kept
 
 
 @pytest.mark.parametrize("text, passages", [
