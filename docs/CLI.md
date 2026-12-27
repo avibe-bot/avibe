@@ -1464,8 +1464,8 @@ It owes one if your letter opened something and asked for a word back, it has
 taken the letter in, and it has written nothing to you since. It is not idle while
 it has a Turn, queued input, a running job or Watch, a one-time Task that is due,
 an approval of the user or a letter of its own that waits for an answer. A
-recurring Task does not count. Two Sessions that wait only for each other are both
-idle. A letter that itself answers one of theirs opens nothing.
+recurring Task does not count. Where three or more Sessions wait only for each other in
+a circle, each of them is idle. A letter that itself answers one of theirs opens nothing.
 
 These forms are gone. Each prints one line with the command to use now, exits with
 2 and starts nothing: `--bot`, `--session-id` and `--queue` (now `vibe send`, with
