@@ -783,6 +783,12 @@ function openWords(id: string, key: string, el: HTMLElement, bubble: HTMLElement
   ui.set({ bar: { id, top: box.top, bottom: box.bottom, left: x, right: x, end: false, emojisOnly: true, words: { start: mark.start, length: mark.length, words: mark.words } } });
   lightWords(bubble, linesOf(bubble, lettersOf(bubble), mark));
 }
+const CHIP = "absolute z-10 grid size-5 place-items-center border border-edge bg-surface shadow-elevation-0 after:absolute after:-inset-y-3 after:content-['']";
+/** Several on one line are one pill: round at its two ends only, no line between its emojis. */
+const CHIP_IN_PILL = {
+  start: { first: 'rounded-l-full border-r-0', middle: 'border-x-0', last: 'rounded-r-full border-l-0' },
+  end: { first: 'rounded-r-full border-l-0', middle: 'border-x-0', last: 'rounded-l-full border-r-0' },
+} as const;
 const POP: Keyframe[] = [{ transform: 'scale(0.3)', opacity: 0 }, { transform: 'scale(1.2)', opacity: 1, offset: 0.55 }, { transform: 'none', opacity: 1 }];
 
 /** The emoji in the line, right after the last of its words. */
@@ -870,12 +876,23 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
   }
   letters = lettersOf(bubble);
   const lines = live.map((each) => linesOf(bubble, letters, each));
+  // In the line, the line under the words goes on under the emoji: words and emoji read as one mark of his.
+  if (form === 'inline') {
+    const dx = bubble.getBoundingClientRect().left + bubble.clientLeft;
+    live.forEach((each, index) => {
+      const last = lines[index][lines[index].length - 1];
+      const box = bubble.querySelector<HTMLElement>(`[data-words-mark="${keyOf(each)}"]`)?.getBoundingClientRect();
+      if (last && box && box.width > 0) last.right = Math.max(last.right, box.right - dx);
+    });
+  }
 
-  // On the edge: a chip beside the line the words end on. Two that end on one line stand side by side, outward.
+  // On the edge: a chip beside the line the words end on. Those that end on one line join into one pill, outward,
+  // in the order of their words.
   const edge = new Map(form === 'edge' ? live.map((each, index) => [keyOf(each), { mark: each, line: lines[index][lines[index].length - 1] }] as const) : []);
   for (const el of Array.from(bubble.querySelectorAll<HTMLElement>(':scope > [data-words-chip]'))) {
     if (!edge.get(el.dataset.wordsChip ?? '')?.line) el.remove();
   }
+  const middles = [...edge.values()].filter((each) => each.line).map((each) => Math.round((each.line.top + each.line.bottom) / 2));
   const taken: number[] = [];
   for (const [key, { mark, line }] of edge) {
     if (!line) continue;
@@ -887,7 +904,6 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
       el = document.createElement('button');
       (el as HTMLButtonElement).type = 'button';
       el.dataset.wordsChip = key;
-      el.className = `absolute z-10 grid size-5 place-items-center rounded-full border border-edge bg-surface shadow-elevation-0 after:absolute after:-inset-y-3 after:content-[''] ${parts.end ? 'after:-left-6 after:-right-1' : 'after:-left-1 after:-right-6'}`;
       el.style.transformOrigin = parts.end ? 'right center' : 'left center';
       const self = el;
       el.addEventListener('click', (event) => {
@@ -906,9 +922,13 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
     }
     const middle = Math.round((line.top + line.bottom) / 2);
     const beside = taken.filter((each) => Math.abs(each - middle) < 12).length;
+    const together = middles.filter((each) => Math.abs(each - middle) < 12).length;
     taken.push(middle);
+    const place = together === 1 ? 'single' : beside === 0 ? 'first' : beside === together - 1 ? 'last' : 'middle';
+    const reach = place === 'single' || place === 'last' ? (parts.end ? 'after:-left-6 after:-right-1' : 'after:-left-1 after:-right-6') : 'after:inset-x-0';
+    el.className = `${CHIP} ${place === 'single' ? 'rounded-full' : CHIP_IN_PILL[parts.end ? 'end' : 'start'][place]} ${reach}`;
     el.style.top = `${middle - 10}px`;
-    el.style[parts.end ? 'right' : 'left'] = `calc(100% - 9.5px + ${beside * 22}px)`;
+    el.style[parts.end ? 'right' : 'left'] = `calc(100% - 9.5px + ${beside * 20}px)`;
   }
 
   // The line under the words.
@@ -1242,6 +1262,9 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
     for (const emoji of Object.keys(FILES)) void prepare(emoji);
     let working = false;
     const observer = new MutationObserver(() => sync());
+    // A bubble with his marks gets another width (the page marks the row it jumped to): lines and chips follow its text.
+    const watched = new WeakSet<Element>();
+    const sizes = new ResizeObserver(() => sync());
     const sync = () => {
       if (working) return;
       working = true;
@@ -1258,6 +1281,12 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       } finally {
         observer.observe(root, { childList: true, subtree: true });
         working = false;
+      }
+      for (const holder of root.querySelectorAll<HTMLElement>('[data-words-lines]')) {
+        const bubble = holder.parentElement;
+        if (!bubble || watched.has(bubble)) continue;
+        watched.add(bubble);
+        sizes.observe(bubble);
       }
     };
     sync();
@@ -1305,6 +1334,7 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
     window.addEventListener('resize', sync);
     return () => {
       observer.disconnect();
+      sizes.disconnect();
       bars.disconnect();
       document.removeEventListener('selectionchange', remember);
       stop();
@@ -1419,7 +1449,10 @@ export function PointStrip({ own, acts, sights }: { own: string[]; acts: Partner
             className={chip(false)}
             onClick={() => {
               const id = Object.entries(lab.get().cases).find(([, key]) => key === each.key)?.[0];
-              if (id) goTo(id);
+              const row = document.querySelector<HTMLElement>(`[data-point-case="${each.key}"]`);
+              // A plain scroll: the page's own jump marks the row and narrows its bubble for a moment.
+              if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              else if (id) goTo(id);
             }}
           >
             {each.label}

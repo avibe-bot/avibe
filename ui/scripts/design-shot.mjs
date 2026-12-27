@@ -275,6 +275,13 @@ async function wordsWalk(dir, walkTheme) {
       await page.waitForTimeout(1400); await snap('table'); seen.table = await facts();
       await put('table', '只留「话题」两个字', '😂', 'cell'); seen.cell = await facts();
     });
+    // The bubble gets another width under its marks (as when the page marks a row): lines and chips follow the text.
+    await step('narrower', async () => {
+      await page.evaluate(() => { document.querySelector('[data-point-case="table"] [data-message-bubble]').style.width = '292px'; });
+      await page.waitForTimeout(400); await snap('narrower'); seen.narrower = await facts();
+      await page.evaluate(() => { document.querySelector('[data-point-case="table"] [data-message-bubble]').style.width = ''; });
+      await page.waitForTimeout(400); seen.wideAgain = await facts();
+    });
     await step('other form', async () => {
       await chip(form === 'a' ? 'B 边上' : 'A 行内');
       await page.waitForTimeout(500); await snap('other-form'); seen.otherForm = await facts();
@@ -410,10 +417,6 @@ async function pointWalk(dir, walkTheme) {
     await page.keyboard.press('Escape'); await page.waitForTimeout(400);
   });
   await step('the seeded ones', async () => {
-    for (const label of ['看表态', '看引用']) {
-      await chip(label);
-      await page.waitForTimeout(1200); await snap(`sight-${label === '看表态' ? 'reactions' : 'quotes'}`);
-    }
     // Screen by screen through the end of the conversation as it was opened.
     await page.evaluate(() => { const row = document.querySelector('[data-message-id]'); let el = row?.parentElement; while (el && el.scrollHeight <= el.clientHeight + 4) el = el.parentElement; window.__scroller = el; });
     for (let index = 0; index < 5; index += 1) {
