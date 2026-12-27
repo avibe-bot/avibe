@@ -198,6 +198,6 @@ def test_native_metadata_boundary_self_refreshes_switches_from_disk(
     rendered = BaseAgent.render_input(agent, original, metadata)
 
     assert ("[Now:" in rendered) is include_time
-    assert ("[Sender<U1>]" in rendered) is include_user
+    assert ("from Sender <U1>]" in rendered) is include_user
     assert rendered.endswith(original)
     assert controller._config_mtime is not None
