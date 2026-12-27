@@ -132,7 +132,10 @@ export function ContactsMail({
       onBlockStranger={friends.blockFriend}
       onOpenSame={like ? onCloseLetter : () => onGo({ tab: open.box, card: null, bot: null, like: open.id, open: null })}
       onOpenSender={(address) => {
-        const match = friends.blocked.find((item) => item.address === address) ?? friends.friends.find((item) => item.address === address);
+        // The card its row names, before the address: another partner of the same Avibe writes from another one.
+        const cards = [...friends.blocked, ...friends.friends];
+        const id = list.rows.find((item) => item.id === open.id)?.who.id ?? card;
+        const match = cards.find((item) => item.id === id) ?? cards.find((item) => item.address === address);
         if (match) onOpenCard(match.id);
       }}
       onOpenQuietBox={onCloseLetter}
