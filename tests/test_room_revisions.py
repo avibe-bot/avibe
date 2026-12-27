@@ -152,7 +152,10 @@ async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
         await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     result = _call(engine, f'{mid}@1', 'attempt', session={'other': 'ses_other', 'missing': None}.get(case, SID))
     expected = {'im': 'im_not_editable', 'nested': 'im_not_editable', 'off': 'disabled',
-                'generation': 'superseded', 'later': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
+                'generation': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
+    if case == 'later':  # Its own next word closes nothing: only the user's does.
+        assert result['changed']
+        return
     assert result['code'] == expected and result['changed'] is False and 'current_ref' not in result
     assert _row(engine, mid)['content_text'] == 'original'
 
@@ -167,7 +170,7 @@ async def test_the_walk_below_a_word_and_the_input_routes_are_bounded(live):
     with engine.connect() as conn:
         event.listen(conn, 'before_cursor_execute', lambda conn, cursor, sql, params, *_: trace.append((sql, params)))
         assert message_revisions.web_only(conn, SID, turn, require_input=True)
-        assert message_revisions.unanswered(conn, SID, message_revisions.display_target(conn, SID, mid), None)
+        assert message_revisions.closed_by(conn, SID, message_revisions.display_target(conn, SID, mid), None) is None
         plans = [line[3] for sql, params in list(trace)
                  for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
     assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
@@ -237,8 +240,8 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
     if kind in ('harness', 'partner_topic'):
         assert result['changed']
     else:
-        assert result.get('code') == 'superseded'
-        assert _call(engine, ref)['code'] == 'superseded' and _head(engine)['revision'] == 1
+        assert result.get('code') == 'frozen'
+        assert _call(engine, ref)['code'] == 'frozen' and _head(engine)['revision'] == 1
 
 
 async def test_discarded_person_with_later_display_time_does_not_close_the_new_branch(live, bot):
@@ -259,7 +262,7 @@ async def test_discarded_person_with_later_display_time_does_not_close_the_new_b
     with engine.begin() as conn:
         messages_service.append(conn, scope_id=None, session_id=SID, platform='avibe', author='user', source='user',
                                 text='on the current branch')
-    assert _call(engine, f'{mid}@2')['code'] == 'superseded'
+    assert _call(engine, f'{mid}@2')['code'] == 'frozen'
 
 
 async def test_more_than_500_raw_rows_closes_even_a_harness_only_tail(live):
@@ -279,7 +282,7 @@ async def test_more_than_500_raw_rows_closes_even_a_harness_only_tail(live):
         # Even non-transcript rows count towards the bound, and the SQL
         # itself stops at the overflow marker, not just the Python loop.
         conn.exec_driver_sql("UPDATE messages SET type='assistant',author='agent' WHERE id=?", (f'{mid}_last',))
-        assert not message_revisions.unanswered(conn, SID, message_revisions.display_target(conn, SID, mid), None)
+        assert message_revisions.closed_by(conn, SID, message_revisions.display_target(conn, SID, mid), None) == 'superseded'
         conn.exec_driver_sql(insert, (f'{mid}_extra', mid))
         at = message_revisions.display_target(conn, SID, mid).displayed_at
         assert len(conn.exec_driver_sql(message_revisions._WALK, (SID, at, mid, SID, at)).all()) == 501

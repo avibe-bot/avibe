@@ -27,6 +27,8 @@ MOST = 20
 LONGEST = 4000
 #: A plan that only waits for an answer comes back without one, so that none is lost (Product, 2026-12-27).
 PATIENCE = timedelta(days=7)
+#: So long a plan that has come still gives its message to one of the same name.
+JUST_COME = timedelta(days=1)
 #: So many Turns in a row may begin from its own plans with nothing from outside between them; then one an hour. It
 #: slows and never stops, and nothing is dropped (Product, 2026-12-27).
 IN_A_ROW, THEN_EVERY = 5, timedelta(hours=1)
@@ -62,6 +64,20 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
     return plans
 
 
+def _last_words(conn: Connection, session_id: str, name: str, now: datetime) -> str | None:
+    """What the plan of that name said that has just come. The prompt says that a plan named again keeps its message, and the
+    usual moment to put one off is when it has come. What ended last under this name counts: one that was dropped says nothing.
+    """
+    row = conn.execute(sql(" UNION ALL ".join(
+        f"SELECT coalesce(message, prompt) AS message, metadata_json, deleted_at, {ended} AS ended FROM run_definitions "
+        f"WHERE session_id = :sid AND enabled IN (0, 1) AND {which} >= :since AND +definition_type = 'scheduled' "
+        f"AND json_extract(metadata_json, '$.{PLAN}.name') = :name" for ended, which in (("retired_at", "deleted_at IS NULL AND retired_at"), ("deleted_at", "deleted_at"))
+    ) + " ORDER BY ended DESC LIMIT 1"), {"sid": session_id, "name": name, "since": (now - JUST_COME).isoformat()}).mappings().first()
+    if row is None or row["deleted_at"] or not _for_any_turn({"of": json.loads(row["metadata_json"]).get(RESOURCE_USER_CONTEXT_METADATA_KEY)}):
+        return None
+    return row["message"]
+
+
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
             read_time: Callable[[str], str], now: datetime) -> dict[str, Any]:
     """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew.
@@ -69,7 +85,7 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
     With a time beside it, a message it cannot wait for (``unmet``) is no reason to lose the time.
     """
     old = old or {}
-    message = plan.get("message", old.get("message"))
+    message = plan["message"] if "message" in plan else old["message"] if old else _last_words(conn, session_id, name, now)
     if not isinstance(message, str) or not message.strip():
         raise NotKept("it has no message")
     if len(message) > LONGEST:
@@ -275,6 +291,23 @@ def put_off(conn: Connection, session_id: str, task_id: str, now: datetime | Non
     return True
 
 
+def reworded(metadata: dict[str, Any], session_id: str | None, *, by: str | None, slip: bool = False) -> None:
+    """Whose words a Task has now, for the line it comes back under (``storage.harness_delivery.whose_note``). ``by``: None
+    at a terminal, which can be the user himself.
+
+    A plan's own header says that its Session wrote it and the user did not. So one that somebody else changed is no plan
+    any more, and comes back as a Task. ``slip``: the Session's closing slip named it again and has said all this itself.
+    """
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    metadata["words"] = {"by": by, "at": at}
+    if slip or not metadata.get(PLAN):
+        return
+    if by and by == session_id:
+        metadata[PLAN] = {**metadata[PLAN], "written_at": at}
+    else:
+        del metadata[PLAN]
+
+
 def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
     """For the environment: names and times only, never the words of a plan."""
     after = f'after {plan.get("where") or plan["after"]}' if plan.get("after") else ""
@@ -285,10 +318,10 @@ def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
 def header(plan: Mapping[str, Any], *, came: str = "", zone: Any = None) -> str:
     """The first line of a plan that comes back: its Session's own words, and nobody's consent."""
     written = datetime.fromisoformat(plan["written_at"]).astimezone(zone).strftime("%m-%d %H:%M")
-    return f"[Next, written by you {written}{f'; {came}' if came else ''}]"
+    return f"[Next, written by you {written}, not by the user{f', {came}' if came else ''}]"
 
 
 def alone(plan: Mapping[str, Any], *, zone: Any = None) -> str:
     """The same for one that comes by its own Task: why it comes now, where that is not its time."""
-    return header(plan, zone=zone, came="; ".join(filter(None, (
+    return header(plan, zone=zone, came=", ".join(filter(None, (
         "no answer came" if plan.get("patient") else "", plan.get("came"), plan.get("held")))))

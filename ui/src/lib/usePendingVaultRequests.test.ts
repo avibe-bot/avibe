@@ -3,6 +3,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '@/context/ApiContext';
 import { usePendingVaultRequests } from './usePendingVaultRequests';
 
 type Handlers = {
@@ -20,7 +21,8 @@ const connectWorkbenchEvents = vi.fn((next: Handlers) => {
 });
 const getVaultRequests = vi.fn();
 
-vi.mock('@/context/ApiContext', () => ({
+vi.mock('@/context/ApiContext', async (original) => ({
+  ...(await original<typeof import('@/context/ApiContext')>()),
   useApi: () => ({ connectWorkbenchEvents, getVaultRequests }),
 }));
 
@@ -60,5 +62,21 @@ describe('usePendingVaultRequests', () => {
 
     await act(async () => answerReread({ requests: [{ ...request, id: 'vr_2' }] }));
     expect(result.current.requests.map((r) => r.id)).toEqual(['vr_2']);
+  });
+
+  it('keeps previously loaded requests on 400/500 errors and drops them on 401/403 refusal', async () => {
+    getVaultRequests.mockResolvedValueOnce({ requests: [request] });
+
+    const { result } = renderHook(() => usePendingVaultRequests('ses_1'));
+    await waitFor(() => expect(result.current.requests.map((r) => r.id)).toEqual(['vr_1']));
+    expect(getVaultRequests).toHaveBeenCalledWith({ status: 'pending', session: 'ses_1' }, { quiet: true });
+
+    getVaultRequests.mockRejectedValueOnce(new ApiError('server error', 500, 'internal'));
+    await act(async () => { result.current.refresh(); });
+    expect(result.current.requests.map((r) => r.id)).toEqual(['vr_1']);
+
+    getVaultRequests.mockRejectedValueOnce(new ApiError('forbidden', 403, 'forbidden'));
+    await act(async () => { result.current.refresh(); });
+    await waitFor(() => expect(result.current.requests).toEqual([]));
   });
 });

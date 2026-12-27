@@ -1,5 +1,6 @@
 import type { MentionReference } from '../../mentions';
 import type { InboxCategory } from '../../notificationPreferences';
+import type { RowSummary } from '../../conversationRowSummary';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
 import type { VibeAgentBrief } from './botsAgents';
@@ -238,6 +239,8 @@ export type WorkbenchEventHandlers = {
     project_id?: string | null;
     previous_project_id?: string | null;
     sorted_at?: string;
+    /** The words ``sorted_at`` is the time of, null for none. Absent: they are what they were. */
+    sentence?: TopicSentence | null;
   }) => void;
   onInboxUnreadChanged?: (data: {
     session_id?: string;
@@ -299,6 +302,8 @@ export type WorkbenchEventHandlers = {
 
 /** `by`: the partner whose chat it is, or a person. `mine`: this reader's own. */
 export type MessageReaction = { emoji: string; by: 'agent' | 'user'; mine?: boolean };
+/** An emoji on some of the words, as the message writes them, at the `nth` place where they stand. */
+export type MessageMark = MessageReaction & { text: string; nth: number };
 
 /** The message another one points at, as this reader may see it now. */
 export type MessageQuote = {
@@ -340,6 +345,7 @@ export type WorkbenchMessage = {
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
+  marks?: MessageMark[];
   /** How often they have changed. The higher one is the later one, whichever comes in last. */
   reactions_count?: number;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
@@ -550,7 +556,7 @@ export type WorkbenchSessionBootstrap = {
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the latest reply the
-// chat shows. ``last_activity_at`` (the sort key) is the time of the last message
+// chat shows, also when somebody has written since; a row says ``summary``. ``last_activity_at`` (the sort key) is the time of the last message
 // a person can see in that chat, theirs or the Agent's: no step, no unseen final
 // text and no machine input moves it. ``last_message_author`` wrote that message.
 export type InboxSession = {
@@ -564,8 +570,8 @@ export type InboxSession = {
   /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
   partner?: string | null;
   agent_backend?: string | null;
-  /** Short first-sentence summary computed by the server; absent on older servers. */
-  summary?: { text: string; kind?: 'image' } | null;
+  /** The words of the message ``last_activity_at`` is the time of, short, and who wrote them. */
+  summary?: RowSummary | null;
   /** Preview message id for bounded `until_message_id` mark-read writes. */
   preview_message_id?: string | null;
   preview_text: string;
@@ -582,6 +588,8 @@ export type InboxFeedResult = {
   unread_by_session: Record<string, number>;
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
+  /** The emojis in this person's menu (`lib/atHand`). */
+  at_hand?: string[];
   unread_total: number;
   unread_sessions: number;
   /** ``unread_total`` split by category. The page splits its own live map the

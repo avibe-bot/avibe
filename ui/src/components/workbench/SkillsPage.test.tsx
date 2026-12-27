@@ -128,7 +128,7 @@ describe('SkillsPage links', () => {
     expect(tab(en.skills.tabSkills).getAttribute('aria-checked')).toBe('true');
     expect(tab(en.skills.scopeGlobal).getAttribute('aria-checked')).toBe('true');
     await screen.findByText('pdf-tools');
-    expect(api.listSkills).toHaveBeenCalledWith({ scope: 'global' });
+    expect(api.listSkills).toHaveBeenCalledWith({ scope: 'global', quiet: true });
     expect(api.listMcpServers).not.toHaveBeenCalled();
     fireEvent.click(tab(en.skills.tabMcp));
     await screen.findByText('suno');
@@ -139,7 +139,7 @@ describe('SkillsPage links', () => {
     renderPage('/skills?scope=project&project=proj_b&skill=repo-conventions');
     expect(tab(en.skills.scopeProject).getAttribute('aria-checked')).toBe('true');
     expect(await screen.findByText(en.skills.detail.subtitleProject.replace('{{project}}', 'beta'))).toBeTruthy();
-    expect(api.listSkills).toHaveBeenCalledWith({ scope: 'all', projectId: 'proj_b' });
+    expect(api.listSkills).toHaveBeenCalledWith({ scope: 'all', projectId: 'proj_b', quiet: true });
     fireEvent.click(screen.getByRole('button', { name: en.common.close }));
     await waitFor(() => expect(screen.queryByText(en.skills.detail.subtitleProject.replace('{{project}}', 'beta'))).toBeNull());
   });
@@ -284,7 +284,7 @@ describe('SkillsPage silent folder handling', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
     fireEvent.click(await screen.findByRole('button', { name: 'beta' }));
-    await waitFor(() => expect(api.listSkills).toHaveBeenLastCalledWith({ scope: 'all', projectId: 'proj_b' }));
+    await waitFor(() => expect(api.listSkills).toHaveBeenLastCalledWith({ scope: 'all', projectId: 'proj_b', quiet: true }));
 
     // While proj_b is still pending, neither alpha's rows nor a false empty notice appear, and checkSkills stays idle.
     expect(screen.queryByText('alpha-only')).toBeNull();
@@ -360,5 +360,30 @@ describe('SkillsPage silent folder handling', () => {
     } finally {
       confirmSpy.mockRestore();
     }
+  });
+
+  it('never shows empty on initial skills failure, keeps rows on 500 refresh, and drops them on 403 refusal', async () => {
+    api.listSkills
+      .mockRejectedValueOnce(new ApiError('raw internal stack', 500, 'internal'))
+      .mockResolvedValueOnce({ ok: true, skills: [skill('kept-skill', 'global')] })
+      .mockRejectedValueOnce(new ApiError('transient', 500, 'internal'))
+      .mockRejectedValueOnce(new ApiError('forbidden', 403, 'forbidden'));
+
+    renderPage('/skills');
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(en.waits.loadErrorInitial);
+    expect(alert.textContent).not.toContain('raw internal stack');
+    expect(screen.queryByText(en.skills.empty)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
+    expect(await screen.findByText('kept-skill')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.loadError));
+    expect(screen.getByText('kept-skill')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.loadErrorInitial));
+    expect(screen.queryByText('kept-skill')).toBeNull();
   });
 });

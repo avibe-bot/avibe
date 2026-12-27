@@ -320,9 +320,10 @@ def reserve_input(
         else:
             logger.warning("Ignoring invalid device input origin at admission")
     from storage.agent_session_rows import is_bot_session_id
+    from storage.turn_speech import every_session
 
     # Order a waiting person's input against words written in the same second.
-    room_input = is_bot_session_id(envelope.session_id) and envelope.provenance.source in ('web_composer', 'show_annotation')
+    room_input = (is_bot_session_id(envelope.session_id) or every_session(conn)) and envelope.provenance.source in ('web_composer', 'show_annotation')
     return message_deliveries.insert_delivery(
         conn,
         now=message_deliveries.turn_now_iso() if room_input else None,

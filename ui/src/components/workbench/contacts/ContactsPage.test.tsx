@@ -348,10 +348,15 @@ describe('ContactsPage', () => {
     expect(waitsLink.getAttribute('href')).toBe('/harness');
     expect(within(waitsLink).getByText('274')).toBeTruthy();
 
-    expect(screen.getByText(/5 天前 · 整理本周发布清单与回归记录/)).toBeTruthy();
+    // Five days old: the row says who the partner is, as if it had written nothing.
+    expect(screen.queryByText(/整理本周发布清单与回归记录/)).toBeNull();
     expect(screen.getByText('上一轮出错了')).toBeTruthy();
     const selectedRow = screen.getByRole('link', { name: /发布负责人/ });
     expect(selectedRow.getAttribute('aria-current')).toBe('true');
+    // Inside the rounded card: the fill, without the inset line of the sidebar's rows.
+    expect(selectedRow.className).toContain('card-row-selected');
+    expect(selectedRow.className).not.toContain('session-row-selected');
+    expect(selectedRow.closest('.card-rows')).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByRole('link', { name: /正在跑的会话/ })).toBeTruthy();
@@ -370,6 +375,17 @@ describe('ContactsPage', () => {
 
     expect(screen.queryByText('什么事可以打断它')).toBeNull();
     expect(screen.queryByText(/想让它写一句/)).toBeNull();
+  });
+
+  it('takes 「现在在做」 away when its hour comes, without a reload', async () => {
+    vi.useFakeTimers();
+    const almost = { ...RELEASE_BOT, line_set_at: new Date(Date.now() - 24 * 60 * 60_000 + 90_000).toISOString() };
+    renderContacts({ initialEntries: ['/contacts/release'], bots: [almost] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByRole('heading', { name: '现在在做' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
+    expect(screen.queryByRole('heading', { name: '现在在做' })).toBeNull();
+    expect(within(screen.getByRole('link', { name: /发布负责人/ })).getByText('版本发布与验收')).toBeTruthy();
   });
 
   it('gathers 50 definitions.updated and runs.updated events into 5s reads, skips hidden reads, and keeps runs.updated off counts', async () => {

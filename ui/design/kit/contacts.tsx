@@ -85,7 +85,7 @@ function Row({
   selected?: boolean;
 }) {
   return (
-    <div aria-current={selected || undefined} className={cn('flex items-center gap-3 px-3.5 py-3', selected && 'session-row-selected')}>
+    <div aria-current={selected || undefined} className={cn('flex items-center gap-3 px-3.5 py-3', selected && 'card-row-selected')}>
       {lead}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-baseline gap-2">

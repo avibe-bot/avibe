@@ -232,7 +232,9 @@ describe('SidebarTopics (desktop sidebar)', () => {
     expect(legacyTree.activate).toHaveBeenCalledTimes(1);
   });
 
-  it('draws one-line rows without sentence/time, enforces unread counts (open, closed, beyond, folded), and activates selected row', () => {
+  it('draws one-line rows without sentence/time, enforces unread counts (open, closed, beyond), stays open, and activates selected row', () => {
+    // This browser once folded the section; it cannot be folded any more, so that is not read.
+    window.localStorage.setItem('avibe.sidebar.sections.v1', JSON.stringify({ projects: false }));
     const actions = makeActions();
     const legacyTree = makeLegacyTree(actions);
     const oakRows = Array.from({ length: 9 }, (_, i) => makeTopic(`oak_${i}`, PROJ_OAK.id, i));
@@ -298,7 +300,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
     const section = document.querySelector('[data-sidebar-topics]') as HTMLElement;
     expect(section).toBeTruthy();
 
-    // Unfolded heading has NO unread count.
+    // The heading has no unread count and is no control: search and ＋ are its only buttons.
     const heading = section.querySelector('[data-topics-heading]') as HTMLElement;
     expect(heading.querySelector('[data-unread-count]')).toBeNull();
 
@@ -328,12 +330,10 @@ describe('SidebarTopics (desktop sidebar)', () => {
     expect(pineGroup.querySelector('[data-unread-count]')?.textContent).toBe('4');
     expect(pineGroup.querySelectorAll('[data-topic]').length).toBe(0);
 
-    // Fold the whole section: heading carries unread.all() = 13!
-    const toggleSectionBtn = within(heading).getByRole('button', { name: /topics\.title/ });
-    fireEvent.click(toggleSectionBtn);
-    expect(heading.querySelector('[data-unread-count]')?.textContent).toBe('13');
+    expect(within(heading).queryByRole('button', { name: /topics\.title/ })).toBeNull();
+    expect(heading.querySelector('[aria-controls="workbench-topic-list"]')).toBeNull();
+    expect(heading.querySelectorAll('button')).toHaveLength(2);
 
-    // Search button works even while folded.
     fireEvent.click(within(heading).getByRole('button', { name: 'workbench.search.entry' }));
     expect(onOpenSearch).toHaveBeenCalledTimes(1);
   });

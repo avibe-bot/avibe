@@ -20,8 +20,11 @@ import {
 import { joinDraft, splitDraft } from '../../draftWithQuote';
 import { getLocalSnapshotEpoch } from '../../localSnapshots';
 import { seenChats } from '../../seenChats';
+import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
+import type { Passage } from '../../letters';
+import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
@@ -38,7 +41,6 @@ import type {
   WorkbenchSessionCreate,
   WorkbenchSessionReadResult,
   WorkbenchSessionUpdate,
-  MessageReaction,
 } from '../types';
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
@@ -408,7 +410,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     getMessageVersions: (sessionId: string, messageId: string): Promise<MessageVersions> =>
       getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/versions`,
-        { handleError: false },
+        { quiet: true },
       ),
     findSessionMessages: (
       sessionId: string,
@@ -420,7 +422,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (opts?.includeHarness === false) search.set('include_harness', '0');
       return getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
-        { handleError: false, signal: opts?.signal },
+        { quiet: true, signal: opts?.signal },
       );
     },
     sendSessionMessage: (
@@ -541,15 +543,17 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       return res.json();
     },
     /** `null` takes his own back. Answers what stands on the message then. `revision`: the words he saw; when the message
-     *  says something else by now, nothing is put there and this fails with `message_changed`. */
-    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null): Promise<{ reactions: MessageReaction[]; reactions_count?: number }> => {
+     *  says something else by now, nothing is put there and this fails with `message_changed`. `words`: on these alone. */
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null, words: Passage | null = null): Promise<Stands> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
-      const { payloadJson } = await requestJson<{ reactions: MessageReaction[]; reactions_count?: number; code?: string }>(
+      const [asked, epoch] = [Date.now(), getLocalSnapshotEpoch()];
+      const { payloadJson } = await requestJson<Stands & { code?: string; at_hand?: string[] }>(
         path,
-        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }) }) },
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }), ...(words ? { words } : {}) }) },
         `PUT ${path}`,
         { handleError: false },
       );
+      atHand.take(payloadJson?.at_hand, asked, epoch);
       if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
       return payloadJson;
     },
@@ -605,6 +609,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       onlySession?: string;
       cache?: boolean;
       handleError?: boolean;
+      quiet?: boolean;
       backgroundPush?: boolean;
     }): Promise<InboxFeedResult> => {
       const search = new URLSearchParams();
@@ -617,11 +622,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
         return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
-          if (!response.ok) throw new Error(`Background Inbox refresh failed (${response.status})`);
+          if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
           return response.json();
         });
       }
-      const options = { handleError: params?.handleError };
+      const options = { handleError: params?.handleError, quiet: params?.quiet };
       const epoch = getLocalSnapshotEpoch();
       const asked = inFlightGetSince(path) ?? Date.now();
       const answer = params?.cache === false
@@ -629,6 +634,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
       return answer.then((result) => {
         seenChats.read(result?.seen_by_session, asked, epoch);
+        atHand.take(result?.at_hand, asked, epoch);
         return result;
       });
     },

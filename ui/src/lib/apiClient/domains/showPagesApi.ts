@@ -19,7 +19,7 @@ export function createShowPagesApi(transport: ApiTransport) {
   } = transport;
 
   return {
-    getShowPages: () => getJson('/api/show-pages'),
+    getShowPages: () => getJson('/api/show-pages', { quiet: true }),
     getShowPageAccess: (sessionId: string): Promise<ShowPageAccess> =>
       readShowPageJson<ShowPageAccess>(`/api/show-pages/${encodeURIComponent(sessionId)}/access`),
     probeShowPageAccess: async (sessionId: string): Promise<ShowPageAccessProbe> => {

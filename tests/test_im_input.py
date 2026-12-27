@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from core.agent_core.messages import TextBlock, UserMessage
-from core.agent_input import VOICE_INPUT_LINE, recovered_steer_text
+from core.agent_input import VOICE_HOW, recovered_steer_text
 from core.handlers.message_handler import MessageHandler
 from core.im_input import admit_bot_im_input
 from core.services.agent_steering import SteerOutcome, result as steer_result
@@ -200,7 +200,7 @@ async def test_merged_steer_replays_each_sender_without_parsing_body(managers):
     )
     assert _segment_dispatch_text([steers[1], steers[1]]) == "<U1> hello\n<U1> hello"
     assert facts.render(_segment_dispatch_text(steers), CONFIG) == expected
-    assert facts.render(_segment_dispatch_text(steers), SimpleNamespace()).splitlines()[0] == expected.splitlines()[0]
+    assert facts.render(_segment_dispatch_text(steers), SimpleNamespace()).splitlines()[0].startswith(expected.splitlines()[0][:-1] + ", ")
     with engine.begin() as conn:
         accepted = store.materialize_steer_acceptance(
             conn, leader_delivery_id=steers[0]["id"], expected_attempt_id="att_im", turn_id=turn, evidence={},
@@ -301,7 +301,7 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
     label = f'[IM {platform} room={platform}::{room} message=7'
     full = label + ' sender="Pat"<U> role=admin]'
     assert voice.render(body, SimpleNamespace(), now=datetime(2026, 9, 6, tzinfo=timezone.utc)) == (
-        f"{full}\n[Now: 2026-09-06 00:00:00 UTC+00:00]\n{VOICE_INPUT_LINE}\nhello"
+        f"{full[:-1]}, 2026-09-06 00:00 UTC+00:00, voice]\n{VOICE_HOW}\nhello"
     )
     facts = await manager._steer_input_metadata([row])
     assert facts.render(body, CONFIG) == label + " role=admin]\nhello"

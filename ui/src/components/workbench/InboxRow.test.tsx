@@ -12,6 +12,7 @@ import { InboxRow } from './InboxRow';
 const t = ((key: string, opts?: Record<string, unknown>) => {
   if (key === 'topics.summary.image') return 'Image';
   if (key === 'topics.summary.imageNamed') return `Image: ${opts?.name}`;
+  if (key === 'topics.summary.you') return `You: ${opts?.words}`;
   if (key === 'workbench.untitledSession') return 'Untitled topic';
   if (key === 'workbench.inbox.markRead') return 'Mark read';
   if (key === 'common.relative.justNow') return 'just now';
@@ -206,6 +207,19 @@ describe('InboxRow (variant 2 shared row)', () => {
       </MemoryRouter>,
     );
     expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull();
+  });
+
+  it('draws the row again when only who spoke has changed', () => {
+    const shared = {
+      unread: 0, quiet: false, bot: undefined, botLabel: '', canMark: false, finePointer: true, minute: 0, t, onOpen: vi.fn(), onMarkRead: vi.fn(),
+    };
+    const session = makeSession({ summary: { text: 'Ship it' } });
+    const view = render(<MemoryRouter><InboxRow {...shared} session={session} /></MemoryRouter>);
+    expect(screen.getByText('Ship it')).toBeTruthy();
+    view.rerender(
+      <MemoryRouter><InboxRow {...shared} session={{ ...session, summary: { text: 'Ship it', speaker: { kind: 'you' } } }} /></MemoryRouter>,
+    );
+    expect(screen.getByText('You: Ship it')).toBeTruthy();
   });
 
   it('always draws a 24 px TopicFace even when partner and agent_backend are absent', () => {

@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import operator
+import re
 import threading
 import time
 import uuid
@@ -540,6 +541,23 @@ PRE_ATTEMPT_SETTLEMENT_GENERATION = 0
 
 
 logger = logging.getLogger(__name__)
+
+
+def _hidden_engine_down_fields(error: BaseException) -> tuple[str, str]:
+    """Class and safe code for a local failure reported to people as engine_down."""
+    name = type(error).__name__
+    os_detail = local_error_detail(error)
+    if os_detail:
+        return name, os_detail
+    for attribute in ("code", "reason"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value):
+            return name, value
+    if name == "EngineStateError":
+        message = str(error)
+        if ":" not in message and re.fullmatch(r"[A-Za-z0-9 _-]{1,80}", message):
+            return name, message.strip().lower().replace(" ", "_")[:64]
+    return name, "unclassified"
 
 _NATIVE_VENDOR_BACKENDS = {"anthropic": "claude", "openai": "codex"}
 _FIXED_BACKEND_PROTOCOLS: dict[
@@ -1314,6 +1332,40 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     detail="modelHub.errors.native_login_in_progress",
                 )
 
+    @staticmethod
+    def _credential_storage_failure(error: Exception) -> ModelHubError:
+        """Name a key that could not be sealed without blaming the engine."""
+        reason = getattr(error, "reason", None)
+        if reason == "avault_authorization_required":
+            return ModelHubError(
+                "avault_authorization_required", status=503,
+                detail="modelHub.errors.avault_authorization_required",
+            )
+        if reason == "outside_gui_session":
+            return ModelHubError(
+                "outside_gui_session", status=503,
+                detail="modelHub.errors.outside_gui_session",
+            )
+        if reason == "stale_login_session":
+            return ModelHubError(
+                "stale_login_session", status=503,
+                detail="modelHub.errors.stale_login_session",
+            )
+        if reason == "keychain_storage_unavailable":
+            return ModelHubError(
+                "credential_storage_unavailable", status=503,
+                detail="modelHub.errors.credential_storage_keychain",
+            )
+        if reason == "credential_unreadable":
+            return ModelHubError(
+                "credential_storage_unavailable", status=503,
+                detail="modelHub.errors.credential_storage_unreadable",
+            )
+        return ModelHubError(
+            "credential_storage_unavailable", status=503,
+            detail="modelHub.errors.credential_storage_unavailable",
+        )
+
     async def _engine_call(self, awaitable):
         try:
             return await awaitable
@@ -1339,7 +1391,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as exc:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(exc, EngineCredentialStorageError):
+                raise self._credential_storage_failure(exc) from None
             # Engine failures may carry upstream context. Never expose or log it.
+            failure_class, failure_code = _hidden_engine_down_fields(exc)
+            logger.warning(
+                "Model Hub local failure reported as engine_down: class=%s code=%s",
+                failure_class, failure_code,
+            )
             raise ModelHubError("engine_down", status=503, local_error_detail=local_error_detail(exc)) from None
 
     async def _oauth_call(self, awaitable, *, flow_id: Optional[str] = None):
@@ -1373,6 +1434,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as error:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(error, EngineCredentialStorageError):
+                raise self._credential_storage_failure(error) from None
             from core.backend_restart import NativeMigrationBlockedError
 
             # A native writer refusal is an answered state, not an engine
@@ -1385,6 +1450,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else "migration_native_busy"
                 )
                 raise ModelHubError(code, status=409) from None
+            failure_class, failure_code = _hidden_engine_down_fields(error)
+            logger.warning(
+                "Model Hub OAuth operation failed locally and is reported as engine_down: class=%s code=%s",
+                failure_class, failure_code,
+            )
             raise ModelHubError("engine_down", status=503) from None
 
     def _bindings(self, config: ModelHubConfig) -> list[SourceBinding]:
@@ -2244,6 +2314,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         credential_ref: str,
         protocol_order: tuple[str, ...],
     ) -> SourceObservation:
+        from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
         try:
             observation = await self.adapter.observe_source(
                 vendor,
@@ -2251,6 +2323,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 credential_ref,
                 protocol_order,
             )
+        except EngineCredentialStorageError as exc:
+            raise self._credential_storage_failure(exc) from None
         except asyncio.TimeoutError:
             observation = make_source_observation(
                 outcome=ObservationOutcome.TIMEOUT,

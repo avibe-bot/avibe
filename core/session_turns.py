@@ -250,7 +250,7 @@ _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
 # silently omitted (Codex P1 #3338692433).
 _FLUSH_REBUILT_KEYS = frozenset(
     {"platform", "is_dm", "workbench_session_id", "agent_session_id", "agent_session_target", "turn_token",
-     "delivery_source", "late_input_hints"}
+     "delivery_source", "harness_members"}
 )
 _EXECUTION_ROUTING_KEYS = _FLUSH_REBUILT_KEYS | frozenset(
     {
@@ -450,7 +450,10 @@ def _batch_harness_sources(leader: dict[str, Any], payloads: list[dict[str, Any]
     if live:
         return live
     kept = (leader.get("metadata") or {}).get("merged_harness_sources")
-    return [spec for spec in kept if isinstance(spec, dict)] if isinstance(kept, list) else []
+    if isinstance(kept, list):
+        return [spec for spec in kept if isinstance(spec, dict)]
+    alone = (_scheduled_provenance(leader) or {}).get("platform_specific")  # A single one is on its Message as it was.
+    return [alone] if isinstance(alone, dict) else []
 
 
 def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
@@ -4047,7 +4050,7 @@ class SessionTurnManager:
             first, *payloads = ({**payload, "source": "user"} for payload in (first, *payloads))
         # One merged user input can own several independent witnesses. Supply
         # them before native dispatch; the accepted Message keeps the same order.
-        from storage import message_quotes, revision_replies
+        from storage import message_quotes, message_reactions, revision_replies
 
         # Never consume reply facts supplied by an input surface. Resolve only
         # the host's admission ids, including a merged non-leader after restart.
@@ -4055,6 +4058,10 @@ class SessionTurnManager:
             revision_replies.member_keys(deliveries))
         context.platform_specific.pop('owner_reply_facts', None)
         context.platform_specific.pop('quoted_words', None)
+        context.platform_specific.pop('quotes', None)
+        context.platform_specific.pop('ticked_lines', None)
+        if first.get('source') == 'user' and first.get('platform') == 'avibe':
+            context.platform_specific['ticked_lines'] = (first.get('metadata') or {}).get(message_reactions.TICKED)
         if first.get('source') == 'user' and first.get('platform') == 'avibe' and message_quotes.KEY in (first.get('content') or {}):
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['quoted_words'] = message_quotes.heard(
@@ -4087,9 +4094,7 @@ class SessionTurnManager:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
             target_sid = receiver_session_id or str(leader["session_id"])
-            from storage.agent_session_rows import is_bot_session_id
-
-            if leader_turn_id and is_bot_session_id(target_sid):
+            if leader_turn_id:
                 try:
                     from storage import turn_speech
 
@@ -4128,17 +4133,22 @@ class SessionTurnManager:
                         ),
                     }
                 harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
-            late_inputs = []
+            late, whose = {}, {}
             if run_ids and harness_sources:
-                from storage.harness_delivery import late_task_hints
+                from storage.harness_delivery import late_facts, whose_note
 
+                # A batch read again after a restart has one Delivery here; its Message kept the Run of each letter.
+                run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
-                    harness_hints.extend(late_task_hints(conn, run_ids))
+                    late, whose = late_facts(conn, run_ids), whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
-                        late_inputs = late_task_hints(conn, run_ids, trigger=trigger)
+                        late = late_facts(conn, run_ids, trigger=trigger)
+            harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,
+                                ", ".join(facts[run_id] for facts in (whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
+                               for spec, hint in zip(harness_sources, harness_hints)]
             # Carried inputs say so first, in the same Harness lines (approved copy).
             carry_line = delivery_store.turn_carry_line(payloads)
             if carry_line:
@@ -4215,7 +4225,8 @@ class SessionTurnManager:
                 ],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
-                "late_input_hints": late_inputs,
+                # All of one letter together, so that a merged batch says of each what is so for it.
+                "harness_members": harness_members,
                 "message_content": {
                     "text": "\n".join(
                         str(payload.get("text") or "")

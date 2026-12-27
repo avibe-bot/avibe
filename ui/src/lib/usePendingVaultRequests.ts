@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { useApi, type VaultRequest } from '@/context/ApiContext';
+import { ApiError, useApi, type VaultRequest } from '@/context/ApiContext';
 import { useVaultRequestRefresh } from '@/lib/useVaultRequestRefresh';
 import { useLatestRef } from './useLatestRef';
 
@@ -40,18 +40,23 @@ export function usePendingVaultRequests(sessionId: string): { requests: VaultReq
     const seq = (loadSeq.current += 1);
     const forSession = sessionId;
     try {
-      // Server-side session scoping (before the global limit); suppress errors so an older backend
-      // without the route doesn't toast on every poll.
-      const res = await api.getVaultRequests({ status: 'pending', session: forSession }, { handleError: false });
+      // Server-side session scoping (before the global limit); reject silently so an error
+      // neither raises a toast nor looks like an empty list.
+      const res = await api.getVaultRequests({ status: 'pending', session: forSession }, { quiet: true });
       // Reject if a newer load started, or the session changed under us before this resolved.
       if (seq !== loadSeq.current || forSession !== currentSessionRef.current) return;
-      const mine = (res.requests ?? []).filter((r) => {
+      if (!Array.isArray(res?.requests)) return;
+      const mine = res.requests.filter((r) => {
         const type = (r.card as { request_type?: string } | null)?.request_type ?? r.request_type;
         return type === 'access' || type === 'sign' || type === 'provision' || type === 'delete';
       });
       setRequests(mine);
-    } catch {
-      if (seq === loadSeq.current && forSession === currentSessionRef.current) setRequests([]);
+    } catch (err) {
+      if (seq !== loadSeq.current || forSession !== currentSessionRef.current) return;
+      // Only a refusal (401/403) clears rows; server/network errors keep pending approvals visible.
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setRequests([]);
+      }
     }
   }, [api, sessionId]);
 

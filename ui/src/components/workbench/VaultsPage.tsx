@@ -563,6 +563,20 @@ function earliestRequestExpiry(requests: VaultRequest[]): number | null {
   return earliest;
 }
 
+/** A list that could not be read says so, and says nothing of how much is in it. */
+function ReadFailed({ older, busy = false, onRetry }: { older: boolean; busy?: boolean; onRetry: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="alert"
+      className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted"
+    >
+      <span>{t(older ? 'waits.loadError' : 'waits.loadErrorInitial')}</span>
+      <Button type="button" variant="secondary" size="xs" disabled={busy} onClick={onRetry}>{t('common.retry')}</Button>
+    </div>
+  );
+}
+
 /** Compact mm:ss / h:mm:ss countdown for a grant chip (ui/design: vault/page/default shows `12:34`). */
 function chipCountdown(rem: { h: number; m: number; s: number }): string {
   const pad = (n: number) => n.toString().padStart(2, '0');
@@ -753,6 +767,9 @@ export const VaultsPage: React.FC = () => {
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
   const [secrets, setSecrets] = useState<VaultSecret[]>([]);
+  // Only a list that was read can be empty: until then the page says neither how many secrets there are nor "none".
+  const [listed, setListed] = useState(false);
+  const [listFailed, setListFailed] = useState(false);
   const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
   const secretsByName = useMemo(() => {
     const map = new Map<string, VaultSecret>();
@@ -772,7 +789,8 @@ export const VaultsPage: React.FC = () => {
   const [totpTarget, setTotpTarget] = useState<{ secretName: string; field: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
-  const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
+  const [audit, setAudit] = useState<VaultAuditEvent[] | null>(null);
+  const [auditFailed, setAuditFailed] = useState(false);
   // URL state has one owner; handoff and unrelated parameters are never rebuilt from scratch.
   const urlQuery = searchParams.get('q') ?? '';
   const [query, setQuery] = useState(urlQuery);
@@ -892,16 +910,18 @@ export const VaultsPage: React.FC = () => {
     setError(null);
     try {
       const requestedAt = Date.now();
-      const res = await api.listVaultSecrets();
+      const res = await api.listVaultSecrets({ quiet: true });
       const fetchedAt = Date.now();
-      const listed = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
-      setSecrets(listed);
+      const current = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
+      setSecrets(current);
+      setListed(true);
+      setListFailed(false);
       setVaultCapabilities(res.capabilities ?? {});
-      pruneHdWalletBlocks(listed.map((secret) => secret.name), requestedAt);
-      liveSecrets = listed;
+      pruneHdWalletBlocks(current.map((secret) => secret.name), requestedAt);
+      liveSecrets = current;
       setNow(fetchedAt);
-    } catch (err: unknown) {
-      setError(messageFromError(t, err));
+    } catch {
+      setListFailed(true);
     } finally {
       setLoading(false);
     }
@@ -919,7 +939,7 @@ export const VaultsPage: React.FC = () => {
       setGrants([]);
     }
     return liveSecrets;
-  }, [api, canReadVaultState, t]);
+  }, [api, canReadVaultState]);
 
   useEffect(() => {
     refresh();
@@ -1174,18 +1194,20 @@ export const VaultsPage: React.FC = () => {
     [updateView],
   );
 
-  const toggleAudit = useCallback(async () => {
+  const readAudit = useCallback(async () => {
+    try {
+      const res = await api.getVaultAudit({ limit: 50 }, { quiet: true });
+      setAudit(res.events ?? []);
+      setAuditFailed(false);
+    } catch {
+      setAuditFailed(true);
+    }
+  }, [api]);
+  const toggleAudit = useCallback(() => {
     const next = !showAudit;
     setShowAudit(next);
-    if (next) {
-      try {
-        const res = await api.getVaultAudit({ limit: 50 });
-        setAudit(res.events ?? []);
-      } catch (err: unknown) {
-        setError(messageFromError(t, err));
-      }
-    }
-  }, [api, showAudit, t]);
+    if (next) void readAudit();
+  }, [readAudit, showAudit]);
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
@@ -1804,7 +1826,7 @@ export const VaultsPage: React.FC = () => {
         </div>
         <div className="flex min-h-6 flex-wrap items-center gap-1.5 text-xs text-muted">
           <span role="status" className="tabular-nums">
-            {hasActiveFilter
+            {!listed ? null : hasActiveFilter
               ? t('vaults.search.filtered', { visible: visibleSecrets.length, total: secrets.length })
               : t('vaults.search.count', { count: secrets.length })}
           </span>
@@ -1812,11 +1834,14 @@ export const VaultsPage: React.FC = () => {
           {hasActiveFilter ? <Button variant="ghost" size="sm" onClick={clearFilters}>{t('vaults.filter.clearAll')}</Button> : null}
         </div>
       </div>
-      {loading && secrets.length === 0 ? (
-        <div className="flex items-center gap-2 px-1 text-sm text-muted">
-          <Loader2 className="size-4 animate-spin" />
-          {t('vaults.loading')}
-        </div>
+      {listFailed ? <ReadFailed older={listed} busy={loading} onRetry={refresh} /> : null}
+      {!listed ? (
+        listFailed ? null : (
+          <div className="flex items-center gap-2 px-1 text-sm text-muted">
+            <Loader2 className="size-4 animate-spin" />
+            {t('vaults.loading')}
+          </div>
+        )
       ) : secrets.length === 0 ? (
         canUseVaultSecrets ? (
           <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-12 text-center shadow-elevation-0">
@@ -1890,7 +1915,10 @@ export const VaultsPage: React.FC = () => {
       {canReadVaultState && showAudit && (
         <div className="rounded-2xl border border-edge bg-surface p-4 shadow-elevation-0">
           <div className="mb-2 text-sm font-semibold">{t('vaults.audit.title')}</div>
-          {audit.length === 0 ? (
+          {auditFailed ? <ReadFailed older={audit !== null} onRetry={readAudit} /> : null}
+          {audit === null ? (
+            auditFailed ? null : <div className="text-sm text-muted">{t('common.loading')}</div>
+          ) : audit.length === 0 ? (
             <div className="text-sm text-muted">{t('vaults.audit.empty')}</div>
           ) : (
             <ul className="flex flex-col gap-1.5">

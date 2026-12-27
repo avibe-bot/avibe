@@ -34,7 +34,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlspli
 
 import psutil
 from fastapi import Request as FastAPIRequest, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response as FastAPIResponse
+from fastapi.responses import Response as FastAPIResponse
 from fastapi.exception_handlers import http_exception_handler
 from starlette.datastructures import MutableHeaders, UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
@@ -362,7 +363,8 @@ class _UIApp(CompatApp):
         if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
             ring = self.mail_ring
             if ring is not None and await ring.accept(scope):
-                await send({"type": "http.response.start", "status": 204, "headers": []})
+                # The end of a chunked body may still be on its way, so nothing else may follow on this connection.
+                await send({"type": "http.response.start", "status": 204, "headers": [(b"connection", b"close")]})
                 await send({"type": "http.response.body", "body": b""})
                 return
         if scope["type"] == "websocket":
@@ -3064,7 +3066,7 @@ def enforce_remote_access_cookie():
         return None
     if markdown_show_request:
         return _show_page_markdown_error_response("authentication_required", 401)
-    if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
+    if _wants_page(request._request):
         target = request.full_path if request.query_string else request.path
         return redirect(f"/auth/login?{urlencode({'next': _safe_remote_redirect_target(target)})}")
     return _browser_compatible_guard_refusal("error", "remote_access_login_required", status=401)
@@ -3695,8 +3697,17 @@ def compress_materialized_api_response(response: Response) -> Response:
     return _compress_materialized_api_response(response)
 
 
+def _page_response_policy(conn, response):
+    if getattr(conn.state, 'varies_page', False):
+        if not _answer_is_never_stored(response):
+            response.headers['Cache-Control'] = 'private, no-store'
+        for header in ('Accept', 'Sec-Fetch-Dest', 'Sec-Fetch-Mode'):
+            response.headers['Vary'] = _append_vary_header(response.headers.get('Vary'), header)
+
+
 @app.after_request
 async def add_public_show_representation_vary(response: Response) -> Response:
+    _page_response_policy(request._request, response)
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -4187,13 +4198,11 @@ def _is_retired_setup_document(conn, config, name) -> bool:
         or "/__show/" in path
     ):
         return False
-    accept = conn.headers.get("accept", "").lower()
-    if "text/html" not in accept and not (path == "/" and accept in {"", "*/*"}):
+    page = _wants_page(conn)
+    if not page and not (path == '/' and conn.headers.get('accept', '') in {'', '*/*'}):
         return False
-    # A declared custom origin selects presentation only, never a principal.
-    # Unlike the legacy private-IP root fallback, a wildcard Accept is not
-    # enough for a machine client to receive this document.
-    if ('text/html' in accept and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
+    # Custom origins, unlike private IPs, require a top-level document; no iframe or bare wildcard.
+    if (page and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
             and conn.headers.get('sec-fetch-dest', 'document') == 'document'):
         if _websocket_has_forwarded_metadata(conn):
             identity = _websocket_trusted_forwarded_origin_identity(conn)
@@ -4320,6 +4329,7 @@ class _SetupNetworkMiddleware:
                 code = "remote_access_config_unavailable" if config is None else "remote_access_host_mismatch"
                 response = JSONResponse({"ok": False, "error": code}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
+        _page_response_policy(conn, response)
         await response(scope, receive, send)
 
 
@@ -15641,7 +15651,8 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
 
 @app.route("/api/sessions/<session_id>/messages/<message_id>/reaction", methods=["PUT"])
 async def sessions_message_reaction(session_id: str, message_id: str):
-    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person.
+    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person. With ``words``
+    (``text``, and ``nth``, which of the places where it stands) on these words of a partner's message.
 
     Whoever may write in the chat may do it. It stands there at once; the partner is told a little later.
     On a message of an ended topic too, which it does not bring back.
@@ -15657,7 +15668,9 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     payload = request.json
     if not isinstance(payload, dict) or "emoji" not in payload:
         return jsonify({"error": "emoji is required"}), 400
-    wished, seen = payload["emoji"], payload.get("revision")
+    wished, seen, words = payload["emoji"], payload.get("revision"), payload.get("words")
+    if words is not None and not (isinstance(words, dict) and isinstance(words.get("text"), str) and type(words.get("nth")) is int):
+        return jsonify({"error": "words need text and nth"}), 400
     emoji = known(wished) if wished is not None else None
     if wished is not None and emoji is None:
         return _coded_error_response("unknown_emoji", "This emoji cannot be put on a message.", 400)
@@ -15687,9 +15700,15 @@ async def sessions_message_reaction(session_id: str, message_id: str):
                 metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
                 speaker = {"scope_id": answers["scope_id"], "author_id": author_id, "metadata": metadata,
                            "steer": _steer_session_messages_enabled()}
-            changed = reactions.put(conn, where, session_id, message_id, message_reactions.person(authorization), emoji, speaker=speaker)
+            who = message_reactions.person(authorization)
+            if words is None:
+                changed = reactions.put(conn, where, session_id, message_id, who, emoji, speaker=speaker)
+            elif target["author"] != "agent":
+                return None
+            else:
+                changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
         with engine.connect() as conn:
-            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed
+            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, reactions.at_hand(conn, who)
 
     try:
         done = await asyncio.to_thread(put)
@@ -15701,14 +15720,17 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         return _coded_error_response("message_changed", "This message has just changed.", 409)
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
-    row, changed = done
+    row, changed, at_hand = done
+    if changed is None:
+        return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
         _reaction_teller.wake()
         try:
             broker.publish("message.updated", row)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
-    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "reactions_count": row.get("reactions_count", 0)})
+    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],
+                    "reactions_count": row.get("reactions_count", 0), "at_hand": at_hand})
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
@@ -15763,7 +15785,9 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata.pop('answers_message', None)
     incoming_metadata.pop('_answer_reference', None)
     incoming_metadata.pop(revision_replies.FACTS, None)
+    incoming_metadata.pop(message_reactions.TICKED, None)
     held = incoming_metadata.pop('held_revision', None)
+    held_above = incoming_metadata.pop('held_revisions', None)
     payload['metadata'] = incoming_metadata
     try:
         answer = message_answers.parse(payload)
@@ -15948,9 +15972,13 @@ async def sessions_messages_create(session_id: str):
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer, quota_wake, message_kind, reopened
 
+        from dataclasses import replace
+
+        from core import reactions
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+        from storage.optional_step import StepFailed, optional_step
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
@@ -15965,7 +15993,7 @@ async def sessions_messages_create(session_id: str):
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
-            reply = None if retry_for else revision_replies.admission(session_id, authorization, held)
+            reply = None if retry_for else revision_replies.admission(session_id, authorization, held, held_above)
             if continue_agent is None:
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization, bot_conversation=True,
@@ -16120,11 +16148,25 @@ async def sessions_messages_create(session_id: str):
                 if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
-                witnessed = reply is not None and (reply.head is not None or reply.target is not None)
+                witnessed = reply is not None and (reply.head is not None or reply.target is not None or bool(reply.older))
+                ticked, bind = [], None
+                try:
+                    with optional_step(conn):  # Nothing about an emoji keeps his words back.
+                        ticked, bind = reactions.along(conn, session_id, message_reactions.person(authorization))
+                except StepFailed:
+                    logger.warning("Could not tell of the emojis with the words", exc_info=True)
+                if ticked:
+                    envelope = replace(envelope, metadata={**(envelope.metadata or {}), message_reactions.TICKED: ticked})
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
-                    admission_context={revision_replies.FACTS: True} if witnessed else None,
+                    admission_context={revision_replies.FACTS: True, **({revision_replies.OLDER: reply.older} if reply.older else {})} if witnessed else None,
                 ).delivery
+                if ticked and row["id"] == delivery_id:
+                    try:
+                        with optional_step(conn):
+                            bind(delivery_id)
+                    except StepFailed:
+                        logger.warning("Emojis told with the words are still owed", exc_info=True)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)
@@ -17174,7 +17216,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     return False
 
 
-def _workbench_event_payload_for_context(context, event_type: str, payload: str) -> str | None:
+def _workbench_event_payload_for_context(context, event_type: str, payload: str, *, list_conn=None) -> str | None:
     """Project-filter aggregate payloads whose values depend on the recipient.
 
     Returns ``None`` when the event cannot be projected safely for this
@@ -17204,7 +17246,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
-        if data.pop('reactions', None) is not None:
+        if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
             with _projects_engine().connect() as conn:
                 message_reactions.attach(conn, [data], context)
@@ -17276,18 +17318,30 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
-        if not isinstance(data, dict):
-            return payload
-        if 'revision' in data:
+        if not isinstance(data, dict) or not isinstance(data.get('session_id'), str) or not data['session_id'].strip():
+            logger.warning('Dropping Inbox event without a Session')
+            return None
+        if 'revision' in data or 'preview_message_id' in data:
+            # Broker cards contain no sender identity. Rehydrate the visible
+            # winner for this recipient, independently of the preview revision.
             from storage import revision_display, messages_service
-            with _projects_engine().connect() as conn:
-                data = messages_service.get_inbox_session(conn, data['session_id'])
-                if not data:
-                    return None
-                if not manages(context):
-                    for key in (*revision_display.FIELDS, 'message_id'):
-                        data.pop(key, None)
+            try:
+                with (nullcontext(list_conn) if list_conn is not None else _projects_engine().connect()) as conn:
+                    data = messages_service.get_inbox_session(
+                        conn, data['session_id'], authorization_context=context, include_sentence=list_conn is not None,
+                    )
+            except Exception:
+                logger.warning('Dropping unprojectable Inbox card', exc_info=True)
+                return None
+            if not data:
+                return None
+            if not manages(context):
+                for key in (*revision_display.FIELDS, 'message_id'):
+                    data.pop(key, None)
             envelope['data'] = data
+            return json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
+        # Compatibility with preview-only frames.
+        data.pop('sentence', None)
         data.pop("summary", None)
         preview = data.get("preview_text")
         if "preview_text" in data:
@@ -17443,28 +17497,45 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    projected = _workbench_event_payload_for_context(context, event_type, payload)
-    if projected and event_type == "session.activity":
-        raw_data = _workbench_event_data(projected)
+    def _strip_only_user_key(raw: str | None) -> str | None:
+        if not raw or event_type != "session.activity":
+            return raw
+        raw_data = _workbench_event_data(raw)
         if isinstance(raw_data, dict) and "only_user_key" in raw_data:
             stripped = {k: v for k, v in raw_data.items() if k != "only_user_key"}
-            projected = json.dumps({**json.loads(projected), "data": stripped}, separators=(",", ":"))
-    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
-            or not topic_list_setting.events_enabled(_projects_engine())):
-        return projected
-    data = _workbench_event_data(projected)
-    if not data:
-        return projected
+            return json.dumps({**json.loads(raw), "data": stripped}, separators=(",", ":"))
+        return raw
+
+    live_rows = (context is not None and event_type in {'session.activity', 'inbox.session.updated'}
+                 and topic_list_setting.events_enabled(_projects_engine()))
+    if not live_rows:
+        return _strip_only_user_key(_workbench_event_payload_for_context(context, event_type, payload))
+    projected = None
+    card = None
     try:
         with _projects_engine().connect() as conn:
+            projected = _strip_only_user_key(
+                _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
+            )
+            data = _workbench_event_data(projected) if projected else None
+            if not data:
+                return projected
+            card = data if event_type == 'inbox.session.updated' and 'sentence' in data else None
             fields = topic_list.activity_fields(
-                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
-                archived=data.get("event") == "archived",
+                conn, context, data.get('session_id'), card=card,
+                answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
+                archived=data.get('event') == 'archived',
             )
     except Exception:
-        logger.debug("Topic projection unavailable", exc_info=True)
-        return projected
-    if not fields:
+        logger.warning('List projection unavailable', exc_info=True)
+        # Placement is optional; a failed list read must not swallow a
+        # lifecycle event or the independently projected Inbox card.
+        if not projected:
+            return _workbench_event_payload_for_context(context, event_type, payload) if event_type == 'session.activity' else None
+        fields = {}
+    if card is not None:
+        data.pop('sentence')
+    elif not fields:
         return projected
     return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
@@ -17680,7 +17751,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         )
                     frame = f"event: {event_type}\ndata: {payload}\n\n"
                     await check()
-                    yield frame
+                    yield event_chunk(frame)
                 except asyncio.TimeoutError:
                     # Nothing to forward. Loop round so the heartbeat is emitted
                     # by the one branch that owns it, after a fresh auth check.
@@ -17717,6 +17788,7 @@ def inbox_list():
         split_unread_counts,
     )
     from core.notification_preferences import badge_total, get_notification_preferences
+    from core import reactions
 
     platform = request.args.get("platform") or "avibe"
     scope_filter = platform if platform != "all" else None
@@ -17771,6 +17843,7 @@ def inbox_list():
             conn, topics=topics, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
+        result["at_hand"] = reactions.at_hand(conn, message_reactions.person(context))
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
         category_counts = split_unread_counts(
@@ -18083,14 +18156,26 @@ def _show_page_accept_quality(accept: str, target: str) -> float:
     return best_quality
 
 
-def _show_page_accepts_html() -> bool:
-    """Choose HTML only when it is preferred and explicitly acceptable."""
-    accept = request.headers.get("Accept", "").strip()
-    if not accept:
+def _wants_page(conn: HTTPConnection, *, form_post: bool = False) -> bool:
+    """Negotiate a representation, never identity, access or session renewal."""
+    method = conn.scope['method']
+    if method not in {'GET', 'HEAD'} and not (form_post and method == 'POST'):
         return False
-    html_quality = _show_page_accept_quality(accept, "text/html")
-    json_quality = _show_page_accept_quality(accept, "application/json")
-    return html_quality > 0.0 and html_quality > json_quality
+    conn.state.varies_page = True
+    accept = ','.join(conn.headers.getlist('accept')).strip()
+    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
+    quality = _show_page_accept_quality(accept, 'text/html')
+    if 'text/html' in media or 'application/xhtml+xml' in media:
+        if 'application/xhtml+xml' in media and 'text/html' not in media:
+            quality = _show_page_accept_quality(accept, 'application/xhtml+xml')
+        return (quality > 0 and not _show_page_accepts_markdown_value(accept)
+                and ('application/json' not in media or quality > _show_page_accept_quality(accept, 'application/json')))
+    if accept and (media != {'*/*'} or not quality):
+        return False
+    dest = conn.headers.get('sec-fetch-dest', '').strip().lower()
+    if dest:
+        return dest in {'document', 'iframe'}
+    return conn.headers.get('sec-fetch-mode', '').strip().lower() == 'navigate'
 
 
 def _show_page_accepts_markdown_value(accept: str) -> bool:
@@ -18222,13 +18307,7 @@ def _show_page_not_found_html_response():
 
 
 def _show_page_not_found_response():
-    accept = request.headers.get("Accept", "").strip()
-    wildcard = not accept or (
-        all(item.partition(";")[0].strip() == "*/*" for item in accept.split(","))
-        and _show_page_accept_quality(accept, "text/html") > 0
-    )
-    navigation = request.headers.get("Sec-Fetch-Dest") in {"document", "iframe"} or request.headers.get("Sec-Fetch-Mode") == "navigate"
-    if request.method in {"GET", "HEAD"} and (_show_page_accepts_html() or (wildcard and navigation)):
+    if _wants_page(request._request):
         response = _show_page_not_found_html_response()
     else:
         response = _show_page_file_not_found_response()
@@ -18277,10 +18356,7 @@ def _show_page_access_denied_html_response(*, include_back_link: bool = True):
 
 
 def _show_page_access_denied_response(*, include_back_link: bool = True):
-    if (
-        request.method in {"GET", "HEAD"}
-        and _show_page_accepts_html()
-    ):
+    if _wants_page(request._request):
         return _show_page_access_denied_html_response(include_back_link=include_back_link)
     response = jsonify({"error": "show_access_forbidden"})
     response.status_code = 403
@@ -18351,16 +18427,11 @@ def _is_show_page_spa_route_request(asset_path: str, starlette_request: FastAPIR
     relative = _decode_show_page_asset_path(asset_path)
     if relative in {"", "index.html"}:
         return True
-    accept = starlette_request.headers.get("accept", "")
-    if "text/html" not in accept.lower():
-        if not _show_page_accepts_markdown_value(accept):
-            return False
-        if _is_show_page_non_document_path(relative):
-            return False
-    segments = [segment for segment in relative.split("/") if segment]
-    if not segments or segments[0] in {"api", "__show"}:
-        return False
-    return True
+    accept = starlette_request.headers.get('accept', '')
+    if _is_show_page_non_document_path(relative):
+        # Keep the existing explicit-HTML behavior for asset URLs, not a new metadata fallback.
+        return relative.strip('/').partition('/')[0] not in {'api', '__show'} and 'text/html' in accept.lower()
+    return _show_page_accepts_markdown_value(accept) or _wants_page(starlette_request)
 
 
 def _is_public_show_page_document_candidate(
@@ -19035,7 +19106,7 @@ async def _show_event_response_from_payload(
         return error_response
     if restored := event_payload.pop("restored", None):
         _publish_restored(restored)
-    _publish_show_session_event(event_payload)
+    await asyncio.to_thread(_publish_show_session_event, event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
         # started or queued the turn. Settle the pending transcript row before
@@ -19128,6 +19199,8 @@ def _publish_show_session_event(event_payload: dict[str, Any]) -> None:
         and message.get("type") in messages_service.TRANSCRIPT_TYPES
     ):
         broker.publish("message.new", message)
+        if message.get('type') == messages_service.ANNOTATION_TYPE and event_payload.get('session_id'):
+            _publish_inbox_session_update(event_payload['session_id'])
     broker.publish(
         "session.activity",
         {
@@ -19563,10 +19636,10 @@ async def _show_events_stream(
         finally:
             broker.unsubscribe(sub_id)
 
-    def _sse_frame(event_type: str, data: Any) -> str:
+    def _sse_frame(event_type: str, data: Any) -> str | bytes:
         event_id = data.get("id") if isinstance(data, dict) else None
         prefix = f"id: {event_id}\n" if isinstance(event_id, str) and event_id else ""
-        return f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        return event_chunk(f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n")
 
     async def check_accept():
         try:
@@ -19991,15 +20064,13 @@ async def _show_page_runtime_response(
         return path
 
     forwarded_headers = _show_runtime_forwarded_headers(starlette_request.headers)
-    history_route_candidate = (
-        not _is_show_page_entry_asset(asset_path)
-        and not _is_show_page_non_document_path(asset_path)
-        and _is_show_page_spa_route_request(asset_path, starlette_request)
-    )
-    served_entry_fallback = history_route_candidate and not _show_page_runtime_asset_exists(
-        session_id,
-        asset_path,
-    )
+    # Files retain their own cache policy. Only history fallback depends on document negotiation.
+    history_path = (starlette_request.method in {'GET', 'HEAD'} and not _is_show_page_entry_asset(asset_path)
+                    and not _is_show_page_non_document_path(asset_path))
+    if history_path and await asyncio.to_thread(_show_page_runtime_asset_exists, session_id, asset_path):
+        history_path = False
+        starlette_request.state.varies_page = False
+    served_entry_fallback = history_path and _is_show_page_spa_route_request(asset_path, starlette_request)
     runtime_path = runtime_app_path("" if served_entry_fallback else asset_path)
     context = ShowRuntimeContext.SHARED if external_prefix else ShowRuntimeContext.PRIVATE
     envelope = ShowRuntimeProtocolEnvelope(context)
@@ -21036,7 +21107,7 @@ def _show_identity_error_response(error: str, status: int):
 
 def _show_identity_not_found_response():
     """Hide whether a share exists when identity admission is denied."""
-    if _show_page_accepts_html():
+    if _wants_page(request._request, form_post=True):
         return _show_page_not_found_html_response()
     response = jsonify({"error": "not_found"})
     response.status_code = 404
@@ -21494,7 +21565,7 @@ async def serve_public_show_page(share_id, asset_path):
                     authenticated_context is not None
                     and admission_navigation_method
                     and is_spa_navigation
-                    and (_show_page_accepts_html() or markdown_requested)
+                    and (markdown_requested or _wants_page(request._request))
                 ):
                     if not _show_limited_viewer_is_allowed(
                         authenticated_context,

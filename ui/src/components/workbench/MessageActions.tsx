@@ -10,9 +10,13 @@ import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
-import { AT_HAND, REACTION_EMOJIS } from '../../lib/reactionEmojis';
-import { myReaction } from '../../lib/reactions';
+import { useAtHand } from '../../lib/atHand';
+import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
+import type { Passage } from '../../lib/letters';
+import { lightLines } from '../../lib/lightUp';
+import { keyOf, myReaction } from '../../lib/reactions';
 import { copyTextToClipboard } from '../../lib/utils';
+import { passageAt, passageBoxes } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
 
 const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
@@ -27,22 +31,32 @@ const GAP = 6;
 const OWN_TAP = 'a, button, input, textarea, select, summary, img, video, audio, [role="button"], [contenteditable="true"]';
 const BUBBLE = '[data-message-bubble], [data-own-bubble]';
 
+/** A message, or some words of it, among all that can be pointed at. */
+const nameOf = ({ id, words }: EmojiTarget) => (words ? `${id} ${keyOf(words)}` : id);
+/** A box of the window, from the bubble's inner edge. */
+const within = (bubble: HTMLElement, box: DOMRect) => {
+  const home = bubble.getBoundingClientRect();
+  const [dx, dy] = [home.left + bubble.clientLeft, home.top + bubble.clientTop];
+  return { left: box.left - dx, right: box.right - dx, top: box.top - dy, bottom: box.bottom - dy };
+};
+
 const rowOf = (target: EventTarget | null) => (target instanceof Element ? target.closest<HTMLElement>('[data-message-id]') : null);
 
 export type MessageDeeds = {
   onQuote: (message: WorkbenchMessage) => void;
-  /** Put this emoji there; the same once more takes it back. */
-  onReact: (message: WorkbenchMessage, emoji: string) => void;
+  /** Put this emoji there, or on these words of it; the same once more takes it back. */
+  onReact: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
 };
+export type EmojiTarget = { id: string; words?: Passage | null };
 
 /** `pickFor`: the message he looks for another emoji for, in the whole set. */
 export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact }: MessageDeeds & {
   scrollRef: RefObject<HTMLElement | null>;
   messageById: ReadonlyMap<string, WorkbenchMessage>;
-  pickFor: string | null;
-  onPickFor: (messageId: string | null) => void;
+  pickFor: EmojiTarget | null;
+  onPickFor: (target: EmojiTarget | null) => void;
 }) {
-  const [open, setOpen] = useState<{ id: string; bubble: HTMLElement; emojisOnly?: boolean } | null>(null);
+  const [open, setOpen] = useState<EmojiTarget & { bubble: HTMLElement; emojisOnly?: boolean } | null>(null);
   const [near, setNear] = useState<{ id: string; bubble: HTMLElement; row: HTMLElement } | null>(null);
   const closed = useRef<{ id: string; at: number } | null>(null);
   const messages = useRef(messageById);
@@ -54,13 +68,18 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
     const scroller = scrollRef.current;
     if (!scroller) return undefined;
     const tapped = (event: MouseEvent) => {
-      if (!(event.target instanceof Element) || event.target.closest(OWN_TAP)) return;
-      if (window.getSelection()?.isCollapsed === false) return;
+      if (!(event.target instanceof Element)) return;
+      const mark = event.target.closest<HTMLElement>('[data-word-mark]')?.dataset.wordMark;
+      if (!mark && (event.target.closest(OWN_TAP) || window.getSelection()?.isCollapsed === false)) return;
       const id = rowOf(event.target)?.dataset.messageId;
       const bubble = event.target.closest<HTMLElement>(BUBBLE);
-      if (!id || !bubble || !canBeQuoted(messages.current.get(id))) return;
-      if (closed.current?.id === id && performance.now() - closed.current.at < SAME_TAP_MS) return;
-      setOpen({ id, bubble });
+      const message = id && messages.current.get(id);
+      if (!message || !bubble || !canBeQuoted(message)) return;
+      const key = mark ?? passageAt(bubble, event.clientX, event.clientY);
+      const words = key === null ? null : message.marks?.find((each) => keyOf(each) === key) ?? null;
+      if (closed.current?.id === nameOf({ id, words }) && performance.now() - closed.current.at < SAME_TAP_MS) return;
+      if (words) lightLines(bubble, passageBoxes(bubble, keyOf(words)).map((box) => within(bubble, box)));
+      setOpen({ id, bubble, words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words) });
     };
     const mouse = window.matchMedia?.('(hover: hover) and (pointer: fine)').matches;
     const over = (event: MouseEvent) => {
@@ -93,13 +112,14 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
     <>
       {open && canBeQuoted(message) && (
         <MessageBar
-          key={open.id}
+          key={nameOf(open)}
           message={message}
           bubble={open.bubble}
+          words={open.words}
           emojisOnly={open.emojisOnly}
           onQuote={onQuote}
           onReact={onReact}
-          onMore={() => onPickFor(open.id)}
+          onMore={() => onPickFor(open)}
           onClose={close}
           onPressedAway={pressedAway}
         />
@@ -112,7 +132,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           onEmojis={() => setOpen({ id: near.id, bubble: near.bubble, emojisOnly: true })}
         />
       )}
-      <EmojiPicker message={pickFor ? messageById.get(pickFor) : undefined} onReact={onReact} onClose={() => onPickFor(null)} />
+      <EmojiPicker message={pickFor ? messageById.get(pickFor.id) : undefined} words={pickFor?.words} onReact={onReact} onClose={() => onPickFor(null)} />
     </>
   );
 }
@@ -120,12 +140,13 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
 const EMOJI_BUTTON = 'grid size-10 place-items-center rounded-full p-0 text-xl leading-none';
 
 /** The emojis at hand, and the way to all of them. */
-function EmojiRow({ message, onReact, onMore }: { message: WorkbenchMessage; onReact: (emoji: string) => void; onMore: () => void }) {
+function EmojiRow({ message, words, onReact, onMore }: { message: WorkbenchMessage; words?: Passage | null; onReact: (emoji: string) => void; onMore: () => void }) {
   const { t } = useTranslation();
-  const mine = myReaction(message);
+  const mine = myReaction(message, words);
+  const hand = useAtHand();
   return (
     <div className="flex items-center justify-between px-1">
-      {AT_HAND.map((emoji) => (
+      {hand.map((emoji) => (
         <button key={emoji} type="button" className={EMOJI_BUTTON} aria-pressed={emoji === mine} aria-label={emoji} onClick={() => onReact(emoji)}>
           <Drawing emoji={emoji} size={26} />
         </button>
@@ -137,7 +158,7 @@ function EmojiRow({ message, onReact, onMore }: { message: WorkbenchMessage; onR
   );
 }
 
-function EmojiPicker({ message, onReact, onClose }: { message?: WorkbenchMessage; onReact: MessageDeeds['onReact']; onClose: () => void }) {
+function EmojiPicker({ message, words, onReact, onClose }: { message?: WorkbenchMessage; words?: Passage | null; onReact: MessageDeeds['onReact']; onClose: () => void }) {
   const { t } = useTranslation();
   return (
     <Dialog open={Boolean(message)} onOpenChange={(open) => (open ? undefined : onClose())}>
@@ -149,11 +170,11 @@ function EmojiPicker({ message, onReact, onClose }: { message?: WorkbenchMessage
           {message && (
             <Suspense fallback={null}>
               <EmojiCatalog
-                current={myReaction(message)}
+                current={myReaction(message, words)}
                 columns={8}
                 only={REACTION_EMOJIS}
                 onPick={(emoji) => {
-                  onReact(message, emoji);
+                  onReact(message, emoji, words);
                   onClose();
                 }}
               />
@@ -165,9 +186,10 @@ function EmojiPicker({ message, onReact, onClose }: { message?: WorkbenchMessage
   );
 }
 
-function MessageBar({ message, bubble, emojisOnly = false, onQuote, onReact, onMore, onClose, onPressedAway }: MessageDeeds & {
+function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote, onReact, onMore, onClose, onPressedAway }: MessageDeeds & {
   message: WorkbenchMessage;
   bubble: HTMLElement;
+  words?: Passage | null;
   emojisOnly?: boolean;
   onMore: () => void;
   onClose: () => void;
@@ -176,20 +198,24 @@ function MessageBar({ message, bubble, emojisOnly = false, onQuote, onReact, onM
   const { t } = useTranslation();
   const bar = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
-  // Above the bubble when there is room, else under it, at its inner corner, and never past the window's edge.
+  const name = nameOf({ id: message.id, words });
+  // Above the bubble when there is room, else under it, at its inner corner, and never past the window's edge. At words:
+  // under the end of their last line, so that they stay in sight, and above them only where there is no room.
   useLayoutEffect(() => {
     const el = bar.current;
     if (!el) return;
-    const box = bubble.getBoundingClientRect();
-    const own = bubble.matches('[data-own-bubble]');
-    const above = box.top - el.offsetHeight - EDGE;
-    el.style.top = `${above >= EDGE ? above : Math.min(window.innerHeight - el.offsetHeight - EDGE, box.bottom + EDGE)}px`;
-    el.style.left = `${Math.max(EDGE, Math.min(window.innerWidth - el.offsetWidth - EDGE, (own ? box.left : box.right) - el.offsetWidth / 2))}px`;
-  }, [bubble]);
+    const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
+    const [first, last] = lines.length ? [lines[0], lines[lines.length - 1]] : [bubble.getBoundingClientRect(), bubble.getBoundingClientRect()];
+    const end = bubble.matches('[data-own-bubble]') ? first.left : last.right;
+    const [above, below] = [first.top - el.offsetHeight - EDGE, last.bottom + EDGE];
+    const room = window.innerHeight - el.offsetHeight - EDGE;
+    el.style.top = `${lines.length && below <= room ? below : above >= EDGE ? above : Math.min(room, below)}px`;
+    el.style.left = `${Math.max(EDGE, Math.min(window.innerWidth - el.offsetWidth - EDGE, end - el.offsetWidth / 2))}px`;
+  }, [bubble, words]);
   useEffect(() => {
     const press = (event: Event) => {
       if (event.target instanceof Node && bar.current?.contains(event.target)) return;
-      onPressedAway(message.id);
+      onPressedAway(name);
     };
     const key = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -206,7 +232,7 @@ function MessageBar({ message, bubble, emojisOnly = false, onQuote, onReact, onM
       window.removeEventListener('scroll', onClose, true);
       window.removeEventListener('resize', onClose);
     };
-  }, [message.id, onClose, onPressedAway]);
+  }, [name, onClose, onPressedAway]);
   useEffect(() => {
     if (!copied) return undefined;
     const timer = window.setTimeout(onClose, COPIED_MS);
@@ -222,8 +248,9 @@ function MessageBar({ message, bubble, emojisOnly = false, onQuote, onReact, onM
     >
       <EmojiRow
         message={message}
+        words={words}
         onReact={(emoji) => {
-          onReact(message, emoji);
+          onReact(message, emoji, words);
           onClose();
         }}
         onMore={() => {

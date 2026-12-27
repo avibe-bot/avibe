@@ -83,6 +83,40 @@ def test_a_plan_is_named_changed_and_dropped(write):
     assert write(quote=None, never=None) == [] and list(write.standing()) == ['other']
 
 
+def test_a_plan_that_has_come_and_is_put_off_keeps_its_message(write):
+    """The prompt says that a plan named again keeps it, and he puts it off when it has just come."""
+    def ends(name, how):
+        with write.engine.begin() as conn:
+            conn.exec_driver_sql(f"UPDATE run_definitions SET {how} WHERE name = ? AND retired_at IS NULL", (name,))
+
+    came = "enabled = 0, retired_at = '2026-12-28T02:00:00Z', retirement_reason = 'schedule_consumed'"
+    assert write(dentist={'at': '2026-12-28T10:00', 'message': 'Remind him of the dentist'}) == []
+    ends('dentist', came)
+    assert not write.standing() and write(dentist={'at': '2026-12-29T09:00'}) == []
+    assert (write.standing()['dentist']['message'], write.standing()['dentist']['run_at']) == ('Remind him of the dentist', '2026-12-29T09:00:00+08:00')
+    # The last words count, and new ones over them.
+    ends('dentist', came.replace('12-28', '12-29'))
+    assert write(dentist={'at': '2026-12-30T09:00', 'message': 'Has he been there?'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
+    ends('dentist', came.replace('12-28', '12-30'))
+    assert write(dentist={'at': '2026-12-31T09:00'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
+    # A day later it has not just come any more. Dropped after it came, its words are gone too.
+    ends('dentist', came.replace('12-28', '12-31'))
+    late = NOW + timedelta(days=6)
+    assert write(now=late, dentist={'at': '2027-01-05T09:00'}) == ['Your plan "dentist" was not kept: it has no message.']
+    assert write(dentist={'at': '2027-01-01T09:00'}) == [] and write(dentist=None) == []
+    assert write(dentist={'at': '2027-01-01T09:00'}) == ['Your plan "dentist" was not kept: it has no message.']
+    # Nothing is known of a name that never was, of one that was dropped, and of one from the Turn of somebody else.
+    assert write(never={'at': '2026-12-31T09:00'}) == ['Your plan "never" was not kept: it has no message.']
+    assert write(gone={'at': '2026-12-28T10:00', 'message': 'x'}) == [] and write(gone=None) == []
+    ends('gone', came)
+    assert write(gone={'at': '2026-12-31T09:00'}) == ['Your plan "gone" was not kept: it has no message.']
+    assert write(member={'at': '2026-12-28T10:00', 'message': 'x'}) == []
+    ends('member', came + ", metadata_json = json_set(metadata_json, '$.resource_user_context', json('{\"vibe_instance_role\": \"member\"}'))")
+    assert write(member={'at': '2026-12-31T09:00'}) == ['Your plan "member" was not kept: it has no message.']
+    # An empty message is one that was said.
+    assert write(dentist={'message': ' '}) == ['Your plan "dentist" was not kept: it has no message.']
+
+
 def test_a_change_keeps_what_it_does_not_say_and_stays_the_same_task(write):
     ref = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
     other = f'sesk8m4q2p7x/{_letter(write.engine, SID, "sesk8m4q2p7x")}'
@@ -113,7 +147,7 @@ def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
     assert datetime.fromisoformat(ask['run_at']) == NOW + timedelta(days=7) and ask['patient'] and not both.get('patient')
     assert plans.shown(ask, zone=SHANGHAI) == f'"ask" after sesk8m4q2p7x/{number}'
     assert plans.shown(both, zone=SHANGHAI) == f'"both" 12-28 10:00 or after sesk8m4q2p7x/{number}'
-    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00; no answer came]'
+    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00, not by the user, no answer came]'
 
 
 @pytest.mark.parametrize('plan,why', [
@@ -263,7 +297,7 @@ def _accepts(engine, ids):
         plans.take_over(conn, SID, list(ids), 'msg_merged')
 
 
-TELL, ORDER = '[Next, written by you 12-27 11:00]\nTell him\n', '[Next, written by you 12-27 11:00]\nThen order it\n'
+TELL, ORDER = '[Next, written by you 12-27 11:00, not by the user]\nTell him\n', '[Next, written by you 12-27 11:00, not by the user]\nThen order it\n'
 
 
 def test_every_plan_of_an_answer_comes_before_it_and_only_there(write):
@@ -283,7 +317,7 @@ def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write)
     answer.accept('dlv_answer')
     [ask] = write.standing().values()  # It comes now, as its own Task, with its own rights.
     assert datetime.fromisoformat(ask['run_at']) <= datetime.now(timezone.utc) and ask['of']['sub'] == 'm1'
-    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00; the answer came]'
+    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00, not by the user, the answer came]'
     assert answer.again('msg_merged') == [TELL]
 
 
@@ -296,16 +330,20 @@ def test_the_answer_is_found_from_the_input_on(write):
     try:
         answer.look('dlv_answer')
         answer.accept('dlv_answer')
-        assert write(turn='turn_now', gone=None) == []
+        assert write(turn='turn_now', gone=None, new={'at': '2026-12-31T09:00'}) == ['Your plan "new" was not kept: it has no message.']
     finally:
         event.remove(write.engine, 'before_cursor_execute', listen)
     with write.engine.connect() as conn:
+        came = [row[3] for statement, parameters in seen if 'AS ended' in statement for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
+        # What ended since yesterday, and nothing of all that ever did.
+        assert [step.partition('pending ')[2] for step in came if step.startswith('SEARCH')] == [
+            '(session_id=? AND enabled=? AND deleted_at=? AND retired_at>?)', '(session_id=? AND enabled=? AND deleted_at>?)'], came
         steps = [row[3] for statement, parameters in seen if statement.startswith(('SELECT', 'UPDATE')) for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
     assert steps and not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d ', 'SCAN w ', 'SCAN json_each'))], steps
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
     # Nor through all the Tasks it ever had: only those that stand, and those written since a Turn began.
     assert not [step for step in steps if 'run_definitions' in step and not any(bound in step for bound in (
-        '(session_id=? AND enabled=? AND deleted_at=? AND retired_at', '(updated_at>?)', '(id=?)'))], steps
+        '(session_id=? AND enabled=? AND deleted_at=? AND retired_at', '(session_id=? AND enabled=? AND deleted_at>?)', '(updated_at>?)', '(id=?)'))], steps
 
 
 @pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])  # Days since it moved.
@@ -573,3 +611,13 @@ async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):
     finally:
         real.scheduler.shutdown(wait=False)
     assert grace == {plan.id: None, other.id: 300}
+
+
+@pytest.mark.parametrize('by,slip,plan', [
+    (SID, False, 'now'), ('ses_product', False, None), (None, False, None), (SID, True, 'before'), (None, True, 'before')])
+def test_a_plan_somebody_else_changed_is_no_plan_of_its_own(by, slip, plan):
+    """Its header would say that the Session wrote these words, and that the user did not."""
+    metadata = {plans.PLAN: {'name': 'x', 'written_at': 'before'}, 'other': 1}
+    plans.reworded(metadata, SID, by=by, slip=slip)
+    assert metadata['words']['by'] == by and metadata['other'] == 1
+    assert metadata.get(plans.PLAN) == (plan and {'name': 'x', 'written_at': metadata['words']['at'] if plan == 'now' else plan})

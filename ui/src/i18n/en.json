@@ -4698,6 +4698,9 @@
     "errors": {
       "authentication_failed": "API key invalid or lacks permission. Check or replace it.",
       "credential_replacement_unverified": "The new key could not be verified yet. Your old key is unchanged; please try again later.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
+      "credential_storage_unreadable": "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
       "source_model_tiers_managed": "This model's tiers are set automatically, so the change was not saved"
     }
   },
@@ -7287,9 +7290,10 @@
     "seen": "Seen",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
+      "onWords": "{{emoji}} {{words}}",
       "more": "More emojis",
       "failed": "The emoji was not saved. Try again.",
-      "changed": "This message has just changed. Read it first."
+      "changed": "This message just changed. Read it first."
     },
     "quote": {
       "withdrawn": "Taken back",
@@ -10589,7 +10593,10 @@
     "unreadCount": "{{count}} unread",
     "summary": {
       "image": "Image",
-      "imageNamed": "Image: {{name}}"
+      "imageNamed": "Image: {{name}}",
+      "annotation": "Annotation",
+      "you": "You: {{words}}",
+      "person": "{{name}}: {{words}}"
     },
     "ended": "Topic ended",
     "endedPlaceholder": "Write here and the topic comes back",

@@ -9,12 +9,9 @@ import {
 } from '@/context/ApiContext';
 import { isSessionReadOnly } from '@/components/workbench/sessionArchived';
 import { isTranscriptMessage } from '@/lib/chatMessageTypes';
-import {
-  applyMessageUpdateById,
-  fenceWindowAgainstHeld,
-  shouldAcceptIncomingRevision,
-} from '@/lib/messageRevision';
+import { fenceWindowAgainstHeld, shouldAcceptIncomingRevision } from '@/lib/messageRevision';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { applyMessageUpdate } from '@/lib/transcriptOrder';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 import { FencedSource } from './fencedSource';
@@ -203,7 +200,7 @@ export function usePetSession(sessionId: string | null): PetSessionData {
         sources.tail.noteLiveMerge();
         setTail((current) => ({
           ...current,
-          messages: applyMessageUpdateById(current.messages, row),
+          messages: applyMessageUpdate(current.messages, row, false),
         }));
         if (!tailLoadedRef.current) sources.tail.refresh();
       },

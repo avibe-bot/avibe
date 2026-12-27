@@ -228,6 +228,9 @@ def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, tmp_path
         assert socket.receive_text() == ": stream connected\n\n"
         assert "event: connected" in socket.receive_text()
         assert broker.subscriber_count() == before + 1
+        assert "bridge.status" in socket.receive_text()
+        broker.publish("inbox.session.updated", {"rows": ["first", {"note": "\udc82\ud83d\ude00"}, "last"]})
+        assert '"rows":["first",{"note":"�😀"},"last"]' in socket.receive_text()
     assert observed == [("GET", "/api/events", "cursor", None)]
     assert broker.subscriber_count() == before
 
@@ -337,9 +340,10 @@ def test_show_socket_replays_after_cursor_and_preserves_session_boundary(monkeyp
         assert "id: show_evt_1" in socket.receive_text()
         assert "id: show_evt_2" in socket.receive_text()
         broker.publish("show.dispatch", {"session_id": "another_session", "event": "turn.chunk", "data": {"text": "hidden"}})
-        broker.publish("show.dispatch", {"session_id": "ses_socket", "event": "turn.chunk", "data": {"text": "visible"}})
+        broker.publish("show.dispatch", {"session_id": "ses_socket", "event": "turn.chunk",
+                                         "data": {"text": ["first", "visible\ud800\ud83d\ude00", "last"]}})
         frame = socket.receive_text()
-        assert "visible" in frame
+        assert '["first", "visible�😀", "last"]' in frame
         assert "hidden" not in frame
     assert broker.subscriber_count() == before
 

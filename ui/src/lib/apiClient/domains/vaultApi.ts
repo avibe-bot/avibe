@@ -63,7 +63,7 @@ export function createVaultApi(transport: ApiTransport) {
     getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
     listVaultSecrets: (
-      opts?: { cache?: boolean },
+      opts?: { cache?: boolean; quiet?: boolean },
     ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
       getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
@@ -509,12 +509,13 @@ export function createVaultApi(transport: ApiTransport) {
       postJson('/api/vault/pubkey-pin', payload),
     getVaultAudit: (
       params?: { secret?: string; limit?: number },
+      opts?: { quiet?: boolean },
     ): Promise<{ ok: boolean; events: VaultAuditEvent[] }> => {
       const search = new URLSearchParams();
       if (params?.secret) search.set('secret', params.secret);
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500);
+      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500, opts);
     },
   };
 }
