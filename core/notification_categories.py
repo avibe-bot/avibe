@@ -101,3 +101,18 @@ def split_unread_counts(
         category = CATEGORY_BOT if is_partner_topic(session_id) or session_id in bot_ids else CATEGORY_SESSION
         counts[category] += int(count)
     return counts
+
+
+def categories_for_unread(
+    unread_by_session: Mapping[str, int],
+    *,
+    bot_session_ids: Iterable[str],
+) -> dict[str, str]:
+    """Return the server-classified category for every unread Session id."""
+
+    bot_ids = bot_session_ids if isinstance(bot_session_ids, (set, frozenset)) else set(bot_session_ids)
+    return {
+        session_id: category_for_session_id(session_id, bot_session_ids=bot_ids)
+        for session_id, count in unread_by_session.items()
+        if int(count) > 0
+    }

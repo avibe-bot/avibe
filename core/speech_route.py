@@ -104,6 +104,8 @@ def send_room(controller, request) -> dict | None:
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
     if not rooms.spoken_in(sid, name):
         return None  # Another Session, or nobody: a letter.
+    if not token and caller.is_a_definitions_command and name == handle:
+        return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.
     if not token:
         with engine.connect() as conn:
             return _denial(conn, sid, handle)

@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
-import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { InboxSession, SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
 import type { Bot } from '../../lib/bots';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
+    restoreSession: vi.fn(),
     recoverSessionDraftAfterRejectedSend: vi.fn(),
     sendQueuedNow: vi.fn(),
     reconcileSessionDraftAfterSend: vi.fn(),
@@ -68,14 +69,19 @@ const mocks = vi.hoisted(() => ({
   routePicker: null as null | { onChange: (changes: Record<string, unknown>) => void },
   events: null as null | {
     onConnected: () => void;
+    onBotsChanged: (data: { handle?: string }) => void;
+    onProjectsChanged?: () => void;
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
     onQueueUpdated: (data: { session_id: string }) => void;
+    onSessionActivity: (data: { session_id: string; event: string; [key: string]: unknown }) => void;
     onSessionStatus: (data: { session_id: string; agent_status: string }) => void;
+    onTurnStart: (data: { session_id: string }) => void;
+    onTurnEnd: (data: { session_id: string }) => void;
   },
   composer: null as ComposerProps | null,
   bot: null as Bot | null,
-  inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
+  inbox: { unreadBySession: {} as Record<string, number>, inboxSessions: [] as InboxSession[], markRead: vi.fn() },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -316,7 +322,7 @@ beforeEach(() => {
   mocks.composer = null;
   mocks.bot = cso;
   setLocalSnapshotPrincipal('local');
-  mocks.inbox = { unreadBySession: {}, markRead: vi.fn(async () => true) };
+  mocks.inbox = { unreadBySession: {}, inboxSessions: [], markRead: vi.fn(async () => true) };
   mocks.api.connectWorkbenchEvents.mockImplementation((events) => {
     mocks.events = events;
     return () => {};
@@ -822,5 +828,136 @@ describe('a topic with a partner', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
+  });
+
+  it('offers Bring back first in an ended topic menu and restores without sending a message', async () => {
+    const activeTopic = { ...topic, title: 'Audit', status: 'active' as const, restorable: true };
+    mocks.api.restoreSession.mockResolvedValue({ session: activeTopic });
+    mount({ ...topic, status: 'archived', restorable: true }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.getByText('archived.title')).toBeTruthy();
+
+    openMenu();
+    const entries = [...screen.getByText('chat.find.menuAction').closest('[role="group"]')!.querySelectorAll('button')];
+    expect(entries[0].textContent).toContain('chat.archived.restore');
+    expect(screen.queryByText('topics.menu.end')).toBeNull();
+
+    await act(async () => { fireEvent.click(entries[0]); });
+    expect(mocks.api.restoreSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
+    expect(mocks.apiFetch).not.toHaveBeenCalledWith(`/api/sessions/${TOPIC}/messages`, expect.anything());
+    await waitFor(() => expect(screen.queryByText('archived.title')).toBeNull());
+    openMenu();
+    expect(screen.queryByText('chat.archived.restore')).toBeNull();
+  });
+
+  it('clears the archived-Project bar on projects.changed when an open topic becomes restorable again', async () => {
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(screen.getByText('chat.archived.projectArchivedUnnamed')).toBeTruthy();
+    expect(mocks.composer).toBeNull();
+
+    mocks.api.getSession.mockResolvedValue({
+      ...topic,
+      title: 'Audit',
+      status: 'archived',
+      restorable: true,
+      project_id: 'p1',
+    });
+    act(() => mocks.events!.onProjectsChanged?.());
+    await waitFor(() => expect(screen.queryByText('chat.archived.projectArchivedUnnamed')).toBeNull());
+    expect(mocks.composer).not.toBeNull();
+    openMenu();
+    expect(screen.getByText('chat.archived.restore')).toBeTruthy();
+  });
+
+  it('re-reads the topic row when bots.changed arrives while initial bootstrap is still in flight', async () => {
+    let resolveBootstrap!: (value: unknown) => void;
+    mocks.api.getSessionBootstrap.mockReturnValue(new Promise((resolve) => { resolveBootstrap = resolve; }));
+    mocks.api.getSession.mockResolvedValue({ ...topic, title: 'Audit', status: 'active', model: 'new-model' });
+    render(
+      <MemoryRouter initialEntries={[`/chat/${TOPIC}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(mocks.events).not.toBeNull());
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso' }));
+    expect(mocks.api.getSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveBootstrap({
+        session: { ...topic, title: 'Audit', status: 'active', model: 'old-model', metadata: {} },
+        capabilities: { can_chat: true },
+        agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' }],
+        default_agent_name: 'vibey',
+        config: { ui: {} },
+        messages: [message('m1', TOPIC, { text: 'I looked.' })],
+        next_after_id: null,
+        next_before_id: null,
+        turn_state: state('idle'),
+        queued: [],
+        draft: { text: '', updated_at: null },
+      });
+    });
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledWith(TOPIC, expect.objectContaining({ cache: false })));
+  });
+
+  it('does not blame an archived Project on a non-restorable topic unless project_archived is true', async () => {
+    mount({ ...topic, status: 'archived', restorable: false, project_id: 'p1' }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.queryByText('chat.archived.projectArchived')).toBeNull();
+    expect(screen.queryByText('chat.archived.projectArchivedUnnamed')).toBeNull();
+    cleanup();
+
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(screen.getByText('chat.archived.projectArchivedUnnamed')).toBeTruthy();
+  });
+
+  it('refreshes and reconciles an open topic on bots.changed for its partner, ignoring other partners', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    mocks.api.getSession.mockClear();
+    mocks.api.listSessionMessages.mockClear();
+
+    act(() => mocks.events!.onBotsChanged({ handle: 'other' }));
+    expect(mocks.api.getSession).not.toHaveBeenCalled();
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
+
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso' }));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledWith(TOPIC, expect.objectContaining({ cache: false })));
+    await waitFor(() => expect(mocks.api.listSessionMessages).toHaveBeenCalled());
+  });
+
+  it('shows the partner face immediately when opened from an Inbox row before bootstrap answers', async () => {
+    mocks.inbox.inboxSessions = [{
+      session_id: TOPIC,
+      scope_id: null,
+      project_id: null,
+      project_name: null,
+      title: 'Audit',
+      partner: 'cso',
+      agent_backend: 'vibey',
+      last_activity_at: '2026-12-25T01:00:00Z',
+      unread: true,
+      unread_count: 1,
+    } as InboxSession];
+    mocks.api.getSessionBootstrap.mockReturnValue(new Promise(() => {}));
+    render(
+      <MemoryRouter initialEntries={[`/chat/${TOPIC}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const face = await screen.findByRole('link', { name: 'Security', description: 'bots.openConversation' });
+    expect(face.getAttribute('href')).toBe('/chat/ses_cso');
   });
 });

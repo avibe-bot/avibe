@@ -102,6 +102,41 @@ def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
         assert end(engine, tid)
 
 
+def test_after_an_answer_to_a_script_only_that_the_next_one_is_shown_to_nobody(talk):
+    """Its asker reads nothing but the final message. The earlier ones of the partner were shown to nobody all the same."""
+    from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import main_delivery
+
+    engine, _, _ = talk
+
+    def turn(tid, *, script=False):
+        delivery = main_delivery(engine)
+        with engine.begin() as conn:
+            if script:
+                conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                                     "VALUES (?, 'agent_run', 'running', 'ses_main', ?, 'cli', 'n', 'n', '{}')", (tid, delivery['id']))
+        start(engine, [delivery], tid)
+        with engine.begin() as conn:
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is not script
+            told = turn_speech.first_input(conn, delivery['id'])
+            if script:
+                messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
+                                message_type='result', text='An answer for the script')
+        assert end(engine, tid)
+        return told
+
+    # Before it has ever spoken by send the words are true as they are, whoever asked last.
+    assert not turn('s0', script=True) and turn('one') is True and turn('two') is False
+    for tid in ('s1', 's2'):
+        assert not turn(tid, script=True)
+    assert turn('three') == 'again' and turn('four') is False
+    for n in range(21):  # However many of them: that is no reason to say more than is known.
+        assert not turn(f'r{n}', script=True)
+    assert turn('five') == 'again' and turn('six') is False
+    assert SPEAKING_TRANSITION_LINE.startswith(SPEAKING_AGAIN_LINE + ' ') and 'earlier' not in SPEAKING_AGAIN_LINE
+
+
 @pytest.mark.asyncio
 async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, published):
     engine, _, _ = talk
@@ -144,6 +179,32 @@ async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, 
     assert await submit(req) == first
     assert await submit(_request('main', speech_call=token, operation_key=uuid4().hex)) == dict(
         ok=False, code='room_no_live_turn', handle='main')
+
+
+@pytest.mark.asyncio
+async def test_what_a_script_writes_to_its_own_session_is_a_letter_to_it(talk, monkeypatch):
+    """Nobody reads what a Watch or Task is refused. The shell of a Turn that one of them woke has the same source, and a platform."""
+    from storage import turn_speech
+    from tests.test_vibey_agent import _insert_session
+
+    engine, _, _ = talk
+    with engine.begin() as conn:
+        _insert_session(conn, 'sesordinary01', None)
+        turn_speech.set_every_session(conn, True)
+    for sid, name in (('ses_main', 'main'), ('sesordinary01', 'sesordinary01')):
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        for source in ('watch', 'scheduled_task'):
+            monkeypatch.setenv('AVIBE_CALLER_SOURCE', source)
+            assert send_room(None, _request(name)) is None and send_room(None, _request(name + '/7')) is None
+            assert send_room(None, _request(name, speech_call='gone', operation_key=uuid4().hex))['code'] == 'room_no_live_turn'
+            for sign, value in (('AVIBE_CALLER_BACKEND', 'vibey'), ('AVIBE_CALLER_PLATFORM', 'avibe')):  # Either will do.
+                with monkeypatch.context() as turn:
+                    turn.setenv(sign, value)
+                    assert send_room(None, _request(name))['code'] == 'room_no_live_turn'
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    tid, topic, _, call = await _call(talk)  # Also while its Session is at work; in a topic it stays refused.
+    with _running(tid, call):
+        assert send_room(None, _request('main')) is None and send_room(None, _request(topic))['code'] == 'room_background'
 
 
 @pytest.mark.asyncio

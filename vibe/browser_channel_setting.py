@@ -112,13 +112,13 @@ def read_settings() -> SavedChoice:
                        if decision is not None and browser_publication.requires_pairing(db, decision.scope) else None)
             return SavedChoice(False, decision, blocked=blocked)
         try:
-            _verified_scope(db, _trusted_config(), decision)
+            scope = _verified_scope(db, _trusted_config(), decision)
         except PairingUnavailable as error:
             return SavedChoice(enabled, decision, blocked=str(error) if enabled else None)
         except ConfigRepairRequired:
             return SavedChoice(enabled, decision, blocked="config" if enabled else None)
-        if decision is not None and browser_publication.requires_pairing(db, decision.scope):
-            return SavedChoice(enabled, decision, can_enable=release_ready(), blocked="publication_pairing_required")
+        if browser_publication.requires_pairing(db, scope):
+            return SavedChoice(enabled, decision, blocked="publication_pairing_required")
         if enabled and browser_publication.verifying_pairing(decision.scope):
             return SavedChoice(True, decision, can_enable=release_ready(), blocked="publication_pairing_verifying")
         return SavedChoice(enabled, decision, can_enable=release_ready())
@@ -189,5 +189,7 @@ def save_choice(enabled: bool, authority, *, expected_binding: str | None = None
                 return SavedChoice(True, previous, can_enable=release_ready(), blocked=blocked)
             if not release_ready():
                 raise ReleaseNotReady
+            if blocked:
+                return SavedChoice(False, previous, blocked=blocked)
             decision = lifecycle.save(db, previous, scope, enabled=True)
         return SavedChoice(True, decision, can_enable=True, blocked=blocked)

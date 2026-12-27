@@ -188,6 +188,8 @@ MIND_TEMPLATE = "\n\n".join(
 #: and the previous mind is kept (section 10).
 MIND_BUDGET = sum(limit for _, limit, _ in MIND_SECTIONS)
 MIND_REVERT = 2 * MIND_BUDGET
+#: On full-size routes only: room to finish condensing at the next checkpoint, not a new writing target.
+MIND_SHARED = 7_000
 #: The mind's limits and the memo's budget hold whole on a route of this window and up, and shrink with the window
 #: below it (``scaled_limit``, section 7): their full 9,000 tokens would not fit under a small route's threshold.
 BUDGET_FULL_WINDOW = 192_000
@@ -1585,14 +1587,48 @@ CONDENSE_ADVICE: Mapping[str, str] = {
 }
 
 
+def _shared_mind(text: str, blocks: Sequence[MindBlock], window: Optional[int], marker: str) -> Optional[tuple[str, list[str]]]:
+    """Fit the full-size route without cutting live text. None leaves the original section rules in force.
+
+    Use the same decision for validation, settlement and replay. Count the actual file, including the preamble;
+    never let the harness's own marker displace live text. Keep the original spelling of every retained line.
+    """
+    if window is not None and window < BUDGET_FULL_WINDOW:
+        return None
+    room = 4 * MIND_SHARED - _utf8(text)
+    if room >= 0:
+        return text, []
+    if _checkpoint_tokens(text) > MIND_REVERT:
+        return None
+    lines = _lines(text)
+    starts = {line.rstrip(): i for i, line in enumerate(lines) if line.rstrip() in MIND_HEADINGS}
+    gone = set()
+    for name, spans in _finished(blocks).items():
+        first = starts[name] + 1
+        for a, b in spans:
+            entry = range(first + a, first + b)
+            # An indented open task under a checked parent is not safe to leave out with its parent.
+            if any(_BOX.match(lines[i].lstrip()) and not _FINISHED.match(lines[i].lstrip()) for i in entry):
+                continue
+            gone.update(entry)
+            room += sum(_utf8(lines[i]) + 1 for i in entry)
+            if room >= 0:
+                end = starts["# 3. Key decisions"]
+                cut = "\n".join(lines[starts["# 2. Goals"] : end])
+                shown = [line for i, line in enumerate(lines[:end]) if i not in gone]
+                return "\n".join([*shown, marker, *lines[end:]]), [cut]
+    return None
+
+
 @dataclass(frozen=True)
 class MindReview:
     """What the validator found in a mind (section 10): ``structure`` says why it lost the template's structure or a
     live Mission entry, and ``advice`` what to do about it; ``over`` is each section past its limit (its title,
     tokens, limit); ``foldable`` is the tokens of Goals' finished entries the mind already held when the turn began;
     ``waived`` says Goals is past its limit only by entries this turn marked as finished, which have to stay this
-    once; ``tokens`` is the whole mind's. ``empty``: it is still the template, which keeps no mind and asks no
-    repair."""
+    once; ``tokens`` is the whole mind's. A full-size route first shares the room: ``finished_only`` needs just
+    the local Goals cut; ``shared_overflow`` means sharing could not preserve every live line and a repair is due.
+    ``empty``: it is still the template, which keeps no mind and asks no repair."""
 
     structure: Optional[str] = None
     empty: bool = False
@@ -1601,6 +1637,12 @@ class MindReview:
     advice: str = HEADINGS_ADVICE
     foldable: int = 0
     waived: bool = False
+    finished_only: bool = False
+    shared_overflow: bool = False
+
+    @property
+    def needs_cut(self) -> bool:
+        return self.finished_only or self.shared_overflow or bool(self.over)
 
     def problems(self) -> list[str]:
         found = []
@@ -1608,9 +1650,8 @@ class MindReview:
             found.append(f"mind.md lost its structure: {self.structure}; {self.advice}")
         # A waived Goals asks nothing: what the checkpoint shows leaves its finished entries out first (``fit_mind``).
         over = [(title, size, limit) for title, size, limit in self.over if title != "Goals" or not self.waived]
-        # Allow up to 10% extra before spending a full-context repair. The summary still fits the original
-        # limits, and the next checkpoint sees the full excess in ``mind_sizes``.
-        if any(size > limit + limit // 10 for _, size, limit in over):
+        # Only small routes use a 10% tolerance against the separate targets. A full route tried sharing first.
+        if (self.shared_overflow and over) or any(size > limit + limit // 10 for _, size, limit in over):
             # The amount asked for aims a twentieth of the limit under it: a model that takes out just the excess, by
             # its own count, lands a few tokens past the limit again.
             sections = ", ".join(
@@ -1645,11 +1686,33 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
             since -= 1
         if live + since < had:
             lost = f'its Mission started with {had} live entries and now has {live}, with {since} more newly marked "- [x]"'
+    shared = _shared_mind(text, blocks, window, MIND_CUT_UNSTORED)
+    if shared is not None:
+        # A cut here is exclusively finished Goals entries: keep the full draft and point to its copy, but do
+        # not ask for a repair. A live Mission loss still goes through the ordinary structural check above.
+        return MindReview(
+            structure=lost,
+            advice=MISSION_ADVICE if lost else HEADINGS_ADVICE,
+            empty=lost is None and _normalized(text) == _normalized(MIND_TEMPLATE),
+            tokens=_checkpoint_tokens(text),
+            finished_only=bool(shared[1]),
+        )
     sections = _sections(preamble, blocks, window)
     over = tuple(
         (_section_title(top), size, limit) for top, limit, own in sections if (size := _section_tokens(own)) > limit
     )
     tokens = _checkpoint_tokens(text)
+    full = window is None or window >= BUDGET_FULL_WINDOW
+    # Padding on headings or around placeholders counts toward the whole file but not a section target.
+    # If padding alone forced overflow, name its physical section rather than skipping the length check.
+    if full and not over:
+        lines = _lines(text)
+        ends = [i for i, line in enumerate(lines) if line.rstrip() in MIND_HEADINGS and line.rstrip().startswith("# ")][1:]
+        over = tuple(
+            (_section_title(top), size, limit)
+            for (top, limit, _), a, b in zip(sections, [0, *ends], [*ends, len(lines)])
+            if (size := _checkpoint_tokens("\n".join(lines[a:b]))) > limit
+        )
     foldable, waived = 0, False
     if any(title == "Goals" for title, _, _ in over):
         _, limit, own = next(section for section in sections if _section_title(section[0]) == "Goals")
@@ -1661,7 +1724,13 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         # shown of it leaves finished entries out and cuts nothing else (``_without_finished``). Not so
         # for a mind past ``mind_revert``: the loop keeps the previous mind instead of it, and the turn must hear of
         # it while it can still condense.
-        waived = _section_tokens(_without(own, marked)) <= limit and tokens <= mind_revert(window)
+        # On a full route the shared fit failed: still spare freshly finished entries when another section
+        # can take the repair. Never waive the only section that could be named (e.g. a live child under a box).
+        waived = (
+            (not full or len(over) > 1)
+            and _section_tokens(_without(own, marked)) <= limit
+            and tokens <= mind_revert(window)
+        )
     # The one repair names both: a mind that lost a live entry may be past a limit as well.
     return MindReview(
         structure=lost,
@@ -1671,6 +1740,7 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         tokens=tokens,
         foldable=foldable,
         waived=waived,
+        shared_overflow=full,
     )
 
 
@@ -1737,7 +1807,8 @@ def _head_lines(lines: Sequence[str], room: int) -> tuple[list[str], bool]:
 
 
 def fit_mind(text: str, marker: str, window: Optional[int] = None) -> tuple[str, list[str]]:
-    """``text`` (a mind with its structure intact) with each section past its limit cut to it (section 10): every
+    """On a full window share the room before cutting. If live text still does not fit or on a smaller window,
+    cut each section past its limit to it (section 10): every
     heading line kept; finished entries of Mission and Workstreams left out first, from the top, while the section is
     past its room; then, unless what is left is within the limit but for ``marker``, the head of what is under each
     heading kept until the room runs out; and ``marker`` once, ending the section. When a head cut is still needed
@@ -1748,6 +1819,9 @@ def fit_mind(text: str, marker: str, window: Optional[int] = None) -> tuple[str,
     if parsed is None:
         raise ValueError(f"not a mind: {problem}")
     preamble, blocks = parsed
+    shared = _shared_mind(text, blocks, window, marker)
+    if shared is not None:
+        return shared
     out: list[str] = []
     cut_sections: list[str] = []
     note = _utf8(marker) + 1

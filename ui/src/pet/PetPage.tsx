@@ -332,7 +332,7 @@ const PetSurface: React.FC = () => {
         agent.session_id
         && agent.session_id !== binding
         && agent.session_id !== 'ses_main'
-        && agent.visibility === 'foreground'
+        && (agent.visibility === 'foreground' || agent.visibility === 'topic')
         && agent.openable_in_chat
       ))
   ), [binding, runningAgents, repliedAgents]);

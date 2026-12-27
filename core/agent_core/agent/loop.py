@@ -3068,7 +3068,7 @@ class Agent:
             return prior, await self._kept_mind(prior, window)
         if review.empty:
             return "", ""
-        if not review.over:
+        if not review.needs_cut:
             return left, left
         marker = await self._mind_copy(left)
         return left, fit_mind(left, marker, window)[0]
@@ -3081,10 +3081,10 @@ class Agent:
         return shown
 
     def _mind_shown(self, mind: str, window: int) -> str:
-        """What a checkpoint shows of a kept mind on a route of ``window`` tokens: cut to its sections' limits there.
+        """What a checkpoint shows of a kept mind on a route of ``window`` tokens, fitted to that route.
         A mind kept whole on a large route is cut here on a small one; its copy was written when it was first cut,
         or is written now (``_mind_copy`` is called by the fold; a drop only points)."""
-        if not mind or not review_mind(mind, mind, window).over:
+        if not mind or not review_mind(mind, mind, window).needs_cut:
             return mind
         return fit_mind(mind, self._mind_marker(mind), window)[0]
 
@@ -3269,7 +3269,11 @@ class Agent:
                 # Persistence is optional. A failed save cannot lose the synchronous checkpoint.
                 logger.warning("Cannot save checkpoint step: %s", type(exc).__name__)
 
-        checkpoint = message_threads.CheckpointThread()
+        # Only a fresh, full checkpoint halts on the chat's actual prefix. A resumed or rolling turn
+        # always starts a private thread from scratch, even if its text happens to match an older parent.
+        checkpoint = message_threads.CheckpointThread(
+            first_parent_of=self.session_id if saved is None and turn.units is None and not turn.skip_units else None
+        )
         try:
             try:
                 seeds = saved.files if saved else turn.files

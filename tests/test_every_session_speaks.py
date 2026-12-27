@@ -112,6 +112,104 @@ async def test_a_chat_that_is_only_called_like_a_partner_goes_by_its_own_id(chat
 
 
 @pytest.mark.asyncio
+async def test_an_answer_to_its_full_id_whose_receipt_is_lost_is_sent_once(chat, monkeypatch, capsys):
+    """The command asks again under the same key, and the chat has the words once. A partner's letter to itself is not repeated."""
+    import asyncio
+    import io
+    import sys
+    from types import SimpleNamespace
+
+    from core.agent_core.messages import ToolCallBlock
+    from core.agent_core.tools.base import CallInstance, ToolResult
+    from core.handlers.cli_requests import handle_control_request
+    from core.speech_route import ENV
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant
+    from tests.test_partner_speech import _running
+    from tests.test_speech_route import _tool
+    from tests.test_vibey_agent import _insert_session
+    from vibe import cli, internal_client
+    from vibe.cli_send import cmd_send
+
+    engine, owner, wakes, _ = chat
+    sid, asked = 'ses_vibey', []
+    with engine.begin() as conn:
+        _insert_session(conn, sid, None)
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    with engine.connect() as conn:
+        ref = f"{sid}/{room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])}"
+    entry = await SQLiteTranscriptStore(engine).append_response(
+        sid, assistant('', calls=(ToolCallBlock('call', 'bash', {'command': 'true'}),)), final=False, turn_id=tid)
+    call, loop = CallInstance(sid, entry.row_id, entry.context_seq, 'call'), asyncio.get_running_loop()
+
+    def service(payload, *, timeout, lost=1):
+        asked.append(payload['arguments'])
+        if payload['arguments']['address'] == 'ses_main':
+            raise internal_client.InternalServerTimeout
+        response = asyncio.run_coroutine_threadsafe(handle_control_request(SimpleNamespace(config=None), payload), loop).result(30)
+        if len(asked) <= lost:
+            raise internal_client.InternalServerTimeout
+        return response
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', service)
+
+    async def say(address):
+        monkeypatch.setattr(sys, 'stdin', io.StringIO('Two things'))
+        return await asyncio.to_thread(cmd_send, cli.build_parser().parse_args(['send', address]))
+
+    async def execute(_, ctx):
+        monkeypatch.setenv(ENV, ctx.env[ENV])
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        assert await say(ref) == 0
+        return ToolResult(())
+
+    with _running(tid, call):
+        await _tool(tid, call, execute)
+    assert len(asked) == 2 and asked[0] == asked[1] and capsys.readouterr().out.startswith('Sent as vibey/')
+    assert [row['text'] for row in rows(engine, sid)].count('Two things') == 1
+    asked.clear()
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    assert await say('ses_main') == 1 and len(asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_chat(chat, monkeypatch):
+    """The comment names no address, only the command that answers it in place. What the Session says besides goes to its chat."""
+    import asyncio
+
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_quotes_both_ways import _read
+    from vibe import cli, ui_server
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes, sid = chat
+    assert owner('POST', f'/api/show-pages/{sid}/ensure', payload={}).status_code == 200
+    pages = ShowSessionEventStore()
+    try:
+        await ui_server._run_show_event_dispatch(pages.append(sid, {'type': 'human.annotation.created', 'annotation': {
+            'intent': 'question', 'comment': 'Why this part?', 'dispatch': True,
+            'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}, reserve_dispatch=True))
+        wake = wakes.pop()
+        tid = await begin(engine, wake)
+        with engine.connect() as conn:
+            assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
+        header = (await asyncio.to_thread(_read, engine, [wake], tid))[0]
+        assert header.startswith('[Input: in Project "Work" (') and sid not in header, header
+        [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+        assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
+        await step(engine, tid, 'a', address=sid, words='I changed two parts.', person=sid)
+        assert [mark['body'] for mark in pages.active_marks(sid)] == ['Because'] and end(engine, tid, text='Answered.')
+    finally:
+        pages.close()
+    said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [(row['type'], row['text']) for row in said] == [
+        ('annotation', 'Why this part?'), ('annotation', 'Because'), ('result', 'I changed two parts.')]
+
+
+@pytest.mark.asyncio
 async def test_there_it_changes_a_message_and_puts_an_emoji_by_its_own_id_too(chat, monkeypatch):
     """The command line and the service take both of its names. A partner's full id stays a letter to itself."""
     from tests.test_room_revisions import _call
@@ -198,6 +296,25 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert told and end(engine, tid)
 
 
+async def answer_a_script(engine, owner, wakes, sid):
+    """Its asker reads nothing but the final message. Returns which news the next Turn is told with."""
+    import json
+
+    from storage import messages_service
+
+    send(owner, sid, 'From a script', key=f'script_{sid}')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES (?, 'agent_run', 'running', ?, ?, 'cli', 'n', 'n', '{}')", (f'run_{sid}', sid, wakes[-1]['id']))
+    tid = await begin(engine, wakes[-1], f'script_{sid}')
+    with engine.begin() as conn:
+        assert not turn_speech.marked(conn, tid)
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='For the script', source='agent')
+    assert end(engine, tid)
+    with engine.connect() as conn:
+        return json.loads(turn_speech.snapshot(conn, sid, 'vibey')).get('pending')
+
+
 @pytest.mark.asyncio
 async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
     engine, owner, wakes, sid = chat
@@ -212,6 +329,8 @@ async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, True)
         assert 'pending' not in turn_speech.snapshot(conn, sid, 'vibey')
+    # Nor to anybody but the script, whose answer is no reason to say so of the ones before it.
+    assert await answer_a_script(engine, owner, wakes, sid) == 'asker'
 
 
 @pytest.mark.parametrize('how', ['refused', 'stopped'])
@@ -274,10 +393,15 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
     assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
+    # One that did nothing itself but answer a script goes by what it took along, and by its own answer where that is nothing.
+    for source, upto, way in ((sid, heard, 'asker'), (early, 1, 'final'), (new, 0, 'final')):
+        assert await answer_a_script(engine, owner, wakes, fork(f'sesscript{upto}', source, upto)) == way
+
     # A silent Turn of its own, in which a final message would have been shown, does not hide what it took along.
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, False)
-    for session in (early, new):
+    quiet = fork('sesquiet', sid, heard)
+    for session in (early, new, quiet):
         send(owner, session, 'Note this, no answer needed')
         silent = await begin(engine, wakes[-1], f'turn_{session}')
         assert end(engine, silent)
@@ -285,7 +409,12 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
             assert not turn_speech.marked(conn, silent)
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, True)
-    assert pending(early) and pending(new) is None
+    assert pending(early) and pending(new) is None and pending(quiet) is None
+    with engine.connect() as conn:
+        noted = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text LIKE 'Note this%'", (quiet,)).scalar()
+    # Nor does it where a script came after it, in the same chat or in a fork of it.
+    for name in (fork('sesafter', quiet, noted), quiet):
+        assert await answer_a_script(engine, owner, wakes, name) == 'asker'
     # A word that was sent is no final message that was shown.
     await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
     assert pending(new) is None

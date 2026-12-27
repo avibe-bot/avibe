@@ -158,12 +158,15 @@ class MediaLoader(Protocol):
 class CheckpointThread:
     """An identity local to one checkpoint, never equal to a conversation Session id."""
 
-    refused: bool = False
+    def __init__(self, *, first_parent_of: str | None = None) -> None:
+        # The halted conversation may lend exactly its last answer, never the checkpoint's private suffix.
+        self.first_parent_of = first_parent_of
+        self.refused = False
 
 
 @dataclass
 class ThreadObservation:
-    """One request's wire attempts. A checkpoint never borrows the conversation parent."""
+    """One request's wire attempts. Checkpoint replies bind only to their private key."""
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)

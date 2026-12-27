@@ -1773,6 +1773,7 @@ class MessageHandler(BaseHandler):
             plans=tuple(spec.get("plan_lines") or ()),
             ticked=tuple(spec.get("ticked_lines") or ()),
             quoted=spec.get("quoted_words"), quotes=spec.get("quotes"), place=spec.get("topic_place"),
+            mentions=tuple(spec.get("input_mentions") or ()),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )
 

@@ -2,6 +2,7 @@ import { createContext, use, useContext, useEffect, useLayoutEffect, useState, u
 
 import type { InboxSession } from './ApiContext';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
+import type { InboxCategory } from '../lib/notificationPreferences';
 
 // The Inbox state contract and the context handle every consumer reads.
 // `WorkbenchInboxProvider.tsx` owns the feed, the SSE subscription and the
@@ -21,6 +22,9 @@ export interface InboxState {
    *  each session row from this (a session with unread may sit past the first
    *  inbox page, so the feed array alone isn't a complete source). */
   unreadBySession: Record<string, number>;
+  /** Server-classified category per Session (permanent Bot Sessions and partner
+   *  topics both carry `bot`). Missing entries fall back to the live Bot roster. */
+  categoryBySession?: Record<string, InboxCategory>;
   /** A whole-account unread snapshot has applied. Missing means unknown. */
   unreadLoaded?: boolean;
   /** Sum of ``unreadBySession`` — the Inbox nav badge. */

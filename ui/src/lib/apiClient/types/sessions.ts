@@ -95,6 +95,8 @@ export type WorkbenchSession = {
   metadata: Record<string, unknown>;
   /** Optional server-provided restore hint on an archived session. */
   restorable?: boolean;
+  /** True when this archived topic's owning Project is archived. */
+  project_archived?: boolean;
 };
 
 export type ArchivePreview = {
@@ -251,6 +253,8 @@ export type WorkbenchEventHandlers = {
     delta?: number;
     unread_counts: Record<string, number>;
     unread_by_session?: Record<string, number>;
+    /** Server-classified category for every unread Session (including partner topics). */
+    category_by_session?: Record<string, InboxCategory>;
     /** With the topic list on: the place of every unread chat of that list. */
     unread_projects?: Record<string, string | null>;
   }) => void;
@@ -457,6 +461,8 @@ export type MessageSearchSession = {
   // True when the session is archived (only possible with includeArchived) —
   // the group is marked in the results and the chat opens read-only.
   archived: boolean;
+  // Partner handle when this group is a partner's topic.
+  partner?: string | null;
   matches: MessageSearchMatch[];
 };
 
@@ -593,6 +599,8 @@ export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
   unread_by_session: Record<string, number>;
+  /** Server-classified category for every unread Session (including partner topics). */
+  category_by_session?: Record<string, InboxCategory>;
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */

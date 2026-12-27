@@ -369,6 +369,7 @@ def test_a_handover_gets_its_topic_without_touching_older_ones(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, management_http, monkeypatch):  # noqa: F811
+    from core import closing_slip
     from core.show_session_events import ShowSessionEventStore
     from tests.test_rooms import page, shown, waiting
     from tests.two_rooms import begin, heard_id
@@ -405,6 +406,8 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
                 PERSON, None if room == PERSON else room, heard_id(room, shown_as))
             assert waiting(owner, room) == []
             tid = await begin(engine, wake, f'turn_{room}')
+            with engine.connect() as conn:
+                assert closing_slip.reached_nobody(conn, tid, person=True)
             # The command the partner is given with the mark answers it, on the page it stands on.
             [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
             with monkeypatch.context() as partner:
@@ -412,6 +415,8 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
                 partner.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
                 assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
             assert [reply['body'] for reply in store.active_marks(room)] == ['Because']
+            with engine.connect() as conn:
+                assert not closing_slip.reached_nobody(conn, tid, person=True)  # It stands where he asked, also on a topic's page.
             [mark] = [row for row in page(owner, room)['messages'] if row['id'] == shown_as]  # The answer stands there too.
             assert (mark['type'], mark['text']) == ('annotation', 'Why this part?')
             settled = store.get_event(room, event['id'])

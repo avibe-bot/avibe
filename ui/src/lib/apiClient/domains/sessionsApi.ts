@@ -471,6 +471,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       updated: number;
       unread_counts: Record<string, number>;
       unread_by_session?: Record<string, number>;
+      category_by_session?: Record<string, 'bot' | 'session'>;
     }> => {
       const seenRevisions = opts?.seenRevisions?.slice(0, MAX_SEEN_REVISIONS_PER_REQUEST);
       const body: Record<string, unknown> =
