@@ -281,6 +281,7 @@ export const HarnessPage: React.FC = () => {
         query,
         page: runsPage,
         limit: PAGE_LIMIT,
+        quiet: true,
       });
       if (!isCurrent()) return;
       const page = result?.page as Awaited<ReturnType<typeof api.listHarnessRuns>> | undefined;
@@ -405,7 +406,7 @@ export const HarnessPage: React.FC = () => {
     let cancelled = false;
     setDetailFailed(false);
     api
-      .getHarnessRun(selectedRunId)
+      .getHarnessRun(selectedRunId, { quiet: true })
       .then((result) => {
         if (!cancelled && result.ok) {
           setSelectedRun(result.run);
@@ -630,7 +631,7 @@ export const HarnessPage: React.FC = () => {
 
       {detailFailed && !loadFailed && (
         <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
-          {t('waits.loadError')}
+          {t('waits.open.loadError')}
         </div>
       )}
 

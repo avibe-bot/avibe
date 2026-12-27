@@ -193,18 +193,28 @@ describe('the sidebar project tree', () => {
     expect(spinners()).toHaveLength(0);
   });
 
-  it('offers clickable retry when a project session list fails instead of showing empty, and makes projectsError retryable', () => {
+  it('offers clickable retry inside an alert wrapper when a project session list fails with no rows, stays silent when rows exist, and makes projectsError retryable', () => {
     tree.projectsError = 'read failed';
     tree.sessions = { a: { sessions: null, loading: false, error: true } };
-    render(app());
+    const view = render(app());
 
     expect(screen.queryByText(en.workbench.sessionsEmpty)).toBeNull();
     const sessionRetry = screen.getByRole('button', { name: en.projects.loadFailed });
+    expect(sessionRetry.getAttribute('role')).toBeNull();
+    expect(sessionRetry.closest('[role="alert"]')).toBeTruthy();
     fireEvent.click(sessionRetry);
     expect(tree.reloadSessions).toHaveBeenCalledWith('a');
 
     const projectRetry = screen.getByRole('button', { name: en.common.retry });
     fireEvent.click(projectRetry);
     expect(tree.refreshProjects).toHaveBeenCalledTimes(1);
+
+    // When rows are already loaded, a background refresh failure keeps them silently.
+    tree.projectsError = null;
+    tree.sessions = { a: { sessions: [session('s1')], loading: false, error: true } };
+    act(() => notifyTree());
+    view.rerender(app());
+    expect(screen.getByText('s1')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

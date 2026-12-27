@@ -581,27 +581,13 @@ const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
     <div className="flex flex-col gap-0.5 pb-0.5">
       {showSkeleton && <SidebarSessionRowsSkeleton rows={3} />}
       {error && !loading && (!sessions || sessions.length === 0) && (
-        <button
-          type="button"
-          role="alert"
-          onClick={() => onRetry?.(listKey)}
-          className="px-3 py-2 pl-[30px] text-left text-[11px] text-destructive-ink transition hover:underline"
-        >
-          {t('projects.loadFailed')}
-        </button>
-      )}
-      {error && !loading && sessions !== null && sessions.length > 0 && (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-2 px-3 py-1.5 pl-[30px] text-[10.5px] text-destructive-ink"
-        >
-          <span className="truncate">{t('waits.loadError')}</span>
+        <div role="alert" className="px-3 py-2 pl-[30px]">
           <button
             type="button"
             onClick={() => onRetry?.(listKey)}
-            className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-mint-ink"
+            className="text-left text-[11px] text-destructive-ink transition hover:underline"
           >
-            {t('common.retry')}
+            {t('projects.loadFailed')}
           </button>
         </div>
       )}

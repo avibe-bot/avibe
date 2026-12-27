@@ -89,7 +89,7 @@ export const SkillsPage: React.FC = () => {
     const seq = (projectsReqRef.current += 1);
     setProjectsState((prev) => (prev === 'loaded' ? prev : 'loading'));
     try {
-      const res = await api.listProjects();
+      const res = await api.listProjects(false, { quiet: true });
       if (seq !== projectsReqRef.current) return;
       if (!Array.isArray(res?.projects)) {
         throw new Error('Invalid projects list response');
@@ -138,7 +138,9 @@ export const SkillsPage: React.FC = () => {
     setProjectNoFolder(false);
     try {
       const res = await api.listSkills(
-        scope === 'global' ? { scope: 'global' } : { scope: 'all', projectId: projectId ?? undefined },
+        scope === 'global'
+          ? { scope: 'global', quiet: true }
+          : { scope: 'all', projectId: projectId ?? undefined, quiet: true },
       );
       if (reqId !== listReq.current) return; // superseded by a newer refresh
       if (res?.ok && Array.isArray(res.skills)) {
@@ -196,7 +198,7 @@ export const SkillsPage: React.FC = () => {
   // Fetch update status (askill check) once the list loads so rows can show an
   // "update available" badge. Best-effort; failures just clear it.
   useEffect(() => {
-    if (!canManage || notInstalled || loading || error || loadedTarget !== target || skills.length === 0 || (scope === 'project' && !projectId)) {
+    if (!canManage || notInstalled || loading || loadFailed || loadedTarget !== target || skills.length === 0 || (scope === 'project' && !projectId)) {
       setCheckMap({});
       return;
     }
@@ -223,7 +225,7 @@ export const SkillsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, scope, projectId, target, loadedTarget, skills, loading, error, notInstalled, canManage]);
+  }, [api, scope, projectId, target, loadedTarget, skills, loading, loadFailed, notInstalled, canManage]);
 
   const matches = useCallback(
     (skill: SkillBrief) => {

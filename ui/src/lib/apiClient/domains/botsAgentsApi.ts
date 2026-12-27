@@ -446,13 +446,18 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       scope?: SkillScope | 'all';
       projectId?: string;
       backends?: string[];
+      quiet?: boolean;
     }): Promise<SkillsListResult> => {
       const search = new URLSearchParams();
       if (params?.scope) search.set('scope', params.scope);
       if (params?.projectId) search.set('project_id', params.projectId);
       if (params?.backends?.length) search.set('backends', params.backends.join(','));
       const qs = search.toString();
-      return getCachedJson<SkillsListResult>(qs ? `/api/skills?${qs}` : '/api/skills', 5_000);
+      return getCachedJson<SkillsListResult>(
+        qs ? `/api/skills?${qs}` : '/api/skills',
+        5_000,
+        params?.quiet ? { quiet: true } : undefined,
+      );
     },
     listMcpServers: (
       project?: string | null,

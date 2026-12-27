@@ -467,8 +467,8 @@ describe('AgentsPage reconnect reconciliation', () => {
     act(() => handlers?.onConnected?.());
     await waitFor(() => expect(screen.getByText('fresh-agent')).toBeTruthy());
 
-    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false });
-    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false, quiet: true });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
 
     act(() => {
@@ -583,7 +583,7 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(screen.getByText('fresh-agent')).toBeTruthy();
     expect(screen.queryByText('stale-agent')).toBeNull();
-    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
   });
 

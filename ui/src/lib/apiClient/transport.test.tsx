@@ -25,7 +25,7 @@ import {
 } from '../../context/ApiContext';
 import { createBotsAgentsApi } from './domains/botsAgentsApi';
 import { createHarnessApi } from './domains/harnessApi';
-import { createInitialVaultApi } from './domains/initialCoreApi';
+import { createInitialBotsAgentsApi, createInitialVaultApi } from './domains/initialCoreApi';
 import { createModelsApi } from './domains/modelsApi';
 import { createProjectsApi } from './domains/projectsApi';
 import { createSessionsApi } from './domains/sessionsApi';
@@ -183,6 +183,7 @@ describe('createApiTransport', () => {
     expect(showToast).toHaveBeenCalledTimes(1);
   });
 
+<<<<<<< HEAD
   it('rejects quiet reads of pending requests, inbox, message versions, and chat find on 400 without a toast', async () => {
     const tRef = { current: ((key: string) => key) as TFunction };
     const transport = createApiTransport({ showToast, tRef });
@@ -219,26 +220,33 @@ describe('createApiTransport', () => {
   });
 
   it('rejects quiet reads of MCP servers and skills registry search on 400 without a toast', async () => {
+=======
+  it('rejects quiet reads of pages, MCP servers, Show Pages, and skills registry search on 400 without a toast', async () => {
+>>>>>>> 9801c69a66 (fix(ui): quiet page reads, fix SkillsPage loadFailed reference, waits.open.loadError, and sidebar alert wrapper)
     const tRef = { current: ((key: string) => key) as TFunction };
     const transport = createApiTransport({ showToast, tRef });
     const botsAgents = createBotsAgentsApi(transport);
+    const initialBotsAgents = createInitialBotsAgentsApi(transport);
+    const harness = createHarnessApi(transport);
+    const projects = createProjectsApi(transport);
+    const showPages = createShowPagesApi(transport);
     const refused = { ok: false, error: 'bad request' };
 
-    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
-    await expect(botsAgents.listMcpServers(null)).rejects.toMatchObject({
-      name: 'ApiError',
-      status: 400,
-    });
-    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
-    await expect(botsAgents.listMcpServers('proj_a')).rejects.toMatchObject({
-      name: 'ApiError',
-      status: 400,
-    });
-    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
-    await expect(botsAgents.findSkills('git')).rejects.toMatchObject({
-      name: 'ApiError',
-      status: 400,
-    });
+    const calls = [
+      () => botsAgents.listMcpServers(null),
+      () => botsAgents.listMcpServers('proj_a'),
+      () => botsAgents.findSkills('git'),
+      () => botsAgents.listSkills({ scope: 'global', quiet: true }),
+      () => initialBotsAgents.listVibeAgents({ includeDisabled: true, cache: false, quiet: true }),
+      () => harness.getHarnessBootstrap({ tab: 'runs', quiet: true }),
+      () => harness.getHarnessRun('run_1', { quiet: true }),
+      () => projects.listProjects(false, { quiet: true }),
+      () => showPages.getShowPages(),
+    ];
+    for (const call of calls) {
+      apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+      await expect(call()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    }
     expect(showToast).not.toHaveBeenCalled();
   });
 

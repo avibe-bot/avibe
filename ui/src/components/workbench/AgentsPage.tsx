@@ -575,6 +575,7 @@ export const AgentsPage: React.FC = () => {
         const result = await api.listVibeAgents({
           includeDisabled: true,
           cache: false,
+          quiet: true,
         });
         if (!Array.isArray(result?.agents)) {
           throw new Error('Invalid agents list response');
