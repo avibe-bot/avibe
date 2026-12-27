@@ -237,7 +237,7 @@ def test_his_own_search_finds_a_rare_short_word_through_the_copy(engine, monkeyp
             _seed_session(conn, scope, sid)
         conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='archived'")
         for n, (sid, kind, words) in enumerate((("open", "user", "蘑菇 today"), ("open", "result", "no such word"), ("open", "assistant", "蘑菇 note"),
-                                                ("archived", "user", "蘑菇 put away"), ("open", "user", "Ab% c"), ("open", "user", "aB_ c"))):
+                                                ("archived", "user", "蘑菇 put away"), ("open", "user", "Ab% c"), ("open", "user", "aB_ c"), ("open", "user", ""))):
             _insert_msg(conn, scope, sid, "agent" if kind != "user" else "user", words, f"2026-11-01T00:00:0{n}Z", msg_id=f"m{n}", msg_type=kind)
 
     def found(query, **options):
@@ -252,6 +252,7 @@ def test_his_own_search_finds_a_rare_short_word_through_the_copy(engine, monkeyp
     through, plain = [], message_search_words.messages_with
     monkeypatch.setattr(message_search_words, "messages_with", lambda *a: through.append(1) or plain(*a))
     assert [found(query, **options) for query, options in asked] == before and len(through) == len(asked)
+    assert "m6" in found("\x00") and len(through) == len(asked)
 
 
 @pytest.mark.parametrize("table", ["message_search_words", "main.message_search_words", "message_search_words_state"])
