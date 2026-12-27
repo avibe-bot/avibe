@@ -153,6 +153,12 @@ def reads_the_final_message(conn: Connection, run_ids: list[str]) -> list[str]:
     return _without_address(conn, run_ids, 'id')
 
 
+def posted(conn: Connection, run_ids: list[str]) -> bool:
+    """Whether one of these Runs was told to post its result (``post_to``, ``deliver_key``). Every Run has a place it would go to."""
+    return conn.exec_driver_sql("SELECT 1 FROM json_each(?) d CROSS JOIN agent_runs r ON r.id = d.value "
+                                "WHERE coalesce(r.post_to, '') || coalesce(r.deliver_key, '') <> '' LIMIT 1", (json.dumps(run_ids),)).scalar() is not None
+
+
 def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]:
     runs = conn.exec_driver_sql(
         "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "

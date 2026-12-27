@@ -1485,13 +1485,17 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
-    def _a_script_reads_it(self, context: MessageContext) -> bool:
+    def _who_waits_for_the_end(self, context: MessageContext) -> tuple[bool, bool]:
+        """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs: a context
+        can be older than its Turn, and one Turn can hold several of them."""
         from storage import turn_speech
         from storage.db import get_cached_sqlite_engine
 
         runs = list(dict.fromkeys([*_owned_agent_run_ids(context.platform_specific or {}), *self._durable_accepted_agent_run_ids(context)]))
+        if not runs:
+            return False, False
         with get_cached_sqlite_engine().connect() as conn:
-            return bool(runs and turn_speech.reads_the_final_message(conn, runs))
+            return turn_speech.posted(conn, runs), bool(turn_speech.reads_the_final_message(conn, runs))
 
     def _record_suppressed_run_message(
         self,
@@ -3222,9 +3226,18 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        # What a Task was told to post somewhere is its final message, whatever its Session does.
-        marked = (context.platform_specific or {}).get('speaks_by_send') is True and not (context.platform_specific or {}).get('posts_final')
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
+        another_program = posted = a_script_reads_it = False
+        if marked and not is_error and canonical_type in {'result', 'output'}:
+            from core.caller_context import caller_context_from_platform_payload
+
+            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+            another_program = bool(caller) and caller.backend not in (None, 'vibey')
+        if speech_end and another_program:
+            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context)
+        if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
+            marked = speech_end = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
@@ -3234,17 +3247,14 @@ class ConsolidatedMessageDispatcher:
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
         if unheard:
-            from core.caller_context import caller_context_from_platform_payload
-
-            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
-            if text and text.strip() and not is_error and caller and caller.backend not in (None, 'vibey'):
+            if text and text.strip() and another_program:
                 # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
                 unseen = copy.copy(context)
                 unseen.platform_specific = {**context.platform_specific, 'suppress_delivery': True}
                 key = output_semantics.idempotency_key
                 kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
-                if speech_end and await asyncio.to_thread(self._a_script_reads_it, context):
+                if speech_end and a_script_reads_it:
                     for_a_script = text
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:

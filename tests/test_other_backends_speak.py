@@ -435,14 +435,16 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
         row = store.get_delivery(conn, chat.wakes[-1]['id'])
         conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
                              "VALUES ('run_script', 'agent_run', 'running', ?, ?, 'cli', ?, ?, '{}')", (chat.sid, row['id'], now, now))
+        if posts:
+            conn.exec_driver_sql("UPDATE agent_runs SET post_to='channel' WHERE id='run_script'")
         store.claim_start_batch(conn, turn_id='turn_script', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
         assert accept(conn, 'turn_script') and turn_speech.marked(conn, 'turn_script')
     h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
     context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
-                                     task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_script'],
+                                     task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_of_a_letter', 'run_script'],
                                      # Every Run has a place its result would go to; only one that was told to posts it there.
-                                     delivery_override={'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'}, **({'posts_final': True} if posts else {}))
+                                     delivery_override={'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'})
     before = said(chat)
     await h.controller.emit_agent_message(context, 'result', 'It is up.', output=terminal_turn_output())
     assert said(chat)[len(before):] == ([('agent', 'It is up.')] if posts else [])
