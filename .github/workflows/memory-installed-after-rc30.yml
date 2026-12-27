@@ -1,4 +1,4 @@
-name: Installed row verification (PR 6624)
+name: Installed memo verification (fix/checkpoint-memo-selection)
 
 on:
   push:
@@ -12,23 +12,22 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Construct the merge on the hosted runner from these exact parents.
-  # The generated PR merge ref can lag the current master tip.
-  PR_NUMBER: '6624'
+  # Standalone backend PR fix/checkpoint-memo-selection with sole parent MASTER_BASE_SHA (not a merge).
+  # Update PR_HEAD_SHA before pushing.
   MASTER_BASE_SHA: '098492fd96989a1611e6d672520d4a32397097d0'
-  PR_HEAD_SHA: 'c6f7617cf84d46ab064b6cc0e333f7c2abff4c22'
-  # Identical pretend version for both candidate merge and clean master control wheels.
+  PR_HEAD_SHA: '023fd02036650088ced3299e92017bb5c1813231'
+  # Identical pretend version for both candidate head and clean master base control wheels.
   PRETEND_VERSION: '3.2.15rc32'
   RC31_TAG: 'gh-v3.2.15rc31'
   RC31_WHEEL: 'avibe_os-3.2.15rc31-py3-none-any.whl'
   RC31_SHA256: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae'
 
 jobs:
-  build-wheels:
-    name: Build candidate and master control wheels
+  memo:
+    name: Installed memo walk (rc31 vs candidate vs master)
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
@@ -46,15 +45,20 @@ jobs:
           done
           test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
 
-      - name: Checkout pinned master for local merge
+      - name: Checkout scratch scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ env.MASTER_BASE_SHA }}
-          path: candidate-src
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Checkout clean master control
+      - name: Checkout standalone PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.PR_HEAD_SHA }}
+          path: candidate-src
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout clean master base control
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ env.MASTER_BASE_SHA }}
@@ -62,27 +66,28 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify merge commit parents and clean master base
+      - name: Verify standalone head single parent and clean master base
         run: |
           set -euo pipefail
-          (cd candidate-src && test "$(git rev-parse HEAD)" = "$MASTER_BASE_SHA" && git -c user.name='Local test' -c user.email='test@example.invalid' merge --no-ff --no-edit "$PR_HEAD_SHA")
+          test "$(git -C candidate-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C candidate-src status --porcelain)"
           parents="$(git -C candidate-src show -s --format='%P' HEAD)"
-          expected_parents="${MASTER_BASE_SHA} ${PR_HEAD_SHA}"
-          if [[ "$parents" != "$expected_parents" ]]; then
-            echo "::error::PR #$PR_NUMBER merge commit parents mismatch: got '$parents', expected '$expected_parents'" >&2
+          if [[ "$parents" != "$MASTER_BASE_SHA" ]]; then
+            echo "::error::PR head must be a non-merge commit with sole parent $MASTER_BASE_SHA (got: '$parents')" >&2
             exit 1
           fi
           first_parent="$(git -C candidate-src rev-parse --verify HEAD^1)"
-          second_parent="$(git -C candidate-src rev-parse --verify HEAD^2)"
           test "$first_parent" = "$MASTER_BASE_SHA"
-          test "$second_parent" = "$PR_HEAD_SHA"
+          if git -C candidate-src rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "::error::PR head must not be a merge commit" >&2
+            exit 1
+          fi
 
           test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
           test "$(git -C master-src rev-parse HEAD)" = "$first_parent"
           test -z "$(git -C master-src status --porcelain)"
 
-          git -C candidate-src rev-parse HEAD 'HEAD^{tree}' HEAD^1 HEAD^2
+          git -C candidate-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
           git -C master-src rev-parse HEAD 'HEAD^{tree}'
 
       - name: Set up Python
@@ -127,7 +132,7 @@ jobs:
           (cd candidate-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/candidate")
           (cd master-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/master")
 
-      - name: Fetch published rc31 wheel and record wheel checksums
+      - name: Fetch published rc31 wheel, verify checksums, and clear source trees
         run: |
           set -euo pipefail
           curl --fail --location --retry 2 \
@@ -157,48 +162,8 @@ jobs:
             cat SHA256SUMS
           )
 
-      - name: Upload wheels for downstream walk jobs (1 day max)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: row-wheels
-          path: ${{ runner.temp }}/wheels
-          if-no-files-found: error
-          retention-days: 1
-
-  walk:
-    name: Installed walk (${{ matrix.script }})
-    needs: [build-wheels]
-    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        script: [interrupt, wordtime, during]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Checkout scratch scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download built and published wheels
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        with:
-          name: row-wheels
-          path: ${{ runner.temp }}/wheels
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Install pinned uv
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          # Remove built source trees before installing and exercising wheels.
+          rm -rf "$GITHUB_WORKSPACE/candidate-src" "$GITHUB_WORKSPACE/master-src"
 
       - name: Install rc31, candidate, and master control wheels into independent paths
         working-directory: ${{ runner.temp }}
@@ -276,13 +241,11 @@ jobs:
           PY
           done
 
-      - name: Run installed walk script outside checkout
+      - name: Run installed memo script outside checkout
         working-directory: ${{ runner.temp }}
-        env:
-          SCRIPT_NAME: ${{ matrix.script }}
         run: |
           set -euo pipefail
-          script_path="$GITHUB_WORKSPACE/scripts/${SCRIPT_NAME}.py"
+          script_path="$GITHUB_WORKSPACE/scripts/memo.py"
           rc31_py="$RUNNER_TEMP/rc31/bin/python"
           candidate_py="$RUNNER_TEMP/candidate/bin/python"
           master_py="$RUNNER_TEMP/master/bin/python"
@@ -298,11 +261,11 @@ jobs:
 
           python3 -I "$script_path" "$rc31_py" "$candidate_py" "$master_py"
 
-  deputy-tests:
-    name: Deputy and checkpoint tests against merge source
+  focused-tests:
+    name: Red-before and green-after focused tests
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -320,57 +283,52 @@ jobs:
           done
           test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
 
-      - name: Checkout scratch deputy tests
+      - name: Checkout standalone PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          path: scratch-src
+          ref: ${{ env.PR_HEAD_SHA }}
+          path: head-src
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: Checkout pinned master for local merge
+      - name: Checkout clean master base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ env.MASTER_BASE_SHA }}
-          path: merge-src
-          fetch-depth: 0
+          path: base-src
+          fetch-depth: 1
           persist-credentials: false
 
-      - name: Verify merge commit parents before copying deputy tests
+      - name: Verify standalone head single parent and clean base
         run: |
           set -euo pipefail
-          (cd merge-src && test "$(git rev-parse HEAD)" = "$MASTER_BASE_SHA" && git -c user.name='Local test' -c user.email='test@example.invalid' merge --no-ff --no-edit "$PR_HEAD_SHA")
-          test -z "$(git -C merge-src status --porcelain)"
-          parents="$(git -C merge-src show -s --format='%P' HEAD)"
-          expected_parents="${MASTER_BASE_SHA} ${PR_HEAD_SHA}"
-          if [[ "$parents" != "$expected_parents" ]]; then
-            echo "::error::PR #$PR_NUMBER merge commit parents mismatch: got '$parents', expected '$expected_parents'" >&2
+          test "$(git -C head-src rev-parse HEAD)" = "$PR_HEAD_SHA"
+          test -z "$(git -C head-src status --porcelain)"
+          parents="$(git -C head-src show -s --format='%P' HEAD)"
+          if [[ "$parents" != "$MASTER_BASE_SHA" ]]; then
+            echo "::error::PR head must be a non-merge commit with sole parent $MASTER_BASE_SHA (got: '$parents')" >&2
             exit 1
           fi
-          test "$(git -C merge-src rev-parse --verify HEAD^1)" = "$MASTER_BASE_SHA"
-          test "$(git -C merge-src rev-parse --verify HEAD^2)" = "$PR_HEAD_SHA"
-          git -C merge-src rev-parse HEAD 'HEAD^{tree}' HEAD^1 HEAD^2
-
-      - name: Copy scratch deputy tests and prepare UI asset placeholder
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          deputy_tests=( "$GITHUB_WORKSPACE/scratch-src/scripts/deputy"/test_zz_*.py )
-          if (( ${#deputy_tests[@]} == 0 )); then
-            echo "::error::No test_zz_*.py files found under scratch scripts/deputy" >&2
+          first_parent="$(git -C head-src rev-parse --verify HEAD^1)"
+          test "$first_parent" = "$MASTER_BASE_SHA"
+          if git -C head-src rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "::error::PR head must not be a merge commit" >&2
             exit 1
           fi
-          for src_test in "${deputy_tests[@]}"; do
-            dest_test="$GITHUB_WORKSPACE/merge-src/tests/$(basename "$src_test")"
-            if [[ -e "$dest_test" ]]; then
-              echo "::error::Refusing to overwrite existing merge test file: $dest_test" >&2
-              exit 1
-            fi
-            cp "$src_test" "$dest_test"
-          done
-          test -f "$GITHUB_WORKSPACE/merge-src/tests/test_vibey_checkpoint_beside_chat.py"
-          test -f "$GITHUB_WORKSPACE/merge-src/scripts/ci_loopback_only.sh"
 
-          mkdir -p "$GITHUB_WORKSPACE/merge-src/ui/dist"
-          printf '%s\n' '<!doctype html><html><body></body></html>' > "$GITHUB_WORKSPACE/merge-src/ui/dist/index.html"
+          test "$(git -C base-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
+          test "$(git -C base-src rev-parse HEAD)" = "$first_parent"
+          test -z "$(git -C base-src status --porcelain)"
+
+          test -f head-src/tests/agent_core/agent/test_context.py
+          test -f head-src/tests/agent_core/agent/test_compaction.py
+          test -f head-src/tests/test_vibey_agent_context.py
+          test -f head-src/scripts/ci_loopback_only.sh
+          test -f base-src/tests/agent_core/agent/test_context.py
+          test -f base-src/scripts/ci_loopback_only.sh
+
+          git -C head-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
+          git -C base-src rev-parse HEAD 'HEAD^{tree}'
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -382,49 +340,145 @@ jobs:
           set -euo pipefail
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
-      - name: Install merge source and test dependencies via uv (as CI)
-        working-directory: merge-src
+      - name: Install clean base and PR head sources via uv (as CI)
         run: |
           set -euo pipefail
-          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
-          uv venv --python "$(command -v python3)" "$RUNNER_TEMP/merge-test-venv"
-          venv_py="$RUNNER_TEMP/merge-test-venv/bin/python"
-          uv pip install --python "$venv_py" --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev hatchling hatch-vcs tomlkit editables
-          "$venv_py" - <<'PY'
-          import os
+          base_python="$(command -v python3)"
+          for side in base head; do
+            src="$GITHUB_WORKSPACE/${side}-src"
+            mkdir -p "$src/ui/dist"
+            printf '%s\n' '<!doctype html><html><body></body></html>' > "$src/ui/dist/index.html"
+
+            (
+              cd "$src"
+              uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/${side}-dev-constraints.txt"
+              uv venv --python "$base_python" "$RUNNER_TEMP/${side}-test-venv"
+              venv_py="$RUNNER_TEMP/${side}-test-venv/bin/python"
+              uv pip install --python "$venv_py" --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/${side}-dev-constraints.txt" -e . --group dev hatchling hatch-vcs tomlkit editables
+              "$venv_py" - "$src" <<'PY'
+          import sys
           from pathlib import Path
 
           import core
           import storage
           import vibe
 
-          merge_root = (Path(os.environ["GITHUB_WORKSPACE"]) / "merge-src").resolve()
+          src_root = Path(sys.argv[1]).resolve()
           for package in (vibe, core, storage):
               pkg_path = Path(package.__file__).resolve()
-              assert pkg_path.is_relative_to(merge_root), (package.__name__, pkg_path, merge_root)
+              assert pkg_path.is_relative_to(src_root), (package.__name__, pkg_path, src_root)
           PY
+            )
+          done
 
-      - name: Run deputy and checkpoint tests with isolated home
-        working-directory: merge-src
+      - name: Red-before (copied head test_context.py must fail assertion on clean base)
+        working-directory: base-src
+        env:
+          TARGET_TEST: 'test_untouched_memo_with_empty_and_trailing_space_messages_round_trips'
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          venv_bin="$RUNNER_TEMP/merge-test-venv/bin"
-          venv_py="$venv_bin/python"
-          test_files=( "tests/test_vibey_checkpoint_beside_chat.py" )
-          for f in tests/test_zz_*.py; do
-            test_files+=( "$f" )
-          done
-          if (( ${#test_files[@]} < 2 )); then
-            echo "::error::Expected test_vibey_checkpoint_beside_chat.py plus at least one tests/test_zz_*.py" >&2
+          cp "$GITHUB_WORKSPACE/head-src/tests/agent_core/agent/test_context.py" \
+            "$GITHUB_WORKSPACE/base-src/tests/agent_core/agent/test_context.py"
+
+          changed="$(git status --porcelain)"
+          if [[ "$changed" != " M tests/agent_core/agent/test_context.py" ]]; then
+            echo "::error::Expected clean base with only tests/agent_core/agent/test_context.py modified (got: '$changed')" >&2
             exit 1
           fi
+
+          venv_bin="$RUNNER_TEMP/base-test-venv/bin"
+          venv_py="$venv_bin/python"
+          xml_path="$RUNNER_TEMP/red-before.xml"
+          rm -f "$xml_path"
+          iso_root="$RUNNER_TEMP/red-before-home"
+          mkdir -p "$iso_root"/{home,avibe,work,tmp,config,cache,state,data,vault,codex,claude}
+
+          set +e
+          (
+            export PATH="$venv_bin:$PATH"
+            export HOME="$iso_root/home"
+            export AVIBE_HOME="$iso_root/avibe"
+            export AGENT_DEFAULT_CWD="$iso_root/work"
+            export TMPDIR="$iso_root/tmp"
+            export XDG_CONFIG_HOME="$iso_root/config"
+            export XDG_CACHE_HOME="$iso_root/cache"
+            export XDG_STATE_HOME="$iso_root/state"
+            export XDG_DATA_HOME="$iso_root/data"
+            export AVAULT_HOME="$iso_root/vault"
+            export AVAULT_STORE="file"
+            export CODEX_HOME="$iso_root/codex"
+            export CLAUDE_CONFIG_DIR="$iso_root/claude"
+            export PYTHONNOUSERSITE="1"
+            export VIBE_SHOW_RUNTIME_OFFLINE="1"
+            export VIBE_INSTALL_SKIP_ASKILL="1"
+            export VIBE_ASKILL_AUTO_UPDATE="0"
+            export NO_PROXY="127.0.0.1,localhost"
+            bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" \
+              tests/agent_core/agent/test_context.py -k "$TARGET_TEST"
+          )
+          pytest_rc=$?
+          set -e
+
+          python3 -I - "$xml_path" "$TARGET_TEST" "$pytest_rc" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_path = Path(sys.argv[1])
+          target = sys.argv[2]
+          rc = int(sys.argv[3])
+
+          assert rc == 1, f"expected pytest ExitCode.TESTS_FAILED (1), got {rc}"
+          assert xml_path.is_file(), f"missing junit xml: {xml_path}"
+
+          root = ET.parse(xml_path).getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          assert suites, "no testsuite element in junit xml"
+          for suite in suites:
+              assert int(suite.attrib.get("errors", "0")) == 0, suite.attrib
+              assert int(suite.attrib.get("skipped", "0")) == 0, suite.attrib
+
+          cases = root.findall(".//testcase")
+          assert cases, f"no testcase recorded for {target}"
+          for case in cases:
+              name = case.attrib.get("name", "")
+              assert name == target or name.startswith(f"{target}["), f"unexpected testcase: {name!r}"
+              assert case.find("error") is None, f"unexpected error in {name}"
+              assert case.find("skipped") is None, f"unexpected skip in {name}"
+              failures = case.findall("failure")
+              assert len(failures) == 1, f"expected 1 failure in {name}, got {len(failures)}"
+              message = (failures[0].attrib.get("message") or "").strip()
+              detail = failures[0].text or ""
+              assert 'assert memo.read(content) == memo.checked' in detail, 'unexpected failed assertion'
+              assert 'assert None == frozenset' in detail, 'expected rejected untouched list'
+              first_line = message.splitlines()[0]
+              print(f"verified red-before assertion failure: {name} -> {first_line}")
+          PY
+
+      - name: Green-after (focused tests on PR head with isolated home)
+        working-directory: head-src
+        env:
+          TARGET_TEST: 'test_untouched_memo_with_empty_and_trailing_space_messages_round_trips'
+        run: |
+          set -euo pipefail
+          venv_bin="$RUNNER_TEMP/head-test-venv/bin"
+          venv_py="$venv_bin/python"
+          junit_dir="$RUNNER_TEMP/green-after-junit"
+          mkdir -p "$junit_dir"
+
+          test_files=(
+            "tests/agent_core/agent/test_context.py"
+            "tests/agent_core/agent/test_compaction.py"
+            "tests/test_vibey_agent_context.py"
+          )
 
           failed=0
           for idx in "${!test_files[@]}"; do
             f="${test_files[$idx]}"
+            xml_path="$junit_dir/${idx}.xml"
+            rm -f "$xml_path"
             echo "=== Running $f ==="
-            iso_root="$RUNNER_TEMP/deputy-home/$idx"
+            iso_root="$RUNNER_TEMP/green-after-home/$idx"
             mkdir -p "$iso_root"/{home,avibe,work,tmp,config,cache,state,data,vault,codex,claude}
             if ! (
               export PATH="$venv_bin:$PATH"
@@ -437,7 +491,6 @@ jobs:
               export XDG_STATE_HOME="$iso_root/state"
               export XDG_DATA_HOME="$iso_root/data"
               export AVAULT_HOME="$iso_root/vault"
-              export MANY=16
               export AVAULT_STORE="file"
               export CODEX_HOME="$iso_root/codex"
               export CLAUDE_CONFIG_DIR="$iso_root/claude"
@@ -446,9 +499,33 @@ jobs:
               export VIBE_INSTALL_SKIP_ASKILL="1"
               export VIBE_ASKILL_AUTO_UPDATE="0"
               export NO_PROXY="127.0.0.1,localhost"
-              bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" "$f"
+              bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" -o junit_family=xunit2 --junitxml="$xml_path" "$f"
             ); then
               failed=1
+            elif [[ "$f" == "tests/agent_core/agent/test_context.py" ]]; then
+              python3 -I - "$xml_path" "$TARGET_TEST" <<'PY' || failed=1
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_path = Path(sys.argv[1])
+          target = sys.argv[2]
+          assert xml_path.is_file(), f"missing junit xml: {xml_path}"
+          root = ET.parse(xml_path).getroot()
+          matched = [
+              case
+              for case in root.findall(".//testcase")
+              if case.attrib.get("name", "") == target
+              or case.attrib.get("name", "").startswith(f"{target}[")
+          ]
+          assert matched, f"{target} did not execute in green-after test_context.py"
+          for case in matched:
+              name = case.attrib.get("name", "")
+              assert case.find("failure") is None, f"{name} failed"
+              assert case.find("error") is None, f"{name} errored"
+              assert case.find("skipped") is None, f"{name} was skipped"
+              print(f"verified green-after pass: {name}")
+          PY
             fi
           done
           exit "$failed"
