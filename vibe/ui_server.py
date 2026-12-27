@@ -363,7 +363,8 @@ class _UIApp(CompatApp):
         if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
             ring = self.mail_ring
             if ring is not None and await ring.accept(scope):
-                await send({"type": "http.response.start", "status": 204, "headers": []})
+                # The end of a chunked body may still be on its way, so nothing else may follow on this connection.
+                await send({"type": "http.response.start", "status": 204, "headers": [(b"connection", b"close")]})
                 await send({"type": "http.response.body", "body": b""})
                 return
         if scope["type"] == "websocket":

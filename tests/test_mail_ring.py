@@ -129,7 +129,7 @@ async def test_entry_to_controller_without_body_or_application_pool(paired, monk
                           {"headers": {"Host": "backend.test", "Connection": "close"}})]
         scope = _scope(token)
         await ui_server.app(scope, receive, send)
-        assert responses == [{"type": "http.response.start", "status": 204, "headers": []},
+        assert responses == [{"type": "http.response.start", "status": 204, "headers": [(b"connection", b"close")]},
                              {"type": "http.response.body", "body": b""}]
         assert not fallback
         await _until(lambda: sent)
