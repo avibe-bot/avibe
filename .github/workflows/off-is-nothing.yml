@@ -36,9 +36,15 @@ jobs:
             git archive "$commit" core modules storage vibe config | tar -x -C "$site"
             echo "$one is $commit"
           done
-          for one in old new; do
-            "$RUNNER_TEMP/$one/bin/python" way-back/off.py "$RUNNER_TEMP/$one" "$RUNNER_TEMP/$one" "$RUNNER_TEMP/work-$one" "$RUNNER_TEMP/$one.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          for one in old new; do for turn in 1 2; do
+            "$RUNNER_TEMP/$one/bin/python" way-back/off.py "$RUNNER_TEMP/$one" "$RUNNER_TEMP/$one" "$RUNNER_TEMP/work-$one-$turn" "$RUNNER_TEMP/$one$turn.json" | tee -a "$GITHUB_STEP_SUMMARY"
             [[ "${PIPESTATUS[0]}" == 0 ]]
+          done; done
+          bad=0
+          for pair in "old1 new1" "old2 new2" "old1 old2" "new1 new2"; do
+            set -- $pair
+            echo "== $1 against $2" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 way-back/off.py compare "$RUNNER_TEMP/$1.json" "$RUNNER_TEMP/$2.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            [[ "${PIPESTATUS[0]}" == 0 ]] || bad=1
           done
-          python3 way-back/off.py compare "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json" | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "${PIPESTATUS[0]}"
+          exit $bad

@@ -38,6 +38,12 @@ if sys.argv[1] == "compare":
     for name in old["tables"]:
         a, b = old["tables"][name], new["tables"][name]
         must(a == b, f"{name}: the same {len(a)} rows" + "".join(f"\n    {where(x, y)}" for x, y in zip(a, b) if x != y)[:3000])
+    for which, side in (("old", old), ("new", new)):
+        for before, after in zip(side["clock"], side["clock"][1:]):
+            if None not in (before[1], after[1]) and before[1] > after[1]:
+                print(f"    {which}, by the clock otherwise than in the memory: {before} / {after}")
+        receipt = next(n for n, row in enumerate(side["clock"]) if "ended without writing back" in row[4])
+        print(f"    {which}, around the receipt by the clock: " + " | ".join(str(row) for row in side["clock"][max(0, receipt - 2):receipt + 3]))
     for name in old["pages"]:
         must(old["pages"][name] == new["pages"][name], f"the page reads the same: {name}" + ("" if old["pages"][name] == new["pages"][name] else f"\n    old {json.dumps(old['pages'][name])[:900]}\n    new {json.dumps(new['pages'][name])[:900]}"))
     must(old["numbers"] == new["numbers"] == 0, f"no message of an ordinary chat has a number: {old['numbers']}, {new['numbers']}")
@@ -176,11 +182,12 @@ def main():
         "pages": {name: json.loads(plain(json.dumps({"messages": page(one), "unread": api(f"sessions/{one}/bootstrap")["unread_count"]}, sort_keys=True, ensure_ascii=False)))
                   for name, one in chats.items()},
         "tables": {name: [plain(json.dumps(row, ensure_ascii=False)) for row in rows(sql, *[ids] * sql.count("?"))] for name, sql in {
-            "messages": "SELECT session_id, author, type, source, content_text, content_json, metadata_json, context_seq FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at, rowid",
+            "messages": "SELECT session_id, author, type, source, content_text, content_json, metadata_json, context_seq FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), context_seq IS NULL, context_seq, created_at, rowid",
             "letters": "SELECT sender_session_id, receiver_session_id, wished, held_state, reply_wanted, answers FROM agent_messages WHERE receiver_session_id IN (SELECT value FROM json_each(?)) ORDER BY number",
             "turns": "SELECT session_id, state, terminal_outcome, start_receipt_outcome, settled_by FROM session_turns WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
             "runs": "SELECT session_id, run_type, status, source_kind, result_text FROM agent_runs WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
         }.items()},
+        "clock": [list(row) for row in rows("SELECT created_at, context_seq, author, type, substr(content_text, 1, 40) FROM messages WHERE session_id=? ORDER BY created_at, rowid", chat)],
         "numbers": rows("SELECT count(*) FROM agent_messages WHERE room_message_id IS NOT NULL AND receiver_session_id IN (SELECT value FROM json_each(?))", ids)[0][0],
         "run": plain(run.stdout + run.stderr),
         "key": subprocess.run([f"{NEW}/bin/vibe", "bot", "speaking", "+every"], env=env(NEW), cwd=WORK, capture_output=True, text=True, timeout=60).stdout,
