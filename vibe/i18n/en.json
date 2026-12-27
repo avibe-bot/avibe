@@ -329,8 +329,8 @@
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
     "agentInitiatedContinuation": "Agent-initiated continuation",
-    "idleOwesAnswer": "{who} is idle, your {number} has no answer.",
-    "idleOwesWork": "{who} is idle, the work you gave it has no answer.",
+    "idleOwesAnswer": "It is idle now and has not answered the message from here.",
+    "idleOwesWork": "It is idle now and has not answered the work given to it here.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
