@@ -300,13 +300,6 @@ def of_a_shell(conn: Connection, session_id: str) -> str | None:
     return turn['id'] if turn and turn['backend'] != 'vibey' and turn['state'] == 'active' and marked(conn, turn['id']) else None
 
 
-def carry_on(conn: Connection, turn_id: str, speaks: bool) -> None:
-    """A Turn its program has begun by itself goes on with the prompt and the shell of the one before, whatever the switch says
-    by now. No input stands above it, so no news either."""
-    conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
-        terminal_evidence_json='{"speaks_by_send":true}' if speaks else '{}'))
-
-
 def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
     """Whether the texts of this Turn are read for a slip: it is on, and the prompt this Turn really has asks for one.
 

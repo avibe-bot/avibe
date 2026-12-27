@@ -16,7 +16,7 @@ import pytest
 
 import vibe.cli as cli
 
-from tests.cli_control_support import send_existing  # noqa: E402
+from tests.send_existing import send_existing  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
 from storage.importer import ensure_sqlite_state

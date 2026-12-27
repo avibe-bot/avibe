@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from storage.importer import ensure_sqlite_state
 from vibe import cli
-from tests.cli_control_support import send_existing
+from tests.send_existing import send_existing
 from tests.cli_control_support import lent
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
