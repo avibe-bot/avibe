@@ -1328,8 +1328,10 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     if (!searchParams.has('agent')) return;
     const next = new URLSearchParams(searchParams);
     next.delete('agent');
+    // The name alone held this page open (`AgentsRoute`): a bare `/agents` is 智能.
+    if (hidePartners && !next.has('tab')) next.set('tab', 'definitions');
     setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
+  }, [hidePartners, searchParams, setSearchParams]);
 
   const selectAgent = useCallback(
     async (name: string, openDetail = false, auto = false) => {
