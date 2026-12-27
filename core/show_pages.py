@@ -1454,7 +1454,11 @@ class ShowPageStore:
                 {"session_id": session_id, "scope_id": scope_id, "event": "created"},
             )
         except Exception:
-            logger.debug("show_pages: failed to publish session promotion for %s", session_id, exc_info=True)
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "show_pages: failed to publish session promotion for %s", session_id, exc_info=True
+            )
 
     def ensure(
         self,

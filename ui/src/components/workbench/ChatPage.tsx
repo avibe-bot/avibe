@@ -5480,10 +5480,22 @@ export const ChatPage: React.FC = () => {
         setPendingTopicSending(pendingId, false);
         if (!stillHere()) {
           // User already left for Inbox, another route, or another chat after pressing Send:
-          // never pull them back; finish the begun submission directly (like NewTopicPage's
-          // continueAfterUnmount) and fall back to durable draft recovery if the POST fails.
+          // never pull them back; finish the begun submission with the standard client_message_id
+          // + unacknowledged-send record (lib/unacknowledgedSends) so lost responses never duplicate.
           const ready = (uploadedAttachments ?? []).filter((a) => a.status === 'ready');
           const refs = references ?? [];
+          const readyDrafts: SessionDraftAttachment[] = ready
+            .filter((item) => item.token && item.url)
+            .map((item) => ({
+              token: item.token,
+              name: item.name,
+              mime: item.mime,
+              size: item.size,
+              kind: item.kind,
+              url: item.url,
+              ...(typeof item.width === 'number' ? { width: item.width } : {}),
+              ...(typeof item.height === 'number' ? { height: item.height } : {}),
+            }));
           const content =
             ready.length > 0 || refs.length > 0
               ? {
@@ -5505,6 +5517,20 @@ export const ChatPage: React.FC = () => {
                   ...(refs.length > 0 ? { references: refs } : {}),
                 }
               : undefined;
+          const clientId = newClientMessageId();
+          const sentMetadata = {
+            ...(metadata ?? {}),
+            ...clientMessageMetadata(clientId),
+          };
+          const keepUntilAnswered = metadata?.input !== 'voice';
+          if (keepUntilAnswered) {
+            rememberSend({
+              sessionId: created.id,
+              clientId,
+              text,
+              attachments: readyDrafts,
+            });
+          }
           try {
             const response = await apiFetch(`/api/sessions/${encodeURIComponent(created.id)}/messages`, {
               method: 'POST',
@@ -5512,18 +5538,34 @@ export const ChatPage: React.FC = () => {
               body: JSON.stringify({
                 text,
                 ...(content ? { content } : {}),
-                ...(metadata ? { metadata } : {}),
+                metadata: sentMetadata,
               }),
             });
             if (response.ok) {
+              if (keepUntilAnswered) settleSend(created.id, clientId);
               if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
                 api.cacheSessionDraft(created.id, liveNextDraft);
                 void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
               }
               return true;
             }
+            if (response.status >= 500) {
+              // 5xx/proxy error: acceptance unknown; leave unacknowledged-send record active.
+              if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
+                api.cacheSessionDraft(created.id, liveNextDraft);
+                void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+              }
+              return false;
+            }
+            if (keepUntilAnswered) settleSend(created.id, clientId);
           } catch {
-            // Fall through to durable draft + attachment recovery below.
+            // Network/response error: leave the unacknowledged-send record active so reopening
+            // reconciles against server history by clientId without risking a duplicate send.
+            if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
+              api.cacheSessionDraft(created.id, liveNextDraft);
+              void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+            }
+            return false;
           }
           const recovered = liveNextDraft.trim().length > 0
             ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
@@ -5630,9 +5672,14 @@ export const ChatPage: React.FC = () => {
     if (!queued || !sessionId || queued.sessionId !== sessionId || !writable) return;
     pendingImmediateSendRef.current = null;
     const persistFailedDeferredSubmission = () => {
-      if (queued.text.trim().length > 0 && !(api.getCachedSessionDraft(queued.sessionId) ?? '').trim()) {
-        api.cacheSessionDraft(queued.sessionId, queued.text);
-        void api.setSessionDraft(queued.sessionId, queued.text).catch(() => undefined);
+      if (queued.text.trim().length > 0) {
+        const existing = (api.getCachedSessionDraft(queued.sessionId) ?? '').trim();
+        const combined =
+          existing && existing !== queued.text.trim()
+            ? `${queued.text}\n\n${existing}`
+            : queued.text;
+        api.cacheSessionDraft(queued.sessionId, combined);
+        void api.setSessionDraft(queued.sessionId, combined).catch(() => undefined);
       }
       const readyDrafts: SessionDraftAttachment[] = (queued.attachments ?? [])
         .filter((item) => item.token && item.url)

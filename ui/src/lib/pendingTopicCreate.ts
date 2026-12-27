@@ -285,6 +285,15 @@ export function peekAdoptedSession(sessionId: string | undefined | null): Workbe
 
 export function clearAdoptedSession(sessionId: string): void {
   adoptedSessionBySessionId.delete(sessionId);
+  const pendingId = adoptedKeyBySessionId.get(sessionId);
+  if (pendingId) {
+    const entry = entries.get(pendingId);
+    if (entry && entry.adopted && !entry.sending) {
+      entry.stagedFiles = [];
+      entry.hasStagedFiles = false;
+      entries.delete(pendingId);
+    }
+  }
 }
 
 let pendingVoiceReader: (() => string[]) | null = null;
@@ -412,13 +421,16 @@ function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSessi
   }
   if (entry.stagedFiles.length > 0) {
     const files = [...entry.stagedFiles];
+    entry.stagedFiles = [];
+    entry.hasStagedFiles = false;
     const startEpoch = entry.epoch;
     void (async () => {
       const uploaded: SessionDraftAttachment[] = [];
-      for (const file of files) {
+      for (let idx = 0; idx < files.length; idx += 1) {
+        const file = files[idx];
         if (readerEpoch !== startEpoch) return;
         try {
-          const json = await uploadWorkbenchAttachment(session.id, file);
+          const json = await uploadWorkbenchAttachment(session.id, file, `abandoned-${entry.id}-${idx}`);
           if (readerEpoch !== startEpoch) return;
           uploaded.push({
             token: json.token,
@@ -578,6 +590,8 @@ export function markPendingTopicAdopted(pendingId: string, updatedSession?: Work
   const entry = entries.get(pendingId);
   if (!entry) return;
   entry.adopted = true;
+  entry.stagedFiles = [];
+  entry.hasStagedFiles = false;
   if (updatedSession) {
     entry.session = updatedSession;
     adoptedSessionBySessionId.set(updatedSession.id, updatedSession);
