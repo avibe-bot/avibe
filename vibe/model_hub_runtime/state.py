@@ -1019,9 +1019,9 @@ class EngineStateStore:
             if self._credential_metadata_refusal(message):
                 raise
             code = "credential_missing" if message == "credential is unavailable" else "credential_damaged"
-            self._raise_credential_read_failure(code, exc)
+            self._raise_credential_read_failure(code, credential_ref, exc)
         except OSError as exc:
-            self._raise_credential_read_failure("credential_damaged", exc)
+            self._raise_credential_read_failure("credential_damaged", credential_ref, exc)
 
     def credential_metadata_if_present(
         self,
@@ -1312,15 +1312,20 @@ class EngineStateStore:
     @staticmethod
     def _raise_credential_read_failure(
         code: str,
+        credential_ref: str,
         error: BaseException | None = None,
         *,
         error_label: str | None = None,
     ) -> NoReturn:
-        fields = [f"code={code}", f"error={error_label or (type(error).__name__ if error is not None else 'unknown')}"]
+        fields = [
+            f"cred={credential_ref}",
+            f"code={code}",
+            f"error={error_label or (type(error).__name__ if error is not None else 'unknown')}",
+        ]
         if error is not None and (detail := local_error_detail(error)):
             fields.append(f"os={detail}")
         logger.warning("Model Hub credential could not be read %s", " ".join(fields))
-        raise EngineCredentialStorageError("credential_unreadable", "credential is unavailable")
+        raise EngineCredentialStorageError("credential_unreadable", "credential is unavailable") from None
 
     def read_api_keys(self, refs: Sequence[str]) -> dict[str, str]:
         """Resolve one render's API keys together. OAuth grants never enter this batch."""
@@ -1334,7 +1339,7 @@ class EngineStateStore:
             if identity is None:
                 value = payload.get("value")
                 if not isinstance(value, str) or not value:
-                    self._raise_credential_read_failure("credential_damaged", error_label="CredentialRecord")
+                    self._raise_credential_read_failure("credential_damaged", ref, error_label="CredentialRecord")
                 values[ref] = value
                 continue
             key, generation = identity
@@ -1345,26 +1350,31 @@ class EngineStateStore:
                         or not isinstance(doc["envelope"], dict)):
                     raise ValueError
             except FileNotFoundError as exc:
-                self._raise_credential_read_failure("credential_missing", exc)
+                self._raise_credential_read_failure("credential_missing", ref, exc)
             except EngineStateError as exc:
                 code = "credential_missing" if str(exc) == "OAuth credential is unavailable" else "credential_damaged"
-                self._raise_credential_read_failure(code, exc)
+                self._raise_credential_read_failure(code, ref, exc)
             except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
-                self._raise_credential_read_failure("credential_damaged", exc)
+                self._raise_credential_read_failure("credential_damaged", ref, exc)
             pending[key] = ref, payload
             items.append({"key": key, "envelope": doc["envelope"]})
         if items:
+            pending_refs = ",".join(ref for ref, _payload in pending.values())
             try:
                 results = system_secrets._unseal(items)
             except Exception as exc:
-                self._raise_credential_read_failure(system_secrets._error_code(exc), exc)
+                self._raise_credential_read_failure(system_secrets._error_code(exc), pending_refs, exc)
             for result in results:
                 if not isinstance(result, dict) or not result.get("ok"):
                     code = str(result.get("code") or "avault_unavailable") if isinstance(result, dict) else "avault_unavailable"
-                    self._raise_credential_read_failure(code, error_label="AvaultResult")
+                    result_key = str(result.get("key")) if isinstance(result, dict) else ""
+                    result_ref = pending.get(result_key, (pending_refs, None))[0]
+                    self._raise_credential_read_failure(code, result_ref, error_label="AvaultResult")
+            failed_ref = pending_refs
             try:
                 for result in results:
                     ref, payload = pending.pop(result["key"])
+                    failed_ref = ref
                     value = result["plaintext_bytes"].decode("utf-8")
                     if not value:
                         raise ValueError
@@ -1375,7 +1385,7 @@ class EngineStateStore:
                 if pending:
                     raise ValueError
             except Exception as exc:
-                self._raise_credential_read_failure("credential_damaged", exc)
+                self._raise_credential_read_failure("credential_damaged", failed_ref, exc)
         return values
 
     def oauth_auth_name(self, credential_ref: str) -> str | None:

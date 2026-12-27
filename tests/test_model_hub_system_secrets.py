@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import stat
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -507,6 +508,7 @@ def test_read_api_key_reports_custody_read_failure_with_real_cause(
             custody.read_api_key(ref)
 
     assert error.value.reason == "credential_unreadable"
+    assert f"cred={ref}" in caplog.text
     assert f"code={code}" in caplog.text and "error=AvaultResult" in caplog.text
     assert secret not in caplog.text
 
@@ -521,9 +523,11 @@ def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_lo
         with pytest.raises(EngineCredentialStorageError) as error:
             custody.read_api_key(missing_ref)
     assert error.value.reason == "credential_unreadable"
+    assert f"cred={missing_ref}" in caplog.text
     assert "code=credential_missing" in caplog.text
     assert "sk-fixture-missing-envelope" not in caplog.text
     assert str(missing_envelope) not in caplog.text
+    assert str(missing_envelope) not in "".join(traceback.format_exception(error.value))
 
     damaged_ref = custody.store_api_key("sk-fixture-damaged-envelope")
     [damaged_envelope] = _envelopes().glob("*")
@@ -533,10 +537,12 @@ def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_lo
         with pytest.raises(EngineCredentialStorageError) as damaged:
             custody.read_api_key(damaged_ref)
     assert damaged.value.reason == "credential_unreadable"
+    assert f"cred={damaged_ref}" in caplog.text
     assert "code=credential_damaged" in caplog.text
     assert "error=JSONDecodeError" in caplog.text
     assert "sk-fixture-damaged-envelope" not in caplog.text
     assert str(damaged_envelope) not in caplog.text
+    assert str(damaged_envelope) not in "".join(traceback.format_exception(damaged.value))
 
     permission_ref = custody.store_api_key("sk-fixture-permission-envelope")
     permission_record = _record(custody, permission_ref)
@@ -553,6 +559,7 @@ def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_lo
         with pytest.raises(EngineCredentialStorageError) as denied:
             custody.read_api_key(permission_ref)
     assert denied.value.reason == "credential_unreadable"
+    assert f"cred={permission_ref}" in caplog.text
     assert "code=credential_damaged" in caplog.text
     assert "error=PermissionError" in caplog.text
     assert "sk-fixture-permission-envelope" not in caplog.text
@@ -827,6 +834,7 @@ def test_sync_sources_reports_missing_or_damaged_metadata_as_unreadable_credenti
             custody.sync_sources([_binding(ref)])
 
     assert error.value.reason == "credential_unreadable"
+    assert f"cred={ref}" in caplog.text
     assert f"code={code}" in caplog.text
     assert secret not in caplog.text
     assert str(metadata_path) not in caplog.text
@@ -855,6 +863,7 @@ def test_observe_source_reports_missing_metadata_as_unreadable_credential(
                     "custom", "https://api.example.test/v1", ref, ("openai_chat",),
                 ))
         assert error.value.reason == "credential_unreadable"
+        assert f"cred={ref}" in caplog.text
         assert "code=credential_missing" in caplog.text
         assert secret not in caplog.text
         assert str(metadata_path) not in caplog.text
@@ -884,6 +893,7 @@ def test_real_stopped_supervisor_lazy_start_keeps_unreadable_credential_error(
             with pytest.raises(EngineCredentialStorageError) as error:
                 asyncio.run(adapter.gateway_token())
         assert error.value.reason == "credential_unreadable"
+        assert f"cred={ref}" in caplog.text
         assert "code=credential_missing" in caplog.text
         assert supervisor._process is None
         assert secret not in caplog.text
@@ -957,6 +967,7 @@ def test_running_engine_reload_keeps_previous_projection_when_key_is_unreadable(
                     _binding(replacement_ref, source_id="src_second123", model_ids=("model-b",)),
                 ]))
         assert error.value.reason == "credential_unreadable"
+        assert f"cred={old_ref}" in caplog.text
         assert "code=credential_missing" in caplog.text
         assert store.list_sources() == previous
         assert supervisor._process is process
