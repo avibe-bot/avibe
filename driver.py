@@ -290,7 +290,6 @@ class Probe:
         self.sent = {}
         self.tasks = {}
         self.latency = {}
-        self.linked = ''
 
     async def request(self, path, payload=None):
         response = (await self.client.get(path) if payload is None
@@ -336,8 +335,6 @@ class Probe:
                 self.admitted.add(key)
             if (row.get('type') == 'result' and key in self.model.answers
                     and self.model.answers[key] in (row.get('text') or '')):
-                if key == 'linked':
-                    self.linked = row['text']
                 self.results.add(key)
                 self.latency[key] = ms(self.sent[key])
 
@@ -440,20 +437,14 @@ class Probe:
         await self.idle(sid)
         await self.until_answer(sid, 'linked')
         await self.idle(sid)
-        media = re.findall(r'/api/media/([a-zA-Z0-9_-]+)', self.linked)
-        report('linked_media', count=len(media), frozen=self.mount.stopped(), raw=self.linked.count('file://'),
-               shape=self.linked.count(']('), chars=len(self.linked))
-        if len(set(media)) != 2:
-            for delay in (0, .3, 1, 3):
-                await asyncio.sleep(delay)
-                replies = (await self.request(f'/api/sessions/{sid}/messages?limit=100'))['messages']
-                for row in replies:
-                    text = row.get('text') or ''
-                    if self.model.answers['linked'] in text:
-                        report('linked_recheck', ms=ms(self.sent['linked']), raw=text.count('file://'),
-                               media=text.count('/api/media/'), chars=len(text), shape=text.count(']('),
-                               result=row.get('type') == 'result', projected=bool(row.get('projection')))
-        require(self.mount.stopped() and len(set(media)) == 2)
+        # A live result can already contain the answer before the mirror has registered its files.
+        # Read the settled reply once, while the mount is still stopped.
+        replies = (await self.request(f'/api/sessions/{sid}/messages?limit=100'))['messages']
+        linked, = [row['text'] for row in replies if row.get('type') == 'result'
+                   and self.model.answers['linked'] in (row.get('text') or '')]
+        media = re.findall(r'/api/media/([a-zA-Z0-9_-]+)', linked)
+        report('linked_media', count=len(media), frozen=self.mount.stopped(), raw=linked.count('file://'))
+        require(self.mount.stopped() and len(set(media)) == 2 and 'file://' not in linked)
         stage('picture_chat')
         browser = await asyncio.create_subprocess_exec(
             os.environ['PROBE_NODE'], 'picture.mjs', str(self.client.base_url).rstrip('/'), sid,

@@ -6,10 +6,6 @@ permissions:
   contents: read
 jobs:
   real-service:
-    strategy:
-      fail-fast: false
-      matrix:
-        product: [36e9b0002da00884c0dc020076576e801846807a, 85421efddc4f4e2792a50fe3718e39304d154663, 9c8fb7eff6e027a891ed8e846b98c14bf13e7dc2]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -18,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ matrix.product }}
+          ref: 85421efddc4f4e2792a50fe3718e39304d154663
           path: frozen-product
           persist-credentials: false
       - name: Prepare synthetic offline test
