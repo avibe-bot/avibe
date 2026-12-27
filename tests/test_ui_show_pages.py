@@ -6712,20 +6712,33 @@ def test_show_annotation_words_and_selection_survive_replay(monkeypatch, tmp_pat
         url = "/show/ses123/__show/events"
         headers = {"Origin": origin, "Content-Type": "application/json", "X-Vibe-Show-Token": show_event_write_token("ses123")}
 
-    def post(comment, quote):
-        note = {"comment": comment, "anchor": {"kind": "text-range", "textQuote": quote}, "dispatch": False}
+    def page_anchor(half):
+        # The page clips element text and its context independently at UTF-16 offsets.
+        def cut(limit):
+            return "x" * (limit - 1) + half
+
+        return {
+            "kind": "text-range", "textQuote": "page" + half, "selector": "#node" + half,
+            "text": cut(320), "label": cut(80), "textBefore": cut(80), "textAfter": cut(80),
+            "element": {"text": cut(320), "nearbyText": cut(500), "nearbyElements": [
+                {"selector": "p", "text": cut(120), "label": cut(80)},
+            ]},
+        }
+
+    def post(comment, half):
+        note = {"comment": comment, "anchor": page_anchor(half), "dispatch": False}
         event = {"id": "show_evt_cut", "type": "human.annotation.created", "annotation": note}
         return client.post(url, base_url=origin, environ_base=_remote_peer(), headers=headers, content=json.dumps(event))
 
-    response = post("a\ud83db 😀", "page\ude00")
+    response = post("a\ude00b 😀", "\ud83d")
     assert response.status_code == 201
     event = response.get_json()["event"]
     assert event["payload"]["comment"] == "a�b 😀"
-    assert event["anchor"]["textQuote"] == "page�"
+    assert event["anchor"] == page_anchor("�")
     if visibility == "private":
         assert event["message"]["content"]["annotation"]["quote"] == "page�"
-        assert post("a�b 😀", "page�").get_json()["event"]["message_id"] == event["message_id"]
-        assert post("different", "page�").status_code == 409
+        assert post("a�b 😀", "�").get_json()["event"]["message_id"] == event["message_id"]
+        assert post("different", "�").status_code == 409
     else:
         assert event["payload"]["author"] == {"kind": "user"}
         assert "message_id" not in event

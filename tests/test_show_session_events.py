@@ -298,7 +298,6 @@ def test_annotation_preserves_selection_copies_and_item_comments(isolated_state)
 
 
 @pytest.mark.parametrize("kind, data", [
-    ("human.annotation.created", {"anchor": {"selector": "#bad\ud800"}}),
     ("human.annotation.created", {"screenshot": {"attachmentId": "bad\ud800"}}),
     ("human.annotation.created", {"id": "bad\ud800"}),
     ("human.intent.submitted", {"value": "bad\ud800"}),

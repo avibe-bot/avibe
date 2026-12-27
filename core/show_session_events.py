@@ -236,15 +236,15 @@ class ShowSessionEventStore:
             payload = deepcopy(payload)
             note = _normalize_json_object(payload.get("annotation") or payload.get("payload") or payload)
             items = _json_object_list(_normalize_json_object(note.get("screenshot")).get("items"))
-            anchors = [payload.get("anchor"), note.get("anchor")]
-            anchors += _json_object_list(note.get("anchors")) + _json_object_list(note.get("matchedElements"))
-            fields = [(note, ("text", "comment"))]
-            fields.extend((item, ("text", "comment", "body")) for item in items)
-            fields.extend((anchor, ANCHOR_HUMAN_COPY_KEYS) for anchor in anchors if isinstance(anchor, dict))
-            for obj, keys in fields:
-                for key in keys:
-                    if isinstance(obj.get(key), str):
-                        obj[key] = utf8(obj[key]).decode()
+            def repaired(value):
+                if isinstance(value, list):
+                    return [repaired(item) for item in value]
+                if isinstance(value, dict):
+                    return {key: repaired(item) for key, item in value.items()}
+                return utf8(value).decode() if isinstance(value, str) else value
+            words = [(payload, ("anchor",)), (note, ("text", "comment", "anchor", "anchors", "matchedElements"))]
+            for obj, keys in words + [(item, ("text", "comment", "body")) for item in items]:
+                obj.update({key: repaired(obj[key]) for key in keys if key in obj})
         request_fingerprint = _event_request_fingerprint(event_type, payload)
         created_at = _utc_now_iso()
 
