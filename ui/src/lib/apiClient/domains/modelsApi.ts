@@ -256,9 +256,10 @@ export function createModelsApi(transport: ApiTransport) {
     // Model pickers absorb the expected Owner-only refusal and retain typed-value
     // fallback. Keep that policy on this dedicated reader so direct options calls
     // still report access failures and no picker can forget the suppression.
-    readOpencodeOptionsForModelPicker: (): Promise<OpencodeOptionsResult> =>
+    readOpencodeOptionsForModelPicker: (options?: { quiet?: boolean }): Promise<OpencodeOptionsResult> =>
       postJson<OpencodeOptionsResult>('/api/opencode/options', { cwd: '~' }, {
         expectedCodes: ['instance_access_forbidden'],
+        ...(options?.quiet ? { quiet: true } : {}),
       }),
     saveOpencodeCustomProvider: (
       payload: OpencodeCustomProviderPayload,
@@ -314,14 +315,14 @@ export function createModelsApi(transport: ApiTransport) {
       cwd
         ? getJson(`/api/claude/agents?cwd=${encodeURIComponent(cwd)}`)
         : getJson('/api/claude/agents'),
-    claudeModels: (): Promise<{
+    claudeModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/claude/models'),
+    }> => getJson('/api/claude/models', options?.quiet ? { quiet: true } : undefined),
     codexAgents: (
       cwd?: string,
     ): Promise<{
@@ -331,24 +332,27 @@ export function createModelsApi(transport: ApiTransport) {
     }> => (cwd
       ? getJson(`/api/codex/agents?cwd=${encodeURIComponent(cwd)}`)
       : getJson('/api/codex/agents')),
-    codexModels: (): Promise<{
+    codexModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/codex/models'),
-    antigravityModels: (): Promise<{
+    }> => getJson('/api/codex/models', options?.quiet ? { quiet: true } : undefined),
+    antigravityModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/antigravity/models'),
-    // Direct mode, rolling upgrades, and a temporarily unreadable Hub catalog
-    // all keep the existing native picker behavior without surfacing a toast.
+    }> => getJson('/api/antigravity/models', options?.quiet ? { quiet: true } : undefined),
+    // Direct mode, rolling upgrades, a temporarily unreadable Hub catalog, and
+    // a 401/403 from a user who may chat without Hub read access all fall back
+    // to the native list in silence without surfacing a toast; `handleError: false`
+    // returns non-2xx bodies instead of throwing, and any transport failure
+    // maps to null as well so native models remain reachable.
     readModelHubAgentCatalogForModelPicker: (backend: string): Promise<PickerAgentCatalog | null> =>
       getJson(`/api/models/agents/${encodeURIComponent(backend)}/models`, { handleError: false })
         .then((payload) => {
