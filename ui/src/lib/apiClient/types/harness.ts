@@ -336,6 +336,7 @@ export type HarnessBootstrapParams = {
   session_id?: string;
   page?: number;
   limit?: number;
+  quiet?: boolean;
 };
 
 export type HarnessBootstrapResult = {

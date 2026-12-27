@@ -277,6 +277,7 @@ export function createInitialBotsAgentsApi(transport: ApiTransport) {
       includeDisabled?: boolean;
       includeArchived?: boolean;
       cache?: boolean;
+      quiet?: boolean;
     }): Promise<{ ok: boolean; agents: VibeAgentBrief[]; default_agent_name: string | null }> => {
       const search = new URLSearchParams();
       if (params?.backend) search.set('backend', params.backend);
@@ -284,7 +285,8 @@ export function createInitialBotsAgentsApi(transport: ApiTransport) {
       if (params?.includeArchived) search.set('include_archived', '1');
       const qs = search.toString();
       const path = qs ? `/api/agents?${qs}` : '/api/agents';
-      return params?.cache === false ? getJson(path) : getCachedJson(path, 5_000);
+      const opts = params?.quiet ? { quiet: true } : undefined;
+      return params?.cache === false ? getJson(path, opts) : getCachedJson(path, 5_000, opts);
     },
   };
 }

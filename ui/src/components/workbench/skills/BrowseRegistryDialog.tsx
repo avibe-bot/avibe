@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Compass, Loader2, Plus, Star } from 'lucide-react';
 import { GithubIcon } from '@/components/visual/GithubIcon';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 import { ApiError, useApi } from '../../../context/ApiContext';
 import type { SkillScope, SkillSearchItem } from '../../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../../lib/apiClient/authRefusal';
 import { useToast } from '../../../context/ToastContext';
 import { AiScoreBadge } from './QualityMeter';
+import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
 import { SearchBox } from '../../ui/search-box';
 import { errorMessage } from '@/lib/errorMessage';
@@ -26,7 +28,11 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
   const { showToast } = useToast();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SkillSearchItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const loadedQueryRef = useRef<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
   const [installing, setInstalling] = useState<string | null>(null);
 
@@ -34,12 +40,33 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setLoadFailed(false);
     const handle = window.setTimeout(async () => {
       try {
         const res = await api.findSkills(query);
-        if (!cancelled) setResults(res.ok && res.skills ? res.skills : []);
-      } catch {
-        if (!cancelled) setResults([]);
+        if (cancelled) return;
+        if (res?.ok && Array.isArray(res.skills)) {
+          setResults(res.skills);
+          loadedQueryRef.current = query;
+          setLoaded(true);
+          setLoadFailed(false);
+        } else {
+          if (loadedQueryRef.current !== query) {
+            setResults([]);
+            setTag(null);
+            setLoaded(false);
+          }
+          setLoadFailed(true);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (isAuthorizationRefusal(err) || loadedQueryRef.current !== query) {
+          setResults([]);
+          setTag(null);
+          loadedQueryRef.current = null;
+          setLoaded(false);
+        }
+        setLoadFailed(true);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -48,7 +75,7 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [api, query]);
+  }, [api, query, retryNonce]);
 
   const tags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -99,10 +126,26 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
             value={query}
             onValueChange={setQuery}
             placeholder={t('skills.browse.searchPlaceholder')}
-            trailing={loading ? <Loader2 className="size-3.5 animate-spin text-muted" /> : (
-              <span className="font-mono text-[10.5px] text-muted">{t('skills.browse.resultsCount', { count: results.length })}</span>
-            )}
+            trailing={
+              loading ? (
+                <Loader2 className="size-3.5 animate-spin text-muted" />
+              ) : loaded ? (
+                <span className="font-mono text-[10.5px] text-muted">{t('skills.browse.resultsCount', { count: results.length })}</span>
+              ) : null
+            }
           />
+
+          {loaded && loadFailed ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+            >
+              <span>{t('waits.loadError')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={() => setRetryNonce((n) => n + 1)} disabled={loading}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : null}
 
           {tags.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -133,7 +176,22 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
           ) : null}
 
           <div className="flex max-h-[420px] flex-col gap-2.5 overflow-y-auto p-px">
-            {shown.length === 0 && !loading ? (
+            {!loaded && loading ? (
+              <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border px-4 py-10 text-[12px] text-muted">
+                <Loader2 className="size-4 animate-spin" />
+                <span>{t('common.loading')}</span>
+              </div>
+            ) : !loaded && loadFailed ? (
+              <div
+                role="alert"
+                className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-4 py-10 text-center text-[12px] text-muted"
+              >
+                <span>{t('waits.loadErrorInitial')}</span>
+                <Button type="button" variant="outline" size="xs" onClick={() => setRetryNonce((n) => n + 1)}>
+                  {t('common.retry')}
+                </Button>
+              </div>
+            ) : loaded && shown.length === 0 && !loading ? (
               <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center text-[12px] text-muted">
                 {t('skills.browse.empty')}
               </div>
@@ -194,7 +252,7 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
 
         <div className="flex items-center justify-between gap-3 border-t border-border bg-surface-3 px-5 py-3.5">
           <span className="font-mono text-[10.5px] text-muted">
-            {t('skills.browse.showing', { shown: shown.length, total: results.length })}
+            {loaded ? t('skills.browse.showing', { shown: shown.length, total: results.length }) : null}
           </span>
           <button
             type="button"

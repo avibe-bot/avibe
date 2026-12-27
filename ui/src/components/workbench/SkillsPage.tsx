@@ -6,6 +6,7 @@ import { useSearchParams } from 'react-router-dom';
 
 import { ApiError, useApi } from '../../context/ApiContext';
 import type { SkillBrief, SkillCheckItem, SkillScope, WorkbenchProject } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
 import { SearchBox } from '../ui/search-box';
@@ -39,10 +40,12 @@ export const SkillsPage: React.FC = () => {
   const [scope, setScope] = useState<SkillScope>(link.scope);
   const showMcp = pageTab === 'mcp';
   const [projects, setProjects] = useState<WorkbenchProject[]>([]);
+  const [projectsState, setProjectsState] = useState<'loading' | 'loaded' | 'failed'>('loading');
   const [projectId, setProjectId] = useState<string | null>(link.project);
   const [skills, setSkills] = useState<SkillBrief[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [silentFolderError, setSilentFolderError] = useState<string | null>(null);
   const [notInstalled, setNotInstalled] = useState(false);
   const [installingAskill, setInstallingAskill] = useState(false);
   const [projectNoFolder, setProjectNoFolder] = useState(false);
@@ -81,68 +84,141 @@ export const SkillsPage: React.FC = () => {
   const browseScope: SkillScope = scope === 'project' && projectHasFolder ? 'project' : 'global';
   const browseProjectId = browseScope === 'project' ? activeProject?.id : undefined;
 
+  const projectsReqRef = useRef(0);
+  const refreshProjects = useCallback(async () => {
+    const seq = (projectsReqRef.current += 1);
+    setProjectsState((prev) => (prev === 'loaded' ? prev : 'loading'));
+    try {
+      const res = await api.listProjects(false, { quiet: true });
+      if (seq !== projectsReqRef.current) return;
+      if (!Array.isArray(res?.projects)) {
+        throw new Error('Invalid projects list response');
+      }
+      setProjects(res.projects);
+      setProjectId((prev) => prev ?? res.projects[0]?.id ?? null);
+      setProjectsState('loaded');
+    } catch (err) {
+      if (seq !== projectsReqRef.current) return;
+      if (isAuthorizationRefusal(err)) {
+        setProjects([]);
+        setProjectId(null);
+      }
+      setProjectsState('failed');
+    }
+  }, [api]);
+
   useEffect(() => {
+    const seq = (projectsReqRef.current += 1);
     api
-      .listProjects()
+      .listProjects(false, { quiet: true })
       .then((res) => {
+        if (seq !== projectsReqRef.current) return;
+        if (!Array.isArray(res?.projects)) {
+          throw new Error('Invalid projects list response');
+        }
         setProjects(res.projects);
         setProjectId((prev) => prev ?? res.projects[0]?.id ?? null);
+        setProjectsState('loaded');
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (seq !== projectsReqRef.current) return;
+        if (isAuthorizationRefusal(err)) {
+          setProjects([]);
+          setProjectId(null);
+        }
+        setProjectsState('failed');
+      });
   }, [api]);
 
   const listReq = useRef(0);
   const loadedTargetRef = useRef<string | null>(null);
   const [loadedTarget, setLoadedTarget] = useState<string | null>(null);
-  const target = scope === 'global' ? 'global' : `project:${projectId ?? ''}`;
+  const activeProjectId = scope === 'project' ? projectId : null;
+  const target = scope === 'global' ? 'global' : `project:${activeProjectId ?? ''}`;
   const setTargetLoaded = useCallback((value: string | null) => { loadedTargetRef.current = value; setLoadedTarget(value); }, []);
   const refresh = useCallback(async () => {
     // Global tab → just global skills. Project tab → list everything for the
     // project (cwd) so we can split project-local vs inherited-from-global.
-    if (scope === 'project' && !projectId) { setSkills([]); setTargetLoaded(null); return; }
+    if (scope === 'project' && !activeProjectId) {
+      setSkills([]);
+      setTargetLoaded(null);
+      setLoading(false);
+      setLoadFailed(false);
+      setSilentFolderError(null);
+      return;
+    }
     // Token guard: a slower list for a previous project/scope must not land
     // after a faster one for the current selection and replace its rows.
     const reqId = (listReq.current += 1);
     if (loadedTargetRef.current !== target) { setSkills([]); setSelectedKey(null); setTargetLoaded(null); }
     setLoading(true);
-    setError(null);
+    setLoadFailed(false);
+    setSilentFolderError(null);
     setNotInstalled(false);
     setProjectNoFolder(false);
     try {
       const res = await api.listSkills(
-        scope === 'global' ? { scope: 'global' } : { scope: 'all', projectId: projectId ?? undefined },
+        scope === 'global'
+          ? { scope: 'global', quiet: true }
+          : { scope: 'all', projectId: activeProjectId ?? undefined, quiet: true },
       );
       if (reqId !== listReq.current) return; // superseded by a newer refresh
-      if (res.ok) {
-        setSkills(res.skills ?? []);
+      if (res?.ok && Array.isArray(res.skills)) {
+        setSkills(res.skills);
         setProjectNoFolder(Boolean(res.project_no_folder));
         setTargetLoaded(target);
-      } else if (res.error?.code === 'askill_not_found') {
+        setLoadFailed(false);
+        setSilentFolderError(null);
+      } else if (res?.error?.code === 'askill_not_found') {
         setNotInstalled(true);
         setSkills([]);
         setTargetLoaded(null);
+        setLoadFailed(false);
+        setSilentFolderError(null);
       } else {
-        setError(res.error?.message ?? 'Failed to list skills');
-        setSkills([]);
-        setTargetLoaded(null);
+        setLoadFailed(true);
+        setSilentFolderError(null);
       }
     } catch (err) {
-      if (reqId === listReq.current) setError(errorMessage(err) ?? String(err));
+      if (reqId !== listReq.current) return;
+      if (isAuthorizationRefusal(err)) {
+        setSkills([]);
+        setSelectedKey(null);
+        setTargetLoaded(null);
+        setSilentFolderError(null);
+      } else if (err instanceof ApiError && err.status === 423) {
+        setSilentFolderError(errorMessage(err) ?? null);
+      } else {
+        setSilentFolderError(null);
+      }
+      setLoadFailed(true);
     } finally {
       if (reqId === listReq.current) setLoading(false);
     }
-  }, [api, scope, projectId, target, setTargetLoaded]);
+  }, [api, scope, activeProjectId, target, setTargetLoaded]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
-  useEffect(() => api.connectWorkbenchEvents({ onAuthorizationChanged: () => refresh() }), [api, refresh]);
+  useEffect(
+    () =>
+      api.connectWorkbenchEvents({
+        onAuthorizationChanged: () => {
+          setSkills([]);
+          setSelectedKey(null);
+          setTargetLoaded(null);
+          void refreshProjects();
+          void refresh();
+        },
+      }),
+    [api, refresh, refreshProjects, setTargetLoaded],
+  );
 
   // Fetch update status (askill check) once the list loads so rows can show an
   // "update available" badge. Best-effort; failures just clear it.
   useEffect(() => {
-    if (!canManage || notInstalled || loading || error || loadedTarget !== target || skills.length === 0 || (scope === 'project' && !projectId)) {
+    if (!canManage || notInstalled || loading || loadFailed || loadedTarget !== target || skills.length === 0 || (scope === 'project' && !projectId)) {
       setCheckMap({});
       return;
     }
@@ -169,7 +245,7 @@ export const SkillsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, scope, projectId, target, loadedTarget, skills, loading, error, notInstalled, canManage]);
+  }, [api, scope, projectId, target, loadedTarget, skills, loading, loadFailed, notInstalled, canManage]);
 
   const matches = useCallback(
     (skill: SkillBrief) => {
@@ -362,10 +438,30 @@ export const SkillsPage: React.FC = () => {
       ) : null}
       {showMcp ? (scope === 'global' || (activeProject && !projectHasFolder) ? <McpHubSection key="global" ref={mcpHub} searchQuery={search} /> : activeProject ? (
         <McpHubSection key={activeProject.id} ref={mcpHub} searchQuery={search} project={{ id: activeProject.id, name: activeProject.display_name }} />
+      ) : projectsState === 'loading' ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[12px] text-muted">
+          <Loader2 className="size-4 animate-spin" />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : projectsState === 'failed' ? (
+        <div role="alert" className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
+          <div className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</div>
+          <Button type="button" variant="outline" size="xs" onClick={() => void refreshProjects()}>
+            {t('common.retry')}
+          </Button>
+        </div>
       ) : null) : (
       <>
-      {error ? (
-        <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">{error}</div>
+      {loadedTarget === target && loadFailed ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+        >
+          <span>{silentFolderError ?? t('waits.loadError')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void refresh()} disabled={loading}>
+            {t('common.retry')}
+          </Button>
+        </div>
       ) : null}
 
       {notInstalled ? (
@@ -399,7 +495,31 @@ export const SkillsPage: React.FC = () => {
             {installingAskill ? t('skills.installing') : t('skills.installAskill')}
           </Button> : null}
         </div>
-      ) : (error || loading) && skills.length === 0 ? null : (
+      ) : scope === 'project' && !projectId && projectsState === 'loading' ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[12px] text-muted">
+          <Loader2 className="size-4 animate-spin" />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : scope === 'project' && !projectId && projectsState === 'failed' ? (
+        <div role="alert" className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
+          <div className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</div>
+          <Button type="button" variant="outline" size="xs" onClick={() => void refreshProjects()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      ) : loadedTarget !== target && loading ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[12px] text-muted">
+          <Loader2 className="size-4 animate-spin" />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : loadedTarget !== target && loadFailed ? (
+        <div role="alert" className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
+          <div className="text-[13px] text-muted">{silentFolderError ?? t('waits.loadErrorInitial')}</div>
+          <Button type="button" variant="outline" size="xs" onClick={() => void refresh()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      ) : (
         // `minmax(0,1fr)` (not bare `1fr`) lets the list column shrink below its
         // content's intrinsic width; otherwise a long row keeps the column from
         // shrinking and pushes the fixed detail card past the viewport edge. The
