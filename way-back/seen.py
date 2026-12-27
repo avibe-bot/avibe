@@ -60,7 +60,18 @@ def pushes(message):
 
 #: Of one row or notification alone: who it is, when it came, in which chat. Everything else is compared.
 OWN = {"id", "message_id", "session_id", "created_at", "updated_at", "delivered_at", "read_at", "turn_id", "url", "tag", "last_active_at", "at",
-       "native_message_id", "token", "latest_message_id", "last_message_at", "latest_at", "activity_at", "title", "timestamp", "sort_at"}
+       "native_message_id", "token", "latest_message_id", "last_message_at", "latest_at", "activity_at", "title", "timestamp", "sort_at",
+       "client_message_id", "seen_at", "last_activity_at", "preview_at", "preview_message_id", "started_at", "ended_at", "duration_ms",
+       "anchor_message_id", "elapsed_ms", "completed_at", "response_id", "runtime_key", "native_session_id", "session_anchor"}
+#: What is meant to differ, each with its reason. Whatever else differs is a finding.
+MEANT = {
+    "number": "every message has a number, for him and for the Session: the address it is answered by",
+    "quote": "the answer names the question; the page shows that only where the question is not right above it",
+    "answer_to": "the same, as it is stored",
+    "author_agent_id": "nobody's name: the Session has no Agent of its own here",
+    "detached": "how the final message was handed over", "hosted_render_epoch": "the same", "native_search_recovery": "the same",
+    "presentation": "the same", "tool_projection": "the same",
+}
 
 
 def plain(value, chat):
@@ -77,7 +88,7 @@ def differ(old, new, where=""):
     if type(old) is not type(new):
         return [f"{where}: {json.dumps(old)[:120]} | {json.dumps(new)[:120]}"]
     if isinstance(old, dict):
-        return [line for key in sorted(old.keys() | new.keys()) for line in (
+        return [line for key in sorted((old.keys() | new.keys()) - MEANT.keys()) for line in (
             differ(old[key], new[key], f"{where}.{key}") if key in old and key in new else [f"{where}.{key} only on the {'old' if key in old else 'new'} road: {json.dumps(old.get(key, new.get(key)))[:160]}"])]
     if isinstance(old, list):
         return [f"{where}: {len(old)} | {len(new)}"] if len(old) != len(new) else [line for n, pair in enumerate(zip(old, new)) for line in differ(*pair, f"{where}[{n}]")]
@@ -98,9 +109,12 @@ def everything(project, name, on):
         "the Inbox": [row for row in json.loads(json.dumps(api("inbox")).replace("\\u0000", "")).get("sessions", []) if row.get("session_id", row.get("id")) == chat],
         "the search": [row for row in api(f"search/messages?limit=50&q={quote('things are left')}").get("sessions", []) if row.get("session_id", row.get("id")) == chat],
         "the notifications": pushes(found),
+        "the steps of the Turn": api(f"sessions/{chat}/activity"),
+        "the list of chats": [row for row in api(f"sessions?project_id={project}").get("sessions", []) if row["id"] == chat],
     }
     print(f"    {name}: {len(out['the chat'])} rows, {out['its unread count']} unread, {len(out['the Inbox'])} in the Inbox, {len(out['the search'])} found, "
           f"{len(out['the notifications'])} notifications", flush=True)
+    api(f"sessions/{chat}/mark-read", {})
     return chat, {name_: plain(value, chat) for name_, value in out.items()}, found
 
 
@@ -128,6 +142,7 @@ def main():
     chat, new, found = everything(project, "send1", True)
     must(not bad_ends, f"the header gave the address {bad_ends}")
     must((old["its unread count"], len(old["the notifications"]), len(old["the Inbox"]), len(old["the search"])) == (1, 1, 1, 1), "old road: one unread, one notification, one row in the Inbox, found once")
+    print("    meant to differ: " + "; ".join(f"{key} ({why})" for key, why in MEANT.items()), flush=True)
     for name in old:
         lines = differ(old[name], new[name])
         must(not lines, f"{name}: the same on both roads" + "".join(f"\n        {line}" for line in lines[:12]))
