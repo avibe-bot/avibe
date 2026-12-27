@@ -881,7 +881,7 @@ fn verify_archive(path: &Path, manifest: &RuntimeBundleManifest) -> Result<(), P
     if actual != manifest.archive_sha256 {
         return Err(PrivateRuntimeError::ArchiveVerification);
     }
-    Ok(())
+    return Ok(());
 }
 
 fn extract_archive(
