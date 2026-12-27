@@ -412,12 +412,17 @@ export function linkifyMentions(
       .join('\n');
   };
 
-  // Escape bracketed `<…>` markers inside a skipped Markdown link label in
-  // agentReply mode so CommonMark does not swallow `<ses...>` as raw inline
+  // Escape bracketed `<…>` markers inside a skipped Markdown link label so
+  // CommonMark does not swallow `<ses...>` / stripped `<top...>` as raw inline
   // HTML while keeping the outer link intact and leaving code spans untouched.
-  const escapeLinkLabel = (label: string, base: number): string => {
+  const escapeLinkLabel = (
+    label: string,
+    base: number,
+    shouldEscape: (trigger: string, inner: string) => boolean = () => true,
+  ): string => {
     const escapeSegment = (seg: string, segBase: number): string =>
       seg.replace(MENTION_MARKER_RE, (full: string, trigger: string, inner: string, at: number) => {
+        if (!shouldEscape(trigger, inner)) return full;
         const escaped = `${trigger}\\<${inner}>`;
         edits.push({ start: segBase + at, end: segBase + at + full.length, inserted: escaped.length });
         return escaped;
@@ -483,6 +488,11 @@ export function linkifyMentions(
       } else {
         result += escapeLinkLabel(linkLabel, m.index) + linkDest;
       }
+    } else if (!agentReply && linkLabel !== undefined && linkDest !== undefined && !onCodeLine && linkLabel.includes('#<top')) {
+      result += escapeLinkLabel(linkLabel, m.index, (trigger, inner) => {
+        const sid = inner.trim();
+        return trigger === '#' && !sessionRefs.has(inner) && !sessionRefs.has(sid) && isPartnerTopicId(sid);
+      }) + linkDest;
     } else if (codeSpanBt !== undefined && !onCodeLine) {
       const spanMention = extractSingleMentionCodeSpan(seg, codeSpanBt.length, agentReply);
       let replacement: string | null = null;

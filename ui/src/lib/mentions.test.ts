@@ -387,7 +387,7 @@ describe('linkifyMentions', () => {
   });
 
   it('escapes stripped unauthorized #<top...> markers as literal text in user messages without turning them into chips', () => {
-    const input = 'Compare #<topk7m2x9qf4c>, #<toppr7vate222>, and #<ses6jr7c5h2q6>.';
+    const input = 'Compare #<topk7m2x9qf4c>, #<toppr7vate222>, [see #<toppr7vate222>](https://example.com), and #<ses6jr7c5h2q6>.';
     const { text, edits } = linkifyMentions(input, [
       { kind: 'session', session_id: 'topk7m2x9qf4c', title: 'Shared topic', openable: true },
       { kind: 'session', session_id: 'ses6jr7c5h2q6', title: 'Bridge', openable: true },
@@ -397,8 +397,10 @@ describe('linkifyMentions', () => {
     expect(replaced).toEqual([
       ['#<topk7m2x9qf4c>', '[#Shared topic](avibe-mention:session:topk7m2x9qf4c)'],
       ['#<toppr7vate222>', '#\\<toppr7vate222>'],
+      ['#<toppr7vate222>', '#\\<toppr7vate222>'],
       ['#<ses6jr7c5h2q6>', '[#Bridge](avibe-mention:session:ses6jr7c5h2q6)'],
     ]);
+    expect(text).toContain('[see #\\<toppr7vate222>](https://example.com)');
   });
 });
 

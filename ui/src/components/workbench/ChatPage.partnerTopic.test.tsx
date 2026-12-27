@@ -225,7 +225,7 @@ vi.mock('./Composer', async () => {
 import { ChatPage } from './ChatPage';
 import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
 import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
-import { NO_TOPIC_LIST, TopicListContext } from '../../lib/topicList/useTopicList';
+import { NO_TOPIC_LIST, TopicListContext, TopicListSearchContext, type TopicListStore } from '../../lib/topicList/useTopicList';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -272,18 +272,28 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     ...page,
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
+  let topicListValue: TopicListStore = NO_TOPIC_LIST;
   const tree = () => (
-    <TopicListContext.Provider value={{ ...NO_TOPIC_LIST, search: mocks.topicSearch }}>
-      <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
-        <Routes>
-          <Route path="/chat/:sessionId" element={<ChatPage />} />
-          <Route path="*" element={<Address />} />
-        </Routes>
-      </MemoryRouter>
-    </TopicListContext.Provider>
+    <TopicListSearchContext.Provider value={mocks.topicSearch}>
+      <TopicListContext.Provider value={topicListValue}>
+        <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+            <Route path="*" element={<Address />} />
+          </Routes>
+        </MemoryRouter>
+      </TopicListContext.Provider>
+    </TopicListSearchContext.Provider>
   );
   const view = render(tree());
-  return { ...view, again: () => view.rerender(tree()) };
+  return {
+    ...view,
+    again: () => view.rerender(tree()),
+    publishTopicList: (next: TopicListStore) => {
+      topicListValue = next;
+      view.rerender(tree());
+    },
+  };
 };
 const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
@@ -738,10 +748,15 @@ describe('a topic with a partner', () => {
       { id: 'top3333333333', title: '', pinned: false, sorted_at: '2026-12-27T01:00:00Z' },
       { id: 'sesabc1234567', title: 'Ordinary chat', pinned: false, sorted_at: '2026-12-27T00:00:00Z' },
     ]);
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    const mounted = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(mocks.composer!.onSearchAgents).toBeTypeOf('function');
     expect(mocks.composer!.onSearchSessions).toBeTypeOf('function');
+
+    // Rebuilding TopicListContext on unrelated list changes leaves onSearchSessions identical.
+    const firstSearch = mocks.composer!.onSearchSessions;
+    mounted.publishTopicList({ ...NO_TOPIC_LIST, projectsLoaded: true });
+    expect(mocks.composer!.onSearchSessions).toBe(firstSearch);
 
     const listed = await mocks.composer!.onSearchSessions!('');
     expect(mocks.topicSearch).toHaveBeenCalledWith({ q: '', limit: 12, exclude: TOPIC });

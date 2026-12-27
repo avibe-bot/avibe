@@ -12,6 +12,7 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -650,6 +651,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   readHeldRevisions,
 }, ref) {
   const { t } = useTranslation();
+  const topicListEnabled = useTopicListEnabled();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
   const voiceShortcutLabel = useActionShortcutLabel(voiceInputShortcut);
   const voiceShortcutHint = t('chat.compose.voiceShortcutHint', { shortcut: voiceShortcutLabel });
@@ -2210,12 +2212,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     insertSessionReference: (refSessionId: string, title?: string | null) => {
       if (voiceDraftLocked()) return;
       // Same node a typed `#` pick yields: trigger `#`, label = title or untitled
-      // fallback, data carries the stable sessionId → serializes to `#<id>` + a session ref.
+      // fallback (id when topic list is off), data carries the stable sessionId
+      // → serializes to `#<id>` + a session ref.
       const trimmed = title?.trim() ?? '';
-      mentionRef.current?.insertMention('#', trimmed || t('workbench.untitledSession'), {
-        sessionId: refSessionId,
-        untitled: !trimmed,
-      });
+      if (!trimmed && topicListEnabled) {
+        mentionRef.current?.insertMention('#', t('workbench.untitledSession'), {
+          sessionId: refSessionId,
+          untitled: true,
+        });
+      } else {
+        mentionRef.current?.insertMention('#', trimmed || refSessionId, { sessionId: refSessionId });
+      }
     },
     appendText: (text: string) => {
       if (voiceDraftLocked()) return;

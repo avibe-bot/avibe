@@ -12,8 +12,18 @@ vi.hoisted(() => {
   });
 });
 
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import i18n from '@/i18n';
+import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { MentionEditor, type MentionEditorHandle } from './MentionEditor';
+
+const authValue = (topicList: boolean) => ({
+  remote: false,
+  instanceKind: null,
+  instanceRole: 'owner' as const,
+  capabilities: DENIED_INSTANCE_CAPABILITIES,
+  topicList,
+});
 
 afterEach(cleanup);
 
@@ -69,16 +79,18 @@ describe('MentionEditor typed mentions', () => {
       { session_id: 'top4444444444', title: '' },
     ]);
     render(
-      <I18nextProvider i18n={i18n}>
-        <MentionEditor
-          ref={ref}
-          placeholder="Message"
-          onChange={onChange}
-          onSubmit={vi.fn()}
-          onSearchAgents={async () => []}
-          onSearchSessions={onSearchSessions}
-        />
-      </I18nextProvider>,
+      <InstanceAuthorizationContext.Provider value={authValue(true)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="Message"
+            onChange={onChange}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => []}
+            onSearchSessions={onSearchSessions}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
     );
     const editor = screen.getByLabelText('Message');
     await waitFor(() => expect(ref.current).not.toBeNull());
@@ -125,5 +137,102 @@ describe('MentionEditor typed mentions', () => {
         { kind: 'session', session_id: 'top4444444444', title: null },
       ]);
     });
+  });
+
+  it('keeps legacy id fallback for untitled chats when the topic list switch is off', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    const onChange = vi.fn();
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(false)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="Message"
+            onChange={onChange}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => []}
+            onSearchSessions={async () => [{ session_id: 'seslegacy0001', title: '' }]}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('Message');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('#');
+    });
+    const item = await waitFor(() => {
+      const items = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
+      expect(items).toHaveLength(1);
+      return items[0];
+    });
+    expect(item.textContent).toBe('#seslegacy0001');
+    act(() => {
+      fireEvent.click(item);
+    });
+    await waitFor(() => {
+      const [text, references] = onChange.mock.calls.at(-1)!;
+      expect(text).toBe('#<seslegacy0001> ');
+      expect(references).toEqual([{ kind: 'session', session_id: 'seslegacy0001', title: 'seslegacy0001' }]);
+    });
+  });
+
+  it('keeps the latest # search results when an earlier server search resolves afterwards', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    let resolveFirst: ((rows: { session_id: string; title: string }[]) => void) | null = null;
+    let resolveSecond: ((rows: { session_id: string; title: string }[]) => void) | null = null;
+    const onSearchSessions = vi.fn(
+      (query: string) =>
+        new Promise<{ session_id: string; title: string }[]>((resolve) => {
+          if (query === 'D') resolveFirst = resolve;
+          else if (query === 'Dep') resolveSecond = resolve;
+          else resolve([]);
+        }),
+    );
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(true)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="Message"
+            onChange={vi.fn()}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => []}
+            onSearchSessions={onSearchSessions}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('Message');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('#D');
+    });
+    await waitFor(() => expect(resolveFirst).toBeTypeOf('function'));
+
+    act(() => {
+      ref.current?.setText('#Dep');
+    });
+    await waitFor(() => expect(resolveSecond).toBeTypeOf('function'));
+
+    await act(async () => {
+      resolveSecond!([{ session_id: 'top3333333333', title: 'Deploy only' }]);
+    });
+    await waitFor(() => {
+      const items = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
+      expect(items.map((item) => item.textContent)).toEqual(['#Deploy only']);
+    });
+
+    await act(async () => {
+      resolveFirst!([{ session_id: 'top2222222222', title: 'Draft old' }]);
+    });
+    const items = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
+    expect(items.map((item) => item.textContent)).toEqual(['#Deploy only']);
   });
 });
