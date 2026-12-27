@@ -109,13 +109,13 @@ def along(conn: Connection, chat: str, who: str) -> tuple[list[str], Callable[[s
     for _, message_id, key, entry in sorted(reactions.owed(conn, chat), key=lambda one: one[3]["at"]):
         if reactions.whose(key) != who:
             continue
-        _arrived(conn, now, key, entry)
+        entry["heard"] = _arrived(conn, now, key, entry)  # What is on its way he will have read before this.
         ride, row = entry.get("rides"), target(conn, chat, message_id)
-        # What rides on words that wait or are on their way is told with those, and a change of it once they are read.
-        if row and (deliveries.words_of_his(conn, ride["on"]) == "unsent" if ride else entry.get("owed")):
+        unsent = bool(ride) and deliveries.words_of_his(conn, ride["on"]) == "unsent"
+        if row and (entry.get("owed") or unsent):
             lines.append(_about(conn, chat, row, entry, entry.get("emoji")))
             goes.append((message_id, key, entry, (ride or entry["owed"])["speaker"]))
-            left |= {ride["on"]} if ride else set()
+            left |= {ride["on"]} if unsent else set()  # Never one on its way: that is as it was sent.
 
     def bind(delivery_id: str) -> None:
         for message_id, key, entry, speaker in goes:
