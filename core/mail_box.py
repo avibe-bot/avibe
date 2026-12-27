@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_files, mail_names
+from core import mail, mail_failures, mail_fetch, mail_files, mail_names
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
     mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
@@ -368,7 +368,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.subject:
             item["subject"] = row.subject
         if row.outside:
-            _outside(item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+            _outside(conn, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)
@@ -381,7 +381,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     return _ordered(result)
 
 
-def _outside(item, facts, quiet):
+def _outside(conn, uid, item, facts, quiet):
     """Ordinary mail: what is proven, where its files lie, and as much of a long text as one reading shows."""
     shown = item["text"].encode()
     if facts["whole"] and len(shown) > mail_files.SHOWN:
@@ -389,8 +389,23 @@ def _outside(item, facts, quiet):
     else:
         facts["whole"] = None
     item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    if later := mail_fetch.states(conn, uid, facts):
+        item["outside"].update(later=later, until=facts["later"]["until"])
     if quiet:
         item["junk"] = quiet
+
+
+def fetch(conn, bot, *, address, number, now):
+    """The large files of one letter are brought here. Asked again, it says how far that is."""
+    row = conn.execute(_source(bot, True, address, number).add_columns(letters.c.outside)).first()
+    if not row:
+        return dict(ok=False, code="not_to_you", number=number)
+    facts = json.loads(row.outside) if row.outside else {}
+    if ns := [item["n"] for item in mail_fetch.states(conn, row.id, facts) if item["state"] == "waits"]:
+        mail_fetch.want(conn, row.id, ns, now)
+    later = mail_fetch.states(conn, row.id, facts)
+    return dict(ok=True, number=row.number, files=[dict(name=f["name"], size=f["size"], path=f["path"]) for f in facts.get("files", ())],
+                later=later, until=facts["later"]["until"] if later else None)
 
 
 def withdraw(conn, bot, number, *, address=None):

@@ -1,0 +1,277 @@
+"""Large files of an ordinary mail (mail contract, part C, C4b): they wait at avibe.bot in sealed pieces until somebody wants them.
+
+A lane of its own, one piece at a time, so that no letter ever waits for a file. The pieces are joined beside the
+letter; a file is named in the letter only once it is whole and is the one the letter promised.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import time
+from base64 import urlsafe_b64encode
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from core import mail, mail_files, mail_names
+from core.private_fs import ensure_private_directory
+from core.runtime_work import RuntimeWorkItem
+from storage.agent_session_rows import reserve_write_lock
+from storage.models import mail_friend_work as work, mail_letters as letters, mail_open_limits as limits
+
+if TYPE_CHECKING:
+    from core.mail_exchange_work import ExchangeWork
+
+logger = logging.getLogger(__name__)
+KEPT = timedelta(days=6)  # Theirs goes after seven at the latest. What is offered here is still there.
+PER_DAY = 500 << 20  # What comes without anybody asking.
+_BUDGET = _WORK = dict(backend_origin="", local_instance_id="", kind="fetch")
+_SECONDS, _SLOWEST, _NOT_READY, _TRIES = 60.0, 600, 30, 3
+
+
+class _Bad(Exception):
+    """What came is not what the letter promised."""
+
+
+def noted(later, place: str, letter_id: str, now: datetime) -> dict:
+    """In the letter's row, for as long as something of it is not here."""
+    return dict(letter=letter_id, place=place, until=(now + KEPT).isoformat(), files=[dict(item, n=n) for n, item in enumerate(later)])
+
+
+def _open(facts: dict, now: datetime) -> dict[int, dict]:
+    later = facts.get("later") or {}
+    return {item["n"]: item for item in later.get("files", ()) if not item.get("gone") and later["until"] > now.isoformat()}
+
+
+def _wanted(conn, uid: str) -> dict | None:
+    raw = conn.scalar(select(work.c.payload_json).filter_by(**_WORK, slot=uid))
+    return json.loads(raw) if raw else None
+
+
+def want(conn, uid: str, ns: list[int], now: datetime) -> None:
+    """Somebody asks for these, or the letter is from a person he knows."""
+    have = _wanted(conn, uid)
+    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), tries=0))
+    if have is None:
+        conn.execute(work.insert().values(**_WORK, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
+    else:
+        conn.execute(work.update().filter_by(**_WORK, slot=uid).values(due_at=now.isoformat(), payload_json=payload))
+    conn.execution_options(mail_friends_changed=True)
+
+
+def by_itself(conn, uid: str, facts: dict, now: datetime) -> None:
+    """For a letter that has woken its partner. Whoever uses a known address cannot fill the disk in a day."""
+    conn.execute(limits.delete().filter_by(**_BUDGET).where(limits.c.expires_at <= now.isoformat()))
+    room = PER_DAY - sum(int(key.split(" ")[0]) for key in conn.scalars(select(limits.c.entry_id).filter_by(**_BUDGET)))
+    ns = []
+    for n, item in _open(facts, now).items():
+        if item["size"] <= room:
+            room -= item["size"]
+            ns.append(n)
+            conn.execute(limits.insert().values(**_BUDGET, entry_id=f"{item['size']} {uuid4()}", expires_at=(now + timedelta(days=1)).isoformat()))
+    if ns:
+        want(conn, uid, ns, now)
+
+
+def states(conn, uid: str, facts: dict) -> list[dict]:
+    """What is still not here, for a page or a partner: `waits` until somebody asks, `coming`, or `gone` for good."""
+    later = facts.get("later")
+    if not later:
+        return []
+    there, wanted = _open(facts, mail._now()), (_wanted(conn, uid) or {}).get("want", ())
+    return [dict(n=item["n"], name=item["name"], size=item["size"],
+                 state="gone" if item["n"] not in there else "coming" if item["n"] in wanted else "waits") for item in later["files"]]
+
+
+class LargeFiles:
+    """The exchange holds pairing and key. While it is not ready, nothing is fetched and nothing is lost."""
+
+    def __init__(self, exchange: ExchangeWork):
+        self.exchange = exchange
+        self.engine = exchange.engine
+        self.stop = None
+        exchange.large_files = self
+
+    def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
+        if occupied or cursor or self.exchange.stopped:
+            return [], False
+        with self.engine.connect() as conn:
+            if not mail_names.outside_released(conn) or not conn.scalar(self._due(work.c.slot)):
+                return [], False
+        return [RuntimeWorkItem("fetch", "fetch")], False
+
+    @staticmethod
+    def _due(*columns):
+        return select(*columns).filter_by(**_WORK).where(work.c.due_at <= mail._now().isoformat()).order_by(work.c.due_at).limit(1)
+
+    async def process(self, item: RuntimeWorkItem) -> None:
+        await self.exchange.supervisor.run_sync(self.step)
+
+    def _write(self, uid: str, change) -> None:
+        """`change` gets the letter's facts as they are now and what is wanted of it; what it returns is wanted next."""
+        now = mail._now()
+        with mail.transaction(self.engine) as conn:
+            reserve_write_lock(conn)
+            raw, wanted = conn.scalar(select(letters.c.outside).where(letters.c.id == uid)), _wanted(conn, uid)
+            if wanted is None:
+                return
+            row = work.update().filter_by(**_WORK, slot=uid)
+            if not raw:  # Its letter is gone.
+                conn.execute(work.delete().filter_by(**_WORK, slot=uid))
+                return
+            facts = json.loads(raw)
+            wait = change(facts, wanted) or 0
+            if facts != json.loads(raw):
+                if not facts["later"]["files"]:
+                    del facts["later"]
+                conn.execute(letters.update().where(letters.c.id == uid).values(outside=json.dumps(facts, ensure_ascii=False)))
+            wanted["want"] = [n for n in wanted["want"] if n in _open(facts, now)]
+            if wanted["want"]:
+                conn.execute(row.values(due_at=(now + timedelta(seconds=wait)).isoformat(), payload_json=json.dumps(wanted)))
+            else:
+                conn.execute(work.delete().filter_by(**_WORK, slot=uid))
+
+    def step(self) -> None:
+        """One piece of one file."""
+        with self.engine.connect() as conn:
+            row = conn.execute(self._due(work.c.slot, work.c.payload_json)).first()
+            if not row:
+                return
+            uid, raw = row.slot, conn.scalar(select(letters.c.outside).where(letters.c.id == row.slot))
+        facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)["want"]
+        item = next((item for n, item in _open(facts, mail._now()).items() if n in wanted), None)
+        if item is None:
+            self._write(uid, lambda facts, wanted: 0)
+            for beside in self._beside(uid, 0).parent.glob(".coming-*"):
+                beside.unlink(missing_ok=True)
+            return
+        if not self._ready():
+            self._write(uid, lambda facts, wanted: _NOT_READY)
+            return
+        try:
+            self._piece(uid, facts["later"], item)
+        except _Bad:
+            self._lost(uid, item["n"], once=True)
+        except Exception as exc:
+            from core.mail_relay import Failure, RelayError
+
+            if isinstance(exc, RelayError) and exc.code == Failure.GONE:
+                self._lost(uid, item["n"])
+                return
+            if not isinstance(exc, RelayError):
+                logger.warning("A large file of a letter waits: %s", type(exc).__name__)
+
+            def later(facts, wanted):
+                wanted["tries"] = min(wanted.get("tries", 0) + 1, 10)
+                return max(getattr(exc, "retry_after", 0), min(_SLOWEST, 15 * 2 ** wanted["tries"]))
+
+            self._write(uid, later)
+
+    def _lost(self, uid: str, n: int, *, once=False) -> None:
+        """Gone for good; `once`: only when it has happened a few times, for a fault may have been on the way."""
+        def gone(facts, wanted):
+            for item in (facts.get("later") or {}).get("files", ()):
+                if item["n"] == n:
+                    item["bad"] = item.get("bad", 0) + 1
+                    item["gone"] = not once or item["bad"] >= _TRIES
+            return _NOT_READY
+
+        self._write(uid, gone)
+        self._beside(uid, n).unlink(missing_ok=True)
+
+    @staticmethod
+    def _beside(uid: str, n: int):
+        return mail_files.root().resolve() / uid / f".coming-{n}"
+
+    def _piece(self, uid: str, later: dict, item: dict) -> None:
+        from core.mail_outside import PIECE
+
+        path, pieces = self._beside(uid, item["n"]), item["pieces"]
+        ensure_private_directory(mail_files.root())
+        ensure_private_directory(path.parent)
+        with open(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as file:
+            # What lies there is whole pieces, except where a write was interrupted.
+            piece = min(os.fstat(file.fileno()).st_size // PIECE, len(pieces) - 1)
+            file.truncate(piece * PIECE)
+            file.seek(piece * PIECE)
+            file.write(self._fetched(later, item, piece))
+            if piece + 1 < len(pieces):
+                self._write(uid, lambda facts, wanted: wanted.update(tries=0))
+                return
+            file.flush()
+            os.fsync(file.fileno())
+            file.seek(0)
+            digest = hashlib.file_digest(file, "sha256").digest() if hasattr(hashlib, "file_digest") else hashlib.sha256(file.read()).digest()
+        if urlsafe_b64encode(digest).decode().rstrip("=") != item["sha256"]:
+            raise _Bad  # Each piece was the right one, so this disk is to blame. Again from the beginning.
+        self._keep(uid, item, path)
+        self._drop(later, pieces)
+
+    def _keep(self, uid: str, item: dict, path) -> None:
+        def keep(facts, wanted):
+            left = [i for i in facts["later"]["files"] if i["n"] != item["n"]]
+            if len(left) == len(facts["later"]["files"]):
+                return
+            place = mail_files.join(uid, item["name"], path)
+            facts["later"]["files"] = left
+            facts["files"].append(dict(name=item["name"] or "file", type=item["type"], size=item["size"], path=str(place)))
+            facts["disk"] += item["size"]
+            wanted["tries"] = 0
+
+        self._write(uid, keep)
+
+    def _ready(self) -> bool:
+        service = self.exchange.service
+        return service is not None and service.state == "ready" and not self.exchange.stopped
+
+    def _relay(self):
+        from core.mail_exchange import _Round
+        from core.mail_relay import Failure, Relay, RelayError, RelayStop
+        from vibe import mail_identity as identity
+
+        service = self.exchange.service
+        if service is None:
+            raise RelayError(Failure.UNAVAILABLE)
+        if self.stop is None:
+            self.stop = RelayStop()
+        turn = _Round(service)
+        turn.snapshot = identity.read_snapshot(config=turn.config)
+        if turn.snapshot.current is None:
+            raise RelayError(Failure.UNAVAILABLE)
+        relay = Relay(turn._credentials, turn.check, stop=self.stop)
+        relay.deadline = time.monotonic() + _SECONDS
+        return relay, turn
+
+    def _fetched(self, later: dict, item: dict, piece: int) -> bytes:
+        from core.mail_outside import GATEWAY, GATEWAY_KEYS, PIECE, parse_piece
+        from vibe import mail_custody as custody, mail_identity as identity
+
+        relay, turn = self._relay()
+        key_id, letter_id = turn.snapshot.current.key_id, item["pieces"][piece]
+        sealed = relay.piece(key_id, later["place"], letter_id)
+        opened = identity.open_letter(turn.snapshot, addressed_key_id=key_id, letter=sealed, config=turn.config)
+        if isinstance(opened, custody.MailOpenUnavailable):
+            raise custody.MailCustodyError(authorization_required=opened.authorization_required)
+        last = piece + 1 == len(item["pieces"])
+        try:
+            if isinstance(opened, custody.MailOpenRejected) or opened.kind != 2 or opened.sender_id != GATEWAY or opened.sender_sign_key not in GATEWAY_KEYS:
+                raise ValueError
+            return parse_piece(opened.content, later["letter"], item["n"], piece, item["size"] - piece * PIECE if last else PIECE)
+        except (ValueError, TypeError, RecursionError):
+            raise _Bad from None  # Sealed for a key that is gone, or not the piece that was asked for.
+
+    def _drop(self, later: dict, pieces: list[str]) -> None:
+        """A courtesy to avibe.bot. What nobody ends there goes by itself."""
+        try:
+            relay, turn = self._relay()
+            relay.drop_pieces(turn.snapshot.current.key_id, later["place"], pieces)
+        except Exception as exc:
+            logger.info("The pieces of a file that is here were not dropped: %s", type(exc).__name__)
+
+    def close(self) -> None:
+        if self.stop is not None:
+            self.stop.set()

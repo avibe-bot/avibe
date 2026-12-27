@@ -141,7 +141,14 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("changed")
             yield conn, book, scope, epoch
 
+    def fetch():
+        with admitted(write=True) as (conn, book, _, _):
+            return mail_list.fetch(conn, book, data["id"], int(data["n"]), strangers=mail_names.strangers_released(conn))
+
     def run():
+        if action == "fetch":
+            settings.validate(action, data)
+            return retry_sqlite_write(fetch)
         with admitted() as (conn, book, scope, epoch):
             if action in ("quiet", "letter", "strangers", "stranger"):
                 if action in ("letter", "stranger"):

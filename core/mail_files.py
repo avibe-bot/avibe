@@ -75,6 +75,13 @@ def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
     return [dict(name=f.name or "file", type=f.type, size=len(f.data), path=write(f.name, f.data)) for f in files], whole
 
 
+def join(uid: str, wanted: str, whole: Path) -> Path:
+    """A file that came later gets its name among the others of the letter."""
+    place = whole.with_name(_name(wanted, {there.name.casefold() for there in whole.parent.iterdir()}))
+    os.replace(whole, place)
+    return place
+
+
 def named(token: str) -> tuple[str, int] | None:
     """The letter and the place among its files, if this is the name of such a file on a page. It opens nothing by itself."""
     found = _FILE.fullmatch(token)

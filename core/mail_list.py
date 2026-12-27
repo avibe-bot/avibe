@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
-from core import mail, mail_files, mail_friend_settings as settings, mail_people, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
@@ -99,17 +99,28 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, stra
     return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None)
 
 
-def file(conn, book, token, *, strangers=True) -> dict:
-    """One file of a letter that stands in this list, and of no other."""
-    named = mail_files.named(token)
-    if not named:
-        raise MailError("changed")
-    c, (uid, n) = letters.c, named
+def _whole(conn, book, uid, strangers) -> dict:
+    """What came with a letter that stands in this list, and with no other."""
+    c = letters.c
     if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
-        facts = json.loads(conn.scalar(select(c.outside).where(c.id == uid)) or "{}")
-        if n < len(facts.get("files", ())):
-            return dict(path=str(mail_files.place(uid, facts["files"][n])))
+        return json.loads(conn.scalar(select(c.outside).where(c.id == uid)) or "{}")
     raise MailError("changed")
+
+
+def file(conn, book, token, *, strangers=True) -> dict:
+    uid, n = mail_files.named(token) or (None, 0)
+    files = _whole(conn, book, uid, strangers).get("files", ())
+    if n < len(files):
+        return dict(path=str(mail_files.place(uid, files[n])))
+    raise MailError("changed")
+
+
+def fetch(conn, book, uid, n, *, strangers=True) -> dict:
+    """He wants a large file that still waits at avibe.bot."""
+    facts = _whole(conn, book, uid, strangers)
+    if {"n": n, "state": "waits"}.items() <= next((item for item in mail_fetch.states(conn, uid, facts) if item["n"] == n), {}).items():
+        mail_fetch.want(conn, uid, [n], mail._now())
+    return dict(later=mail_fetch.states(conn, uid, facts))
 
 
 def _row(row, names) -> dict:
@@ -132,5 +143,5 @@ def _row(row, names) -> dict:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) if facts else 0, read=bool(row.read_at),
+                first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
                 **(settings.sent_state(row) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

@@ -30,6 +30,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "inbox.list": ("inbox",),
     "inbox.read": ("inbox",),
     "inbox.wait": ("inbox",),
+    "inbox.fetch": ("inbox",),
     "outbox.list": ("outbox",),
     "outbox.withdraw": ("outbox",),
     "room.rewrite": ("room", "rewrite"),
