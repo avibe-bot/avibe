@@ -3217,6 +3217,12 @@ class ConsolidatedMessageDispatcher:
         speech_end = marked and mutates_turn_lifecycle
         topic_private = not speech_end and self._topic_private(context, output_semantics)
         if speech_end:
+            from core.caller_context import caller_context_from_platform_payload
+
+            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+            if text and text.strip() and not is_error and caller and caller.backend not in (None, 'vibey'):
+                # Vibey's own memory has it. Of another backend it is kept like every text beside its work: a step, shown to nobody.
+                await self.emit_agent_message(context, 'assistant', text, parse_mode)
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.

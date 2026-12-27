@@ -42,8 +42,8 @@ def begin(chat, text='What is left?', tid='turn_other', taken=True):
 
 
 def asks(address, key=None, **more):
-    return new_request('message.send', dict(message='Two things', address=address, queue=False, no_reply=False, speech_call=TURN,
-                                            operation_key=key or uuid4().hex, **more))
+    return new_request('message.send', {**dict(message='Two things', address=address, queue=False, no_reply=False, speech_call=TURN,
+                                               operation_key=key or uuid4().hex), **more})
 
 
 async def submit(request):
