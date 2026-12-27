@@ -83,7 +83,7 @@ def request(config, method, payload=None):
     raise ValueError("Browser publication could not be verified")
 
 
-def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, commit) -> Registration:
+def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, commit, reissue=False) -> Registration:
     """Use only durable local evidence to classify an authenticated observation."""
     def pending():
         raise MobileError(VERIFICATION_PENDING, 503)
@@ -153,13 +153,21 @@ def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, co
 
     # A bounded loop can settle a predecessor, reserve and claim a new
     # generation, and read again after a race. Repeated ambiguity stays pending.
-    for _ in range(6):
+    for step in range(6):
         ack = journal.ack
         put = journal.put
         claim = journal.claim
         number = journal.high
         if (ack is not None and ack.publication.controller_generation == number and put is None and claim is None):
             if not endpoints:
+                # Only a cached acknowledgment needs a fresh proof. Later
+                # iterations already observed or confirmed this registration.
+                if reissue and step == 0:
+                    try:
+                        if observation(send("GET", None)) != ack:
+                            conflict()
+                    except remote_access.BackendRequestError:
+                        pending()
                 return ack
             payload = endpoint_payload(max(next_sequence, ack.publication.publish_sequence + 1))
             return put_attempt(Attempt.from_put(ack.binding_id, payload), payload)

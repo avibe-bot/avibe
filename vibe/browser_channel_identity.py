@@ -191,6 +191,34 @@ def _write_key(active: dict | None, *, durable: bool = False) -> None:
     write_atomic(_key_path(), _A2_HEADER + encoded, require_directory_sync=durable)
 
 
+def _custody_digest(active):
+    return hashlib.sha256(active["sealed_key"].encode("ascii")).hexdigest()
+
+
+def _custody_matches(checkpoint, active, epoch):
+    if active is None:
+        return checkpoint.custody_digest is None
+    if active["pairing_epoch"] != epoch:
+        return False
+    if checkpoint.custody_digest is None:
+        return "binding_id" not in active
+    if checkpoint.custody_digest != _custody_digest(active):
+        return False
+    if "binding_id" in active and (checkpoint.ack is None or active["binding_id"] != checkpoint.ack.binding_id):
+        return False
+    return all(item is None or (item.public_key, item.key_version) == (active["public_key"], _KEY_VERSION)
+               for item in (checkpoint.ack, checkpoint.put))
+
+
+def custody_intact(db, checkpoint, epoch):
+    """Inspect local evidence only; never invoke the custody helper during readback."""
+    state = _read_key()
+    active = state["active"] if state else None
+    if active and active["pairing_epoch"] != epoch and _pairing_retired(epoch=active["pairing_epoch"], db=db):
+        active = None
+    return _custody_matches(checkpoint, active, epoch)
+
+
 def _registered_slot(config: V2Config, *, db=None) -> dict:
     scope = _scope(config, db=db)
     saved = _read_key()
@@ -358,6 +386,14 @@ def _register_browser_identity(
                 raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
             try:
                 return browser_publication_recovery.request(config, method, payload)
+            except BackendRequestError as error:
+                # GET/claim and ordering errors say nothing definitive about a
+                # receipt. Only an exact registrar refusal of this PUT does.
+                if (method == "PUT" and error.status == 409 and error.payload in (
+                        {"error": "pairing_changed"}, {"error": "key_version_conflict"})):
+                    with config_file_lock(), device_channel_registry.settings_writer() as db:
+                        compare_and_clear(db)
+                raise
             except (OSError, ValueError, RecursionError, http.client.HTTPException):
                 raise MobileError(browser_publication.VERIFICATION_PENDING, 503) from None
 
@@ -368,23 +404,19 @@ def _register_browser_identity(
                     raise _state_unavailable()
                 browser_publication.store(updated)
 
-        pin = hashlib.sha256(key.sealed_key.encode("ascii")).hexdigest()
+        if not _custody_matches(checkpoint, active, epoch):
+            raise MobileError(browser_publication.PAIRING_REQUIRED, 503)
         if checkpoint.custody_digest is None:
-            if "binding_id" in active:
-                raise MobileError(browser_publication.PAIRING_REQUIRED, 503)
-            pinned = replace(checkpoint, custody_digest=pin)
+            pinned = replace(checkpoint, custody_digest=_custody_digest(active))
             commit(checkpoint, pinned)
             checkpoint = pinned
-        elif checkpoint.custody_digest != pin or (
-            "binding_id" in active and (checkpoint.ack is None or active["binding_id"] != checkpoint.ack.binding_id)
-        ):
-            raise MobileError(browser_publication.PAIRING_REQUIRED, 503)
 
         try:
             confirmed = browser_publication_recovery.verify(
                 checkpoint, key=key.public_key, version=_KEY_VERSION,
                 endpoints={name: fields[name] for name in ("loopback_port", "lan_candidates") if name in fields},
                 next_sequence=publish_sequence, send=send, commit=commit,
+                reissue=active.get("scope") != list(expected),
             )
         except ValueError:
             raise MobileError(browser_publication.VERIFICATION_PENDING, 503) from None

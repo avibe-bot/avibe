@@ -235,8 +235,8 @@ def _confirmed_stage(journal):
     return replace(journal, stamp=proposed, proposed=None)
 
 
-def _replace_pairing(db, scope, decision):
-    return (scope[1] != decision.scope[1] and scope[2] != decision.scope[2]
+def _replace_pairing(db, scope, target):
+    return (scope[1] != target[1] and scope[2] != target[2]
             and lifecycle.is_retired(db, scope))
 
 
@@ -244,35 +244,8 @@ def _legacy_matches_prior(journal: Legacy, prior) -> bool:
     return prior is not None and (journal.number, journal.incarnation) == (prior["number"], prior["incarnation"])
 
 
-def has_legacy_retirement_anchor(prior) -> bool:
-    """A matched legacy checkpoint can prove later retirement, never a publication."""
-    if prior is None:
-        return False
-    try:
-        journal = _read()
-        return (isinstance(journal, Legacy) and _legacy_matches_prior(journal, prior)
-                and journal.restore == _restore_stamp())
-    except (OSError, ValueError, RecursionError):
-        return False
-
-
-def _recover_local(db, prior, decision, *, existing_key):
-    restore = _restore_stamp()
-    journal = _read()
-    if _checkpoint_failed(db, decision.scope) or _exists(_attempt_path(decision.scope)):
-        return None
-    if journal is None:
-        return Journal(None, restore, 0) if prior is None and not existing_key and restore is None else None
-    if restore != journal.restore:
-        return None
-    if isinstance(journal, Legacy):
-        # A released boolean marker/receipt has no fingerprint. Only a proven
-        # retirement to a new epoch can start over with legacy state.
-        if not _legacy_matches_prior(journal, prior) or not _replace_pairing(db, journal.scope, decision):
-            return None
-        stamp = Incarnation(lifecycle.Transition(prior["decision"], "on", journal.scope),
-                            prior["number"], prior["incarnation"])
-        return Journal(stamp, restore, max(prior["number"], journal.number), replaced_binding=journal.account_binding)
+def _aligned_journal(journal: Journal, prior) -> Journal | None:
+    """Interpret both crash boundaries without changing the durable reservation."""
     if journal.proposed is not None:
         if journal.proposed.matches(prior):
             journal = _confirmed_stage(journal)
@@ -282,18 +255,59 @@ def _recover_local(db, prior, decision, *, existing_key):
             return None
     elif journal.stamp is None or not journal.stamp.matches(prior):
         return None
+    return journal
+
+
+def has_retirement_anchor(prior) -> bool:
+    """Preserve only an exact witness, never authority to open a listener."""
+    if prior is None:
+        return False
+    try:
+        journal = _read()
+        if journal is None or journal.restore != _restore_stamp():
+            return False
+        if isinstance(journal, Legacy):
+            return _legacy_matches_prior(journal, prior)
+        aligned = _aligned_journal(journal, prior)
+        return aligned is not None and aligned.stamp is not None
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _recover_local(db, prior, decision, *, existing_key, scope):
+    restore = _restore_stamp()
+    journal = _read()
+    if _checkpoint_failed(db, scope) or _exists(_attempt_path(scope)):
+        return None
+    if journal is None:
+        return Journal(None, restore, 0) if prior is None and not existing_key and restore is None else None
+    if restore != journal.restore:
+        return None
+    if isinstance(journal, Legacy):
+        # A released boolean marker/receipt has no fingerprint. Only a proven
+        # retirement to a new epoch can start over with legacy state.
+        if not _legacy_matches_prior(journal, prior) or not _replace_pairing(db, journal.scope, scope):
+            return None
+        stamp = Incarnation(lifecycle.Transition(prior["decision"], "on", journal.scope),
+                            prior["number"], prior["incarnation"])
+        return Journal(stamp, restore, max(prior["number"], journal.number), replaced_binding=journal.account_binding)
+    journal = _aligned_journal(journal, prior)
+    if journal is None:
+        return None
     stamp = journal.stamp
     if stamp is None:
         return journal if not existing_key else None
-    if _replace_pairing(db, stamp.decision.scope, decision):
+    if _replace_pairing(db, stamp.decision.scope, scope):
         return journal  # Explicitly replaced binding: reset only after SQLite commits.
+    if decision is None or decision.scope[::2] != scope[::2]:
+        return None
     return journal if _same_pairing_allowed(db, stamp, decision) else None
 
 
 def reserve(db, prior, decision, *, existing_key: bool) -> Journal | None:
     """Stage, but do not admit any network activity until the SQLite commit."""
     try:
-        current = _recover_local(db, prior, decision, existing_key=existing_key)
+        current = _recover_local(db, prior, decision, existing_key=existing_key, scope=decision.scope)
     except (ValueError, RecursionError):
         return None  # Never overwrite damaged evidence or treat it as a new installation.
     if current is None:
@@ -324,23 +338,23 @@ def require(lifetime, *, db=None) -> Journal:
 
 
 def requires_pairing(db, scope):
-    """Owner readback without mutating or settling any local evidence."""
+    """Assess the requested scope before an owner can persist On, without settling evidence."""
+    from vibe.browser_channel_identity import custody_intact
+
     try:
         decision = lifecycle.read(db)
-        if decision is None:
-            return False
-        if decision.phase == "off":
-            # Assess the closed lineage without inventing a new On decision.
+        if decision is not None and decision.phase == "off":
             edge = lifecycle.publication_edge(db)
-            if not edge or edge.target != decision:
-                return False
-            decision = edge.source
-        if decision.scope != scope and decision.scope[::2] != scope[::2]:
-            return False
+            decision = edge.source if edge and edge.target == decision else None
         prior = lifecycle.controller_record(db)
-        recovered = _recover_local(db, prior, decision, existing_key=_exists(get_state_dir() / "browser-channel-key.json"))
-        return recovered is None or recovered.conflict
-    except (OSError, ValueError, RecursionError):
+        recovered = _recover_local(db, prior, decision, scope=scope,
+                                   existing_key=_exists(get_state_dir() / "browser-channel-key.json"))
+        if recovered is None:
+            return True
+        if recovered.stamp is not None and _replace_pairing(db, recovered.stamp.decision.scope, scope):
+            recovered = Journal(None, recovered.restore, recovered.high)  # Preview the new epoch, never inherit custody.
+        return recovered.conflict or not custody_intact(db, recovered, scope[2])
+    except (OSError, ValueError, RecursionError, MobileError):
         return True
 
 

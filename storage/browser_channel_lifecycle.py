@@ -103,8 +103,9 @@ def consume_publication_edge(db):
 def _owner_publication_edge(db, previous, transition):
     try:
         edge = publication_edge(db)
-    except ValueError:
+    except (ValueError, RecursionError):
         # Broken publication history must never prevent an owner from revoking access.
+        consume_publication_edge(db)
         return
     if transition.phase == "off":
         source = edge.source if edge is not None and edge.target == previous else previous
@@ -154,7 +155,7 @@ def start_controller(db, decision: Transition):
         db, prior, decision, existing_key=(get_state_dir() / "browser-channel-key.json").exists(),
     )
     if reservation is None:
-        if prior is not None and browser_publication.has_legacy_retirement_anchor(prior):
+        if prior is not None and browser_publication.has_retirement_anchor(prior):
             # Refuse admission without overwriting the exact witness needed by
             # a later, independently verified replacement pairing.
             if prior["active"]:

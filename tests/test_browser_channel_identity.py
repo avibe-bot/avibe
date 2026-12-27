@@ -225,6 +225,184 @@ def _publish(lifetime, port=19111):
     return identity.register_browser_identity(generation=lifetime, publish_sequence=1, loopback_port=port)
 
 
+@pytest.mark.parametrize("method,status,reason,cleared", [
+    ("PUT", 409, "pairing_changed", True), ("PUT", 409, "key_version_conflict", True),
+    ("PUT", 409, "stale_publication", False), ("PUT", 409, "publication_conflict", False),
+    ("PUT", 503, "pairing_changed", False), ("PUT", 409, "extra", False),
+    ("GET", 409, "pairing_changed", False), ("POST", 409, "pairing_changed", False),
+])
+def test_ordered_receipt_only_clears_for_exact_identity_put_refusal(
+    paired_config, monkeypatch, method, status, reason, cleared,
+):
+    from storage import browser_publication
+
+    _, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    before = identity._read_key()["active"]
+    lifetime = first if method == "PUT" else device_channel_release.start_browser_controller()
+
+    def refuse(config, verb, payload):
+        if verb != method:
+            return account.request(config, verb, payload)
+        error = {"error": reason} if reason != "extra" else {"error": "pairing_changed", "detail": "ambiguous"}
+        raise remote_access.BackendRequestError(status, error)
+
+    monkeypatch.setattr(publication_recovery, "request", refuse)
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(lifetime, 19112)
+    after = identity._read_key()["active"]
+    assert after == ({name: before[name] for name in ("pairing_epoch", "public_key", "sealed_key")} if cleared else before)
+    evidence = browser_publication._read()
+    assert evidence.ack.binding_id == BINDING and (method != "PUT" or evidence.put is not None)
+    assert (method != "POST" or evidence.claim is not None)
+    assert identity.registration_allows(paired_config, BINDING, before["receipt_id"]) is not cleared
+
+
+@pytest.mark.parametrize("change", ["pause", "replace_slot", "rotate"])
+def test_ordered_refusal_clears_only_the_same_paused_receipt(paired_config, monkeypatch, change):
+    _, first, _ = _ordered_publication(monkeypatch)
+    _publish(first)
+    old = identity._read_key()["active"]
+    replacement = {**old, "receipt_id": _encoded(bytes(16))}
+
+    def refuse(config, verb, payload):
+        assert verb == "PUT"
+        if change == "pause":
+            paired_config.remote_access.vibe_cloud.enabled = False
+            paired_config.save()
+        elif change == "rotate":
+            remote_access.rotate_session_secret(paired_config)
+        else:
+            identity._write_key(replacement)
+        raise remote_access.BackendRequestError(409, {"error": "pairing_changed"})
+
+    monkeypatch.setattr(publication_recovery, "request", refuse)
+    with pytest.raises(MobileError):
+        _publish(first, 19112)
+    if change == "pause":
+        paired_config.remote_access.vibe_cloud.enabled = True
+        paired_config.save()
+        assert not identity.registration_allows(paired_config, BINDING, old["receipt_id"])
+        assert "receipt_id" not in identity._read_key()["active"]
+    else:
+        assert identity._read_key()["active"] == (replacement if change == "replace_slot" else old)
+
+
+@pytest.mark.parametrize("result", ["exact", "offline", "missing", "foreign", "malformed"])
+def test_address_change_requires_a_fresh_exact_observation(paired_config, monkeypatch, result):
+    _, first, account = _ordered_publication(monkeypatch)
+    old = _publish(first)
+    before = identity._key_path().read_bytes()
+    paired_config.remote_access.vibe_cloud.public_url = "https://new.fixture.test"
+    paired_config.save()
+    account.calls.clear()
+
+    def observe(config, method, payload):
+        assert method == "GET"
+        response = account.request(config, method, payload)
+        if result == "offline":
+            raise TimeoutError
+        if result == "missing":
+            return {"registration": None}
+        if result == "foreign":
+            response["registration"]["binding_id"] = REPLACEMENT
+        if result == "malformed":
+            response["registration"].pop("publication")
+        return response
+
+    monkeypatch.setattr(publication_recovery, "request", observe)
+    if result == "exact":
+        renewed = _publish(first, None)
+        assert renewed.receipt_id != old.receipt_id and renewed.binding_id == old.binding_id
+        assert _publish(first, None).receipt_id == renewed.receipt_id
+    else:
+        with pytest.raises(MobileError):
+            _publish(first, None)
+        assert identity._key_path().read_bytes() == before
+    assert [method for method, _ in account.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "malformed", "wrong_binding", "wrong_public_key"])
+def test_owner_reports_lost_custody_without_provision_or_network(paired_config, monkeypatch, damage):
+    from vibe import browser_channel_setting as setting
+
+    owner, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    saved = identity._read_key()["active"]
+    if damage == "missing":
+        identity._key_path().unlink()
+    elif damage == "malformed":
+        identity._key_path().write_bytes(b"damaged")
+    else:
+        field, value = {"changed": ("sealed_key", _encoded(bytes(60))), "wrong_binding": ("binding_id", REPLACEMENT),
+                        "wrong_public_key": ("public_key", _encoded(bytes([1]) * 32))}[damage]
+        identity._write_key({**saved, field: value})
+    account.calls.clear()
+    monkeypatch.setattr(custody, "provision", lambda *_: pytest.fail("Readback must not provision"))
+    assert setting.read_settings().blocked == "publication_pairing_required"
+    assert setting.save_choice(True, owner).blocked == "publication_pairing_required"
+    off = setting.save_choice(False, owner, expected_decision=first.id)
+    assert off.closed and not setting.read_settings().can_enable
+    assert not setting.save_choice(True, owner).enabled
+    assert not account.calls
+
+
+@pytest.mark.parametrize("orphan", ["receipt", "damaged_journal", "restore", "clean"])
+def test_first_opt_in_requires_a_clean_install(paired_config, monkeypatch, orphan):
+    from config.paths import get_sqlite_state_path
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication as evidence
+    from vibe import browser_channel_setting as setting
+
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    if orphan == "receipt":
+        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+        monkeypatch.setattr(remote_access, "_device_json_request", lambda *a, **kw: {"binding_id": BINDING, "key_version": 1})
+        identity.register_browser_identity(generation=True)
+        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+    elif orphan == "damaged_journal":
+        evidence._path().write_text("invalid")
+    elif orphan == "restore":
+        evidence._restore_path(get_sqlite_state_path()).write_text("a" * 32)
+    assert lifecycle.read() is None
+    assert setting.read_settings().can_enable is (orphan == "clean")
+    assert setting.save_choice(True, owner).enabled is (orphan == "clean")
+    assert (lifecycle.read() is None) is (orphan != "clean")
+
+
+@pytest.mark.parametrize("mode", ["marker", "failure", "damaged", "edge_missing", "edge_invalid", "restore", "conflict"])
+def test_rejected_on_never_advances_the_off_decision(paired_config, monkeypatch, mode):
+    from config.atomic_io import write_atomic
+    from config.paths import get_sqlite_state_path
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication as evidence
+    from vibe import browser_channel_setting as setting
+
+    owner, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    off = setting.save_choice(False, owner, expected_decision=first.id).transition
+    with settings_writer() as db:
+        if mode in ("edge_missing", "edge_invalid"):
+            lifecycle.consume_publication_edge(db)
+        if mode == "edge_invalid":
+            lifecycle._write_meta(db, lifecycle._PUBLICATION_EDGE, {"invalid": True})
+        if mode == "failure":
+            lifecycle._write_meta(db, evidence._FAILED_CHECKPOINT_PREFIX + first.scope[2], True)
+    if mode == "marker":
+        write_atomic(evidence._attempt_path(first.scope), b"pending\n")
+    if mode == "damaged":
+        write_atomic(evidence._path(), b"not a journal")
+    if mode == "restore":
+        evidence.note_restore(get_sqlite_state_path())
+    if mode == "conflict":
+        evidence.store(replace(evidence._read(), conflict=True))
+    account.calls.clear()
+    shown = setting.read_settings()
+    assert not shown.enabled and not shown.can_enable and shown.blocked == "publication_pairing_required"
+    refused = setting.save_choice(True, owner)
+    assert not refused.enabled and refused.blocked == shown.blocked and not refused.can_enable
+    assert lifecycle.read() == off and not account.calls
+
+
 @pytest.mark.parametrize("outcome", ["success", "conflict"])
 @pytest.mark.parametrize("transition", ["close", "retire"])
 def test_late_registration_cannot_write_or_clear_an_old_receipt(paired_config, monkeypatch, outcome, transition):
@@ -577,8 +755,12 @@ def test_unproved_or_damaged_local_evidence_never_reaches_account(paired_config,
         identity._write_key({**identity._read_key()["active"], "sealed_key": _encoded(bytes(60))})
     account.calls.clear()
     successor = device_channel_release.start_browser_controller()
-    with pytest.raises(MobileError, match="pairing_required"):
-        _publish(successor, 19112)
+    if damage == "legacy_marker":
+        assert successor is None
+        assert not device_channel_release.browser_account_channel_available(generation=lifetime)
+    else:
+        with pytest.raises(MobileError, match="pairing_required"):
+            _publish(successor, 19112)
     assert not account.calls
 
 
@@ -625,28 +807,26 @@ def test_legacy_checkpoint_only_allows_a_proven_replacement(paired_config, monke
     cloud = paired_config.remote_access.vibe_cloud
     cloud.instance_secret, cloud.session_secret = "replacement-fixture-pairing", "replacement-fixture-session"
     paired_config.save()
-    replacement_choice = setting.save_choice(True, owner).transition
+    choice = setting.save_choice(True, owner)
+    if history not in ("direct_repair", "refusal_before_repair"):
+        assert not choice.enabled and not choice.can_enable and choice.blocked == "publication_pairing_required"
+        assert not setting.read_choice().enabled and not account.calls and checkpoint.read_bytes() == saved
+        return
+    replacement_choice = choice.transition
     assert replacement_choice.scope[1] != old.scope[1] and replacement_choice.scope[2] != old.scope[2]
     device_channel_release.configure_browser_channel_at_startup()
     replacement = Account(REPLACEMENT)
     monkeypatch.setattr(publication_recovery, "request", replacement.request)
     successor = device_channel_release.start_browser_controller()
 
-    if history in ("direct_repair", "refusal_before_repair"):
-        assert successor is not None
-        assert successor.number > old.number
-        assert _publish(successor).binding_id == REPLACEMENT
-        assert [method for method, _ in replacement.calls] == ["GET", "PUT", "PUT"]
-        assert "loopback_port" not in replacement.calls[1][1]
-        assert replacement.calls[2][1]["loopback_port"] == 19111
-        if history == "refusal_before_repair":
-            assert refused is None
-    else:
-        assert setting.read_settings().blocked == "publication_pairing_required"
-        if successor is not None:
-            with pytest.raises(MobileError, match="browser_publication_pairing_required"):
-                _publish(successor)
-        assert not replacement.calls and checkpoint.read_bytes() == saved
+    assert successor is not None
+    assert successor.number > old.number
+    assert _publish(successor).binding_id == REPLACEMENT
+    assert [method for method, _ in replacement.calls] == ["GET", "PUT", "PUT"]
+    assert "loopback_port" not in replacement.calls[1][1]
+    assert replacement.calls[2][1]["loopback_port"] == 19111
+    if history == "refusal_before_repair":
+        assert refused is None
 
 
 @pytest.mark.parametrize("kind", ["absent", "malformed", "valid_foreign"])
@@ -745,6 +925,73 @@ def test_claim_is_frozen_across_multiple_unknown_results(paired_config, monkeypa
     assert len(seen) == 3 and seen[0] == seen[1] and seen[2] != seen[1]
     assert seen[2]["controller_generation"] == successor.number
     assert [item["loopback_port"] for item in account.lease_writes] == [19111, 19113]
+
+
+@pytest.mark.parametrize("cut", ["final", "before_commit", "after_commit"])
+def test_refused_v2_start_keeps_the_proven_retirement_anchor(paired_config, monkeypatch, cut):
+    from config.atomic_io import write_atomic
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication as evidence
+    from vibe import browser_channel_setting as setting
+
+    owner, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    if cut != "final":
+        with settings_writer() as db:
+            _, proposal = lifecycle.start_controller(db, first.decision)
+            assert proposal is not None
+            if cut == "before_commit":
+                db.rollback()
+    write_atomic(evidence._attempt_path(first.scope), b"pending\n")
+    saved = evidence._path().read_bytes()
+    account.calls.clear()
+    for _ in range(2):
+        assert device_channel_release.start_browser_controller() is None
+        assert not device_channel_release.browser_account_channel_available(generation=first)
+        assert setting.read_settings().blocked == "publication_pairing_required"
+        assert evidence._path().read_bytes() == saved and not account.calls
+    device_registry.retire_binding(first.scope[1], epoch=first.scope[2], now=1)
+    cloud = paired_config.remote_access.vibe_cloud
+    cloud.instance_secret, cloud.session_secret = "v2-replacement-secret", "v2-replacement-session"
+    paired_config.save()
+    assert setting.read_settings().can_enable
+    assert setting.save_choice(True, owner).enabled
+    device_channel_release.configure_browser_channel_at_startup()
+    replacement = Account(REPLACEMENT)
+    monkeypatch.setattr(publication_recovery, "request", replacement.request)
+    new = device_channel_release.start_browser_controller()
+    assert new.number > first.number + (cut != "final")
+    assert _publish(new).binding_id == REPLACEMENT
+    assert [method for method, _ in replacement.calls] == ["GET", "PUT", "PUT"]
+    assert evidence._read().replaced_binding == BINDING
+
+
+@pytest.mark.parametrize("corruption", ["deep", "malformed"])
+def test_corrupt_publication_history_never_rolls_back_owner_off(paired_config, monkeypatch, corruption):
+    from storage import browser_channel_lifecycle as lifecycle
+    from vibe import browser_channel_setting as setting
+
+    owner, old, account = _ordered_publication(monkeypatch)
+    _publish(old)
+    with settings_writer() as db:
+        lifecycle._write_meta(db, lifecycle._PUBLICATION_EDGE, {})
+        if corruption == "deep":
+            db.exec_driver_sql("UPDATE state_meta SET value_json=? WHERE key=?",
+                               ("[" * 2000 + "]" * 2000, lifecycle._PUBLICATION_EDGE))
+    swept = []
+    revoke = lifecycle.end_instance_grants
+
+    def record(db, scope, now, *, reason):
+        swept.append((scope, reason))
+        return revoke(db, scope, now, reason=reason)
+
+    monkeypatch.setattr(lifecycle, "end_instance_grants", record)
+    assert setting.save_choice(False, owner, expected_decision=old.id).closed
+    assert swept == [(old.scope, "access_disabled")]
+    assert lifecycle.read().phase == "off"
+    with settings_writer() as db:
+        assert lifecycle.publication_edge(db) is None
+    assert not device_channel_release.browser_account_channel_available(generation=old)
+    assert not setting.save_choice(True, owner).enabled
 
 
 def test_owner_off_on_after_remote_pause_bridges_same_epoch_with_revocation(paired_config, monkeypatch):
@@ -1689,6 +1936,15 @@ def test_account_authority_unavailability_keeps_link_but_offline_sign_out_retire
 
 @pytest.fixture
 def account_socket(link_assertion, monkeypatch):
+    yield from _account_socket(link_assertion, monkeypatch, persisted=False)
+
+
+@pytest.fixture
+def saved_socket(link_assertion, monkeypatch):
+    yield from _account_socket(link_assertion, monkeypatch, persisted=True)
+
+
+def _account_socket(link_assertion, monkeypatch, *, persisted):
     registration, claims, make_token = link_assertion
     cloud = registration.config.remote_access.vibe_cloud
     ipc_request = internal_client.browser_channel_request
@@ -1733,7 +1989,16 @@ def account_socket(link_assertion, monkeypatch):
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", authority)
-    registration = identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
+    if persisted:
+        # Seed a real ordered receipt before linking. A forced-mode key without
+        # a publication journal is deliberately ineligible for owner opt-in.
+        with monkeypatch.context() as startup:
+            startup.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+            _, controller, account = _ordered_publication(startup)
+            claims["binding_id"] = account.binding
+            registration = _publish(controller)
+    else:
+        registration = identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
     private = FastAPI()
     manager = SimpleNamespace(browser_receiving_turn_live=lambda *pair: pair in state.live_turns, in_flight={})
     register_browser_channel_ipc(private, manager, _bounded_json_object)
@@ -2765,13 +3030,13 @@ def _serve_test_browser_controller(state, monkeypatch):
 
 
 @pytest.mark.parametrize("interrupt", ["after_sweep_before_commit", "after_commit"])
-def test_explicit_close_fences_old_grant_across_interruptions(account_socket, monkeypatch, interrupt):
+def test_explicit_close_fences_old_grant_across_interruptions(saved_socket, monkeypatch, interrupt):
     from config import paths
     from storage import browser_channel_lifecycle as lifecycle
     from storage.models import browser_handover_successors
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
     monkeypatch.setattr(setting, "release_ready", lambda: True)
     opened = setting.save_choice(True, owner).transition
@@ -2785,6 +3050,11 @@ def test_explicit_close_fences_old_grant_across_interruptions(account_socket, mo
             db.execute(browser_handover_successors.insert().values(
                 hold_id=hold_id, definition_id="fixture-successor", reference="{}",
             ))
+            # Invalid history cannot undo a grant sweep, but a failed
+            # decision write must still roll the whole transaction back.
+            lifecycle._write_meta(db, lifecycle._PUBLICATION_EDGE, {})
+            db.exec_driver_sql("UPDATE state_meta SET value_json=? WHERE key=?",
+                               ("[" * 2000 + "]" * 2000, lifecycle._PUBLICATION_EDGE))
         if interrupt == "after_sweep_before_commit":
             def refuse(*args):
                 raise OSError("fixture: decision write failed after grant sweep")
@@ -2811,11 +3081,11 @@ def test_explicit_close_fences_old_grant_across_interruptions(account_socket, mo
             assert (state_of_offer == "request_cancelled") is (expected_successors == 0)
 
 
-def test_config_read_failure_pauses_account_handover_without_revoking_it(account_socket, monkeypatch):
+def test_config_read_failure_pauses_account_handover_without_revoking_it(saved_socket, monkeypatch):
     from config import paths
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     monkeypatch.setattr(setting, "release_ready", lambda: True)
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
     setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
@@ -3300,10 +3570,10 @@ def _replace_ipc_lifetime(monkeypatch, state):
     return lifetime
 
 
-def test_snapshot_body_is_fenced_when_owner_closes_after_headers(account_socket, monkeypatch):
+def test_snapshot_body_is_fenced_when_owner_closes_after_headers(saved_socket, monkeypatch):
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     caller = replace(_account_caller(state), run_id="fixture-snapshot-run")
     _start_snapshot_turn(state, caller)
     payload = {"snapshot": "synthetic browser result that may not leave after closing"}
@@ -3351,11 +3621,11 @@ def test_snapshot_body_is_fenced_when_owner_closes_after_headers(account_socket,
 
 
 @pytest.mark.parametrize("change_decision", [False, True])
-def test_replacement_fences_late_account_ticket_writer_after_waiter_cancellation(account_socket, monkeypatch, change_decision):
+def test_replacement_fences_late_account_ticket_writer_after_waiter_cancellation(saved_socket, monkeypatch, change_decision):
     from core.browser_credential_ipc import seal_credential
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     credential = _encoded(bytes(range(32)))
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
@@ -3427,10 +3697,10 @@ def test_replacement_fences_late_account_ticket_writer_after_waiter_cancellation
         assert fresh != hold_id and browser_channel._read_grant(hold_id=fresh)["link_epoch"] == browser_link
 
 
-def test_replacement_expires_orphan_offer_without_touching_its_successor(account_socket, monkeypatch):
+def test_replacement_expires_orphan_offer_without_touching_its_successor(saved_socket, monkeypatch):
     from storage import browser_handover
 
-    state = account_socket
+    state = saved_socket
     credential = _encoded(bytes(range(32)))
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
@@ -3478,10 +3748,10 @@ def test_replacement_expires_orphan_offer_without_touching_its_successor(account
     assert browser_channel._read_request(successor) == row
 
 
-def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation(account_socket, monkeypatch):
+def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation(saved_socket, monkeypatch):
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     owner, generation = _production_decision_for_ipc(monkeypatch, state)
     admitted, deliver = asyncio.Event(), asyncio.Event()
 
@@ -3905,17 +4175,16 @@ def _recover(peer, **identifier):
 
 
 @pytest.mark.parametrize("mode", ["lost", "rerun", "waiting"])
-def test_handover_survives_replacement_of_the_controller_process(account_socket, monkeypatch, tmp_path, mode):
+def test_handover_survives_replacement_of_the_controller_process(saved_socket, monkeypatch, tmp_path, mode):
     from tests.browser_recovery_process import RestartableBrowserController
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     caller = _account_caller(state)
     credential = _encoded(bytes(range(32)))
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
-    assert not setting.read_choice().enabled
-    monkeypatch.setattr(setting, "release_ready", lambda: True)
-    opened = setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)).transition
+    opened = setting.read_choice().transition
+    assert opened.phase == "on"
     device_channel_release.configure_browser_channel_at_startup()
     with _connect_http(state) as stream:
         link = _NoiseClient(stream, state.key)
@@ -4105,7 +4374,7 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
 
 
 @pytest.mark.parametrize("role,named", [("owner", True), ("owner", False), ("member", True), ("member", False)])
-def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(account_socket, monkeypatch, role, named):
+def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(saved_socket, monkeypatch, role, named):
     from core.bots import BotService
     from core.vibe_agents import VibeAgentStore
     from storage import message_deliveries as deliveries, topic_list_setting
@@ -4114,7 +4383,7 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(
     from tests.two_rooms import wait_here
     from vibe.authorization import AuthorizationContext
 
-    state = account_socket
+    state = saved_socket
     agents = VibeAgentStore()
     agents.ensure_builtin_default_agents([])
     with BotService(agents) as bots:
@@ -4184,11 +4453,11 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(
     assert taken.status_code == 200 and shown("ses_main") == []
 
 
-def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_socket, monkeypatch):
+def test_chat_only_reports_definitive_off_for_an_authorized_projection(saved_socket, monkeypatch):
     from vibe import browser_channel_setting as setting
     from vibe.authorization import AuthorizationContext
 
-    state = account_socket
+    state = saved_socket
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
         caller, hold_id = _activate_snapshot_hold(state, peer)
@@ -4235,11 +4504,11 @@ def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_s
 
 
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
-def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_binding(account_socket, paired_config, monkeypatch):
+def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_binding(saved_socket, paired_config, monkeypatch):
     from storage import remote_access_authorization_service
     from vibe import browser_channel_setting as setting
 
-    state = account_socket
+    state = saved_socket
     with _connect_http(state) as stream:
         caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
     subject, instance = state.claims["sub"], state.claims["instance_id"]
@@ -4319,10 +4588,10 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
 
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
 @pytest.mark.parametrize("blocked", ["config", "pairing_changed"])
-def test_open_chat_clears_after_owner_closes_with_unavailable_scope(account_socket, paired_config, monkeypatch, blocked):
+def test_open_chat_clears_after_owner_closes_with_unavailable_scope(saved_socket, paired_config, monkeypatch, blocked):
     from config import paths
 
-    state = account_socket
+    state = saved_socket
     monkeypatch.setattr(devices, "live_owner", lambda _: {
         "id": state.claims["instance_id"], "owner_subject": state.claims["sub"],
     })
@@ -4361,12 +4630,12 @@ def test_open_chat_clears_after_owner_closes_with_unavailable_scope(account_sock
     assert config_path.read_bytes() == before
 
 
-def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(account_socket, monkeypatch):
+def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(saved_socket, monkeypatch):
     from starlette.responses import StreamingResponse
 
     from vibe import browser_channel_setting as setting
 
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket)
+    owner, generation = _production_decision_for_ipc(monkeypatch, saved_socket)
     assert setting.save_choice(False, owner, expected_decision=generation).closed
     base = "/api/sessions/synthetic-chat/browser-handovers"
 
@@ -4378,17 +4647,17 @@ def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(acco
 
     hooks = ui_server.app._before_request_handlers
     monkeypatch.setattr(ui_server.app, "_before_request_handlers", [temporary_limit, *hooks])
-    response = account_socket.client.get(base)
+    response = saved_socket.client.get(base)
     assert response.status_code == 429 and response.json() == {"code": "browser_handover_request_refused"}
     assert response.headers["Retry-After"] == "3"
     assert response.headers["Content-Type"] == "application/json"
     assert int(response.headers["Content-Length"]) == len(response.content)
 
 
-def test_take_back_preserves_csrf_refresh_contract_at_the_fenced_route(account_socket, monkeypatch):
+def test_take_back_preserves_csrf_refresh_contract_at_the_fenced_route(saved_socket, monkeypatch):
     from vibe.authorization import AuthorizationContext
 
-    state = account_socket
+    state = saved_socket
     with _connect_http(state) as stream:
         caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
     principal = AuthorizationContext(
