@@ -2366,6 +2366,30 @@ html[data-finger-held] :is(input, textarea, [contenteditable="true"], [contented
   }
 }
 
+/* A selected row inside a rounded card: the fill alone. The inset line of `session-row-selected` has the row's own
+   square corners, so the card cut it off at its corners and it stood beside the card's edge. */
+@utility card-row-selected {
+  background: var(--session-selected-bg);
+  background-clip: padding-box;
+  @media (forced-colors: active) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+
+/* On a card (`rounded-xl` with a 1px border) that holds rows: its first and last row take the card's corners, so the
+   keyboard's ring on them stays inside. */
+@utility card-rows {
+  & > :first-child {
+    border-top-left-radius: calc(var(--radius-xl) - 1px);
+    border-top-right-radius: calc(var(--radius-xl) - 1px);
+  }
+  & > :last-child {
+    border-bottom-left-radius: calc(var(--radius-xl) - 1px);
+    border-bottom-right-radius: calc(var(--radius-xl) - 1px);
+  }
+}
+
 /* The composer's edge (ui/design: system/elevation/edges, chat/conversation/default,
    mobile/bot-conversation/main-running). At rest a gradient hairline (mint, cyan,
    violet) drawn as its border over a soft edge; focused, a mint ring outside it;

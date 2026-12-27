@@ -5047,6 +5047,8 @@ export const ChatPage: React.FC = () => {
             currentMatch={chatFind.currentMatch}
             totalMatches={chatFind.totalMatches}
             searching={chatFind.searching}
+            searchError={chatFind.searchError}
+            onRetry={chatFind.retryFind}
             focusNonce={chatFind.focusNonce}
             onStep={chatFind.step}
             onClose={chatFind.closeFind}
@@ -5061,6 +5063,8 @@ export const ChatPage: React.FC = () => {
       chatFind.currentMatch,
       chatFind.totalMatches,
       chatFind.searching,
+      chatFind.searchError,
+      chatFind.retryFind,
       chatFind.focusNonce,
       chatFind.step,
       chatFind.closeFind,
@@ -5445,6 +5449,8 @@ export const ChatPage: React.FC = () => {
             currentMatch={chatFind.currentMatch}
             totalMatches={chatFind.totalMatches}
             searching={chatFind.searching}
+            searchError={chatFind.searchError}
+            onRetry={chatFind.retryFind}
             focusNonce={chatFind.focusNonce}
             onStep={chatFind.step}
             onClose={chatFind.closeFind}

@@ -38,6 +38,7 @@ import {
   type WaitKey,
   type WaitRowViewModel,
 } from './waitsModel';
+import { contactCardPath } from '../contacts/contactsModel';
 import { WaitOpenView, type WaitRunNowFeedback } from './WaitOpenView';
 import { WaitsPageView } from './WaitsPageView';
 
@@ -860,14 +861,15 @@ function WaitsPageContent() {
     [waits, rowsGroup, botsByHandle, mainDefaultName, t, now],
   );
 
+  // Opened from a partner's card, the page is that partner's: the way back leads to the card.
+  const ownerBot = ownerParam ? botsBySessionId.get(ownerParam) : undefined;
   const ownerFilterLabel = useMemo(() => {
     if (!ownerParam) return null;
-    const bot = botsBySessionId.get(ownerParam);
-    if (bot) return displayName(bot);
+    if (ownerBot) return displayName(ownerBot);
     const matchingRow = waits.find((row) => row.owner?.session_id === ownerParam);
     if (matchingRow?.owner?.title) return matchingRow.owner.title;
     return ownerParam;
-  }, [ownerParam, botsBySessionId, displayName, waits]);
+  }, [ownerParam, ownerBot, displayName, waits]);
 
   const openedAgent = openedItem?.agent_name ? agentsByName[openedItem.agent_name] : undefined;
   const effortMenus = useKnownEffortMenus(openedAgent?.backend ?? null);
@@ -1139,7 +1141,8 @@ function WaitsPageContent() {
         onGroupChange={handleGroupChange}
         search={search}
         onSearchChange={handleSearchChange}
-        backTo="/contacts"
+        backTo={ownerBot ? contactCardPath(ownerBot.handle) : '/contacts'}
+        backLabel={ownerBot ? displayName(ownerBot) : null}
         ownerFilterLabel={ownerFilterLabel}
         onClearOwnerFilter={ownerParam ? handleClearOwnerFilter : undefined}
         initialLoading={initialLoading}

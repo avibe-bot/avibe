@@ -10,7 +10,8 @@ import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
-import { AT_HAND, REACTION_EMOJIS } from '../../lib/reactionEmojis';
+import { useAtHand } from '../../lib/atHand';
+import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
 import { keyOf, myReaction } from '../../lib/reactions';
@@ -142,9 +143,10 @@ const EMOJI_BUTTON = 'grid size-10 place-items-center rounded-full p-0 text-xl l
 function EmojiRow({ message, words, onReact, onMore }: { message: WorkbenchMessage; words?: Passage | null; onReact: (emoji: string) => void; onMore: () => void }) {
   const { t } = useTranslation();
   const mine = myReaction(message, words);
+  const hand = useAtHand();
   return (
     <div className="flex items-center justify-between px-1">
-      {AT_HAND.map((emoji) => (
+      {hand.map((emoji) => (
         <button key={emoji} type="button" className={EMOJI_BUTTON} aria-pressed={emoji === mine} aria-label={emoji} onClick={() => onReact(emoji)}>
           <Drawing emoji={emoji} size={26} />
         </button>

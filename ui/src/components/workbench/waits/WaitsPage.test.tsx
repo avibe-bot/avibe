@@ -404,7 +404,8 @@ describe('WaitsPage', () => {
 
     renderWaitsPage({ route: '/harness?tab=tasks&session=ses_pm' });
     expect(await screen.findByText('第一页 A')).toBeTruthy();
-    expect(screen.getByRole('link', { name: '通讯录' }).getAttribute('href')).toBe('/contacts');
+    // The list is one partner's: the way back leads to that partner's card, also in an opened address.
+    expect(screen.getByRole('link', { name: '产品经理' }).getAttribute('href')).toBe('/contacts/pm');
     expect(api.listHarnessWaits).toHaveBeenCalledWith(
       { group: 'waiting', owner: 'ses_pm', q: undefined, page: 1, limit: 30 },
       { handleError: false, cache: false },
@@ -926,6 +927,7 @@ describe('WaitsPage', () => {
     const api = createFakeApi(makeWaitsResult([makeWaitRow()], { counts: { waiting: 12, problem: 2, paused: 3, finished: 1156 } }));
     apiRef.current = api;
     renderWaitsPage();
+    expect(screen.getByRole('link', { name: '通讯录' }).getAttribute('href')).toBe('/contacts');
     expect(screen.getByRole('tab', { name: /^已结束/ }).textContent).toBe('已结束');
     await screen.findByText('每日同步检查');
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['在等12', '出了问题2', '已暂停3', '已结束1156']);

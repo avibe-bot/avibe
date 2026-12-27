@@ -3,6 +3,8 @@ import { createRef } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { atHand } from '../../lib/atHand';
+import { AT_HAND } from '../../lib/reactionEmojis';
 import { Markdown } from '../ui/markdown';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 
@@ -198,6 +200,26 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.pointerDown(button, press);
     fireEvent.pointerUp(button, press);
     expect(quote.mock.calls).toEqual([['Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.', 'one']]);
+  });
+
+  it('offers the emojis he uses, and lets them be while it is up', () => {
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}><div data-message-id="one"><div data-message-bubble=""><p>Fine. Or not?</p></div></div></div>
+        <SelectionQuoteToolbar containerRef={containerRef} onReact={vi.fn()} />
+      </>,
+    );
+    const words = () => containerRef.current!.querySelector('p') as unknown as HTMLDivElement;
+    const row = () => Array.from(screen.getByRole('toolbar').querySelectorAll('button')).slice(0, 5).map((each) => each.getAttribute('aria-label'));
+    selectContainer(words());
+    act(() => atHand.take(['🔥', '👏', '👍', '❤️', '😂'], 1));
+    selectContainer(words());
+    expect(row()).toEqual([...AT_HAND]);
+    clearSelection();
+    selectContainer(words());
+    expect(row()).toEqual(['🔥', '👏', '👍', '❤️', '😂']);
+    atHand.clear();
   });
 
   it('says on which of the words of a message he puts an emoji', () => {
