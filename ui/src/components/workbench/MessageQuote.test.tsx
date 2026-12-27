@@ -10,7 +10,9 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
+import { atHand } from '../../lib/atHand';
 import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
+import { AT_HAND } from '../../lib/reactionEmojis';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 import { mergeById } from '../../lib/transcriptOrder';
 
@@ -288,6 +290,18 @@ describe('a tap on a bubble', () => {
     fireEvent.click(screen.getByRole('button', { name: '引用' }));
     expect(quote.mock.calls.map(([message]) => message.id)).toEqual(['two']);
     expect(bar()).toBeNull();
+  });
+
+  it('offers the emojis he uses, in the next bar that opens', () => {
+    open([his('one', 1)], { onQuoteMessage: vi.fn(), onReact: vi.fn() });
+    const row = () => Array.from(bar()!.querySelectorAll('button')).slice(0, 5).map((each) => each.getAttribute('aria-label'));
+    tap(bubble('one'));
+    act(() => atHand.take(['🔥', '👏', '👍', '❤️', '😂'], 1));
+    expect(row()).toEqual([...AT_HAND]);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    tap(bubble('one'));
+    expect(row()).toEqual(['🔥', '👏', '👍', '❤️', '😂']);
+    atHand.clear();
   });
 
   it('leaves links, buttons and selected words their own', () => {
