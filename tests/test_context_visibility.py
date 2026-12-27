@@ -156,6 +156,20 @@ async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine
         late = messages.append(conn, scope_id=None, session_id=session, platform='avibe', native_message_id='native',
                                author='agent', message_type='notify', text='hidden notice')['id']
     saved = context_return.switch(engine, session, first, save_present=True)['saved_point_id']
+    # The stored clock/preview can still point outside the returned history.
+    # Neither list nor a live card may quote the abandoned branch in its line.
+    from storage import topic_list, topic_list_setting
+    from tests.test_topic_list import _event
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    topic_list_setting.apply(engine, {'enabled': True})
+    with engine.connect() as conn:
+        card = messages.get_inbox_session(conn, session)
+        assert card['preview_message_id'] == late and card['summary'] is None
+        assert topic_list.read_row(conn, owner, session)['row']['sentence'] is None
+    event = _event('inbox.session.updated', card, owner)
+    assert event['summary'] is None and event['sentence'] is None
     child = fork(session)
     own = _input(engine, child, 'child local')
     suffix = _input(engine, session, 'suffix')

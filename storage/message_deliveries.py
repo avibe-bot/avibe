@@ -350,7 +350,7 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
 
 def composer_delivery_key(
     session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
-    answer_to: str | None, message_kind: str, voice: bool, quote=None,
+    answer_to: str | None, message_kind: str, voice: bool, quote=None, passages=None,
 ) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
@@ -361,6 +361,8 @@ def composer_delivery_key(
     body["text"] = text
     if quote is not None:
         body[message_quotes.KEY] = message_quotes.request_key(quote)
+    if passages:
+        body[message_quotes.PASSAGES] = message_quotes.targets(passages)
     if isinstance(body.get("attachments"), list):
         attachments = body.pop("attachments")
         if attachments:
@@ -1136,6 +1138,7 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         if "message_kind" in value
         else message_kind_from_metadata(metadata)
     )
+    content = value.get("content") or _json_object(value.get("content_json"))
     return (
         *(value.get(field) for field in _MESSAGE_MERGE_IDENTITY_FIELDS[:-1]),
         kind,
@@ -1154,7 +1157,9 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
         # One materialized Message has room for exactly one quote.
-        _canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(message_quotes.KEY)),
+        _canonical_json(content.get(message_quotes.KEY)),
+        # Passages stand at a place in their own text, so a message with some is taken by itself.
+        value.get("id") if content.get(message_quotes.PASSAGES) else None,
         # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
         _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.
@@ -1219,7 +1224,9 @@ def insert_turn(
     start_attempt_id: str | None = None,
     dispatch_text: str | None = None,
     now: str | None = None,
+    delivery_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    """``delivery_ids``: all that begin the Turn together, where they are more than the initial one."""
     from storage.agent_session_rows import require_runnable_session
 
     require_runnable_session(session_id)
@@ -1252,7 +1259,8 @@ def insert_turn(
         "settled_by": None,
         "terminal_evidence_kind": None,
         "terminal_evidence_json": turn_speech.snapshot(
-            conn, session_id, backend, topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
+            conn, session_id, backend, delivery_ids=delivery_ids or [initial_delivery_id],
+            topic=initial_delivery_id.startswith(TOPIC_INPUT)) if has_started else "{}",
         "control_state": None,
         "control_mode": None,
         "control_attempt_id": None,
@@ -1610,6 +1618,7 @@ def claim_start_batch(
         backend=backend,
         start_attempt_id=resolved_attempt_id,
         dispatch_text=dispatch_text,
+        delivery_ids=[str(delivery["id"]) for delivery in deliveries],
     )
     claimed: list[dict[str, Any]] = []
     for position, delivery in enumerate(deliveries):
@@ -1680,7 +1689,8 @@ def activate_waiting_successor(
             "start_receipt_outcome": None,
             "start_receipt_json": "{}",
             "terminal_evidence_json": turn_speech.snapshot(
-                conn, turn['session_id'], turn['backend'], topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
+                conn, turn['session_id'], turn['backend'], delivery_ids=[turn['initial_delivery_id']],
+                topic=turn['initial_delivery_id'].startswith(TOPIC_INPUT)),
             "dispatch_text": dispatch_text,
             "dispatch_sha256": _sha256_text(dispatch_text),
         },
@@ -4592,7 +4602,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4607,7 +4617,7 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
         )
     )
     if result.rowcount == 1:
-        message_quotes.save_draft(conn, session_id, now, quote, previous)
+        message_quotes.save_draft(conn, session_id, now, quote, previous, passages)
     return result.rowcount == 1
 
 

@@ -11,6 +11,7 @@ import { ApiProvider } from '../../context/ApiContext';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { AT_HAND } from '../../lib/reactionEmojis';
 import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
+import { passages } from '../../lib/passages';
 import { UNACKNOWLEDGED_SEND_PREFIX } from '../../lib/unacknowledgedSends';
 import type { ComposerProps } from './Composer';
 
@@ -116,6 +117,16 @@ vi.mock('./Composer', async () => {
         withdrawUnsent: (...args: unknown[]) => mocks.withdrawUnsent(...args),
         readText: () => mocks.boxText,
         focusInput: () => undefined,
+        insertText: (text: string) => {
+          const before = mocks.boxText;
+          mocks.boxText += text;
+          props.onDraftChange?.(mocks.boxText);
+          return { before, after: '' };
+        },
+        appendText: (text: string) => {
+          mocks.boxText += text;
+          props.onDraftChange?.(mocks.boxText);
+        },
       }));
       return <div data-testid="composer">{props.above}</div>;
     },
@@ -195,6 +206,7 @@ beforeEach(async () => {
   mocks.withdrawUnsent.mockClear();
   mocks.boxText = 'typed so far';
   sessionDraftQuotes.discardAll();
+  passages.discardAll();
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
     value: 'visible',
@@ -767,6 +779,70 @@ describe('the message he quotes', () => {
     expect(document.querySelector('[data-message-id="mine"]')).not.toBeNull();
     expect(above()).toBe(shown);
     expect(mocks.withdrawUnsent).toHaveBeenCalledTimes(since === undefined ? 1 : 0);
+  });
+
+  /** He selects words in the report and taps 「引用」. */
+  const quoteWords = (words: string) => {
+    const walker = document.createTreeWalker(bubble(), NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode() as Text;
+    while (!node.data.includes(words)) node = walker.nextNode() as Text;
+    const range = document.createRange();
+    range.setStart(node, node.data.indexOf(words));
+    range.setEnd(node, node.data.indexOf(words) + words.length);
+    const box = { top: 10, bottom: 20, left: 0, right: 50, width: 50, height: 10 };
+    Object.assign(range, { getBoundingClientRect: () => box, getClientRects: () => [box] });
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false, rangeCount: 1, toString: () => words, getRangeAt: () => range, removeAllRanges: () => undefined,
+    } as unknown as Selection);
+    fireEvent(document, new Event('selectionchange'));
+    act(() => vi.advanceTimersByTime(200));
+    fireEvent.click(screen.getByRole('button', { name: 'chat.selection.quote' }));
+    vi.mocked(window.getSelection).mockRestore();
+  };
+  const two = [{ message_id: 'report', text: 'seven are in' }, { message_id: 'report', text: 'things are open' }];
+
+  it('takes selected words into his text, and says with the draft and the message which they are', async () => {
+    vi.useFakeTimers();
+    mocks.boxText = 'Which ';
+    const { puts, posts } = serve();
+    await mountChat();
+    quoteWords('things are open');
+    mocks.boxText += ', and ';
+    quoteWords('seven are in');
+    expect(mocks.boxText).toBe('Which “things are open”, and “seven are in”');
+    expect(above()).toBeNull();
+    await settle(700);
+    expect(puts.at(-1)).toMatchObject({ text: mocks.boxText, quote: null, passages: [...two].reverse() });
+    // Changed in the box, it is his own.
+    act(() => mocks.composer!.onDraftChange?.('Which “things”, and “seven are in”'));
+    await settle(700);
+    expect(puts.at(-1)).toMatchObject({ passages: [two[0]] });
+    act(() => mocks.composer!.onDraftChange?.(''));
+    const words = 'Which “things are open”, and “seven are in”';
+    let sending!: Promise<unknown>;
+    act(() => { sending = Promise.resolve(mocks.composer!.onSend(words)); });
+    expect(Array.from(document.querySelectorAll('[data-passage]'), (each) => each.textContent)).toEqual(['“things are open”', '“seven are in”']);
+    await act(async () => void await sending);
+    expect(posts[0]).toMatchObject({ text: words, passages: [...two].reverse() });
+    // The same words typed later are his own.
+    await act(async () => void await mocks.composer!.onSend(words));
+    expect(posts[1]).not.toHaveProperty('passages');
+    await settle(700);
+  });
+
+  it('knows the words again after a refusal, on another device, and after a message comes back out of the queue', async () => {
+    vi.useFakeTimers();
+    let refuse = true;
+    const { posts } = serve({
+      draft: { text: '“seven are in”?', updated_at: 'rev-0', passages: [two[0]] },
+      send: () => (refuse ? Response.json({ error: 'busy' }, { status: 503 }) : Response.json({ ...REPORT, id: 'mine', author: 'user', type: 'user' }, { status: 202 })),
+    });
+    await mountChat();
+    await act(async () => void await mocks.composer!.onSend('“seven are in”?'));
+    refuse = false;
+    await act(async () => void await mocks.composer!.onSend('“seven are in”? Really?'));
+    expect(posts.map((each) => (each as { passages?: unknown }).passages)).toEqual([[two[0]], [two[0]]]);
+    await settle(700);
   });
 
   it('wears his emoji with the tap, and the last tap is the last one sent', async () => {

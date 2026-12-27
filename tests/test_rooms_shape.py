@@ -15,7 +15,7 @@ ROOT = Path(__file__).parents[1]
 ASKS = {
     "core/handlers/room_revisions.py", "core/mention_resolution.py", "core/notification_categories.py",
     "core/scheduled_tasks_models.py", "core/send_address.py", "core/services/session_fork.py", "core/services/who.py",
-    "core/session_turns.py", "core/show_pages.py", "core/speech.py", "core/speech_route.py", "core/tool_activity.py",
+    "core/session_turns.py", "core/show_pages.py", "core/speech_route.py", "core/tool_activity.py",
     "core/web_push_notifications.py",
     "storage/agent_session_rows.py", "storage/context_rewrite.py", "storage/message_revisions.py",
     "storage/messages_service.py", "storage/project_access_service.py", "storage/restore_points.py",

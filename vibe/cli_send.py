@@ -333,15 +333,14 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
 def _is_own_room_target(target_name: str, speech_call: str) -> bool:
     if not speech_call or not target_name:
         return False
-    from core.bots import bot_handle_for_session_id
     from core.caller_context import caller_context_from_env
     from storage.agent_session_rows import is_partner_topic
+    from storage.rooms import spoken_in
 
     if is_partner_topic(target_name):
         return True
     caller = caller_context_from_env()
-    own_handle = bot_handle_for_session_id(caller.session_id) if caller is not None else None
-    return bool(own_handle and target_name == own_handle)
+    return caller is not None and spoken_in(caller.session_id, target_name) is not None
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:

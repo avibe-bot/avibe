@@ -22,6 +22,7 @@ import { getLocalSnapshotEpoch } from '../../localSnapshots';
 import { seenChats } from '../../seenChats';
 import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
+import { passages } from '../../passages';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
@@ -204,7 +205,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         }
         const server = sessionDraftServerState(payload?.draft);
         const draft = drafts.persistence.reconcileRead(sessionId, read, server);
-        if (reader === sessionDraftQuotes.reader()) sessionDraftQuotes.read(sessionId, draft, payload?.draft?.quote);
+        if (reader === sessionDraftQuotes.reader()) {
+          sessionDraftQuotes.read(sessionId, draft, payload?.draft?.quote);
+          passages.read(sessionId, payload?.draft?.passages, draft === server.text);
+        }
         void drafts.persistence.retry(
           sessionId,
           (next) => drafts.writeSessionDraft(sessionId, next),
@@ -548,7 +552,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const payload = await getJson(`/api/sessions/${encodeURIComponent(sessionId)}/draft`);
         const server = sessionDraftServerState(payload);
         const draft = drafts.persistence.reconcileRead(sessionId, read, server);
-        if (reader === sessionDraftQuotes.reader()) sessionDraftQuotes.read(sessionId, draft, payload?.quote);
+        if (reader === sessionDraftQuotes.reader()) {
+          sessionDraftQuotes.read(sessionId, draft, payload?.quote);
+          passages.read(sessionId, payload?.passages, draft === server.text);
+        }
         void drafts.persistence.retry(
           sessionId,
           (next) => drafts.writeSessionDraft(sessionId, next),

@@ -42,6 +42,20 @@ T03_SPEAKING_SECTION = (
     "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there."
 )
 
+#: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this
+#: prompt, and its cache. DRAFT until Product has taken the words and the probe has run them; behind an internal key.
+T03_SESSION_SECTION = (
+    "## Speaking\n"
+    "You speak only with `vibe send`, whenever you have something to say. "
+    "Nobody sees your final message: an answer you write there is lost. "
+    "The first line of an input shows where it came from; to write there:\n"
+    "vibe send sesabc1234567/50433 <<'MSG_END'\n"
+    "your words\n"
+    "MSG_END\n"
+    "Your own Session id is the address of your chat with the user: "
+    "when an input has no address and you have something to say, send it there."
+)
+
 #: The same section where topics are on: what a room is, and the commands a partner lives in them by.
 T03_TOPICS_SECTION = (
     "## Topics\n"
@@ -82,12 +96,12 @@ T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
 T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![caption]({uri}) in the words you send."
 
 
-def speaking_section(handle: str, *, topics: bool = False, slip: bool = False) -> str:
-    """Render Row 3 with the partner's own handle in the example."""
-    section = T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
+def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = False) -> str:
+    """Render Row 3 with the partner's own handle in the example; without one, for any other Session."""
+    section = T03_SESSION_SECTION if handle is None else T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
     if slip:
         section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
-    return section.format(handle=str(handle or "").strip())
+    return section.format(handle=str(handle or "sesabc1234567").strip())
 
 
 def asks_for_a_slip(system: str) -> bool:
