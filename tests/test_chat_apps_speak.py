@@ -85,9 +85,9 @@ async def test_it_says_its_word_there_once_and_its_final_message_to_nobody(there
 async def test_a_word_the_app_has_not_confirmed_is_said_to_be_uncertain_and_never_sent_again(there, published, how):  # noqa: F811
     begin(there)
     if how == 'refused':
-        there.app.fail_sends = set(range(1, 20))
+        there.app.fail_sends, there.app.fail_uploads = set(range(1, 20)), 20  # Refused text goes out as a file, if it can.
     else:
-        there.app.send_results = dict.fromkeys(range(1, 20))
+        there.app.send_results, there.app.upload_results = dict.fromkeys(range(1, 20)), [None] * 20
     request = asks(SID)
     unsure = dict(ok=False, code='room_not_confirmed', app='telegram')
     assert await ask(there, request) == unsure

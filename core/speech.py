@@ -155,7 +155,7 @@ async def send_out(controller, engine, row) -> bool:
     from core.message_output import MessageOutput
 
     context = controller.session_turns._delivery_context(row['session_id'])
-    context.platform_specific.update(turn_token=row['metadata']['turn_id'], speaks_by_send=True)
+    context.platform_specific['turn_token'] = row['metadata']['turn_id']  # Without the mark: this is a word, not a reply of the program.
     try:
         await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
             completes_turn=False, completes_run=False, persisted_row_id=row['id'], idempotency_key=row['id']))
