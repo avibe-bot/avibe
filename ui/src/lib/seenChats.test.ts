@@ -30,6 +30,9 @@ describe('the chats whose eyes stand', () => {
     ['its Turn over', [his(1), his(1, { seen_over: true })], false],
     ['over, and an older copy after it', [his(1, { seen_over: true }), his(1)], false],
     ['put back by a Stop and read anew', [his(1, { seen_over: true }), his(3)], true],
+    ['read anew, and the end of the Turn before comes late', [his(3), his(1, { seen_over: true })], true],
+    ['read anew, and an older copy comes late', [his(3), his(1), its(2)], true],
+    ['read anew, and an emoji on the message before comes late', [his(3), his(1, emoji)], true],
     ['given an emoji', [his(1), his(1, emoji)], false],
     ['given an emoji that was taken back', [his(1), his(1, emoji), his(1)], true],
     ['answered, and an emoji taken back after that', [his(1), its(2), his(1, emoji), his(1)], false],
@@ -54,6 +57,22 @@ describe('the chats whose eyes stand', () => {
     // Two reads that overtake each other: the one asked for later counts, whichever comes first.
     seenChats.read({}, 16_000);
     seenChats.read({ chat: at(5) }, 15_000);
+    expect(stands()).toBe(false);
+  });
+
+  it('lets no read bring back what is over, and counts an answer that is handed out twice once', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    const shared = { chat: at(1) };
+    seenChats.read(shared, 10_000);
+    seenChats.hear(its(2)); // In the same millisecond.
+    seenChats.read({ chat: at(1) }, 10_000);
+    seenChats.read({ chat: at(1) }, 11_000);
+    expect(stands()).toBe(false);
+    vi.setSystemTime(12_000);
+    seenChats.hear(his(3));
+    seenChats.read(shared, 13_000);
+    expect(stands()).toBe(true);
+    seenChats.read({}, 13_000);
     expect(stands()).toBe(false);
   });
 });

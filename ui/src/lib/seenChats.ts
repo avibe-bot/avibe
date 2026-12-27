@@ -14,8 +14,9 @@ const standing = new Map<string, string>();
 const closed = new Map<string, number>();
 /** Chat -> when an event last spoke of it, by this device's clock. A read that was asked for before that is older. */
 const heard = new Map<string, number>();
-/** When the newest read that was taken had been asked for. */
+/** When the newest read that was taken had been asked for, and the answers that were: a shared one is handed out for a while. */
 let newest = 0;
+let taken = new WeakSet<object>();
 const listeners = new Set<() => void>();
 
 const changed = () => listeners.forEach((listener) => listener());
@@ -30,12 +31,15 @@ const put = (chat: string, at: string | null) => {
 export const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'agentNotice'].includes(chatRowKind(message).kind);
 
 export const seenChats = {
-  /** The whole map of a read that was asked for at `asked`. */
+  /** The whole map of a read whose request went out at `asked`. */
   read(map: Record<string, string> | undefined, asked: number, epoch = getLocalSnapshotEpoch()) {
-    if (!map || asked < newest || epoch !== getLocalSnapshotEpoch()) return;
+    if (!map || taken.has(map) || asked < newest || epoch !== getLocalSnapshotEpoch()) return;
     newest = asked;
+    taken.add(map);
     for (const chat of new Set([...standing.keys(), ...Object.keys(map)])) {
-      if ((heard.get(chat) ?? 0) <= asked) put(chat, map[chat] ?? null);
+      if ((heard.get(chat) ?? 0) >= asked) continue;
+      const at = map[chat];
+      put(chat, at && timestampOrderTimeMs(at) > (closed.get(chat) ?? 0) ? at : null);
     }
   },
   /** A message came, or changed. */
@@ -48,6 +52,8 @@ export const seenChats = {
       heard.set(chat, Date.now());
       const time = timestampOrderTimeMs(at);
       if (message.seen_over) closed.set(chat, Math.max(time, closed.get(chat) ?? 0));
+      // A copy from before the eyes went on says nothing about where they are.
+      if (time < timestampOrderTimeMs(standing.get(chat) ?? at)) return;
       put(chat, (closed.get(chat) ?? 0) < time && !message.reactions?.some((each) => each.by === 'agent') ? at : null);
     } else if (hasFace(message)) {
       heard.set(chat, Date.now());
@@ -59,6 +65,7 @@ export const seenChats = {
   },
   clear() {
     newest = 0;
+    taken = new WeakSet();
     closed.clear();
     heard.clear();
     if (!standing.size) return;

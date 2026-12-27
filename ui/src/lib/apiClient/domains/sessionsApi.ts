@@ -20,6 +20,7 @@ import {
 import { joinDraft, splitDraft } from '../../draftWithQuote';
 import { getLocalSnapshotEpoch } from '../../localSnapshots';
 import { seenChats } from '../../seenChats';
+import { inFlightGetSince } from '../../inFlightGets';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
@@ -596,7 +597,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       }
       const options = { handleError: params?.handleError };
       const epoch = getLocalSnapshotEpoch();
-      const asked = Date.now() - (params?.cache === false ? 0 : INBOX_READ_CACHE_TTL_MS); // A cached answer may be that old.
+      const asked = inFlightGetSince(path) ?? Date.now();
       const answer = params?.cache === false
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
