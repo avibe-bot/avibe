@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageReaction } from '../../context/ApiContext';
-import { afterMyTap, counted } from '../../lib/reactions';
+import type { Passage } from '../../lib/letters';
+import { afterMyTap, counted, withTapped } from '../../lib/reactions';
 import { stillOf } from '../../lib/drawings';
 import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
 import { MessageMarks } from './MessageMarks';
@@ -17,18 +18,22 @@ const its: MessageReaction = { emoji: '🎉', by: 'agent' };
 const other: MessageReaction = { emoji: '👍', by: 'user' };
 
 describe('what a tap does', () => {
+  const tap = (message: Parameters<typeof afterMyTap>[0], emoji: string, words: Passage | null = null) => (
+    withTapped(message, { words, emoji: afterMyTap(message, emoji, words) })
+  );
+
   it('puts one there, changes it, and takes it back', () => {
-    expect(afterMyTap({}, '👍')).toEqual({ mine: '👍', stands: { reactions: [his], marks: [] } });
-    expect(afterMyTap({ reactions: [his, its] }, '❤️')).toEqual({ mine: '❤️', stands: { reactions: [its, { emoji: '❤️', by: 'user', mine: true }], marks: [] } });
-    expect(afterMyTap({ reactions: [other, his] }, '👍')).toEqual({ mine: null, stands: { reactions: [other], marks: [] } });
+    expect(tap({}, '👍')).toEqual({ reactions: [his] });
+    expect(tap({ reactions: [his, its] }, '❤️')).toEqual({ reactions: [its, { emoji: '❤️', by: 'user', mine: true }] });
+    expect(tap({ reactions: [other, his] }, '👍')).toEqual({ reactions: [other] });
   });
 
   it('does the same for some words, however their spaces are written, and leaves the rest alone', () => {
     const [here, there] = [{ ...his, text: 'the end', nth: 0 }, { ...his, text: 'the end', nth: 1 }];
     const message = { reactions: [his], marks: [here, there, { ...other, text: 'the end', nth: 0 }] };
-    expect(afterMyTap(message, '👍', { text: 'theend', nth: 0 })).toEqual({ mine: null, stands: { reactions: [his], marks: message.marks.slice(1) } });
-    expect(afterMyTap(message, '❤️', { text: 'the end', nth: 1 }).stands.marks).toEqual([here, message.marks[2], { ...there, emoji: '❤️' }]);
-    expect(afterMyTap(message, '👍', { text: 'end', nth: 0 }).mine).toBe('👍');
+    expect(tap(message, '👍', { text: 'theend', nth: 0 })).toEqual({ reactions: [his], marks: message.marks.slice(1) });
+    expect(tap(message, '❤️', { text: 'the end', nth: 1 }).marks).toEqual([here, message.marks[2], { ...there, emoji: '❤️' }]);
+    expect(tap(message, '👍', { text: 'end', nth: 0 }).marks).toHaveLength(4);
   });
 
   it('counts each once', () => {

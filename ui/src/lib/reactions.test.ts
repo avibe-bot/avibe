@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { MessageMark, MessageReaction, WorkbenchMessage } from '../context/ApiContext';
 import { applyMessageUpdateById, fenceWindowAgainstHeld, inPlaceOf, patchReadProvenance, withStanding } from './messageRevision';
-import { ReactionTaps, type Stands } from './reactions';
+import { keyOf, ReactionTaps, withTapped, type Stands, type Tapped } from './reactions';
 import { mergeById } from './transcriptOrder';
 
 const his = (emoji: string): MessageReaction => ({ emoji, by: 'user', mine: true });
@@ -13,24 +13,25 @@ const settle = () => new Promise((done) => { setTimeout(done); });
 function chat() {
   const taps = new ReactionTaps();
   let row = { id: 'm' } as WorkbenchMessage;
-  let over: Pick<WorkbenchMessage, 'reactions' | 'marks'> | null = null;
+  let over: readonly Tapped[] = [];
   const sent: Array<string | null> = [];
   const answer: Array<{ ok: (stands: Stands) => void; no: (error: Error) => void }> = [];
   const failed = vi.fn();
-  const now = () => ({ ...row, ...over });
+  const now = () => over.reduce(withTapped, row);
   const seen = () => [...(now().reactions ?? []).map((each) => each.emoji), ...(now().marks ?? []).map((each) => `${each.emoji} ${each.text}`)].join(' ');
   return {
     seen, sent, failed,
-    tap: async (emoji: string, text?: string) => {
+    tap: async (emoji: string, text?: string, ...gone: string[]) => {
       taps.put(now(), emoji, text ? { text, nth: 0 } : null, {
+        gone: gone.map((each) => keyOf({ text: each, nth: 0 })),
         send: (mine) => { sent.push(text ? `${mine} ${text}` : mine); return new Promise((ok, no) => { answer.push({ ok, no }); }); },
-        show: (stands) => { over = stands; },
+        show: (tapped) => { over = tapped; },
         saved: (stands) => { row = withStanding(row, stands); },
         failed,
       });
       await settle();
     },
-    comes: (reactions: MessageReaction[], reactions_count: number) => { row = inPlaceOf(row, { ...row, reactions, reactions_count }); },
+    comes: (reactions: MessageReaction[], reactions_count: number, marks: MessageMark[] = []) => { row = inPlaceOf(row, { ...row, reactions, marks, reactions_count }); },
     ok: async (at: number, reactions: MessageReaction[], reactions_count: number, marks: MessageMark[] = []) => { answer[at].ok({ reactions, marks, reactions_count }); await settle(); },
     no: async (at: number) => { answer[at].no(new Error('busy')); await settle(); },
   };
@@ -73,7 +74,7 @@ describe('his taps on one message', () => {
     await page.tap('✅'); await page.tap('👍');
     await page.ok(0, [his('✅')], 1);
     page.comes([his('✅'), partners], 2);
-    expect(page.seen()).toBe('👍');
+    expect(page.seen()).toBe('🎉 👍');
     await page.no(1);
     expect(page.seen()).toBe('✅ 🎉');
     expect(page.failed).toHaveBeenCalledTimes(1);
@@ -94,6 +95,31 @@ describe('his taps on one message', () => {
     expect(page.sent).toEqual(['✅ title', '👍', '❤️ hint', '✅ end']);
     expect(page.seen()).toBe('👍 ✅ title ❤️ hint');
     expect(page.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it('each fall back alone, and hide nothing that comes in meanwhile', async () => {
+    const page = chat();
+    const on = (each: MessageReaction, text: string): MessageMark => ({ ...each, text, nth: 0 });
+    await page.tap('✅', 'title'); await page.tap('❤️', 'hint');
+    await page.no(0);
+    expect([page.seen(), page.failed.mock.calls.length]).toEqual(['❤️ hint', 1]);
+    page.comes([partners], 1, [on({ emoji: '🔥', by: 'user' }, 'end')]);
+    expect(page.seen()).toBe('🎉 🔥 end ❤️ hint');
+    await page.ok(1, [partners], 2, [on({ emoji: '🔥', by: 'user' }, 'end'), on(his('❤️'), 'hint')]);
+    expect(page.seen()).toBe('🎉 🔥 end ❤️ hint');
+  });
+
+  it('on words that gave way a moment ago put it there again, and take nothing back', async () => {
+    const page = chat();
+    const on = (each: MessageReaction, text: string): MessageMark => ({ ...each, text, nth: 0 });
+    page.comes([], 1, [on(his('✅'), 'two words')]);
+    await page.tap('❤️', 'only two words', 'two words');
+    expect(page.seen()).toBe('❤️ only two words');
+    await page.tap('✅', 'two words', 'only two words');
+    expect(page.seen()).toBe('✅ two words');
+    await page.ok(0, [], 2, [on(his('❤️'), 'only two words')]);
+    await page.ok(1, [], 3, [on(his('✅'), 'two words')]);
+    expect([page.sent, page.seen()]).toEqual([['❤️ only two words', '✅ two words'], '✅ two words']);
   });
 
   it('go on after one that failed, without a word about it', async () => {

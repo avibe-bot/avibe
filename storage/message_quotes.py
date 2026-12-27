@@ -82,18 +82,22 @@ def request_key(value):
     return None
 
 
-#: A mention is one word however it is spelled: ``@<agent:name>`` and ``@<name>``, ``#<session>`` and ``#session``.
+#: A mention is one word however it is spelled: ``@<agent:name>``, ``@<Name>`` and ``@name``, ``#<session>`` and ``#session``.
 _MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
 
 
+_NAME = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')
+
+
 def _letters(text):
-    """The letters of the words, and where each stands."""
-    at, spans = 0, []
-    for mention in _MENTION.finditer(text):
-        spans += [(at, mention.start()), mention.span(1)]
-        at = mention.end()
-    places = [i for start, end in (*spans, (at, len(text))) for i in range(start, end) if text[i] not in ' |']
-    return ''.join(text[i] for i in places), places
+    """The letters of the words, and where each stands. The page knows an Agent by its name, not by how it was written."""
+    at, found = 0, []
+    for mention in (*_MENTION.finditer(text), None):
+        found += [(text[i], i) for i in range(at, mention.start() if mention else len(text)) if text[i] not in ' |']
+        if mention:
+            found += [(name if (name := text[i].lower()) in _NAME else '-', i) for i in range(*mention.span(1))]
+            at = mention.end()
+    return ''.join(letter for letter, _ in found), [i for _, i in found]
 
 
 def letters(words):
@@ -122,17 +126,22 @@ def _place(text, selection):
     return [start, min(len(selection), 501)]
 
 
-def standing(text, words):
-    """Each place where these words stand in a shown text, in its order: (start, end). Letter by letter, as ``_place``."""
+def places(text):
+    """Where words stand in a shown text: asked with some, it tells each place in its order, (start, end). Letter by letter,
+    as ``_place``; the text is gone through once."""
     text = _fold(text)
-    letters, places = _letters(text)
-    bare, _ = _letters(_fold(words))
-    found, at = [], letters.find(bare) if bare else -1
-    while at >= 0:
-        start, end = places[at], places[at + len(bare) - 1] + 1
-        found.append((start, next((mention.end() for mention in _MENTION.finditer(text) if mention.start() < end <= mention.end()), end)))
-        at = letters.find(bare, at + 1)
-    return found
+    letters, at = _letters(text)
+    ends = {i: mention.end() for mention in _MENTION.finditer(text) for i in range(*mention.span(1))}
+
+    def standing(words):
+        bare, found = _letters(_fold(words))[0], []
+        first = letters.find(bare) if bare else -1
+        while first >= 0:
+            last = at[first + len(bare) - 1]
+            found.append((at[first], ends.get(last, last + 1)))
+            first = letters.find(bare, first + 1)
+        return found
+    return standing
 
 
 def capture(conn, sid, value, *, previous=None):

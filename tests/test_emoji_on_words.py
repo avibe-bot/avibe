@@ -134,6 +134,23 @@ async def test_the_same_words_twice_are_two_places(talk, here, said):  # noqa: F
     assert _mark(owner, here, said, "👍", "the end", 2).status_code == 409
 
 
+async def test_the_partner_is_told_which_of_several_places_he_means(talk, here, clock, teller):  # noqa: F811
+    """✅ on the second "yes" is no yes to the first."""
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, 'Yes?\n\n- delete the backup of "last" week: yes\n- delete the log: yes\n\n看完了吗？看完了请说一声，我再把后面的部分也一起整理好发给你，看完了')
+    since, on = len(wakes), f"in your message {said['number']}."
+    for words, nth in (("yes", 0), ("yes", 1), ("Yes", 0), ("看完了", 0), ("看完了", 2)):
+        assert _mark(owner, here, said, "✅", words, nth).status_code == 200
+    clock(6)
+    await teller()
+    assert await _heard(engine, wakes, since) == [[
+        f"""The user put ✅ on "yes" (place 1 of 2, after "Yes? delete the backup of 'last' week:") {on}""",
+        f"""The user put ✅ on "yes" (place 2 of 2, after "…of 'last' week: yes delete the log:") {on}""",
+        f'The user put ✅ on "Yes" {on}',
+        f"""The user put ✅ on "看完了" (place 1 of 3, after "…of 'last' week: yes delete the log: yes") {on}""",
+        f'The user put ✅ on "看完了" (place 3 of 3, after "…yes 看完了吗？看完了请说一声，我再把后面的部分也一起整理好发给你，") {on}']]
+
+
 async def _said_now(talk, here):  # noqa: F811
     """The list, said in a Turn that goes on, and how the partner calls it."""
     engine, owner, wakes = talk
@@ -192,7 +209,8 @@ async def test_the_same_emoji_on_words_that_have_become_others_is_a_new_one(talk
     assert _marks(owner, here, said) == [("✅", "only two words", 0)]
     clock(6)
     await teller()
-    assert [line for lines in await _heard(engine, wakes, since) for line in lines] == [f'The user put ✅ on "only two words" in your message {said["number"]}.']
+    assert [line for lines in await _heard(engine, wakes, since) for line in lines] == [
+        f'The user put ✅ on "only two words" (place 1 of 2, after "…three minutes: Look at the title,") in your message {said["number"]}.']
 
 
 async def test_what_waits_with_others_is_told_without_the_one_he_takes_back(talk, here, said, clock, teller):  # noqa: F811
@@ -219,6 +237,29 @@ async def test_only_words_that_stand_there(talk, here, said, words, status):  # 
     _, owner, _ = talk
     response = owner("PUT", f"/api/sessions/{here}/messages/{said['id']}/reaction", payload={"emoji": "✅", "words": words})
     assert response.status_code == status and not _marks(owner, here, said)
+
+
+def test_a_mention_counts_as_whom_it_names_however_it_is_written():
+    from storage.message_quotes import letters, places
+
+    text = "Ask @<agent:Merge Helper> or @<bot:main>, not @merge-helper"
+    standing = places(text)
+    assert letters(text) == "Ask@merge-helperor@main,not@merge-helper"
+    # As the page tells it, by the name the Agent has. What comes back is what the message says.
+    [first, second] = standing("@<agent:merge-helper>")
+    assert (text[slice(*first)], text[slice(*second)]) == ("@<agent:Merge Helper>", "@merge-helper")
+    assert [text[slice(*each)] for each in standing("or@<bot:main>")] == ["or @<bot:main>"]
+
+
+def test_a_letter_that_stands_there_often_is_found_as_fast_as_any():
+    """It is asked while nobody else can write."""
+    import time
+
+    from storage.message_quotes import places
+
+    begun = time.process_time()
+    assert len(places("a" * 40_000 + " @<bot:main>")("a")) == 40_001
+    assert time.process_time() - begun < 1
 
 
 async def test_on_his_own_message_there_is_none(talk, here, said):  # noqa: F811

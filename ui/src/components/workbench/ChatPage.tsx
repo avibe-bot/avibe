@@ -58,8 +58,9 @@ import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
 import { sameQuote } from '../../lib/draftWithQuote';
 import { nativeHapticImpact } from '../../lib/native';
-import { ReactionTaps } from '../../lib/reactions';
+import { ReactionTaps, withTapped, type Tapped } from '../../lib/reactions';
 import type { Passage } from '../../lib/letters';
+import { givingWay } from '../../lib/wordPlaces';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
@@ -1581,9 +1582,9 @@ export const ChatPage: React.FC = () => {
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
   const reactionTapsRef = useRef(new ReactionTaps());
-  const [tappedReactions, setTappedReactions] = useState<ReadonlyMap<string, Pick<WorkbenchMessage, 'reactions' | 'marks'>>>(new Map());
+  const [tappedReactions, setTappedReactions] = useState<ReadonlyMap<string, readonly Tapped[]>>(new Map());
   const shownRows = useMemo(() => (
-    tappedReactions.size ? transcriptRows.map((row) => (tappedReactions.has(row.id) ? { ...row, ...tappedReactions.get(row.id) } : row)) : transcriptRows
+    tappedReactions.size ? transcriptRows.map((row) => tappedReactions.get(row.id)?.reduce(withTapped, row) ?? row) : transcriptRows
   ), [tappedReactions, transcriptRows]);
   // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
   // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
@@ -4968,11 +4969,13 @@ export const ChatPage: React.FC = () => {
     if (!sessionId) return;
     const sid = sessionId;
     void nativeHapticImpact('light');
+    const bubble = words && document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(message.id)}"] [data-message-bubble]`);
     reactionTapsRef.current.put(message, emoji, words, {
+      gone: bubble ? givingWay(bubble, message.marks ?? [], words) : [],
       send: (mine) => api.reactToMessage(sid, message.id, mine, revisionOf(message), words),
-      show: (stands) => setTappedReactions((held) => {
+      show: (tapped) => setTappedReactions((held) => {
         const next = new Map(held);
-        if (stands) next.set(message.id, stands);
+        if (tapped.length) next.set(message.id, tapped);
         else next.delete(message.id);
         return next;
       }),

@@ -12,7 +12,11 @@ export type Passage = { text: string; nth: number };
 
 /** What stands in or on a bubble and is not the message's words. A face in a mention is drawn, also when it is a letter. */
 const NOT_WORDS = '[data-not-words], [data-message-quote]:not(blockquote), [data-message-marks], [data-message-beside], [data-word-marks], [data-since-line], .bot-avatar, .sr-only, button';
-const WRITTEN = '[data-bot-mention], [data-agent-mention], [data-session-mention], [data-citation-label]';
+/** What the message itself quotes are its words too, but nobody means them who quotes from it. */
+const NOT_MEANT = `${NOT_WORDS}, blockquote[data-message-quote]`;
+const CHIP = '[data-bot-mention], [data-agent-mention], [data-session-mention], [data-citation-label]';
+const MENTION = /([@#])<(?:(?:agent|bot):)?([^<>]+)>/g;
+const SILENT = /[\s|]/;
 
 /** A mention or a source as the message writes it. */
 export function writtenOf(chip: HTMLElement): string {
@@ -21,36 +25,61 @@ export function writtenOf(chip: HTMLElement): string {
   return botMention ? `@<bot:${botMention}>` : agentMention ? `@<agent:${agentMention}>` : `#<${sessionMention}>`;
 }
 
+/** Written words one by one: letters, and mentions by the name they are kept under, for an Agent may be called in capitals. */
+function unitsOf(written: string): { at: number; said: string; written: string }[] {
+  const units: { at: number; said: string; written: string }[] = [];
+  const single = (from: number, to: number) => {
+    for (let at = from; at < to; at += 1) if (!SILENT.test(written[at])) units.push({ at, said: written[at], written: written[at] });
+  };
+  let done = 0;
+  for (const { index, 0: all, 1: sign, 2: name } of written.matchAll(MENTION)) {
+    single(done, index);
+    units.push({ at: index, said: sign + name.toLowerCase().replace(/[^a-z0-9_-]/g, '-'), written: all });
+    done = index + all.length;
+  }
+  single(done, written.length);
+  return units;
+}
+
 /** Written words for comparing. */
-export const bare = (written: string) => written.replace(/([@#])<(?:(?:agent|bot):)?([^<>\n]+)>/g, '$1$2').replace(/[\s|]+/g, '');
-/** What the message itself quotes are its words too, but nobody means them who quotes from it. */
-const NOT_MEANT = `${NOT_WORDS}, blockquote[data-message-quote]`;
+export const bare = (written: string) => unitsOf(written).map(({ said }) => said).join('');
 /** The same as they are read, mentions by their names. The `#` before the name of a chat may be missing there. */
 const read = (words: string) => words.replace(/[\s|#]+/g, '');
 
+/** `written`: as the message writes them. `read`: as they are drawn, for words of which only that is known. */
 export function wordsOf(bubble: HTMLElement, by: 'written' | 'read' = 'written'): Words {
-  const [bareOf, not] = by === 'written' ? [bare, NOT_WORDS] : [read, NOT_MEANT];
+  const not = by === 'written' ? NOT_WORDS : NOT_MEANT;
   const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => (node.parentElement?.closest(not) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
-  const words: Words = { text: '', units: [], letters: [] };
+  const letters: Letter[] = [];
+  let written = '';
+  /** Of each character written, which letters are drawn for it. */
+  const drawn: { from: number; to: number }[] = [];
   let chip: HTMLElement | null = null;
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
-    const within = by === 'written' ? node.parentElement?.closest<HTMLElement>(WRITTEN) ?? null : null;
-    for (let at = 0; at < node.data.length; at += 1) {
-      const letter = bareOf(node.data[at]);
-      if (!letter) continue;
-      const index = words.letters.push({ node, at }) - 1;
-      if (within && within === chip) {
-        words.units[words.units.length - 1].to = index;
-        continue;
-      }
-      chip = within;
-      const written = within ? writtenOf(within) : letter;
-      const said = within ? bareOf(written) : letter;
-      words.units.push({ from: index, to: index, start: words.text.length, said, written });
-      words.text += said;
+    const within = by === 'written' ? node.parentElement?.closest<HTMLElement>(CHIP) ?? null : null;
+    if (within && within !== chip) {
+      const all = { from: letters.length, to: letters.length };
+      const words = writtenOf(within);
+      written += words;
+      for (let at = 0; at < words.length; at += 1) drawn.push(all);
     }
+    chip = within;
+    for (let at = 0; at < node.data.length; at += 1) {
+      const silent = SILENT.test(node.data[at]);
+      if (!within) {
+        written += node.data[at];
+        drawn.push({ from: letters.length, to: letters.length });
+      } else if (!silent) drawn[drawn.length - 1].to = letters.length;
+      if (!silent) letters.push({ node, at });
+    }
+  }
+  const words: Words = { text: '', units: [], letters };
+  const all = by === 'written' ? unitsOf(written) : Array.from(written, (letter, at) => ({ at, said: read(letter), written: letter })).filter(({ said }) => said);
+  for (const { at, said, written: as } of all) {
+    words.units.push({ from: drawn[at].from, to: drawn[at + as.length - 1].to, start: words.text.length, said, written: as });
+    words.text += said;
   }
   return words;
 }
@@ -105,8 +134,9 @@ export function rangeOf(words: Words, span: Span): Range | null {
   return range;
 }
 
-/** Where they stand inside the bubble, line by line: one stretch for each line, through bold and code. */
-export function linesOf(bubble: HTMLElement, words: Words, span: Span): Line[] {
+/** Where they stand inside the bubble, line by line: one stretch for each line, through bold and code. `cutOf`: between
+ *  which edges a piece of text is seen; what lies beyond them has no line. */
+export function linesOf(bubble: HTMLElement, words: Words, span: Span, cutOf?: (text: Text) => Line): Line[] {
   const letters = lettersIn(words, span);
   const home = bubble.getBoundingClientRect();
   const dx = home.left + bubble.clientLeft;
@@ -120,9 +150,16 @@ export function linesOf(bubble: HTMLElement, words: Words, span: Span): Line[] {
     while (letters[to + 1]?.node === node) to += 1;
     piece.setStart(node, at);
     piece.setEnd(node, letters[to].at + 1);
+    const cut = cutOf?.(node);
     for (const box of Array.from(piece.getClientRects?.() ?? [])) {
-      if (box.width < 0.5) continue;
       const now = { left: box.left - dx, right: box.right - dx, top: box.top - dy, bottom: box.bottom - dy };
+      if (cut) {
+        const middle = (now.top + now.bottom) / 2;
+        if (middle < cut.top || middle > cut.bottom) continue;
+        now.left = Math.max(now.left, cut.left);
+        now.right = Math.min(now.right, cut.right);
+      }
+      if (now.right - now.left < 0.5) continue;
       const line = lines.find((each) => Math.min(each.bottom, now.bottom) - Math.max(each.top, now.top) > Math.min(each.bottom - each.top, now.bottom - now.top) / 2);
       if (!line) lines.push(now);
       else {

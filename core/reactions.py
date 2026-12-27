@@ -22,6 +22,8 @@ from storage.rooms import Place, heard_id, place
 HOLD_SECONDS = 5.0
 #: How long the first of several may wait for the last of them.
 TOGETHER_SECONDS = 30.0
+#: How much is told of what stands before some words, where they stand more than once.
+BEFORE = 40
 #: Marks the input, so that no list of waiting messages shows it as one of his.
 INPUT = "reaction"
 
@@ -77,30 +79,48 @@ def put_on_words(conn: Connection, where: Place, chat: str, row: dict, who: str,
     One for each passage: a passage of his that reaches into these words gives way.
     """
     shown = message_quotes.shown(row)
-    found = message_quotes.standing(shown, text)
+    standing = message_quotes.places(shown)
+    found = standing(text)
     if not 0 <= nth < len(found):
         return None
     start, end = found[nth]
     exact = " ".join(shown.split())[start:end]
     mine = reactions.on_words(who, nth, message_quotes.letters(exact))
     changed = False
-    if (old := reactions.held(conn, row["id"], mine)).get("emoji") and not reactions.place(shown, old):
+    if (old := reactions.held(conn, row["id"], mine)).get("emoji") and not reactions.place(standing, old):
         reactions.write(conn, chat, row["id"], mine, {}, old["at"])  # The words around it have changed since: this is a new one.
     for key, other in reactions.marks(conn, row["id"], who).items() if emoji else ():
-        place_ = reactions.place(shown, other)
+        place_ = reactions.place(standing, other)
         if key != mine and place_ and place_[0] < end and start < place_[1]:
             changed |= put(conn, where, chat, row["id"], key, None, speaker=speaker)
     return put(conn, where, chat, row["id"], mine, emoji, speaker=speaker, words={"text": exact, "nth": nth, "of": len(found)}) or changed
 
 
-def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str | None, on: str | None = None) -> str:
-    """``before`` is what the partner believes to stand there: with two lines "put" it would believe in both. ``on``: the
-    words of the message it was put on, all of them, for he may mean each one."""
+def _which(shown: str, mark: dict) -> str:
+    """Of several places where the words stand, which: ✅ on the second "yes" is no yes to the first."""
+    there = reactions.place(message_quotes.places(shown), mark) if mark["of"] > 1 else None
+    if not there:
+        return ""
+    before = " ".join(shown.split())[:there[0]].rstrip()
+    if len(before) > BEFORE:
+        before = before[-BEFORE:]
+        _, space, rest = before.partition(" ")  # Not from the middle of a word.
+        before = "…" + (rest if space and len(rest) > BEFORE // 2 else before)
+    return f" (place {mark['nth'] + 1} of {mark['of']}" + (f', after "{_plain(before)}"' if before else "") + ")"
+
+
+def _plain(words: str) -> str:
+    return words.replace('"', "'")
+
+
+def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str | None, mark: dict | None = None) -> str:
+    """``before`` is what the partner believes to stand there: with two lines "put" it would believe in both. ``mark``: the
+    entry of an emoji on some of the words. They are named whole, for he may mean each one."""
     number = number_for(conn, chat, row["id"])
     message = ("your" if row["author"] == "agent" else "the user's") + " message" + (f" {number}" if number else "")
     done = f"took {before} back from" if not emoji else f"changed {before} to {emoji} on" if before else f"put {emoji} on"
-    if on is not None:
-        return f"The user {done} \"{on.replace(chr(34), chr(39))}\" in {message}."
+    if mark:
+        return f'The user {done} "{_plain(mark["text"])}"{_which(message_quotes.shown(row), mark)} in {message}.'
     words = first_line_quote(message_quotes.shown(row))
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 
@@ -138,7 +158,7 @@ def tell_due(conn: Connection) -> tuple[list[dict], float | None]:
             row = target(conn, chat, message_id)
             if row and where.person:
                 entry["before"] = entry.get("heard")
-                lines.append(line(conn, chat, row, entry.get("emoji"), entry["before"], entry.get("text")))
+                lines.append(line(conn, chat, row, entry.get("emoji"), entry["before"], entry if "text" in entry else None))
                 heard.append((message_id, key, entry))
         if lines:
             delivery = _admit(conn, where, chat, "\n".join(lines), speaker)

@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import '../../src/i18n';
 import '../../src/index.css';
 import { MessageMarks } from '../../src/components/workbench/MessageMarks';
-import { afterMyTap } from '../../src/lib/reactions';
+import { afterMyTap, withTapped } from '../../src/lib/reactions';
 import { AT_HAND } from '../../src/lib/reactionEmojis';
 import type { MessageMark, MessageReaction, WorkbenchMessage } from '../../src/context/ApiContext';
 import { Markdown } from '../../src/components/ui/markdown';
@@ -17,7 +17,7 @@ const on = (text: string, nth = 0): MessageMark => ({ emoji: AT_HAND[4], by: 'us
 
 export function Fixture() {
   const [reactions, setReactions] = useState<MessageReaction[]>([{ emoji: AT_HAND[0], by: 'user' }]);
-  const tap = (emoji: string) => setReactions((had) => afterMyTap({ reactions: had }, emoji).stands.reactions ?? []);
+  const tap = (emoji: string) => setReactions((had) => withTapped({ reactions: had }, { words: null, emoji: afterMyTap({ reactions: had }, emoji) }).reactions);
   const [marks, setMarks] = useState<MessageMark[]>([]);
   return (
     <main className="p-10">

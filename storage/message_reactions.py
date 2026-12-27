@@ -106,18 +106,20 @@ def marks(conn: Connection, message_id: str, who: str) -> dict[str, dict]:
     return {key: each for key, each in _read(conn, message_id)[0].items() if _ON in key and whose(key) == who and each.get("emoji")}
 
 
-def place(text: str, mark: dict) -> tuple[int, int] | None:
-    """Where the words of a mark stand in the shown text now. None where that is not certain."""
-    found = message_quotes.standing(text, mark["text"])
+def place(standing, mark: dict) -> tuple[int, int] | None:
+    """Where the words of a mark stand in the shown text now (``message_quotes.places``). None where that is not certain."""
+    found = standing(mark["text"])
     return found[mark["nth"]] if len(found) == mark["of"] else None
 
 
 def _shown_marks(conn: Connection, row: dict, entries: list[tuple[str, dict]], me: str) -> list[dict]:
     """Their words as the message writes them: the page finds a mention by whom it names."""
     source = message_quotes.source(conn, row["session_id"], row["id"])
-    text = message_quotes.shown(source) if source and not row.get("withdrawn") else ""
+    if not source or row.get("withdrawn"):
+        return []
+    standing = message_quotes.places(message_quotes.shown(source))
     return [{"emoji": each["emoji"], "by": "user", **({"mine": True} if whose(key) == me else {}), "text": each["text"], "nth": each["nth"]}
-            for key, each in entries if text and place(text, each)]
+            for key, each in entries if place(standing, each)]
 
 
 def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:

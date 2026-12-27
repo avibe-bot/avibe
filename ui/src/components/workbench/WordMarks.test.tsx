@@ -1,10 +1,12 @@
 /** @vitest-environment jsdom */
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageMark, WorkbenchMessage } from '../../context/ApiContext';
-import { passageOf, wordsOf } from '../../lib/letters';
-import { passageAt } from '../../lib/wordPlaces';
+import { bare, passageOf, spanOf, wordsOf } from '../../lib/letters';
+import { keyOf } from '../../lib/reactions';
+import { givingWay, passageAt } from '../../lib/wordPlaces';
 import { Markdown } from '../ui/markdown';
 import { MessageActions } from './MessageActions';
 import { WordMarks } from './WordMarks';
@@ -99,9 +101,10 @@ describe('an emoji on some words', () => {
   });
 
   it('gives way to a new one of his that reaches into it, but not to that of somebody else', () => {
-    const old = mark('only two words');
-    render(row(message([old, mark('title, only', '❤️')])));
-    expect(stand()).toEqual(['title,only', '❤️']);
+    const [old, side, theirs] = [mark('only two words'), mark('Keep'), mark('two words', '🎉', { mine: undefined })];
+    render(row(message([old, side, theirs])));
+    expect(givingWay(bubble(), [old, side, theirs], { text: 'title, only', nth: 0 })).toEqual([keyOf(old)]);
+    expect([{ text: 'only two words', nth: 0 }, { text: 'title,', nth: 0 }, { text: 'not there', nth: 0 }].flatMap((to) => givingWay(bubble(), [old, side, theirs], to))).toEqual([]);
     cleanup();
     render(row(message([old, mark('title, only', '❤️', { mine: undefined }), mark('only two words', '🎉', { mine: undefined })])));
     expect(stand()).toEqual(['title,only|onlytwowords', '❤️✅🎉']);
@@ -111,6 +114,28 @@ describe('an emoji on some words', () => {
     render(row(message([mark('only two'), mark('title,')])));
     const [first, second] = Array.from(bubble().querySelectorAll<HTMLElement>('[data-word-line]'), (el) => el.getBoundingClientRect());
     expect(second.left - first.right).toBe(3);
+  });
+
+  it('is cut off with each of its lines by the box that line stands in, and by no other', () => {
+    // Forty letters before the box, twenty in it, of which it shows the first ten.
+    const [before, inside] = ['a'.repeat(38) + 'bc', 'defghijklmnopqrstuvw'];
+    const its = { ...message([mark(`bc${inside.slice(0, 4)}`)]), text: '' };
+    const page = (over: Partial<WorkbenchMessage>) => (
+      <div data-message-bubble="">
+        <p>{before}</p>
+        <div data-testid="box" style={{ overflowX: 'hidden', overflowY: 'hidden', left: 0, top: 20 }}>{inside}</div>
+        <p>xyz</p>
+        <WordMarks message={{ ...its, ...over }} canReact />
+      </div>
+    );
+    const size = { clientWidth: 10 * WIDE, clientHeight: 20 };
+    const restore = Object.keys(size).map((side) => [side, Object.getOwnPropertyDescriptor(Element.prototype, side)!] as const);
+    for (const [side, value] of Object.entries(size)) Object.defineProperty(Element.prototype, side, { configurable: true, get: () => value });
+    const view = render(page({}));
+    expect(stand()).toEqual(['bc|defg', '✅']);
+    view.rerender(page({ marks: [mark('bcdefghijklmnop')] })); // Its end is out of sight, and what is seen has its line.
+    expect(stand()).toEqual(['bc|defghijklm', '']);
+    for (const [side, was] of restore) Object.defineProperty(Element.prototype, side, was);
   });
 
   it('stands still when the row is drawn, and lands once when he puts it there', () => {
@@ -210,6 +235,33 @@ describe('the words he has selected', () => {
     expect(select([last.node, last.at - 3], [last.node, last.at + 1])).toEqual({ text: 'slow', nth: 1 });
     // Who quotes from it means what it says itself.
     expect(wordsOf(bubble(), 'read').text).toBe('slow');
+  });
+
+  it('leave out what is not the message, and call an Agent as the message does', () => {
+    render(
+      <MemoryRouter>
+        <div data-message-bubble="">
+          <Markdown content="Ask @<agent:Merge Helper> now" agentMentions references={[{ kind: 'agent', name: 'merge-helper' }] as never} />
+          <div data-not-words="">notes.pdf</div>
+        </div>
+      </MemoryRouter>,
+    );
+    // The message calls it by the name it has, in capitals or not.
+    expect(document.querySelector('[data-agent-mention]')?.getAttribute('data-agent-mention')).toBe('merge-helper');
+    expect(wordsOf(bubble()).text).toBe('Ask@merge-helpernow');
+    expect(bare('Ask @<agent:Merge Helper> now')).toBe('Ask@merge-helpernow');
+    const file = screen.getByText('notes.pdf').firstChild!;
+    expect(select([file, 0], [file, 5])).toBeNull();
+  });
+
+  it('take a marker that is only text as the mention it is for the instance', () => {
+    render(<div data-message-bubble=""><Markdown content={'Not `#<sesunknown12>` but #<sesunknown12>.'} /></div>);
+    const all = wordsOf(bubble());
+    expect(all.text).toBe('Not#sesunknown12but#sesunknown12.');
+    const last = all.letters[all.letters.length - 4];
+    const picked = select([last.node, last.at], [last.node, last.at + 2]);
+    expect(picked).toEqual({ text: '#<sesunknown12>', nth: 1 });
+    expect(spanOf(all, picked!)).not.toBeNull();
   });
 
   it('take a mention as a whole, by whom it names', () => {

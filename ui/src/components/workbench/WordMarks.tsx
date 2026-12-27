@@ -44,15 +44,18 @@ export function WordMarks({ message, canReact }: { message: WorkbenchMessage; ca
       setPlaces((held) => (JSON.stringify(held) === JSON.stringify(next) ? held : next));
     };
     measure();
-    let gone = false;
-    void document.fonts?.ready.then(() => { if (!gone) measure(); });
     const size = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     size?.observe(bubble);
-    bubble.addEventListener('scroll', measure, true);  // A table in it, pushed sideways.
+    // What moves letters and leaves the bubble as large as it is: a table pushed sideways, a picture, a font. Each of
+    // these comes once in a frame at most.
+    bubble.addEventListener('scroll', measure, true);
+    bubble.addEventListener('load', measure, true);
+    document.fonts?.addEventListener?.('loadingdone', measure);
     return () => {
-      gone = true;
       size?.disconnect();
       bubble.removeEventListener('scroll', measure, true);
+      bubble.removeEventListener('load', measure, true);
+      document.fonts?.removeEventListener?.('loadingdone', measure);
     };
     // The pill on the bubble's corner may have grown as well: anything about the message.
   }, [message, marks, theme]);
