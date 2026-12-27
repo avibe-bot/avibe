@@ -2585,7 +2585,9 @@ final class WebViewController: UIViewController {
             cancelPendingDialogs(for: descendantIdentifier)
             record.controller.invalidateForAccountTransition()
         }
-        rootRecord.navigationController.presentingViewController?.dismiss(animated: true)
+        if !rootRecord.navigationController.isBeingDismissed {
+            rootRecord.navigationController.presentingViewController?.dismiss(animated: true)
+        }
     }
 
     private func discardAllPopups(animated: Bool) {
