@@ -4104,9 +4104,7 @@ class SessionTurnManager:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
             target_sid = receiver_session_id or str(leader["session_id"])
-            from storage.agent_session_rows import is_bot_session_id
-
-            if leader_turn_id and is_bot_session_id(target_sid):
+            if leader_turn_id:
                 try:
                     from storage import turn_speech
 
@@ -4146,20 +4144,21 @@ class SessionTurnManager:
                         ),
                     }
                 harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
-            late = {}
+            late, whose = {}, {}
             if run_ids and harness_sources:
-                from storage.harness_delivery import late_facts
+                from storage.harness_delivery import late_facts, whose_note
 
                 # A batch read again after a restart has one Delivery here; its Message kept the Run of each letter.
                 run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
-                    late = late_facts(conn, run_ids)
+                    late, whose = late_facts(conn, run_ids), whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
                         late = late_facts(conn, run_ids, trigger=trigger)
-            harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint, late.get(str(spec.get("task_execution_id")), ""))
+            harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,
+                                ", ".join(facts[run_id] for facts in (whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
                                for spec, hint in zip(harness_sources, harness_hints)]
             # Carried inputs say so first, in the same Harness lines (approved copy).
             carry_line = delivery_store.turn_carry_line(payloads)

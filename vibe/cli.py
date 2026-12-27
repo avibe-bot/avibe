@@ -44,6 +44,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
     is_native_cli_backend,
 )
+from vibe import cli_text
 from core.caller_context import (
     caller_context_from_env,
     caller_resource_user_context,
@@ -730,6 +731,9 @@ def _json_text(payload: Mapping[str, Any], *, stream: Any) -> str:
     legacy code page) still gets valid JSON rather than an encoding error.
     """
 
+    if stream is sys.stdout and (pending := cli_text.notes.get()):
+        payload = {**payload, "notes": [*(payload.get("notes") or []), *pending]}
+        pending.clear()
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     encoding = getattr(stream, "encoding", None) or "utf-8"
     try:
@@ -1532,7 +1536,7 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
     note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
-    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"  # "+every": all Sessions that are no partner.
     print(f"{handle}: {what} is {state}{word}{note}.")
     return 0
 
@@ -2737,12 +2741,18 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    human = flag in {"--message-file", "--title", "who set", "who set --when"}
     if path != "-":
-        return Path(path).read_text(encoding="utf-8")
+        if not human:
+            return Path(path).read_text(encoding="utf-8")
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.file_text(data, "stdin" if path == "/dev/stdin" else flag)
     if sys.stdin is None:
         return ""
     data = getattr(sys.stdin, "buffer", sys.stdin).read()
     try:
+        if human:
+            return cli_text.file_text(data, "stdin")
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeDecodeError as exc:
         raise OSError(f"{flag} - is not valid UTF-8.") from exc
@@ -3118,6 +3128,7 @@ _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
         "job_watch_authorization",
         "caller_context",
         "created_by",
+        "words",
         "turn_id",
         "callback_terminal_turn_id",
         "callback_parent_run_id",
@@ -4688,7 +4699,26 @@ def _cli_run_result_payload(
     payload = _run_payload(safe_run, brief=brief)
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
+    if privacy is TurnResultPrivacy.QUIET and not brief:
+        # Without a word an empty result looks as if nothing had been answered.
+        payload["note"] = "This Session answers with vibe send. Its Runs have no result."
+        if letters := _letters_of_run(store, run):
+            payload["answered_with"] = letters
     return payload
+
+
+def _letters_of_run(store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict) -> list[str]:
+    """The letters the Turn of this Run wrote to the Session that had started it, by their addresses."""
+    from core.send_address import sender_address
+
+    metadata, asker = run.get("metadata"), run.get("source_actor")
+    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not turn_id or not asker or run.get("source_kind") != "agent":
+        return []
+    with (getattr(store, "sqlite_backend", None) or store).engine.connect() as conn:
+        numbers = conn.exec_driver_sql(
+            "SELECT number FROM agent_messages WHERE sender_turn_id = ? AND receiver_session_id = ? ORDER BY number", (turn_id, asker)).scalars().all()
+        return [f"{sender_address(conn, str(run['session_id']))}/{number}" for number in numbers]
 
 
 def _filter_cli_run_output_ledger(
@@ -5140,7 +5170,8 @@ def _read_optional_text(path: str | None, *, field_name: str) -> str | None:
     if not path:
         return None
     try:
-        return Path(path).read_text(encoding="utf-8").strip() or None
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.file_text(data, "--system-prompt-file").strip() or None
     except OSError as exc:
         raise TaskCliError(
             f"failed to read {field_name} file: {exc}",
@@ -7180,6 +7211,8 @@ def _vault_edit_payload_from_args(args, *, current: dict, help_command: str) -> 
                 code="invalid_metadata",
                 help_command=help_command,
             )
+        if isinstance(payload.get("description"), str):
+            payload["description"] = cli_text.text(payload["description"], "--metadata-json")
         return payload
 
     payload: dict[str, object] = {}
@@ -9321,6 +9354,12 @@ def cmd_vault_request(args):
         if not vault_crypto.is_valid_secret_name(name):
             raise TaskCliError(f"invalid secret name: {name!r} (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name", help_command=help_command)
         spec = _load_vault_request_spec(args, help_command=help_command)
+        description = spec.get("description") if spec else None
+        if isinstance(description, str) and cli_text.SURROGATE.search(description):
+            vault_service.normalize_provision_spec(spec)  # Reject secret material before repairing any text.
+            path = getattr(args, "spec", None)
+            source = "stdin" if path in ("-", "/dev/stdin") else "--spec" if path else "--spec-json"
+            spec["description"] = cli_text.text(description, source)
         engine = _open_vault_engine()
         with engine.begin() as conn:
             req = vault_service.create_provision_request(
@@ -9775,10 +9814,10 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
     elif getattr(args, "spec", None):
         spec_arg = str(args.spec)
         if spec_arg == "-":
-            raw = sys.stdin.read()
+            raw = cli_text.file_text(getattr(sys.stdin, "buffer", sys.stdin).read())
         else:
             try:
-                raw = Path(spec_arg).read_text(encoding="utf-8")
+                raw = cli_text.file_text(Path(spec_arg).read_text(encoding="utf-8", errors="surrogateescape"))
             except OSError as exc:
                 raise TaskCliError(f"cannot read --spec: {exc}", code="spec_unreadable", help_command=help_command) from exc
 
@@ -9790,6 +9829,12 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
         raise TaskCliError(f"invalid request spec JSON: {exc}", code="invalid_spec", help_command=help_command) from exc
     if not isinstance(parsed, dict):
         raise TaskCliError("request spec must be a JSON object", code="invalid_spec", help_command=help_command)
+    if getattr(args, "spec", None):
+        # A file is still strict UTF-8 outside the one permitted human field.
+        try:
+            json.dumps({k: v for k, v in parsed.items() if k != "description"}, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise TaskCliError("invalid request spec JSON", code="invalid_spec", help_command=help_command) from None
     return parsed
 
 
@@ -19682,13 +19727,17 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
-    if args.handle == '+slip':
-        # Internal, for all partners at once: the final message is a slip for the system (``core.closing_slip``).
+    if args.handle in ('+slip', '+every'):
+        # Internal, for all at once: the final message is a slip for the system (``core.closing_slip``), and every Session
+        # speaks as the partners do.
+        read, write = ((turn_speech.slip_enabled, turn_speech.set_slip) if args.handle == '+slip'
+                       else (turn_speech.every_session, turn_speech.set_every_session))
         with invocation.stores.session_engine.begin() as conn:
-            old = enabled = turn_speech.slip_enabled(conn)
+            old = enabled = read(conn)
             if args.value is not None:
                 sessions.reserve_write_lock(conn)
-                turn_speech.set_slip(conn, enabled := args.value == 'on')
+                write(conn, args.value == 'on')
+                enabled = read(conn)
         return dict(ok=True, enabled=enabled, changed=enabled != old, running=False)
     sid = bot_session_id(args.handle)
     with invocation.stores.session_engine.begin() as conn:
@@ -19756,6 +19805,10 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
 
 
 def main():
+    return cli_text.run(_main)
+
+
+def _main():
     """Parse static public arguments before loading the executing command's authority.
 
     Raw MCP and internal activations retain admission-before-parsing: their own
@@ -19822,6 +19875,7 @@ def main():
         # Ordinary invocations keep the static parser and its call contract.
         parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
+        cli_text.prepare(args)
         if args.command == "version":
             sys.exit(cmd_version(args))
         if args.command == "show" and args.show_command is None:

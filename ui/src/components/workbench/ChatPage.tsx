@@ -63,7 +63,7 @@ import type { Passage } from '../../lib/letters';
 import { givingWay } from '../../lib/wordPlaces';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
-import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
+import { applyMessageUpdate, isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
 import {
   applyMessageUpdateById,
   withStanding,
@@ -71,8 +71,10 @@ import {
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
   heldRevisionForMessage,
+  heldRevisionMetadata,
   isElementPartlyInScrollViewport,
   latestHeldBotRevision,
+  otherHeldRevisions,
   parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
@@ -304,6 +306,8 @@ function drainSeenRevisionsBatches(
 
 const INLINE_MEDIA_IMAGE_RE = /!\[[^\]]*\]\((\/api\/media\/[^)\s]+)\)/g;
 const EMPTY_IMAGE_URLS: readonly string[] = [];
+/** When a row came to where it stands. */
+const placeOf = (row: WorkbenchMessage | undefined) => row?.delivered_at || row?.created_at || '';
 const messageImageUrlsCache = new WeakMap<WorkbenchMessage, readonly string[]>();
 
 function extractMessageImageUrls(m: WorkbenchMessage): readonly string[] {
@@ -897,16 +901,11 @@ export const ChatPage: React.FC = () => {
     if (!historicalWindowRef.current) return voiceContextFromMessages(messagesRef.current);
     return sessionId ? loadVoiceContext(api.listSessionMessages, sessionId) : undefined;
   }, [api, sessionId]);
-  // Held-revision witness for this chat's composer (hold-to-talk press and
-  // kept voice take Send click): the newest Bot message revision held right
-  // now, or null when the switch is off, the window is historical, or the
-  // newest Bot message carries no revision.
-  const readHeldRevision = useCallback(
-    (): HeldRevision | null =>
-      latestHeldBotRevision(messagesRef.current, {
-        reviseLatestEnabled,
-        historicalWindow: historicalWindowRef.current,
-      }),
+  // Held-revision witnesses for this chat's composer (hold-to-talk press and
+  // kept voice take Send click): what is held right now, or null when the
+  // switch is off, the window is historical, or no Bot message carries a revision.
+  const readHeldRevisions = useCallback(
+    () => (reviseLatestEnabled && !historicalWindowRef.current ? heldRevisionMetadata(messagesRef.current) : null),
     [reviseLatestEnabled],
   );
   const oldestLoadedIdRef = useRef<string | null>(null);
@@ -3010,7 +3009,7 @@ export const ChatPage: React.FC = () => {
         }
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
-        setMessages((current) => applyMessageUpdateById(current, msg));
+        setMessages((current) => applyMessageUpdate(current, msg, historicalWindowRef.current));
         // A read that began before the row was taken away may still land with it. And a sign on a message this
         // page does not hold yet (the answer to its send is on the way) is read with it.
         if (msg.removed || (msg.seen_at && !held && !historicalWindowRef.current)) void cb.reconcile({ force: true });
@@ -3394,11 +3393,15 @@ export const ChatPage: React.FC = () => {
           : newClientMessageId()
       );
       const baseMetadata = metadata
-        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
+        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision' && key !== 'held_revisions'))
         : undefined;
+      const heldAtPress = (metadata?.held_revisions as HeldRevision[] | undefined) ?? [];
+      const held = !reviseLatestEnabled ? [] : metadata?.input === 'voice' ? heldAtPress
+        : historicalWindowRef.current ? [] : otherHeldRevisions(messagesRef.current, heldRevision);
       const sentMetadata = {
         ...baseMetadata,
         ...(heldRevision ? { held_revision: heldRevision } : {}),
+        ...(held.length > 0 ? { held_revisions: held } : {}),
         ...clientMessageMetadata(clientId),
       };
       const known = new Set(messagesRef.current.map((row) => row.id));
@@ -4478,20 +4481,24 @@ export const ChatPage: React.FC = () => {
   // A message that comes while the window stands in front and nobody uses it: the server is told, so
   // that its push waits a little longer for a sign of life (30 s there) instead of being lost.
   useEffect(() => { if (sessionId) chatOpened(); }, [sessionId]);
-  const arrivedRef = useRef<{ sessionId: string | undefined; ids: Set<string>; newest: string } | null>(null);
+  const arrivedRef = useRef<{ sessionId: string | undefined; shown: Map<string, number>; newest: string } | null>(null);
   useEffect(() => {
     const held = arrivedRef.current;
     if (!canChat || !sessionId || !conversationInFront || held?.sessionId !== sessionId) {
       arrivedRef.current = conversationInFront
-        ? { sessionId, ids: new Set(messages.map((row) => row.id)), newest: messages.at(-1)?.created_at ?? '' }
+        ? { sessionId, shown: new Map(messages.map((row) => [row.id, revisionOf(row) ?? 0])), newest: placeOf(messages.at(-1)) }
         : null;
       return;
     }
-    const fresh = messages.filter((row) => !held.ids.has(row.id));
-    for (const row of fresh) held.ids.add(row.id);
+    // One that says something else now is as new: it may be unread again.
+    const fresh = messages.filter((row) => {
+      const had = held.shown.get(row.id);
+      return had === undefined ? placeOf(row) > held.newest : (revisionOf(row) ?? 0) > had;
+    });
+    for (const row of messages) held.shown.set(row.id, revisionOf(row) ?? 0);
     // Only what has just come: not an older page, nor what a read fills in. Which of them would ring, the server knows.
-    const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at && row.created_at > held.newest);
-    held.newest = messages.at(-1)?.created_at ?? held.newest;
+    const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at);
+    held.newest = placeOf(messages.at(-1)) || held.newest;
     if (unseen.length === 0 || isWindowInUse()) return;
     void api.markSessionRead(sessionId, undefined, {
       markRead: false, onScreen: unseen.slice(-20).map((row) => row.id), handleError: false,
@@ -5581,7 +5588,7 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
-          readHeldRevision={readHeldRevision}
+          readHeldRevisions={readHeldRevisions}
           onSend={handleComposerSend}
           busy={shownWorking}
           sessionId={sessionId ?? ''}

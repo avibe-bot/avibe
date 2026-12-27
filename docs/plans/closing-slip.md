@@ -44,7 +44,8 @@ asked for with all the usual tries, its failure is told, and its answer can come
 
 A plan is set and dropped through `vibe task add --at` and `vibe task remove`, as the Session could do it itself: the
 same reader of times, the same rights, judged again when it starts. It comes back as
-`[Next, written by you 12-27 10:30]`, its Session's own word and nobody's consent.
+`[Next, written by you 12-27 10:30, not by the user]`, its Session's own word and nobody's consent. The line of every
+other Task says the same (`storage/harness_delivery.py:whose_note`), with the Session that wrote it.
 
 - Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
   `after` takes that one away. One that came within the last day is a new Task by then, and still keeps its message: he puts a

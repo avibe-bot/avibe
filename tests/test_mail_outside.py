@@ -253,6 +253,10 @@ def test_a_wait_ends_with_a_code_also_in_junk(homes, shell, post, monkeypatch): 
     assert shell("Two", "inbox", "wait", "product")[0] == 1
 
 
+def test_the_two_keys_of_the_gateway():
+    assert len(mail_outside.GATEWAY_KEYS) == 2 and all(len(custody.decode_field(key, 32)) == 32 for key in mail_outside.GATEWAY_KEYS)
+
+
 def test_only_the_gateway_and_only_on_its_own_rows(homes, post):  # noqa: F811
     post(key=custody.encode_field(b"x" * 32))
     post(kind=1, sender="One")

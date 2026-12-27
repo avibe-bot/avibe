@@ -87,6 +87,12 @@ enum DownloadDisposition: Equatable {
     case blocked
 }
 
+enum NavigationResponseDisposition: Equatable {
+    case allow
+    case download
+    case fail
+}
+
 struct NavigationPolicy {
     static let productionAuthenticationOrigins: Set<WebOrigin> = [
         WebOrigin.parseConfigured("https://avibe.bot"),
@@ -226,6 +232,27 @@ struct NavigationPolicy {
         default:
             return .blocked
         }
+    }
+
+    /// Whether a navigation response should be rendered, handed to downloads,
+    /// or rejected as a page-load failure. An HTTP error (400 and above) that
+    /// is not marked as an attachment and cannot be displayed by WebKit never
+    /// becomes a download.
+    static func responseDisposition(
+        httpStatusCode: Int?,
+        isAttachment: Bool,
+        canShowMIMEType: Bool
+    ) -> NavigationResponseDisposition {
+        if isAttachment {
+            return .download
+        }
+        if canShowMIMEType {
+            return .allow
+        }
+        if let httpStatusCode, httpStatusCode >= 400 {
+            return .fail
+        }
+        return .download
     }
 
     /// GitHub authorization for avibe.bot's own sign-in: it returns to an

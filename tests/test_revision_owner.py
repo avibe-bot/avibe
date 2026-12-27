@@ -813,6 +813,7 @@ async def test_restored_origin_outlives_its_head(bot, question, queue, r, later)
 async def test_split_and_later_tap_match_supplied_f8_from_admission(question, queue, monkeypatch):
     """F8: a second member can be a tap without owning another split or tail."""
     from core import revision_reply_lines
+    from core.first_prompt import first_words
 
     engine, mid = question
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
@@ -826,7 +827,7 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
         lines = prepared.render('then', None).splitlines()
         for i, member in enumerate(f8['members']):
             sample = member['slots']
-            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(sample['first_line'], 'held')
+            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(first_words(sample['first_line']), 'held')
             assert lines[i + 1] == line.replace(sample['T'], prepared.replies[i].slots['T'])
 
 
@@ -898,6 +899,15 @@ async def test_unfrozen_older_withdrawal_does_not_claim_held_words_remain(bot, q
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
     fact, = (await _input(engine, queue))[0].replies
     assert fact.case == 'stale_older' and not fact.slots['split']
+
+
+
+@pytest.mark.parametrize('held, newer', [(3, None), (2, 3), (None, None)])
+async def test_a_tap_brings_the_line_only_from_an_older_version(question, queue, held, newer):
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid, held=held, tap=True, text='now' if held == 3 else 'then')).status_code == 202
+    lines = [line for line in (await _input(engine, queue))[1] if 'evision' in line]
+    assert len(lines) == bool(newer) and all('a tap on a button of revision 2 ' in line and 'Revision 3 is newer' in line for line in lines)
 
 
 def test_reply_formatter_supplied_cases():

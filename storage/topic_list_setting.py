@@ -133,7 +133,8 @@ def update_settings(conn: Connection, patch: dict, *, binding=None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     if (data.get("enabled") is True) != patch["enabled"]:
         if patch["enabled"]:
-            data["generation"] = uuid.uuid4().hex  # Never revive a Bot reply head across a disabled interval.
+            # Never revive a Bot reply head across a disabled interval, nor a word from before it.
+            data["generation"], data["since"] = uuid.uuid4().hex, now
         returned = data.pop("returned", [])
         moved = _relocate(conn, turning_on=patch["enabled"], returned=returned, binding=binding, now=now)
         if moved:

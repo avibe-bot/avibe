@@ -2677,6 +2677,9 @@ fn build_main_child(
         tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External("about:blank".parse().ok()?))
             .incognito(disposable)
             .auto_resize()
+            // As `dragDropEnabled: false` for the first document: with Tauri's
+            // handler on, no drop reaches the page, a file's or its own.
+            .disable_drag_drop_handler()
             .initialization_script(DESKTOP_SHELL_MARKER)
             .initialization_script(DESKTOP_APP_WINDOWS_MARKER)
             .initialization_script(app_windows::PROTOCOL_SCRIPT)

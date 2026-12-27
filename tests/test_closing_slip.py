@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 
@@ -15,6 +16,7 @@ from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
 from storage.agent_transcript import last_response
+from storage.rooms import address_of
 from core.agent_core.messages import ToolCallBlock
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -105,6 +107,11 @@ def _sent(engine, turn_id, *, room):  # noqa: F811
             " VALUES (?, ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", ('msg_said' if room else None, SID, SID if room else 'sesk8m4q2p7x', turn_id))
 
 
+def _is_the_line(text):
+    """To the chat of this Session; where his message has a number, to that one."""
+    return re.fullmatch(re.escape(unheard_line(address_of(SID))[:-1]) + r'(/\d+)?\]', text) is not None
+
+
 def _inputs(harness):
     return [''.join(getattr(block, 'text', '') for block in message.content) for message in harness.provider.requests[-1].messages
             if type(message).__name__ == 'UserMessage']
@@ -134,7 +141,7 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (2 if comes_back else 1)
     if comes_back:
-        assert _inputs(harness)[-1] == unheard_line('main')
+        assert _is_the_line(_inputs(harness)[-1])
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'] and not harness.rows('result') and not harness.rows('notify') and not harness.rows('error')
     # Neither the words nor the line stand in the chat, on the page or in any event.
@@ -144,7 +151,7 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
 
 async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_path, monkeypatch):  # noqa: F811
     """A prompt still cached from before asks for no slip, and every silent Turn would end in prose."""
-    monkeypatch.undo()
+    monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: False)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Nothing new, so I told nobody.'))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Look', **FROM_A_TASK))
     assert len(harness.provider.requests) == 1
@@ -355,7 +362,8 @@ async def test_his_message_beside_the_line_is_new_work(engine, slip, tmp_path, p
     [terminal] = harness.controller.terminals
     if retryable or continuable:
         # Answered, and since those words reached nobody either, they come back too: once for what came in.
-        assert len(harness.provider.requests) == 4 and _inputs(harness)[-3:] == [unheard_line('main'), 'And plus one?', unheard_line('main')]
+        net, asked, again = _inputs(harness)[-3:]
+        assert len(harness.provider.requests) == 4 and _is_the_line(net) and asked == 'And plus one?' and _is_the_line(again)
         assert not terminal['is_error'] and not harness.rows('notify')
     else:
         assert len(harness.provider.requests) == 2 and terminal['is_error'] and harness.rows('notify')
