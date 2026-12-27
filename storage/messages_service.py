@@ -492,7 +492,6 @@ def _attach_transcript_identity(
     One entry point for enrichments so every transcript window inherits them
     together instead of picking up whichever one its neighbour happened to call.
     """
-    project_triggers(conn, payloads, authorization_context)
     room_numbers.attach(conn, payloads)
     enriched = attach_sender_labels(
         conn,
@@ -1724,20 +1723,25 @@ def _hydrate_history(conn, ids, project=None):
     return [by_id[mid] for mid in ids if project is None or mid in by_id]
 
 
+def _transcript_payloads(conn, records, context, *, revisions, include_private_metadata=False,
+                         include_local_error_detail=False):
+    """The reader's display rows, before adding transcript-only decorations."""
+    payloads = [
+        _row_to_payload(dict(row), include_private_metadata=include_private_metadata,
+                        include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions)
+        for row in records
+    ]
+    project_triggers(conn, payloads, context)
+    return payloads
+
+
 def _tail_page(conn, records, limit, include_private_metadata, include_local_error_detail, authorization_context):
     # Newest rows first, then flip back to chronological for the caller.
-    revisions = revision_display.Projection(conn, authorization_context)
-    rows = _attach_transcript_identity(
-        conn,
-        [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in records
-        ],
-        authorization_context=authorization_context,
-    )
+    payloads = _transcript_payloads(conn, records, authorization_context,
+                                    revisions=revision_display.Projection(conn, authorization_context),
+                                    include_private_metadata=include_private_metadata,
+                                    include_local_error_detail=include_local_error_detail)
+    rows = _attach_transcript_identity(conn, payloads, authorization_context=authorization_context)
     has_older = len(rows) > limit
     rows = rows[:limit]
     rows.reverse()
@@ -1931,13 +1935,9 @@ def list_session_messages(
         return _hydrate_history(conn, ids)
 
     def payloads(records):
-        return [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in records
-        ]
+        return _transcript_payloads(conn, records, authorization_context, revisions=revisions,
+                                    include_private_metadata=include_private_metadata,
+                                    include_local_error_detail=include_local_error_detail)
 
     if around_id or around_native_id or around_turn_id or around_run_id:
         # Window centered on a specific message (deep-link / search jump). Resolve
@@ -2013,19 +2013,19 @@ def list_session_messages(
         if anchor is None:
             return {"messages": [], "next_after_id": None, "next_before_id": None}
 
-        older = payloads(window(older=True, anchor=anchor, anchor_id=anchor_id))
+        older = window(older=True, anchor=anchor, anchor_id=anchor_id)
         has_older = len(older) > effective_limit
         older = older[:effective_limit]
         older.reverse()
 
-        anchor_rows = payloads(conn.execute(query.where(messages.c.id == anchor_id)).mappings().all())
-        newer = payloads(window(older=False, anchor=anchor, anchor_id=anchor_id))
+        anchor_rows = conn.execute(query.where(messages.c.id == anchor_id)).mappings().all()
+        newer = window(older=False, anchor=anchor, anchor_id=anchor_id)
         has_newer = len(newer) > effective_limit
         newer = newer[:effective_limit]
 
         merged = _attach_transcript_identity(
             conn,
-            older + anchor_rows + newer,
+            payloads(older + anchor_rows + newer),
             authorization_context=authorization_context,
         )
         return {
@@ -2600,16 +2600,15 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None):
         msg.c.type.in_(bindparam('type', types, expanding=True, literal_execute=True, unique=True)),
     ).order_by(stamp.desc(), msg.c.id.desc()).limit(1).correlate(session_id.table)
     if column_name is None:
-        # The reply index stores stamp and id but not type. Build the rare
-        # exceptions once from the covering unread index. CASE is lazy: only
-        # those Sessions need to read a table row to distinguish a detail.
+        # The reply index stores stamp and id but not type. One covering
+        # existence probe by Session and type, independent of platform history.
+        # CASE is lazy: on a miss no message table page is needed.
         details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
         if details:
             other = messages.alias('detail_rooms')
-            rooms = select(other.c.session_id).where(other.c.type.in_(details))
-            if platform is not None:
-                rooms = rooms.where(other.c.platform == platform)
-            query = query.where(case((session_id.in_(rooms), msg.c.type.not_in(details)), else_=True))
+            has_detail = select(1).where(other.c.session_id == session_id, other.c.type.in_(details)
+                                         ).correlate(session_id.table).exists()
+            query = query.where(case((has_detail, msg.c.type.not_in(details)), else_=True))
     if at is not None:
         # Stamp is fixed. Ordering by it again makes SQLite sort ties in a temp tree.
         query = query.where(stamp == at, msg.c.type.in_(_VISIBLE_REPLY_TYPES + _VISIBLE_INPUT_TYPES))
@@ -2652,8 +2651,7 @@ def _previous_preview(session_id, preview_msg, platform, *, visible=False):
     # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
     older = messages.alias()
     stamp = transcript_order_value(older)
-    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
-                        older.c.metadata_json).where(
+    candidates = select(older, stamp.label('at')).where(
         older.c.session_id == session_id,
         older.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
         _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
@@ -2667,9 +2665,12 @@ def _previous_preview(session_id, preview_msg, platform, *, visible=False):
     def withdrawn(body):
         return case((func.json_valid(body), func.json_extract(body, '$.withdrawn')))
 
-    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json,
-                                         prior.c.at, prior.c.metadata_json)
-                         ).where(withdrawn(prior.c.content_json).is_not(1)).limit(1).scalar_subquery()
+    if visible:
+        value = func.json_object(*(item for col in messages.c for item in (col.name, prior.c[col.name])))
+    else:
+        value = func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json,
+                                prior.c.at, prior.c.metadata_json)
+    predecessor = select(value).where(withdrawn(prior.c.content_json).is_not(1)).limit(1).scalar_subquery()
     # Distinguish a skipped probe (NULL) from an exhausted window (empty array).
     return case((preview_msg.c.content_text == '', case((withdrawn(preview_msg.c.content_json) == 1,
                                                              func.coalesce(predecessor, '[]')))))
@@ -2682,10 +2683,8 @@ def with_last_message(query, session_id, at, *, platform='avibe'):
     c = last.c
     return query.outerjoin_from(session_id.table, last, c.id == mid).add_columns(
         _previous_preview(session_id, last, platform, visible=True).label('previous_word'),
-        c.id.label('last_id'), c.type.label('last_type'), c.author.label('last_author'),
-        c.author_id.label('last_writer'), c.content_text.label('last_text'), c.content_json.label('last_json'),
-        case((c.type.in_((*_VISIBLE_INPUT_TYPES, NOTIFY_TYPE)), c.metadata_json)).label('last_meta'),
-        transcript_order_value(last).label('last_at'),
+        *(col.label('word_' + col.name) for col in c),
+        c.author.label('last_author'),
     )
 
 
@@ -2698,7 +2697,7 @@ def _notice_text(conn, sid, mid, metadata, text):
     return live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(metadata)) or text
 
 
-def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True):
+def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True, revisions=None):
     """Project only display fields. A broker card has no reader and no speaker."""
     from core.mention_resolution import render_mentions_as_text
     from storage import sender_identity, topic_summary
@@ -2706,30 +2705,36 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True):
 
     lines, writers, coordinates = {}, {}, {}
     previews = {card['session_id']: card for card in cards or ()}
+    # The joined winners and bounded withdrawal predecessors already form
+    # one transcript window. No second message lookup per chat.
+    records = []
     for row in rows:
-        sid = row['session_id'] if cards is not None else row['id']
-        mid, kind, text, raw, at, meta = (row['last_' + field] for field in ('id', 'type', 'text', 'json', 'at', 'meta'))
-        if not mid:
-            continue
         if row['previous_word'] is not None:
             previous = json.loads(row['previous_word'])
-            if not previous:
-                continue
-            mid, kind, text, raw, at, meta = previous
-        body = _parse_json_dict(raw)
-        if kind == NOTIFY_TYPE:
-            card = previews.get(sid)
-            text = (card['preview_text'] if card and card['preview_message_id'] == mid
-                    else _notice_text(conn, sid, mid, meta, text))
-        text = text or body.get('text') or ''
+            if previous:
+                records.append(previous)
+        elif row['word_id']:
+            records.append({col.name: row['word_' + col.name] for col in messages.c})
+    if records:
+        with context_visibility.scope(conn) as mask:
+            # The same membership check as visible_message in a history
+            # window. Never fall back to the independent Inbox preview.
+            if mask:
+                records = [r for r in records if mask.message(r['session_id'], r['id'], r['context_seq'])]
+    payloads = _transcript_payloads(conn, records, context, revisions=revisions or revision_display.Projection(conn, context),
+                                    include_local_error_detail=manages(context))
+    for record, message in zip(records, payloads):
+        mid, sid, kind = message['id'], message['session_id'], message['type']
+        text = message['text']
+        body = message['content'] if isinstance(message['content'], dict) else {}
         words = _strip_find_result_footer(text, body) if isinstance(text, str) else ''
         lines[sid] = topic_summary.message_lines(words, kind, body)
         annotation = body.get('annotation')
         person = (isinstance(annotation, dict) and annotation.get('direction') == 'user'
-                  if kind == ANNOTATION_TYPE else kind == 'user' and row['last_author'] == 'user')
-        if context and person and mid == row['last_id']:
-            metadata = _parse_json_dict(meta)
-            key = row['last_writer']
+                  if kind == ANNOTATION_TYPE else kind == 'user' and message['author'] == 'user')
+        if context and person:
+            metadata = _parse_json_dict(record['metadata_json'])
+            key = message.get('author_id')
             if kind == ANNOTATION_TYPE:
                 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -2739,9 +2744,9 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True):
                         and metadata.get('author') == {'kind': 'local'}):
                     key = 'local'
             writers[sid] = key, metadata
-        coordinates[sid] = {'message_id': mid, 'at': at}
-        revision = body.get('revision')
-        if manages(context) and type(revision) is int and revision > 0:
+        coordinates[sid] = {'message_id': mid, 'at': message['delivered_at'] or message['created_at']}
+        revision = _parse_json_dict(record['content_json']).get('revision') if manages(context) else None
+        if type(revision) is int and revision > 0:
             coordinates[sid]['revision'] = revision
 
     known = topic_summary.resolve_names(conn if resolve_mentions else None, lines.values(), context,
@@ -3012,7 +3017,7 @@ def list_inbox_sessions(
             }
         )
 
-    sentences = row_sentences(conn, rows, authorization_context, cards=sessions,
+    sentences = row_sentences(conn, rows, authorization_context, cards=sessions, revisions=revisions,
                               resolve_mentions=resolve_mentions or authorization_context is not None)
     if include_sentence:
         for card in sessions:

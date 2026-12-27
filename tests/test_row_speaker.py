@@ -9,6 +9,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import messages
 from tests.test_core_services_sessions import isolated_state  # noqa: F401
 from tests.test_member_management_parity import management_http  # noqa: F401
+from tests.test_partner_topics import partner  # noqa: F401
 from tests.test_topic_list import _answer, _chat, _create, _event, event_counter
 from tests.two_rooms import in_every_room, open_conversation
 from vibe.authorization import AuthorizationContext, instance_owner_context
@@ -116,6 +117,62 @@ def test_broken_card_is_dropped_not_a_stream_failure(isolated_state, monkeypatch
     for data in [{'session_id': 'sesabc', 'preview_message_id': 'id'}, {'revision': 1}]:
         assert _workbench_event_payload_for_context(instance_owner_context(), 'inbox.session.updated',
                                                    json.dumps({'data': data})) is None
+
+
+@pytest.mark.parametrize('case', ['note', 'steps', 'topic input', 'withdrawn', 'changed', 'Vault', 'suppressed',
+                                 'notice', 'error', 'file', 'output'])
+def test_line_only_shows_the_readers_transcript(partner, tmp_path, case):
+    from contextlib import closing
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_partner_topics import _topic
+
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        project = _create(conn, tmp_path / 'examples')
+        sid = _topic(conn, partner[0], project['id'])
+        first = _answer(conn, sid, 'Earlier')
+        if case in ('steps', 'Vault', 'suppressed'):
+            _answer(conn, sid, 'Internal', kind={'steps': 'assistant', 'Vault': 'vault', 'suppressed': 'interim'}[case],
+                    metadata={'delivery_suppressed': True})
+        elif case == 'withdrawn':
+            _answer(conn, sid, '', content={'withdrawn': True, 'revision': 2, 'model': {'text': 'Original'}})
+        elif case == 'changed':
+            _answer(conn, sid, 'Changed', content={'revision': 2, 'model': {'text': 'Original'}})
+        elif case in ('notice', 'error', 'output'):
+            _answer(conn, sid, 'Public', kind='notify' if case == 'notice' else case,
+                    metadata={'local_error_detail': 'Diagnostic', '_memory_private': 'Internal'})
+        elif case == 'topic input':
+            _send(conn, sid, 'Question')
+        elif case == 'file':
+            _send(conn, sid, '', content={'attachments': [{'kind': 'file', 'name': 'Paper.pdf', 'path': 'Internal'}]})
+    if case == 'note':
+        with closing(ShowSessionEventStore()) as store:
+            store.append(sid, {'type': 'human.annotation.created', 'annotation': {'comment': 'Private note'}})
+    with db.connect() as conn:
+        raw = service.get_inbox_session(conn, sid)
+        for reader in (instance_owner_context(), AuthorizationContext(instance_role='member', is_remote=True, subject='manager'),
+                       AuthorizationContext(instance_role='viewer', is_remote=True, subject='viewer')):
+            transcript = service.list_session_messages(conn, session_id=sid, authorization_context=reader,
+                                                       types=service.TRANSCRIPT_TYPES)['messages']
+            by_id = {m['id']: m for m in transcript}
+            sentence = topic_list.read_row(conn, reader, sid)['row']['sentence']
+            assert sentence and sentence['message_id'] in by_id
+            if case in ('steps', 'Vault', 'suppressed', 'withdrawn'):
+                assert sentence['message_id'] == first
+            visible = by_id[sentence['message_id']]
+            words = visible['content']['attachments'][0]['name'] if case == 'file' else visible['text']
+            line = {k: v for k, v in sentence.items() if k not in ('message_id', 'revision', 'at')}
+            assert line['text'] == words
+            if not words:
+                assert line == {'text': '', 'kind': 'annotation'}
+            card = service.get_inbox_session(conn, sid, authorization_context=reader)
+            assert card['summary'] == line
+            event = _event('inbox.session.updated', raw, reader)
+            if event is not None:
+                assert event['summary'] == line and event['sentence'] == sentence
+            live = _event('session.activity', {'session_id': sid, 'event': 'user_message'}, reader)
+            assert live['sentence'] == sentence
 
 
 def test_live_base_event_survives_failed_list_projection(isolated_state, monkeypatch):
