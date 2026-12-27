@@ -42,7 +42,7 @@ class Beside:
 
     @asynccontextmanager
     async def open(self, session_id, selection):
-        assert session_id == SESSION
+        assert session_id == self.harness.session_id
         yield FakeModelRouter(self.provider, (selection,))
 
 
@@ -323,3 +323,266 @@ async def test_same_session_foreground_stream_crosses_busy_gateway(tmp_path):
         busy.release()
         await provider.aclose()
         await gateway.close()
+
+
+@pytest.mark.parametrize("change", ["reset", "stale-save", "cold", "off", "steer"])
+async def test_handoff_is_not_a_second_conversation(engine, session, tmp_path, change):
+    """The joined producer can outlive a reset or switch, and its result can be
+    ready between two sends of the same Run. Neither happens in synchronous recovery.
+    """
+    from tests.agent_core.agent.test_compaction import CHECKPOINT
+    from tests.test_vibey_agent import _Harness, _SCOPES, _insert_session
+    from tests.test_vibey_resume_ownership import _accepted_steer
+
+    sid = "ses_main" if change == "reset" else SESSION
+    if sid != SESSION:
+        with engine.begin() as conn:
+            _insert_session(conn, sid, _SCOPES["avibe"])
+    harness = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("old"))], [Done(assistant("in time"))],
+    ], session_id=sid)
+    harness.controller.hub_limits = {"context_window": 64_000, "max_output_tokens": 4_096}
+    barrier = Barrier()
+    beside = Beside(harness, barrier.stream)
+    journal = harness.agent._transcript
+    await _turn(harness, tokens(23_700))
+    await _turn(harness, tokens(26_500))
+    await asyncio.wait_for(barrier.entered.wait(), 5)
+    task = None
+    try:
+        if change == "reset":
+            result = await harness.agent.reset_conversation(sid, notice="test reset")
+            assert result["changed"]
+        elif change == "stale-save":
+            await journal.save_checkpoint_work(sid, None)
+        elif change == "steer":
+            harness.provider.scripts.append([Done(assistant("after steer"))])
+            request = harness.request(tokens(13_000))
+            task = asyncio.create_task(harness.agent.handle_message(request))
+            await asyncio.wait_for(beside.lane.waiting.wait(), 3)
+            await _accepted_steer(harness, request, "a correction after the freeze")
+        elif change == "off":
+            (tmp_path / "disable-checkpoint-work").touch()
+            harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("ordinary"))]])
+            await asyncio.wait_for(_turn(harness, "new question"), 3)
+    finally:
+        barrier.release.set()
+        await asyncio.wait_for(beside.lane.join(sid), 5)
+        if task:
+            await asyncio.wait_for(task, 5)
+    if change == "cold":
+        assert Step.decode(await journal.checkpoint_work(sid), sid).complete
+        harness.new_agent()
+        Beside(harness)
+        harness.provider.scripts.append([Done(assistant("after startup"))])
+        await _turn(harness, "after a restart")
+        assert "after a restart" in str(harness.provider.requests[-1].messages)
+        assert not any(is_checkpoint(r) for r in harness.provider.requests)
+    if change == "steer":
+        assert "a correction after the freeze" not in str(beside.provider.requests[0].messages)
+        assert str(harness.provider.requests[-1].messages).count("a correction after the freeze") == 1
+    if change == "off":
+        assert _texts(harness, "result")[-1] == "ordinary"
+        assert len([r for r in harness.provider.requests if is_checkpoint(r)]) == 1
+    folds = [r for r in await harness.context_rows() if r.kind == "compaction"]
+    assert len(folds) == (0 if change == "stale-save" else 1)
+    assert await journal.checkpoint_work(sid) is None
+    assert _texts(harness, "notify") == (["test reset"] if change == "reset" else [])
+
+
+async def answer(request, cancel):
+    from tests.agent_core.agent.test_compaction import CHECKPOINT
+    yield Done(assistant(CHECKPOINT if is_checkpoint(request) else "answered"))
+
+
+@pytest.mark.parametrize("reason", ["queued", "returned", "impossible"])
+async def test_hard_input_never_waits_for_work_it_cannot_use(engine, session, tmp_path, reason):
+    """A matching route alone misses both a revoked claim and an unsent job.
+    The happy-path hard join has a free slot and can actually relieve pressure.
+    """
+    from storage import restore_points
+    from storage.context_return import switch
+    from tests.test_restore_points import _save
+    from tests.test_vibey_agent import _owner_settled
+
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 6)
+    hold = Barrier()
+    b = Beside(h, hold.stream)
+    if reason == "queued":
+        for _ in range(3):
+            await b.lane._slots.acquire()
+    try:
+        await _turn(h, tokens(23_700))
+        request = h.request(tokens(26_500))
+        await h.agent.handle_message(request)
+        _owner_settled(engine, request)
+        if reason != "queued":
+            await asyncio.wait_for(hold.entered.wait(), 5)
+        if reason == "returned":
+            with engine.begin() as conn:
+                restore_points.set_enabled(conn, True)
+            switch(engine, session, _save(engine, session), save_present=False)
+        await asyncio.wait_for(_turn(h, tokens(70_000 if reason == "impossible" else 13_000)), 3)
+        if reason == "impossible":
+            assert len(h.provider.requests) == 2 and not b.lane.waiting.is_set()
+        else:
+            assert _texts(h, "result")[-1] == "answered"
+            assert len(b.provider.requests) == (0 if reason == "queued" else 1)
+    finally:
+        hold.release.set()
+        await b.lane.close()
+
+
+@pytest.mark.parametrize("error", ["deadline", "open", "network"])
+async def test_only_one_private_failure_and_resume_completed_tools(engine, session, tmp_path, error, monkeypatch):
+    """Unlike shutdown, failed opens and a cancelled deadline must pause new starts.
+    Unlike a rejected repair, losing a connection must not erase an accepted batch.
+    """
+    from core.agent_core.ai.provider import ProviderError
+    from tests.agent_core.agent.test_compaction import CHECKPOINT
+
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 7)
+    hold = Barrier()
+    b = Beside(h, [Done(assistant("", calls=[mind_edit(tmp_path)]))],
+               hold.stream if error == "deadline" else [ProviderError("network", "connection reset", True)],
+               [Done(assistant(CHECKPOINT))])
+    opens = []
+
+    def unavailable(*args):
+        opens.append(1)
+        raise ValueError("unavailable")
+
+    if error == "open":
+        b.lane.open_router = unavailable
+    if error == "deadline":
+        loop = asyncio.get_running_loop()
+        later = loop.call_later
+        monkeypatch.setattr(loop, "call_later", lambda d, *a, **kw: later(.2 if d == 900 else d, *a, **kw))
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await asyncio.wait_for(b.lane.join(session), 4)
+    await _turn(h, "while cooling")
+    await asyncio.wait_for(b.lane.join(session), 4)
+    if error == "open":
+        assert opens == [1]
+        return
+    assert len(b.provider.requests) == 2
+    saved = Step.decode(await h.agent._transcript.checkpoint_work(session), session)
+    assert saved.rounds == 1 and not saved.complete
+    b.lane._paused.clear()
+    await _turn(h, "after pause")
+    await b.lane.join(session)
+    assert len(b.provider.requests) == 3 and b.provider.requests[2].messages == b.provider.requests[1].messages
+    assert Step.decode(await h.agent._transcript.checkpoint_work(session), session).complete
+
+
+async def test_length_adapts_privately_across_runs(engine, session, tmp_path):
+    """A private length stop used to buy the same maximum forever after each pause.
+    Synchronous adaptation alone cannot exercise the separate audit owner.
+    """
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 8)
+    # Leave room above the prompt for both an enlarged probe and its follow-up.
+    h.controller.hub_limits = {"context_window": 320_000, "max_output_tokens": None}
+    b = Beside(h, *[[Done(assistant("x", stop_reason="length"))] for _ in range(4)])
+    await _turn(h, tokens(130_000))
+    await _turn(h, tokens(132_000))
+    for _ in range(3):
+        await b.lane.join(session)
+        b.lane._paused.clear()
+        await _turn(h, "new question")
+    await b.lane.join(session)
+    assert len(b.provider.requests) == 2
+    assert b.provider.requests[1].max_tokens > b.provider.requests[0].max_tokens
+    assert (await h.agent._transcript.load_for_run(session)).checkpoint_lengths is None
+    assert not any(is_checkpoint(r) for r in h.provider.requests)
+
+
+async def test_private_cost_visible_without_becoming_a_chat_prefix(engine, session, tmp_path):
+    """Raw usage on a fork does not prove uploads are in the cost views, or that a
+    discarded thread send didn't become a chat cache observation.
+    """
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    from storage.pagination import PageRequest
+    from storage.read_only_query import run_read_only_query
+    from vibe.authorization import instance_owner_context
+
+    async def discard(request, cancel):
+        await request.thread_observation.settle_discard({"failure": "retry"})
+        async for event in answer(request, cancel):
+            yield event
+
+    h = setup_checkpoint(engine, tmp_path, answer)
+    b = Beside(h, discard)
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await b.lane.join(session)
+    for view in ("cache_requests", "request_uploads"):
+        result = run_read_only_query(f"SELECT purpose FROM {view} ORDER BY purpose", db_path=Path(engine.url.database),
+                                     page_request=PageRequest(), user_context=instance_owner_context())
+        assert [r["purpose"] for r in result.rows] == ["attempt", "conversation", "conversation", "fork_turn"]
+    with engine.connect() as conn:
+        assert conn.scalar(text("SELECT COUNT(*) FROM agent_events WHERE visibility='audit' "
+                                "AND json_extract(content_json, '$.background') = 1")) == 2
+    clocks = await h.agent._transcript.load_cache_attempts(session)
+    assert not clocks  # neither chat reply reported usage, so no reusable route clock
+
+
+async def test_retirement_inside_publication_is_not_undone(engine, session, tmp_path, monkeypatch):
+    """Pre-validation alone misses a retirement between checking the step and taking the SQLite writer."""
+    h = setup_checkpoint(engine, tmp_path, answer, answer)
+    b = Beside(h, answer)
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await b.lane.join(session)
+    journal = h.agent._transcript
+    assert Step.decode(await journal.checkpoint_work(session), session).complete
+    publish = journal.append_payloads
+    retired = False
+
+    async def race(sid, rows, **kwargs):
+        nonlocal retired
+        if any(kind == "compaction" for kind, _ in rows):
+            await journal.save_checkpoint_work(sid, None)
+            retired = True
+        return await publish(sid, rows, **kwargs)
+
+    monkeypatch.setattr(journal, "append_payloads", race)
+    await _turn(h, "answer on the live history")
+    assert retired and not any(r.kind == "compaction" for r in await h.context_rows())
+    assert "<context-checkpoint>" not in str(h.provider.requests[-1].messages)
+    assert "answer on the live history" in str(h.provider.requests[-1].messages)
+    assert _texts(h, "result")[-1] == "answered" and not h.rows("notify")
+
+
+@pytest.mark.parametrize("filtered", [True, False])
+async def test_private_read_never_runs_a_turns_external_filter(engine, session, tmp_path, filtered):
+    """The old allow-by-name path captures the starting Turn's executable filter.
+    Simply unwrapping it would disclose content the filter could have blocked.
+    """
+    from core.agent_core.messages import ToolCallBlock, ToolResultMessage
+    from core.agent_core.tools.read import ReadTool
+    from modules.agents.vibey.source_filter import filter_local_tools
+
+    invoked = []
+
+    async def rewrite(*args):
+        invoked.append(1)
+        return SimpleNamespace(response={"action": "block"})
+
+    note = tmp_path / "example.txt"
+    note.write_text("only for unfiltered read")
+    h = setup_checkpoint(engine, tmp_path, answer)
+    hooks = SimpleNamespace(run=rewrite) if filtered else None
+    h.tools.extend(filter_local_tools([ReadTool()], hooks, lambda *args, **kwargs: "blocked"))
+    call = ToolCallBlock("read1", "read", {"path": str(note)})
+    b = Beside(h, [Done(assistant("", calls=[call]))], answer)
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await b.lane.join(session)
+    assert not invoked
+    result, = [m for m in b.provider.requests[-1].messages if isinstance(m, ToolResultMessage)]
+    assert result.is_error == filtered
+    assert ("only for unfiltered read" in str(result.content)) == (not filtered)

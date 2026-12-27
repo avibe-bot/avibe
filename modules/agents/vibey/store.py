@@ -252,9 +252,11 @@ class AdapterTranscriptStore:
         self,
         session_id: str,
         entries: Sequence[tuple[Literal["compaction", "context_edit", "agent_state", "replay_refusal"], Mapping[str, Any]]],
+        *, checkpoint_guard: tuple[int, str] | None = None,
     ) -> Sequence[ContextEntry]:
         committed = await self._store.append_payloads(
-            session_id, entries, agent_name=self._agents.get(session_id), turn_id=self._turns.get(session_id)
+            session_id, entries, agent_name=self._agents.get(session_id), turn_id=self._turns.get(session_id),
+            **({"checkpoint_guard": checkpoint_guard} if checkpoint_guard else {}),
         )
         if any(kind == "compaction" for kind, _ in entries):
             self._env_state.pop(session_id, None)  # the summarized inputs' environment is no longer seen

@@ -25,8 +25,8 @@ from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
-from core.agent_core.agent.background import freeze_tools
-from core.agent_core.agent.checkpoint_work import Freeze, Step
+from core.agent_core.agent.background import Declaration, freeze_tools
+from core.agent_core.agent.checkpoint_work import CheckpointRetired, Freeze, Step
 from core.agent_core.agent.events import (
     AgentError,
     AgentEvent,
@@ -493,6 +493,7 @@ class Agent:
         self.read_through: int | None = None
         self._check_for_work = False
         self._private_owner: str | None = None
+        self._private_interrupted = False
         self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
@@ -1045,19 +1046,22 @@ class Agent:
             )
             self._outcome.diagnostic(kind, f"Cleanup failed: {type(error).__name__}: {error}")
 
+    async def _settle_uploads(self) -> None:
+        # Only completed POSTs without an owning transcript or audit row.
+        dangling, self._unsettled_wire_facts = self._unsettled_wire_facts, {}
+        for facts in dangling.values():
+            if facts['successful_wires']:
+                extra = ({"background": True} if self._private_owner else
+                         {"cache_state": list(self._cache_tracker.latest.values())})
+                await self._cleanup(lambda facts=facts, extra=extra: self.store.append_audit(
+                    self.session_id, 'attempt', {'version': 1, 'error': None, 'cache': {**facts, 'receipt_only': True}, **extra},
+                ))
+
     async def _finish(self, loaded: bool, emit: Callable[..., Awaitable[None]], *, run_hooks: bool) -> None:
         async with self._lock:
             self._open = False
         await self._scope.close()
-        # No new run operation after Stop: the joined cleanup owns any completed POST that
-        # never acquired a transcript row. Never keep the incomplete POST or copy usage here.
-        dangling, self._unsettled_wire_facts = self._unsettled_wire_facts, {}
-        for facts in dangling.values():
-            if facts['successful_wires']:
-                await self._cleanup(lambda facts=facts: self.store.append_audit(
-                    self.session_id, 'attempt', {'version': 1, 'error': None, 'cache': {**facts, 'receipt_only': True},
-                                                 'cache_state': list(self._cache_tracker.latest.values())},
-                ))
+        await self._settle_uploads()
         await self._flush_diagnostics(emit)
         try:
             if loaded:
@@ -1307,7 +1311,7 @@ class Agent:
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 if self._private_owner:
                     stream = self.context.background.stream(
-                        stream, self._ctx.cancel,
+                        stream, self._ctx.cancel, session=self.session_id,
                         current=lambda: self.context.checkpoint_store.owns_checkpoint(self.session_id, self._private_owner),
                     )
                 streamed = False
@@ -2382,6 +2386,8 @@ class Agent:
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
         lane = self.context.background if self.context.checkpoint_store else None
         soft = plan.can_fit and not ladder.refused
+        if self.context.background and not lane:
+            await self._scope.call(lambda: self.context.background.retire(self.session_id))
         if lane:
             route = self._length_key(request, selected, view, plan)
             if lane.active(self.session_id, route):
@@ -2391,9 +2397,17 @@ class Agent:
                         await self._commit_context([("context_edit", clear_edit(t)) for t in clearable_results(view)])
                         return True
                     return False
+                if not plan.can_fit:
+                    _, minimal = await self._minimal(system, selected, request, view, plan, carry=False)
+                    if not minimal.can_fit:
+                        return await self._fit_last_batch(request, view, plan, minimal)
+                job = lane.required(self.session_id)
+                if job and not job.cancel.cancelled:
+                    if not await self._usable_job(job, system, request, selected, view, plan):
+                        job.cancel.cancel("checkpoint base changed")
                 started = time.monotonic()
                 try:
-                    await self._scope.call(lambda: lane.join(self.session_id))
+                    await self._scope.call(lambda: lane.wait_required(self.session_id))
                 finally:
                     logger.info("Checkpoint hard wait: session=%s turn=%s ms=%d", self.session_id, self._ctx.turn_id,
                                 (time.monotonic() - started) * 1000)
@@ -2407,6 +2421,8 @@ class Agent:
             refill = plan.threshold - max(plan.keep, after or plan.keep + 30_000)
             early = plan.threshold - max(0, refill) * 8 // 100
             if pending or transition == "checkpoint" or plan.est >= early:
+                if pending:
+                    self._check_for_work = True
                 if lane.available(self.session_id, route):
                     cut = self._normal_cut(view, plan, image_sizes=image_sizes)
                     if not pending and cut is not None:
@@ -2427,11 +2443,7 @@ class Agent:
                 # Not even the request the drop would leave (its row and the last unit, without the previous
                 # checkpoint's text) can fit: moving the conversation out cannot help. The newest tool batch is cut
                 # to fit (section 3); anything else is (d), and the provider never sees it.
-                rest = minimal.est - self._batch_tokens(view, minimal)
-                room = minimal.input_limit - minimal.output - rest
-                if await self._fit_batch(view, minimal, (room - minimal.margin, room)):
-                    return True
-                raise self._exhausted(request, view, plan, kind=self._cause(view, minimal))
+                return await self._fit_last_batch(request, view, plan, minimal)
             # The minimal check is admission, not a replacement for the normal
             # clear/checkpoint ladder. Keep that order even on oversized input.
             transition = self._context_transition(
@@ -2446,9 +2458,14 @@ class Agent:
             try:
                 report = _silent if lane and pending.resume.complete else emit
                 outcome = await self._checkpoint(system, selected, pending, report, plan=plan, image_sizes=image_sizes)
+            except CheckpointRetired:
+                # Someone retired the exact step during publication. Do not remove
+                # their replacement or announce an optional failure.
+                ladder.refused = refused
+                return not soft
             except _ResumeUnavailable as exc:
                 await self._discard_checkpoint()
-                await emit(CompactionFailed, reason=pending.detail.reason, error=str(exc))
+                await report(CompactionFailed, reason=pending.detail.reason, error=str(exc))
                 ladder.refused = refused
                 return True  # recompose, with the resume check already spent and the ladder untouched
             ladder.compacted = True
@@ -2516,6 +2533,13 @@ class Agent:
     def _cooling(self) -> bool:
         """Skip optional probes and take a different view if overflow requires relief."""
         return self._length_action == "cool"
+
+    async def _fit_last_batch(self, request, view, plan, minimal) -> bool:
+        rest = minimal.est - self._batch_tokens(view, minimal)
+        room = minimal.input_limit - minimal.output - rest
+        if await self._fit_batch(view, minimal, (room - minimal.margin, room)):
+            return True
+        raise self._exhausted(request, view, plan, kind=self._cause(view, minimal))
 
     async def _minimal(
         self,
@@ -2848,22 +2872,47 @@ class Agent:
             return None
         return replace(turn, skip_units=start, freeze=replace(turn.freeze, skip=start) if turn.freeze else None)
 
-    async def _start_private(self, system: str, selected: ModelSelection, turn: SideTurn) -> None:
-        """Freeze only immutable history and declarations. No live writer's fold or router."""
-        lane, journal = self.context.background, self.context.checkpoint_store
-        owner = secrets.token_hex(16)
+    async def _usable_job(self, job, system, request, selected, view, plan) -> bool:
+        """Before waiting, apply the same live projection check as at publication, even before step one."""
+        base = job.base
         try:
-            await self._scope.call(lambda: journal.claim_checkpoint(self.session_id, owner), interruptible=False)
+            if not base or not self._matches_base(base, view, self._length_key(request, selected, view, plan)):
+                return False
+            if not await self._scope.call(lambda: self.context.checkpoint_store.owns_checkpoint(self.session_id, job.owner)):
+                return False
+            await self._prefetch_typed(view)
+            turn = self._checkpoint_turn(request, selected, view, plan, base.cut, mode=base.mode,
+                                         reason=base.reason, skip_units=base.skip, frozen_pins=base.pins)
+            if turn.refused:
+                return False
+            prefix = self._built(system, selected, messages=self._rehydrated())[0]
+            return await self._scope.call(lambda: asyncio.to_thread(
+                lambda: job.fingerprint() == base.fingerprint(view, turn.prompt, prefix),
+            ))
         except (_Aborted, asyncio.CancelledError):
             raise
         except Exception as exc:
-            logger.warning("Cannot claim checkpoint: %s", type(exc).__name__)
-            return
+            logger.warning("Cannot validate private work: %s", type(exc).__name__)
+            return False
+
+    def _matches_base(self, base: Freeze, view: ContextView, route: str) -> bool:
+        return (base.route == route and base.boundary == self._return_boundary() and base.count <= len(view.units)
+                and base.point <= view.context_seq and base.cut >= view.pinned
+                and view.units[base.count - 1].seq <= base.point)
+
+    async def _start_private(self, system: str, selected: ModelSelection, turn: SideTurn) -> None:
+        """Freeze only immutable history and declarations. No live writer's fold or router."""
+        lane, journal = self.context.background, self.context.checkpoint_store
         session, limit = self.session_id, self.max_tokens
+        owner = secrets.token_hex(16)
         try:
             router = lane.open_router(session, selected)
+            hint = await self._scope.call(lambda: journal.claim_checkpoint(session, owner), interruptible=False)
+        except (_Aborted, asyncio.CancelledError):
+            raise
         except Exception as exc:
-            logger.warning("Cannot freeze private route: %s", type(exc).__name__)
+            lane.pause(session, turn.freeze.route)
+            logger.warning("Cannot start private checkpoint: %s", type(exc).__name__)
             return
         route = replace(selected, endpoint=replace(selected.endpoint, token="", request_headers={},
                                                    native_responses_grant=None))
@@ -2874,7 +2923,14 @@ class Agent:
                        tools=freeze_tools(self._run_tools), hooks=(), max_tokens=limit,
                        reasoning_effort=self.reasoning_effort, speaks_by_send=self._speaks_by_send,
                        rehydrate=lambda _: rehydrated, retry=replace(self.retry, max_retries=0))
-        lengths = self._checkpoint_lengths
+        lengths = None
+        now = self.context.clock()
+        if (hint and hint.get("key") == turn.freeze.route and hint.get("action") in ("grow", "lower", "cool")
+                and type(hint.get("at")) in (int, float) and now - CHECKPOINT_LENGTH_COOLDOWN_S < hint["at"] <= now):
+            if hint["action"] == "cool":
+                lane.pause(session, turn.freeze.route)
+                return
+            lengths = hint
         cancel = CancelToken()
 
         async def defer(_reply: SideReply) -> Folded:
@@ -2882,6 +2938,13 @@ class Agent:
             return Folded(None)
 
         frozen = replace(turn, fold=defer, max_tokens=lambda caps: checkpoint_max_tokens(caps, limit))
+
+        prefix = self._built(system, route, messages=rehydrated)[0]
+
+        def fingerprint():
+            if frozen.resume:
+                return frozen.resume.fingerprint
+            return frozen.freeze.fingerprint(_borrowed_context_view(rows), frozen.prompt, prefix)
 
         async def run() -> bool:
             async with router as models:
@@ -2902,13 +2965,15 @@ class Agent:
                     result = await worker.side_turn(frozen, private, system=system)
                     if result.outcome == "completed":
                         return True
-                    await worker._scope.call(lambda: journal.save_checkpoint_work(session, None, owner=owner),
-                                             interruptible=False)
+                    if not worker._private_interrupted:
+                        await worker._scope.call(lambda: journal.save_checkpoint_work(session, None, owner=owner),
+                                                 interruptible=False)
                     return False
                 finally:
                     await worker._scope.close()
+                    await worker._settle_uploads()
 
-        lane.start(session, turn.freeze.route, cancel, run)
+        lane.start(session, turn.freeze.route, cancel, run, owner=owner, base=turn.freeze, fingerprint=fingerprint)
         self._check_for_work = True
 
     def _return_boundary(self) -> str | None:
@@ -2945,16 +3010,14 @@ class Agent:
                 return None
             base = step.base
             if (not self._stopped and (not self._cooling or step.complete)
-                    and base.route == self._length_key(request, selected, view, plan)
-                    and base.boundary == self._return_boundary() and base.count <= len(view.units)
-                    and base.point <= view.context_seq and base.cut >= view.pinned
-                    and view.units[base.count - 1].seq <= base.point):
+                    and self._matches_base(base, view, self._length_key(request, selected, view, plan))):
                 await self._prefetch_typed(view)
                 if self._typed_failure is not None:
                     # A busy host isn't evidence of an edit. Retry the missing rows once.
                     await self._prefetch_typed(view)
+                guard = (view.context_seq, data) if step.complete and self.context.background else None
                 turn = self._checkpoint_turn(request, selected, view, plan, base.cut, mode=base.mode,
-                                             reason=base.reason, skip_units=base.skip, resume=step)
+                                             reason=base.reason, skip_units=base.skip, resume=step, checkpoint_guard=guard)
                 if turn.refused:
                     return None
                 prefix, _ = self._built(system, selected, messages=self._rehydrated())
@@ -2970,7 +3033,8 @@ class Agent:
 
     def _checkpoint_turn(
         self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget, cut: int,
-        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None,
+        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None, frozen_pins: tuple[int, ...] = (),
+        checkpoint_guard: tuple[int, str] | None = None,
     ) -> SideTurn:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
@@ -2984,7 +3048,7 @@ class Agent:
         start = prior or MIND_TEMPLATE
         window = plan.window
         refused = None
-        pins = self._turn_inputs | set(resume.base.pins) if resume else self._turn_inputs
+        pins = self._turn_inputs | set(resume.base.pins if resume else frozen_pins)
         try:
             memo = self._memo_list(view, cut, pins)
         except (_Aborted, asyncio.CancelledError):
@@ -3057,7 +3121,7 @@ class Agent:
                 memo=fit_memo(memo.select(checked), memo_budget(window)),
                 skills=skills,
             )
-            (row,) = await self._commit_context([("compaction", payload)])
+            (row,) = await self._commit_context([("compaction", payload)], checkpoint_guard=checkpoint_guard)
             return Folded(row)
 
         key = self._length_key(request, selected, view, plan)
@@ -3423,6 +3487,8 @@ class Agent:
                             # open Turn and its step; never run overflow relief during shutdown.
                             raise _Aborted()
                         overflow = terminal.kind == "overflow"
+                        if self._private_owner and not overflow:
+                            self._private_interrupted = True
                         error = f"{terminal.kind}: {terminal.message}"
                         break
                     message = terminal.message
@@ -3502,7 +3568,7 @@ class Agent:
             if reply is not None:
                 try:
                     outcome = await turn.fold(reply)
-                except (_Aborted, asyncio.CancelledError):
+                except (_Aborted, asyncio.CancelledError, CheckpointRetired):
                     raise
                 except Exception as exc:
                     # The first commit failure leaves a complete step to retry. If replay
@@ -3520,7 +3586,7 @@ class Agent:
                 return SideTurnResult("failed", None, error, overflow)
             finished.update(outcome="completed", folded_event_id=folded.row_id if folded is not None else None)
             return SideTurnResult("completed", folded, None)
-        except (_Aborted, asyncio.CancelledError, _ResumeUnavailable):
+        except (_Aborted, asyncio.CancelledError, _ResumeUnavailable, CheckpointRetired):
             # A cancelled run admits no audit; an unavailable resume spent no attempt or probe.
             aborted = True
             raise
@@ -3546,12 +3612,6 @@ class Agent:
                     if self._checkpoint_lengths:
                         finished["checkpoint_lengths"] = self._checkpoint_lengths
                 record = self._side_record(turn, point, rounds, produced, start, finished)
-                if self._private_owner:
-                    # Keep real usage/receipts without making them the chat's cache or cooldown baseline.
-                    record.pop("cache_state", None)
-                    record.pop("checkpoint_lengths", None)
-                    record["background_attempts"] = record.pop("cache_attempts", [])
-                    record["background"] = True
                 await self._audit("fork_turn", record)
                 for attempt in self._attempts[start:]:
                     self._unsettled_wire_facts.pop(id(attempt.cache), None)
@@ -3675,7 +3735,7 @@ class Agent:
             result = await self._scope.call(
                 lambda: to_thread_joined(gate.run, call, decision.scratch), interruptible=False
             )
-        elif (tool := tools.get(call.name)) is None:
+        elif (tool := tools.get(call.name)) is None or isinstance(tool, Declaration):
             result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
         else:
             # A side turn's call has no committed response, so no instance: it starts no job (F4).
@@ -3791,7 +3851,8 @@ class Agent:
         return state, host.earlier_record(self.session_id, summarized_to_seq(view, cut))
 
     async def _commit_context(
-        self, rows: Sequence[tuple[Literal["compaction", "context_edit"], Mapping[str, Any]]]
+        self, rows: Sequence[tuple[Literal["compaction", "context_edit"], Mapping[str, Any]]],
+        *, checkpoint_guard: tuple[int, str] | None = None,
     ) -> tuple[ContextEntry, ...]:
         """The one writer of C-9 state (invariant 3).
 
@@ -3804,8 +3865,9 @@ class Agent:
         if representation != self._committed_state_json:
             entries.append(("agent_state", {"version": 1, "state": state}))
         entries.extend(rows)
+        options = {"checkpoint_guard": checkpoint_guard} if checkpoint_guard else {}
         committed = await self._scope.call(
-            lambda: self.store.append_payloads(self.session_id, deepcopy(entries)), interruptible=False
+            lambda: self.store.append_payloads(self.session_id, deepcopy(entries), **options), interruptible=False
         )
         self._rows.extend(committed)
         self._committed_state, self._committed_state_json = state, representation
@@ -3813,6 +3875,15 @@ class Agent:
 
     async def _audit(self, kind: Literal["fork_turn", "attempt"], payload: Mapping[str, Any]) -> None:
         """A non-context audit row; never context, so losing it never fails the run."""
+        if self._private_owner:
+            # Keep the ordinary cost-view fields. Without a transcript sequence these
+            # are observations only, never reusable cache clocks (including on rollback).
+            payload = deepcopy(dict(payload))
+            payload["background"] = True
+            payload.pop("cache_state", None)
+            for attempt in (payload, *payload.get("cache_attempts", ())):
+                for key in (*BASELINE_FIELDS, "context_seq"):
+                    attempt.get("cache", {}).pop(key, None)
         try:
             await self._scope.call(
                 lambda: self.store.append_audit(self.session_id, kind, deepcopy(dict(payload))),

@@ -410,6 +410,10 @@ class FrozenTool:
     def __init__(self, spec: ToolSpec, tool: Tool | None) -> None:
         self.spec, self._tool = spec, tool
         self.concurrent = getattr(tool, "concurrent", False)
+        # The declaration alone cannot authorize a detached read (notably one
+        # with the starting Turn's external after_read filter).
+        from core.agent_core.tools.read import ReadTool
+        self.checkpoint_read = type(tool) is ReadTool
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         if self._tool is None:

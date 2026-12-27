@@ -27,6 +27,10 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_encode(value).encode()).hexdigest()
 
 
+class CheckpointRetired(Exception):
+    """The checked step was retired before publication acquired the writer."""
+
+
 @dataclass(frozen=True)
 class Freeze:
     session: str

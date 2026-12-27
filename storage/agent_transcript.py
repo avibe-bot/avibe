@@ -156,6 +156,16 @@ WHERE session_id = :session_id AND event_type = 'fork_turn'
 ORDER BY created_at DESC, id DESC LIMIT 1
 """
 
+def _length_hints(conn: Connection, session_id: str) -> dict:
+    raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
+    try:
+        data = json.loads(raw) if raw else None
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return {k: data[k] for k in ("checkpoint_lengths", "background_lengths")
+            if isinstance(data, dict) and isinstance(data.get(k), dict)}
+
+
 CACHE_STATE_SQL = """
 SELECT provider, model, record_json
 FROM session_cache_state
@@ -333,14 +343,9 @@ class SQLiteTranscriptStore:
             runtime, publications = read_runtime(conn, session_id)
             # Session-local, never inherited. Read only the tiny metadata, not a checkpoint's entire
             # thinking/tool transcript. The newest audit without a retry hint supersedes all older ones.
-            raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
-            if raw:
-                try:
-                    metadata = json.loads(raw)
-                except (TypeError, ValueError, RecursionError):
-                    metadata = None
-                if isinstance(metadata, dict) and isinstance(metadata.get("checkpoint_lengths"), dict):
-                    runtime = replace(runtime, checkpoint_lengths=metadata["checkpoint_lengths"])
+            lengths = _length_hints(conn, session_id).get("checkpoint_lengths")
+            if lengths:
+                runtime = replace(runtime, checkpoint_lengths=lengths)
             return runtime, publications
 
     async def load_turn(self, session_id: str, turn_id: str) -> Sequence[ContextEntry]:
@@ -755,11 +760,20 @@ class SQLiteTranscriptStore:
         *,
         agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,
+        checkpoint_guard: tuple[int, str] | None = None,
     ) -> list[ContextEntry]:
         """Several payload rows in order, in one transaction: all of them or none (C-9 section 10)."""
         rows = [(kind, _payload(kind, payload)) for kind, payload in entries]
 
         def work(conn: Connection) -> list[ContextEntry]:
+            if checkpoint_guard:
+                from core.agent_core.agent.checkpoint_work import CheckpointRetired
+
+                head, saved = checkpoint_guard
+                if (_next_context_seq(conn, session_id) != head + 1
+                        or conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) != "active"
+                        or conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _work_id(session_id))) != saved):
+                    raise CheckpointRetired()
             return [self._append_event(conn, session_id, kind, data, None, agent_name, turn_id) for kind, data in rows]
 
         return await self._write(session_id, work)
@@ -773,16 +787,17 @@ class SQLiteTranscriptStore:
 
         return await asyncio.to_thread(read)
 
-    async def claim_checkpoint(self, session_id: str, owner: str) -> None:
-        """The Session writer grants one revocable claim before releasing its frozen view."""
+    async def claim_checkpoint(self, session_id: str, owner: str) -> Mapping[str, Any] | None:
+        """Claim the journal and recover only the private output probe for this Session."""
         def write(conn: Connection):
             if conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) != "active":
                 raise TranscriptError("Inactive checkpoint Session")
             values = dict(value_json=json.dumps(owner), updated_at=utc_now_iso_z())
             stmt = sqlite_insert(state_meta).values(key=_owner_id(session_id), **values)
             conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+            return _length_hints(conn, session_id).get("background_lengths")
 
-        await self._write(session_id, write)
+        return await self._write(session_id, write)
 
     async def owns_checkpoint(self, session_id: str, owner: str) -> bool:
         """A queued step may have outlived a reset, restore, archive or replacement writer."""
@@ -895,6 +910,17 @@ class SQLiteTranscriptStore:
 
         def work(conn: Connection) -> str:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
+            metadata = {}
+            if kind == "fork_turn":
+                if data.get("background"):
+                    # The bounded latest-audit read (including on rollback) must still
+                    # see the foreground's last hint, not the private probe.
+                    metadata = _length_hints(conn, session_id)
+                    metadata.pop("background_lengths", None)
+                    if "checkpoint_lengths" in data:
+                        metadata["background_lengths"] = data["checkpoint_lengths"]
+                elif "checkpoint_lengths" in data:
+                    metadata["checkpoint_lengths"] = data["checkpoint_lengths"]
             row = agent_events_service.append(
                 conn,
                 scope_id=origin.scope_id,
@@ -902,8 +928,7 @@ class SQLiteTranscriptStore:
                 platform=origin.platform,
                 event_type=_AUDIT_EVENT_TYPE[kind],
                 content=session_cache.compact_payload(conn, session_id, data),
-                metadata=({"checkpoint_lengths": data["checkpoint_lengths"]}
-                          if kind == "fork_turn" and "checkpoint_lengths" in data else None),
+                metadata=metadata or None,
                 agent_name=origin.agent_name,
                 backend=origin.backend,
                 turn_id=origin.turn_id,

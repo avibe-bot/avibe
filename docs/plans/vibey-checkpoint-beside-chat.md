@@ -25,10 +25,16 @@ state or user action. The existing internal off path must retain synchronous ope
   On mismatch discard the entire result, never splice two histories. Recompute the published
   row against current history with the frozen cut. Retain every later unit in order. Publication
   and journal retirement are one transaction, with the same row shape older binaries accept.
-- An answer that still fits goes first. At mandatory relief join only the existing work, check
-  the base again and recompose. Count and time this wait separately from preparation, user
-  queueing and first word. A stale, failed or unavailable job may not spin or bypass the normal
-  overflow ladder. Bound immediate successors after publication.
+- An answer that still fits goes first. At mandatory relief check the projection before waiting
+  as well as at handoff. Cancel any unsent queued step, taking its journal back on the ordinary
+  ladder instead of queuing behind other Sessions. Bound a required wait and each private send
+  at 900 seconds. Pause failures for five minutes; keep completed batches on transport failures.
+  Count and time waits separately from preparation, user queueing and first word. Bound immediate
+  successors after publication. Recheck the exact saved step and context head under the writer.
+- Private receipts, including discarded sends, count in the usual cost views but never supply
+  a chat prefix. Carry the foreground's output probe forward separately from a private probe.
+  An unfiltered built-in Read can run; a Turn-bound external filter cannot run after its Turn,
+  and must not be bypassed by sending the raw file. Keep the declaration but refuse that call.
 
 ## Checks before landing
 
