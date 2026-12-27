@@ -199,7 +199,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     except mail_names.Refused as exc:
         return refused(exc.body["error"], exc.status)
     except RelayError as exc:
-        if exc.code in (Failure.NO_MAILBOX, Failure.ABSENT):
+        # Only this answer is about the address. Any other 404 says that avibe.bot has no letters for us right now.
+        if exc.code == Failure.NO_MAILBOX:
             return refused("unknown_avibe")
         if exc.code == Failure.LIMIT:
             return refused("limit", retry_after=exc.retry_after or 60)
