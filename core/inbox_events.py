@@ -227,14 +227,19 @@ def publish_run_updated(**kwargs: Any) -> None:
     bus.publish(RUNS_UPDATED_EVENT, run_updated_payload(**kwargs))
 
 
-def publish_bots_changed(handle: str) -> None:
+def publish_bots_changed(handle: str, *, order_only: bool = False) -> None:
     """Refetch the Owner's Bot list after commit, regardless of the writer's process.
 
     Controller writes use its bus. Other writers reuse the internal events bridge,
     with immediate local delivery (also when the controller is down) and the same
     echo suppression as Vault updates. No route or CLI command publishes again.
+    ``order_only=True`` marks a recency or status-line update where the partner's
+    route and profile did not change, so cached routes stay warm.
     """
-    _publish_change(BOTS_CHANGED_EVENT, {"handle": handle})
+    payload: dict[str, Any] = {"handle": handle}
+    if order_only:
+        payload["order_only"] = True
+    _publish_change(BOTS_CHANGED_EVENT, payload)
 
 
 def publish_mail_friends_updated() -> None:
@@ -258,7 +263,14 @@ def _publish_change(topic: str, payload: dict) -> None:
     event_id = uuid4().hex
     remember_local_event(event_id)
     if topic == BOTS_CHANGED_EVENT:
-        publish_bot_update(payload.get("handle"))
+        if payload.get("order_only") is True:
+            from core.bots import is_valid_handle
+
+            handle = payload.get("handle")
+            if is_valid_handle(handle):
+                broker.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
+        else:
+            publish_bot_update(payload.get("handle"))
     else:
         broker.publish(topic, payload)
     try:
