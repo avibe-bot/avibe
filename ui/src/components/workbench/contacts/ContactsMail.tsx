@@ -36,6 +36,13 @@ export interface ContactsMailProps {
   onAddFriend: (address: string) => void;
 }
 
+/** No letters here at all: why, as everywhere in 通讯录. */
+const UNAVAILABLE = {
+  not_paired: 'letters.mailbox.open.unpaired',
+  pair_again: 'letters.mailbox.open.pairAgain',
+  not_offered: 'letters.mailbox.open.notOffered',
+} as const;
+
 const opened = (row: ListedLetter): OpenLetter | null => {
   if (row.box !== 'letters') return { box: row.box, id: row.id };
   return row.who.id && row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id, bot: row.partner.bot } : null;
@@ -92,6 +99,8 @@ export function ContactsMail({
       resolveBotName={resolveBotName}
       onOpenFriend={() => onOpenCard(open.card)}
       onOpenPartner={botForHandle(open.bot) ? () => onOpenPartner(open.bot) : undefined}
+      resolveBotAvatar={(handle) => botForHandle(handle)?.avatar ?? null}
+      backLabel={t('contacts.mail.title')}
       onOpenOlder={(older) => openLetter({ ...open, id: older }, true)}
       onBack={back}
     />
@@ -140,9 +149,9 @@ export function ContactsMail({
       loadingMore={list.loadingMore}
       onMore={() => void list.more()}
       loading={list.loading}
-      error={list.loadError ? t('contacts.mailFriends.quiet.loadFailed') : null}
-      refreshError={list.refreshError ? t('contacts.mailFriends.quiet.loadFailed') : null}
-      onRetry={() => void list.refresh()}
+      error={list.loadError ? t('contacts.mailFriends.quiet.loadFailed') : list.reason ? t(UNAVAILABLE[list.reason]) : null}
+      refreshError={list.refreshError ? t('waits.loadError') : null}
+      onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
       onOpen={(row) => {
         const next = opened(list.rows.find((item) => item.id === row.id)!);

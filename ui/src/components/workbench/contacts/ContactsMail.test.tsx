@@ -1,0 +1,242 @@
+/* @vitest-environment jsdom */
+// 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType } from '@/context/ApiContext';
+import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import i18n from '@/i18n';
+import type { Bot } from '@/lib/bots';
+import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+
+const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+const desktop = vi.hoisted(() => ({ is: false }));
+vi.mock('@/lib/apiFetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/apiFetch')>()),
+  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+}));
+vi.mock('@/lib/useIsDesktop', () => ({ useIsDesktop: () => desktop.is }));
+
+import { ContactsPage } from './ContactsPage';
+import { mailPath, readMailSelection } from './mailRoute';
+
+const RELEASE = {
+  handle: 'release', display_name: '发布负责人', avatar: { kind: 'emoji', emoji: '🚀', hue: 262 }, role: '', agent_name: 'release',
+  session_id: 'ses_release', builtin: false, hide_details: true, line: '', line_set_at: null,
+} as unknown as Bot;
+
+const row = (id: string, more: object = {}) => ({
+  id, at: '2026-12-26T01:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'f1', name: '小王', address: 'wang@harbor' },
+  partner: { bot: 'release', name: '发布负责人' }, title: `title ${id}`, first: `first words of ${id}`, files: 0, read: false,
+  state: null, reason: null, uncertain: false, ...more,
+});
+const friend = {
+  id: 'f1', avibe: 'harbor', address: 'wang@harbor', name: '小王', named: true, remark: null, since: '2026-12-01T00:00:00Z', state: 'friend',
+  added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: '2026-12-26T01:00:00Z',
+  with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
+};
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true };
+const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+function serve(path: string): Response {
+  const [route, query = ''] = path.split('?');
+  const get = new URLSearchParams(query);
+  if (route === '/api/mail/letters') {
+    state.asked.push(query);
+    return state.pages[query] ? answer(state.pages[query]) : answer({ letters: [], next: null });
+  }
+  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: [] });
+  if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
+  if (route === '/api/mail/friends/read') {
+    const id = get.get('at') ?? 'newest';
+    return answer({
+      id, mine: false, partner: { bot: 'release', name: '发布负责人' }, friend: { address: 'wang@harbor', name: '小王' }, address: 'wang@harbor',
+      at: '2026-12-26T01:00:00Z', subject: '', text: `whole text of ${id}`, state: null, reason: null, uncertain: false, older: null, more: 0,
+    });
+  }
+  if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
+  if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
+  if (route === '/api/mail/mailboxes') return answer({ available: true, avibe: 'studio', bots: [], registering: false });
+  if (route === '/api/mail/strangers/stranger' || route === '/api/mail/quiet/letter') {
+    const strange = route.endsWith('stranger');
+    return answer({
+      id: get.get('id'), address: 'li@acme', name: null, to: { bot: 'release', name: '发布负责人' }, at: '2026-12-26T01:00:00Z', reason: strange ? 'avibe' : 'scam',
+      friend: false, verified: true, first: true, subject: '', text: `whole text of ${get.get('id')}`, more: 0, older: null, gone_at: null, gone_on: '2027-01-25',
+    });
+  }
+  return answer({ error: 'changed' }, 409);
+}
+
+function Where() {
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  return <button type="button" data-testid="where" onClick={() => navigate(-1)}>{pathname + search}</button>;
+}
+const where = () => screen.getByTestId('where').textContent;
+const systemBack = () => fireEvent.click(screen.getByTestId('where'));
+const element = (selector: string) =>
+  waitFor(() => {
+    const found = document.querySelector<HTMLElement>(selector);
+    if (!found) throw new Error(`no ${selector}`);
+    return found;
+  });
+const letterRow = (id: string) => element(`[data-letter="${id}"]`);
+
+function open(entry: string) {
+  const api = {
+    getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
+    getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}),
+  } as unknown as ApiContextType;
+  const bots = {
+    bots: [RELEASE], loaded: true, listed: true, rosterReadOrder: 1, limit: { count: 1, max: 10 }, mainUnavailable: null,
+    botForHandle: (h: string) => (h === 'release' ? RELEASE : undefined), botForSession: () => undefined,
+    displayName: (b: Bot) => b.display_name, holdOrder: () => () => {}, refresh: vi.fn().mockResolvedValue(undefined),
+  } as unknown as BotsState;
+  return render(
+    <MemoryRouter initialEntries={[entry]}>
+      <RouteSurfaceActiveContext.Provider value>
+        <ApiContext.Provider value={api}>
+          <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
+            <BotsContext.Provider value={bots}>
+              <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /></Routes>
+              <Where />
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </ApiContext.Provider>
+      </RouteSurfaceActiveContext.Provider>
+    </MemoryRouter>,
+  );
+}
+
+beforeEach(async () => {
+  Object.assign(state, { pages: {}, asked: [], strangers: true });
+  desktop.is = false;
+  apiFetchMock.mockImplementation(async (path) => serve(path));
+  await i18n.changeLanguage('zh');
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
+
+describe('「邮件」 in 通讯录', () => {
+  it('is reached by one door, and every kind of letter opens where it belongs', async () => {
+    state.pages['box=all'] = {
+      letters: [row('a'), row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } })], next: null,
+    };
+    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'x@bulk.example' } })], next: null };
+    open('/contacts');
+    fireEvent.click(await element('[data-contacts-door="mail"]'));
+    expect(screen.queryByText('陌生人的来信')).toBeNull();
+    fireEvent.click(await letterRow('a'));
+    expect(await screen.findByText('whole text of a')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&of=f1&by=release&read=a');
+    systemBack();
+    fireEvent.click(await letterRow('s'));
+    expect(await screen.findByText('whole text of s')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&stranger=s');
+    systemBack();
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-letter="s"]')));
+    fireEvent.click(document.querySelector('[data-letters-tab="junk"]')!);
+    fireEvent.click(await letterRow('j'));
+    expect(await screen.findByText('whole text of j')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=junk&letter=j');
+    systemBack();
+    expect(where()).toBe('/contacts?view=mail&tab=junk');
+    systemBack();
+    expect(where()).toBe('/contacts');
+  });
+
+  it('beside the list, one letter takes the place of the other, and one step back closes it', async () => {
+    desktop.is = true;
+    state.pages['box=all'] = { letters: [row('a'), row('b')], next: null };
+    open('/contacts');
+    fireEvent.click(await element('[data-contacts-door="mail"]'));
+    fireEvent.click(await letterRow('a'));
+    expect(await screen.findByText('whole text of a')).toBeTruthy();
+    fireEvent.click(await letterRow('b'));
+    expect(await screen.findByText('whole text of b')).toBeTruthy();
+    expect(screen.queryByText('whole text of a')).toBeNull();
+    systemBack();
+    expect(where()).toBe('/contacts?view=mail');
+    systemBack();
+    expect(where()).toBe('/contacts');
+  });
+
+  it('is narrowed from a card, and leads back to it', async () => {
+    state.pages['box=all&card=f1&bot=release'] = { letters: [row('a')], next: null };
+    open('/contacts?friend=f1');
+    fireEvent.click((await screen.findByText('发布负责人')).closest('button')!);
+    fireEvent.click(await letterRow('a'));
+    expect(await screen.findByText('whole text of a')).toBeTruthy();
+    systemBack();
+    expect(where()).toBe('/contacts?view=mail&friend=f1&with=release');
+    fireEvent.click(document.querySelector('[data-letters-page] button')!); // The way back, named after the card.
+    expect(where()).toBe('/contacts?friend=f1');
+  });
+
+  it('reads on from where a page ended, and all of what is shown again', async () => {
+    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
+    state.pages[`box=all&before=${encodeURIComponent('2026|a')}`] = { letters: [row('b')], next: null };
+    open('/contacts?view=mail');
+    await letterRow('a');
+    fireEvent.click(document.querySelector('[data-letters-more]')!);
+    await letterRow('b');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
+    expect(document.querySelector('[data-letters-more]')).toBeNull();
+    expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
+  });
+
+  it('asks again by itself while it is open, because a letter of a friend has no event', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    open('/contacts?view=mail');
+    await waitFor(() => expect(state.asked).toHaveLength(1));
+    state.pages['box=all'] = { letters: [row('new')], next: null };
+    await vi.advanceTimersByTimeAsync(15_000);
+    await letterRow('new');
+  });
+
+  it('never shows an empty list for a card that is gone, nor a box this Avibe does not have', async () => {
+    apiFetchMock.mockImplementation(async (path) => (path.includes('card=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
+    const first = open('/contacts?view=mail&friend=gone');
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail'));
+    first.unmount();
+    state.strangers = false;
+    state.pages['box=strangers'] = { available: false, reason: 'not_offered' };
+    open('/contacts?view=strangers');
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail'));
+  });
+
+  it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
+    state.pages['box=all'] = {
+      letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported' })], next: null,
+    };
+    open('/contacts?view=mail');
+    const mine = await letterRow('mine');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
+    expect(mine.querySelector('[data-letter-state]')).toBeTruthy();
+  });
+});
+
+describe('addresses of 「邮件」', () => {
+  const read = (search: string) => readMailSelection(new URLSearchParams(search));
+
+  it.each([
+    ['?view=quiet', '/contacts?view=mail&tab=junk'],
+    ['?view=quiet&sender=b1', '/contacts?view=mail&tab=junk&friend=b1'],
+    ['?view=strangers', '/contacts?view=mail&tab=strangers'],
+    ['?letter=L&sender=b1', '/contacts?view=mail&tab=junk&letter=L'],
+    ['?stranger=L&sender=L&fromOlder=1', '/contacts?view=mail&tab=strangers&stranger=L'],
+    ['?friend=f1&with=main', '/contacts?view=mail&friend=f1&with=main&of=f1&by=main'],
+    ['?friend=f1&with=main&at=L', '/contacts?view=mail&friend=f1&with=main&of=f1&by=main&read=L'],
+  ])('%s from before opens the same thing', (old, now) => {
+    const selection = read(old)!;
+    expect(mailPath(selection)).toBe(now);
+    expect(read(now.split('?')[1])).toEqual(selection);
+  });
+
+  it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {
+    expect(read(search)).toBeNull();
+  });
+});
