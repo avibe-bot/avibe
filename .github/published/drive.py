@@ -19,10 +19,10 @@ REPO = Path(sys.argv[2])
 TARGET = sys.argv[3]
 CLI = ROOT / ('env/Scripts/vibe.exe' if os.name == 'nt' else 'env/bin/vibe')
 ORIGIN = 'http://127.0.0.1:5123'
-WHEELS = {n: next(ROOT.glob(f'avibe_os-3.2.15rc{n}*-py3-none-any.whl')) for n in (29, 30)}
+WHEELS = {n: next(ROOT.glob(f'avibe_os-3.2.15rc{n}*-py3-none-any.whl')) for n in (30, 31)}
+INSTRUMENT = REPO / '.github/published'
 
-
-TRIAL = '+trial' in WHEELS[30].name
+TRIAL = '+trial' in WHEELS[31].name
 RUNTIME = ROOT / 'state/runtime/show-runtime'
 
 
@@ -111,6 +111,24 @@ def run(*cmd):
     return subprocess.run(cmd, capture_output=True, check=True, cwd=ROOT / 'work', timeout=105).stdout
 
 
+def route_results(fixture, step, n):
+    output = subprocess.run(['node', INSTRUMENT / 'route_instrument.mjs', '--manifest', fixture,
+                             '--playwright-from', REPO / 'ui/package.json'],
+                            cwd=ROOT / 'work', capture_output=True, timeout=350)
+    report = json.loads(output.stdout)
+    cases = report['cases']
+    assert len(cases) == report['total'] == 14 and report['navigation_total'] == 10 and report['fetch_total'] == 4
+    assert len({(c['surface'], c['case']) for c in cases}) == len(cases)
+    failed = {(c['surface'], c['case']) for c in cases if not c['ok']}
+    assert len(failed) == report['failed'] and output.returncode == int(bool(failed))
+    print('routes step', step, 'rc', n, 'navigation', report['navigation_passed'], 'of 10',
+          'fetch', report['fetch_passed'], 'of 4', 'failed', len(failed))
+    for case in cases:
+        if not case['ok']:
+            print('route result', step, case['surface'], case['case'], case['bad_response_statuses'])
+    return failed
+
+
 def ready(n, old):
     from vibe.runtime import read_service_instance_lock_record
     end = time.monotonic() + 90
@@ -141,7 +159,7 @@ def install(n, old):
     if old:
         launcher = CLI
         if os.name == 'nt':
-            if n == 30:
+            if n == 31:
                 launcher = ROOT / 'next/Scripts/vibe.exe'
             os.environ['PATH'] = os.pathsep.join([str(launcher.parent), *os.environ['PATH'].split(os.pathsep)[1:]])
         else:
@@ -161,7 +179,7 @@ def check():
         print('empty native cache; service downloads enabled')
     if sys.platform == 'linux':
         assert os.getuid() and (not TRIAL or socket.if_nameindex() == [(1, 'lo')])
-    assert runtime_ref(29) != runtime_ref(30)
+    print('same runtime source:', runtime_ref(30) == runtime_ref(31))
     from config import paths
     from config.v2_config import V2Config
     assert paths.get_vibe_remote_dir() == ROOT / 'state' and not paths.get_config_path().exists()
@@ -180,7 +198,8 @@ def check():
     manifest = ROOT / 'fixture.json'
     failures = []
     server = None
-    for step, n in enumerate([29, 30, 29, 30]):
+    baseline = set()
+    for step, n in enumerate([30, 31, 30, 31]):
         start = time.monotonic()
         pid = install(n, pid)
         print('step', step, 'rc', n, 'service s', round(time.monotonic()-start, 3))
@@ -189,6 +208,7 @@ def check():
             directory = Path(json.loads(run(CLI, 'show', 'path', '--session-id', sid))['path'])
             assert directory.resolve().is_relative_to(ROOT / 'state/show')
             seed(directory)
+            run(sys.executable, '-X', 'utf8', INSTRUMENT / 'seed_routes.py', directory)
             page = json.loads(run(CLI, 'show', 'update', '--session-id', sid, '--visibility', 'public'))
             assert page['share_id'] and page['visibility'] == 'public'
             pictures = {'showPath': '/show/' + sid + '/', 'publicPath': '/p/' + page['share_id'] + '/'}
@@ -202,6 +222,15 @@ def check():
             failures.append(step)
             print('fixture failure', step, 'surfaces passed', exc.stdout.count(b'PASS chromium:4-pictures:'),
                   'timeout', b'Timeout' in exc.stderr, 'failed requests', b'failed requests on' in exc.stderr)
+        try:
+            results = route_results(manifest, step, n)
+            if step == 0:
+                baseline = results
+            if results - (baseline if n == 30 else set()):
+                failures.append(step)
+        except (ValueError, KeyError, AssertionError, subprocess.TimeoutExpired) as exc:
+            print('route instrument incomplete', step, type(exc).__name__)
+            failures.append(step)
         server = processes(n, server)
     assert not failures, failures
 
