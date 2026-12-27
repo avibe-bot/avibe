@@ -72,5 +72,7 @@ def _instant(value: str) -> datetime:
 def _named(conn: Connection, scope: str) -> str:
     row = conn.execute(sql("SELECT COALESCE(NULLIF(s.display_name, ''), s.native_id), p.workdir FROM scopes s "
                            "LEFT JOIN scope_settings p ON p.scope_id = s.id WHERE s.id = :scope"), {"scope": scope}).first()
-    name, folder = (" ".join(str(part or "").split()) for part in row)
-    return f"Project {name}" + (f" ({folder})" if folder else "")
+    from core.agent_input import im_name
+
+    folder = "".join(char for char in str(row[1] or "") if char.isprintable())
+    return f'Project "{im_name(row[0])}"' + (f" ({folder})" if folder else "")

@@ -1857,7 +1857,7 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
 @pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale", "two_restarts", "token_retry", "writer_busy"])
 def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
     """HFR-513: a shutdown-only fence misses the supervisor's delay, before the service stops."""
-    from storage.harness_delivery import late_task_hints
+    from storage.harness_delivery import late_facts
     from vibe import runtime
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -1947,8 +1947,7 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
         service.recover_processing_requests()
     asyncio.run(_drain_requests_settled(service))
     with service.request_store.sqlite_backend.engine.connect() as conn:
-        hint, = late_task_hints(conn, [held.id])
-    assert "check that it still applies before acting" in hint
+        assert late_facts(conn, [held.id])[held.id].endswith(" late")
     restarted = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
     asyncio.run(_drain_requests_settled(restarted))
     assert len(sent) == 1
@@ -1987,7 +1986,7 @@ def switched_launcher(tmp_path, monkeypatch):
 def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_launcher, release):
     """HFR-513: a restart-only fence lets both kinds start against the old service before publication."""
     from core import scheduled_restart
-    from storage.harness_delivery import late_task_hints
+    from storage.harness_delivery import late_facts
     from vibe import runtime
 
     link, new = switched_launcher
@@ -2029,7 +2028,7 @@ def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_la
     assert {r["id"]: r["status"] for r in store.list_runs()} == dict.fromkeys(ids, "succeeded")
     assert all(store.sqlite_backend.owed_failure_notice(key) is None for key in ids)
     with store.sqlite_backend.engine.connect() as conn:
-        assert len(late_task_hints(conn, ids)) == (2 if release == "published" else 0)
+        assert len(late_facts(conn, ids)) == (2 if release == "published" else 0)
 
 
 @pytest.mark.parametrize("case", ["old", "same", "missing", "unreadable", "dangling", "unmanaged", "desktop"])
