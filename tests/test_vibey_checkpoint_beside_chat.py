@@ -471,7 +471,37 @@ async def test_hard_input_never_waits_for_work_it_cannot_use(engine, session, tm
         await b.lane.close()
 
 
-@pytest.mark.parametrize("error", ["deadline", "open", "network"])
+async def test_background_wait_starts_at_the_price_step_before_the_window(engine, session, tmp_path):
+    """The cheap part of a long window can end long before context pressure would force a join."""
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 5)
+    h.controller.hub_limits = {"context_window": 1_050_000, "max_output_tokens": 4_096,
+                               "context_price_steps": [300_000, 120_000]}
+    hold = Barrier()
+    b = Beside(h, hold.stream)
+    try:
+        await _turn(h, tokens(60_000))
+        await _turn(h, tokens(48_000))
+        await asyncio.wait_for(hold.entered.wait(), 5)
+        await asyncio.wait_for(_turn(h, "still cheap"), 3)
+        assert len(h.provider.requests) == 3 and not b.lane.waiting.is_set()
+        question = asyncio.create_task(_turn(h, "over the step" + tokens(16_000)))
+        waiting = asyncio.create_task(b.lane.waiting.wait())
+        try:
+            await asyncio.wait({question, waiting}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            assert b.lane.waiting.is_set() and not question.done() and len(h.provider.requests) == 3
+        finally:
+            waiting.cancel()
+            hold.release.set()
+            await asyncio.wait_for(question, 5)
+        assert len(b.provider.requests) == 1 and len(h.provider.requests) == 4
+        last = h.provider.requests[-1]
+        assert checkpoint_message(last) and "over the step" in str(last.messages)
+    finally:
+        hold.release.set()
+        await b.lane.close()
+
+
+@pytest.mark.parametrize("error", ["deadline", "open", "network", "closed"])
 async def test_only_one_private_failure_and_resume_completed_tools(engine, session, tmp_path, error, monkeypatch):
     """Unlike shutdown, failed opens and a cancelled deadline must pause new starts.
     Unlike a rejected repair, losing a connection must not erase an accepted batch.
@@ -490,6 +520,8 @@ async def test_only_one_private_failure_and_resume_completed_tools(engine, sessi
         opens.append(1)
         raise ValueError("unavailable")
 
+    if error == "closed":
+        await b.lane.close()
     if error == "open":
         b.lane.open_router = unavailable
     if error == "deadline":
@@ -499,19 +531,21 @@ async def test_only_one_private_failure_and_resume_completed_tools(engine, sessi
     await _turn(h, tokens(23_700))
     await _turn(h, tokens(26_500))
     await asyncio.wait_for(b.lane.join(session), 4)
-    await _turn(h, "while cooling")
-    await asyncio.wait_for(b.lane.join(session), 4)
-    if error == "open":
-        assert opens == [1]
-        return
-    assert len(b.provider.requests) == 2
-    saved = Step.decode(await h.agent._transcript.checkpoint_work(session), session)
-    assert saved.rounds == 1 and not saved.complete
-    b.lane._paused.clear()
-    await _turn(h, "after pause")
-    await b.lane.join(session)
-    assert len(b.provider.requests) == 3 and b.provider.requests[2].messages == b.provider.requests[1].messages
-    assert Step.decode(await h.agent._transcript.checkpoint_work(session), session).complete
+    if error in {"open", "closed"}:
+        assert len(opens) == int(error == "open") and not b.provider.requests
+        assert is_checkpoint(h.provider.requests[-2])
+    else:
+        assert len(b.provider.requests) == 2
+        saved = Step.decode(await h.agent._transcript.checkpoint_work(session), session)
+        assert saved.rounds == 1 and not saved.complete
+        # The private lane is paused, not the ordinary threshold or its journal.
+        await _turn(h, "while cooling")
+        assert len(b.provider.requests) == 2
+        assert h.provider.requests[-2].messages == b.provider.requests[1].messages
+    fold, = [row.payload for row in await h.context_rows() if row.kind == "compaction"]
+    assert (fold["mode"], fold["reason"]) == ("normal", "threshold")
+    assert checkpoint_message(h.provider.requests[-1])
+    assert await h.agent._transcript.checkpoint_work(session) is None
 
 
 async def test_length_adapts_privately_across_runs(engine, session, tmp_path):

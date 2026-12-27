@@ -2386,7 +2386,8 @@ class Agent:
         pending = None
         transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
         lane = self.context.background if self.context.checkpoint_store else None
-        soft = plan.can_fit and not ladder.refused
+        # A fitting request can still cross the price step that lowered this route's threshold.
+        soft = plan.can_fit and not ladder.refused and (plan.price_step is None or plan.est <= plan.price_step)
         if self.context.background and not lane:
             await self._scope.call(lambda: self.context.background.retire(self.session_id))
         if lane:
@@ -2425,13 +2426,17 @@ class Agent:
                 if pending:
                     self._check_for_work = True
                 if lane.available(self.session_id, route):
-                    cut = self._normal_cut(view, plan, image_sizes=image_sizes)
-                    if not pending and cut is not None:
+                    work = pending
+                    if not work and (cut := self._normal_cut(view, plan, image_sizes=image_sizes)) is not None:
                         await self._prefetch_typed(view)
-                        pending = self._checkpoint_turn(request, selected, view, plan, cut, mode="normal", reason="threshold")
-                    if pending and not pending.refused and (pending.resume or self.side_turn_fits(pending, selected, system=system)):
-                        await self._start_private(system, selected, pending)
-                return False
+                        work = self._checkpoint_turn(request, selected, view, plan, cut, mode="normal", reason="threshold")
+                    if work and not work.refused and (work.resume or self.side_turn_fits(work, selected, system=system)):
+                        if await self._start_private(system, selected, work):
+                            return False
+                # Missing an early start is harmless. At threshold, fall through with only
+                # a real journal in pending, never a speculative turn without a resume.
+                if transition is None:
+                    return False
         if transition is None and pending is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
@@ -2901,7 +2906,7 @@ class Agent:
                 and base.point <= view.context_seq and base.cut >= view.pinned
                 and view.units[base.count - 1].seq <= base.point)
 
-    async def _start_private(self, system: str, selected: ModelSelection, turn: SideTurn) -> None:
+    async def _start_private(self, system: str, selected: ModelSelection, turn: SideTurn) -> bool:
         """Freeze only immutable history and declarations. No live writer's fold or router."""
         lane, journal = self.context.background, self.context.checkpoint_store
         session, limit = self.session_id, self.max_tokens
@@ -2914,7 +2919,7 @@ class Agent:
         except Exception as exc:
             lane.pause(session, turn.freeze.route)
             logger.warning("Cannot start private checkpoint: %s", type(exc).__name__)
-            return
+            return False
         route = replace(selected, endpoint=replace(selected.endpoint, token="", request_headers={},
                                                    native_responses_grant=None))
         rows = list(self._rows)
@@ -2930,7 +2935,7 @@ class Agent:
                 and type(hint.get("at")) in (int, float) and now - CHECKPOINT_LENGTH_COOLDOWN_S < hint["at"] <= now):
             if hint["action"] == "cool":
                 lane.pause(session, turn.freeze.route)
-                return
+                return False
             lengths = hint
         cancel = CancelToken()
 
@@ -2974,8 +2979,8 @@ class Agent:
                     await worker._scope.close()
                     await worker._settle_uploads()
 
-        lane.start(session, turn.freeze.route, cancel, run, owner=owner, base=turn.freeze, fingerprint=fingerprint)
         self._check_for_work = True
+        return lane.start(session, turn.freeze.route, cancel, run, owner=owner, base=turn.freeze, fingerprint=fingerprint)
 
     def _return_boundary(self) -> str | None:
         return next((row.row_id for row in reversed(self._rows) if row.kind == "context_return"), None)

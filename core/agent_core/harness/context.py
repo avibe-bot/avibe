@@ -840,6 +840,8 @@ class Budget:
     image_bytes: int = 0
     #: Extra quarter tokens per UTF-8 continuation byte, also used for fitting on this route.
     extra: float = _DEFAULT_EXTRA
+    #: Whole-request price boundary already used to lower the checkpoint threshold.
+    price_step: int | None = None
 
     @property
     def fits(self) -> bool:
@@ -927,6 +929,7 @@ def budget_with_tokens(
         image_count=image_count,
         image_bytes=image_bytes,
         extra=extra,
+        price_step=step,
     ), measured
 
 

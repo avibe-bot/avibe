@@ -79,9 +79,9 @@ class CheckpointLane:
         self._paused[session, route] = now + 300
 
     def start(self, session: str, route: str, cancel: CancelToken, run: Callable[[], Awaitable[bool]], *,
-              owner: str = "", base: Freeze | None = None, fingerprint: Callable[[], str] | None = None) -> None:
+              owner: str = "", base: Freeze | None = None, fingerprint: Callable[[], str] | None = None) -> bool:
         if not self.available(session, route):
-            return
+            return False
 
         async def execute() -> None:
             try:
@@ -100,6 +100,7 @@ class CheckpointLane:
         # Neither request capture nor Turn-local tool/transport state crosses this boundary.
         task = contextvars.Context().run(asyncio.create_task, execute())
         self._jobs[session] = _Job(route, cancel, task, owner, base, fingerprint)
+        return True
 
     def required(self, session: str) -> _Job | None:
         """Only the work in progress can save a wait. Take back unsent steps at the ordinary door."""
