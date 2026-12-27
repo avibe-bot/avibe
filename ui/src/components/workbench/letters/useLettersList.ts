@@ -9,12 +9,17 @@ import { useLettersResource } from './useLettersResource';
 const NONE: ListedLetter[] = [];
 /** A friend's letter, and how far one of ours got, have no event of their own: the open page asks its own computer. */
 const AGAIN_MS = 15_000;
+/** The longest search the server takes. */
+export const LETTERS_SEARCH_MAX = 256;
+const TYPING_MS = 250;
 
 /** What was read: `pages` of them, unless the list ended before. */
 type Shown = LettersPage & { pages: number; cardGone?: boolean };
 
-/** Mount one per `query` (`key`): what one card or tab shows is never drawn under another. */
-export function useLettersList({ tab, card, bot, like }: LettersQuery) {
+/** Mount one per tab and card (`key`), not per search: what one card or tab shows is never drawn under another. */
+export function useLettersList({ tab, card, bot, like, q = '' }: LettersQuery) {
+  const search = q.trim().slice(0, LETTERS_SEARCH_MAX);
+  const searchRef = useRef(search);
   const [wanted, setWanted] = useState(1);
   const wantedRef = useRef(wanted);
   const reading = useRef(0);
@@ -27,7 +32,7 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
       reading.current += 1;
       try {
         do {
-          const answer: LettersPage = await getLetters({ tab, card, bot, like }, next, signal);
+          const answer: LettersPage = await getLetters({ tab, card, bot, like, q: searchRef.current }, next, signal);
           if (!answer.available) return { ...answer, pages };
           letters.push(...answer.letters);
           next = answer.next;
@@ -55,6 +60,17 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
     }, AGAIN_MS);
     return () => window.clearInterval(timer);
   }, [refresh]);
+  useEffect(() => {
+    if (searchRef.current === search) return;
+    // Another search begins at its own first page. What is shown stays until its answer is there; a read under way is given up.
+    const timer = window.setTimeout(() => {
+      searchRef.current = search;
+      wantedRef.current = 1;
+      setWanted(1);
+      void refresh();
+    }, TYPING_MS);
+    return () => window.clearTimeout(timer);
+  }, [refresh, search]);
   const shown = snapshot?.pages ?? 0;
   const more = useCallback(() => {
     // One page beyond what is there, however often it is tapped, and also after one that failed.

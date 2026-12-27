@@ -275,7 +275,7 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like", "q"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})

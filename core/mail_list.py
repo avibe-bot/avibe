@@ -14,6 +14,7 @@ from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
 PAGE = 30
+WORDS = 8
 BOXES = ("all", "strangers", "junk")
 _FIRST = 140
 
@@ -74,12 +75,13 @@ def _correspondents(conn, scope, bot, before):
     return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
 
 
-def _found(conn, scope, sources, who, bot, before):
+def _found(conn, scope, sources, who, bot, before, saying):
     """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
     friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
     each, c, found = letters.alias("each"), letters.c, []
 
     def take(query, at):
+        query = query.where(*saying(at))
         if before:
             query = query.where(tuple_(at.date, at.id) < before)
         rows = conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(PAGE + 1)).all()
@@ -105,14 +107,30 @@ def _like(conn, scope, box, uid, strangers):
     return conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).one()
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, strangers=True) -> dict:
+def _saying(c, scope, names, words):
+    """Every word somewhere in it: in its title or text, in an address, or in a name as the row shows it."""
+    person = work.alias("said")
+    for word in words:
+        has = lambda column: column.contains(word, autoescape=True)  # noqa: E731
+        called = [bot for bot, name in names.items() if word.lower() in (name or bot).lower()]
+        yield or_(has(c.subject), has(c.from_addr), has(c.to_addr), c.to_bot.in_(called), c.from_bot.in_(called), has(func.json_extract(c.outside, "$.name")),
+                  select(friends.c.entry_id).where(*_of(friends, scope), friends.c.instance_id == c.peer_instance_id, _live(friends.c),
+                                                   has(friends.c.nickname) | has(friends.c.display_name)).correlate_except(friends).exists(),
+                  select(person.c.id).where(*_of(person, scope), person.c.kind == mail_people.KIND, person.c.slot == func.lower(c.from_addr),
+                                            has(func.json_extract(person.c.payload_json, "$.nickname"))
+                                            | has(func.json_extract(person.c.payload_json, "$.name"))).correlate_except(person).exists(),
+                  has(c.body))
+
+
+def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, q="", strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
     c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
-    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
+    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None,
+                   lambda at: _saying(at, scope, names, q.split()[:WORDS]))
     shown = [uid for _, uid in found[:PAGE]]
     # Whole letters are read for one page only. The names stand beside them as in the two boxes.
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
