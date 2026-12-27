@@ -1276,7 +1276,27 @@ def insert_turn(
         "terminal_at": None,
     }
     conn.execute(session_turns.insert().values(**values))
+    _number_ahead(conn, values, initial_delivery_id)
     return values
+
+
+def speak_as_before(conn: Connection, turn_id: str, speaks: bool) -> None:
+    """A Turn its program has begun by itself goes on with the prompt and the shell of the one before, whatever the switch says
+    by now. No input stands above it, so no news either."""
+    conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
+        terminal_evidence_json='{"speaks_by_send":true}' if speaks else "{}"))
+
+
+def _number_ahead(conn: Connection, turn: dict[str, Any] | None, delivery_id: str) -> None:
+    """Vibey numbers his words when they come into its memory. Any other program that speaks reads them just once."""
+    if not turn or turn["backend"] == "vibey" or _json_object(turn["terminal_evidence_json"]).get("speaks_by_send") is not True:
+        return
+    from storage import room_numbers, rooms
+
+    row = get_delivery(conn, delivery_id)
+    said = delivery_payload(row) if row else {}
+    if said.get("platform") == "avibe" and (rooms.topic_of(row) or said.get("source") == "user"):
+        room_numbers.reserve(conn, rooms.room_of(row), rooms.shown_id(str(row.get("message_id") or row["id"])))
 
 
 def insert_delivery(
@@ -1702,6 +1722,7 @@ def activate_waiting_successor(
     )
     if started is None:
         return None
+    _number_ahead(conn, started, str(delivery["id"]))
     if _is_new_work(conn, delivery):
         release_parked_inputs(conn, str(turn["session_id"]), turn_id=str(turn["id"]))
     claimed = cas_delivery(
@@ -1731,6 +1752,7 @@ def open_steer_attempt(
     turn_id: str,
     attempt_id: str,
     expected_native_turn_id: str,
+    leads: bool = True,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if (
@@ -1739,7 +1761,7 @@ def open_steer_attempt(
         and current.get("current_attempt_id") != attempt_id
     ):
         return None
-    return cas_delivery(
+    opened = cas_delivery(
         conn,
         delivery_id,
         expected_version=expected_version,
@@ -1762,6 +1784,9 @@ def open_steer_attempt(
             "outcome": "opened",
         },
     )
+    if opened and leads:  # The first of a batch becomes the Message.
+        _number_ahead(conn, get_turn(conn, turn_id), delivery_id)
+    return opened
 
 
 def open_steer_attempt_batch(
@@ -1783,6 +1808,7 @@ def open_steer_attempt_batch(
             turn_id=turn_id,
             attempt_id=attempt_id,
             expected_native_turn_id=expected_native_turn_id,
+            leads=delivery is deliveries[0],
         )
         if saved is None:
             raise RuntimeError("Delivery steer batch claim lost after writer reservation")

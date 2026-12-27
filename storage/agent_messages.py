@@ -20,9 +20,16 @@ speech_call = ContextVar('speech_call', default=None)
 def speech_stamp(conn: Connection, sender: str, number: int) -> None:
     if not (token := speech_call.get()):
         return
-    from core.speech_route import live_shell
+    from core.speech_route import TURN, live_shell
 
-    if binding := live_shell(token):
+    if token == TURN:
+        from storage import turn_speech
+
+        turn, confirmed = turn_speech.of_a_shell(conn, sender)
+        if confirmed:
+            conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE number=? AND sender_session_id=? AND room_message_id IS NULL',
+                                 (turn, number, sender))
+    elif binding := live_shell(token):
         from storage import message_deliveries, turn_speech
 
         tid, call = binding
