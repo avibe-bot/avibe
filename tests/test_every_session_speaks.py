@@ -279,3 +279,53 @@ async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
         assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
     finally:
         store_.close()
+
+
+@pytest.mark.parametrize('every', [False, True])
+@pytest.mark.asyncio
+async def test_who_asked_is_told_and_who_may_read_reads(chat, management_http, every):  # noqa: F811
+    """A Member asks in a chat of a Project, a viewer watches: both roads of the answer reach the same people."""
+    from core.message_mirror import persist_agent_message
+    from core.web_push_notifications import _metadata_user_keys, _web_push_owner_metadata_for_message
+
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, every)
+    send(owner, sid, 'The owner asks first', key='first')
+    first = await begin(engine, wakes[-1], 'turn_first')
+    end(engine, first)
+    member, viewer = management_http('member'), management_http('viewer')
+    send(member, sid, 'What is left?', key='member')
+    turn = await begin(engine, wakes[-1])
+    if every:
+        await step(engine, turn, 'a', address=sid, words='Two things.', person=sid)
+    else:
+        persist_agent_message(_context_of(engine, sid, turn), 'result', 'Two things.', native_message_id=turn)
+    end(engine, turn, text='Two things.')
+    answer, = [row for row in rows(engine, sid) if row['author'] == 'agent' and row['text']]
+    with engine.connect() as conn:
+        room, told = _web_push_owner_metadata_for_message(conn, answer['id'])
+    assert room == sid and _metadata_user_keys(told) == _metadata_user_keys(_metadata(engine, wakes[-1]['id'])) != []
+    for reader in (owner, member, viewer):
+        said = reader('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+        assert [row['text'] for row in said] == ['The owner asks first', 'What is left?', 'Two things.']
+        assert [row['text'] for row in said if row['type'] == 'result'] == ['Two things.']
+    # Watching is no asking: what a viewer says is refused as before, on either road.
+    assert viewer('POST', f'/api/sessions/{sid}/messages', payload={'text': 'Me too'}).status_code == 403
+
+
+def _metadata(engine, message_id):
+    import json
+
+    with engine.connect() as conn:
+        return json.loads(conn.exec_driver_sql('SELECT metadata_json FROM messages WHERE id=?', (message_id,)).scalar())
+
+
+def _context_of(engine, sid, turn):
+    from modules.im import MessageContext
+
+    with engine.connect() as conn:
+        scope = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (sid,)).scalar()
+    project = scope.rpartition('::')[2]
+    return MessageContext(user_id='local', channel_id=project, platform='avibe', platform_specific={
+        'agent_session_id': sid, 'workbench_session_id': sid, 'turn_token': turn})
