@@ -649,7 +649,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
 
 #: Why a message to the user stays as it is, for ``--edit`` and ``--withdraw`` alike.
 _UNCHANGED = {
-    "not_partner": "only a Bot can change what it said to the user.",
+    "not_partner": "only the Session that sent it with `vibe send` can change it.",
     "not_owner": "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.",
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
@@ -683,7 +683,7 @@ def _is_own_room(name: str) -> bool:
 
 #: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.
 _NOT_REACTED = {
-    "not_partner": "only a Bot can put an emoji on a message of the user.",
+    "not_partner": "only the Session the user wrote it to can put an emoji on it.",
     "not_his": "{ref} is not a message of the user in a topic of yours.",
     "no_numbers": "messages of this chat have no numbers yet.",
     "eyes": "👀 says that you have seen it, and the page shows that by itself, so there is nothing to send.",
