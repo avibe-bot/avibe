@@ -847,7 +847,8 @@ MSG_END
   `[Harness: message 50414 from the CLI]`；同一 Turn 合并多条消息时，各抬头以 `; ` 分隔。
 
 - 伙伴也用这条命令对用户说话：在主对话（`product`）或自己的某个[话题](#vibe-topic)里。
-  这时 `ADDRESS/NUMBER` 表示引用那条消息。
+  这时 `ADDRESS/NUMBER` 表示引用那条消息。Watch 或 Task 自带的命令不会对用户说话：它用 handle
+  或 id 发给所属 Session 的内容会唤醒那个 Session。
 - 用户已经结束的话题先不收：命令打印是谁在什么时候结束的，什么都不发。用户问过的事，回答仍然属于那个话题：
   加 `--reopen` 再发一次，话题带着回答回到用户的列表里，显示为未读。
 - `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
