@@ -675,10 +675,21 @@ def _is_own_room(name: str) -> bool:
     """A guess before the service decides: a topic, or the chat this Session has with the user."""
     from core.caller_context import caller_context_from_env
     from storage.agent_session_rows import is_partner_topic
-    from storage.rooms import spoken_in
+    from storage.rooms import as_called, spoken_in
 
     caller = caller_context_from_env()
-    return is_partner_topic(name) or bool(caller and spoken_in(caller.session_id, name))
+    sid = caller.session_id if caller else None
+    if is_partner_topic(name) or spoken_in(sid, name):
+        return True
+    if not sid or name != sid:
+        return False
+    try:
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bool(spoken_in(sid, as_called(conn, sid, name)))
+    except Exception:
+        return False
 
 
 #: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.

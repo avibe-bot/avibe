@@ -17,7 +17,7 @@ from storage import message_deliveries, message_reactions, message_revisions as 
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
-from storage.rooms import person_of, spoken_in
+from storage.rooms import as_called, person_of, spoken_in
 from storage.topic_list import put_away, put_away_for
 from storage.workbench_sessions_service import require_session_turn_authority
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_instance_role
@@ -83,7 +83,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('invalid_request')
         if not address.answers:
             return _refused('invalid_request')
-        if not (sid := spoken_in(bot_sid, address.name)):
+        if not (sid := spoken_in(bot_sid, as_called(conn, bot_sid, address.name))):
             return _refused('not_yours', ref=ref)
         if sid != bot_sid and person_of(conn, sid) == bot_sid and put_away(conn, [sid]):
             facts = put_away_for(conn, default_authorization_context(), [sid])

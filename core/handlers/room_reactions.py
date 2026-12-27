@@ -13,7 +13,7 @@ from core.vibe_agents import VibeAgentAccessError
 from storage import message_deliveries, messages_service, message_reactions
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
-from storage.rooms import person_of, place, spoken_in
+from storage.rooms import as_called, person_of, place, spoken_in
 from storage.topic_list import put_away, put_away_for
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context
 
@@ -30,7 +30,7 @@ def _locked(conn, bot_sid: str, ref: str, emoji: str) -> dict:
         address = parse_address(ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(bot_sid, address.name)
+    chat = spoken_in(bot_sid, as_called(conn, bot_sid, address.name))
     if not address.answers or not chat or (chat != bot_sid and person_of(conn, chat) != bot_sid):
         return _refused("not_his")
     if chat != bot_sid and put_away(conn, [chat]):
