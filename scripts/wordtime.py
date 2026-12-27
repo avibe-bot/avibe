@@ -250,6 +250,7 @@ def service(py, stage, *, seed=False):
         shutil.copytree(snapshot, root, symlinks=True, ignore=ignore_special)
     check(not flag.exists(), 'dirty-marker')
     lab.api, lab.active, lab.capture = opener(), {}, None
+    lab.parents, lab.parent_lock, lab.continuations = {}, threading.Lock(), 0
     lab.closing = threading.Event()
     lab.events = None
     lab.listener = None
@@ -301,7 +302,7 @@ def service(py, stage, *, seed=False):
             lab.events.join(timeout=5)
             check(not lab.events.is_alive(), 'stream-shutdown')
         log('end', stage, 'controller/api exits', proc.returncode, getattr(lab.listener, 'returncode', None),
-            'listener closed')
+            'listener closed; resolved continuations', lab.continuations)
     check(not lab.failed.is_set(), 'observer-shutdown')
 
 
@@ -485,10 +486,29 @@ class Model(BaseHTTPRequestHandler):
             return self.stream(Turn('', 'probe'), 'answer', 'available', None)
         check(req['model'] == MODEL and req.get('stream'), 'wrong-model-or-mode')
         messages = req['messages']
+        thread = req.get('thread', {}).get('type')
+        check(thread in (None, 'create', 'continue'), 'unexpected-thread')
+        parent_sid = None
+        if thread == 'continue':
+            # The upstream receives just a suffix, often a lone tool result.
+            # Follow only the named single-use reply from this service run.
+            # This effective history is for attribution and tool checks only;
+            # lab.capture above still holds the exact POST including its ID.
+            previous = req['thread']['previous_message_id']
+            with lab.parent_lock:
+                parent = lab.parents.pop(previous, None)
+                check(parent is not None, 'unknown-or-reused-parent')
+                lab.continuations += 1
+            parent_sid, prefix = parent
+            messages = [*prefix, *messages]
         text = json.dumps(messages, ensure_ascii=False)
         matches = [turn for turn in lab.active.copy().values() if turn.tag in text]
-        check(len(matches) == 1, 'unattributed-request')
+        if len(matches) != 1:
+            log('attribution: thread, suffix size, effective size, matches', thread, len(req['messages']),
+                len(messages), len(matches))
+            raise Failure('unattributed-request')
         turn, = matches
+        check(parent_sid is None or parent_sid == turn.sid, 'cross-session-parent')
         fork = '<context-checkpoint-request>' in text
         last = messages[-1]['content']
         results = [b for b in last if b.get('type') == 'tool_result'] if isinstance(last, list) else []
@@ -530,7 +550,7 @@ class Model(BaseHTTPRequestHandler):
         check(kind not in turn.kinds, 'extra-model-call')
         turn.kinds.append(kind)
         try:
-            self.stream(turn, kind, words, tool)
+            self.stream(turn, kind, words, tool, messages if thread else None)
         except (ConnectionResetError, BrokenPipeError):
             if not (kind == 'summary' and turn.retired):
                 raise
@@ -538,7 +558,7 @@ class Model(BaseHTTPRequestHandler):
             if kind == 'summary':
                 turn.left.set()
 
-    def stream(self, turn, kind, words, tool):
+    def stream(self, turn, kind, words, tool, history=None):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -550,8 +570,10 @@ class Model(BaseHTTPRequestHandler):
 
         msg = dict(id='msg_' + turn.label + '_' + kind, type='message', role='assistant', model=MODEL, content=[],
                    stop_reason=None, stop_sequence=None, usage=dict(input_tokens=turn.usage, output_tokens=0))
+        content = []
         frame('message_start', message=msg)
         if words:
+            content.append(dict(type='text', text=words))
             frame('content_block_start', index=0, content_block=dict(type='text', text=''))
             frame('content_block_delta', index=0, delta=dict(type='text_delta', text=words))
             if kind == 'summary' and turn.hold:
@@ -562,11 +584,16 @@ class Model(BaseHTTPRequestHandler):
             name, args = tool
             index = int(bool(words))
             block = dict(type='tool_use', name=name, id=name + '_' + turn.label, input={})
+            content.append({**block, 'input': args})
             frame('content_block_start', index=index, content_block=block)
             frame('content_block_delta', index=index, delta=dict(type='input_json_delta', partial_json=json.dumps(args)))
             frame('content_block_stop', index=index)
         frame('message_delta', delta=dict(stop_reason='tool_use' if tool else 'end_turn', stop_sequence=None),
               usage=dict(output_tokens=12))
+        if history is not None and not turn.retired:
+            with lab.parent_lock:
+                check(msg['id'] not in lab.parents, 'duplicate-parent')
+                lab.parents[msg['id']] = (turn.sid, [*history, dict(role='assistant', content=content)])
         frame('message_stop')
 
 

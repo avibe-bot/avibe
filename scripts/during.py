@@ -457,13 +457,28 @@ class Case:
             log('unexpected wire markers', observed)
             raise AssertionError('history-'+self.name)
 
+    def letter_text(self, messages):
+        # Ignore cache_control placement, but compare every character of the actual delivered
+        # input (including the service's provenance header) across publication and restart.
+        inputs = []
+        for msg in messages:
+            if msg['role'] != 'user':
+                continue
+            body = msg['content']
+            if isinstance(body, list):
+                body = ''.join(block.get('text', '') for block in body)
+            if self.tag('letter') in body:
+                inputs.append(body)
+        assert len(inputs) == 1, 'letter-count'
+        return inputs[0]
+
     def probe(self, label):
         self.send(label)
         messages = self.done(label)
         prior = ['probe', 'probeok'] if label == 'cold' else []
         if self.name == 'live':
             self.retained(messages, ['mind', 'summary', *self.tail, *prior, label])
-            assert json.dumps(messages).count(self.header) == 1
+            assert self.letter_text(messages) == self.delivered, 'letter-changed'
             fold, = self.folds()
             assert self.tag('summary') in fold and self.tag('mind') in fold
         elif self.name == 'rewrite':
@@ -505,11 +520,26 @@ def append_live(case, sender):
     assert send.returncode == 0, 'session-send'
     match = re.search(r'Sent as '+re.escape(case.sid)+r'/(\d+)\.', send.stdout)
     assert match, 'numbered-send'
-    case.header = f'[Harness: message from {sender}/{match.group(1)}]'
+    number = int(match.group(1))
     letter = case.done('letter')
     case.tail += ['letter', 'letterok']
     case.retained(letter, before + case.tail[:-1])
-    assert json.dumps(letter).count(case.header) == 1
+    # Prove who sent which number through the admission and accepted Delivery, independently
+    # of how this version formats a Harness line. Never infer delivery from a CLI echo alone.
+    delivered = rows('SELECT a.number, a.sender_session_id, a.receiver_session_id, d.state, t.state '
+                     'FROM agent_messages a JOIN agent_runs r ON r.id=a.run_id '
+                     'JOIN message_deliveries d ON d.id=r.delivery_id AND d.session_id=a.receiver_session_id '
+                     'JOIN session_turns t ON t.id=d.turn_id AND t.session_id=d.session_id '
+                     'WHERE r.source_kind=? AND r.source_actor=? AND r.session_id=? '
+                     'AND instr(coalesce(r.prompt,r.message,\'\'),?)>0',
+                     'agent', sender, case.sid, case.tag('letter'))
+    case.delivered = case.letter_text(letter)
+    prefix = case.delivered.partition(case.tag('letter'))[0]
+    log('Session delivery: rows, Harness lines, sender, numbered address, exact short header',
+        len(delivered), prefix.count('[Harness:'), sender in prefix, f'{sender}/{number}' in prefix,
+        f'[Harness: message from {sender}/{number}]' in prefix)
+    assert delivered == [(number, sender, case.sid, 'accepted', 'terminal')], 'letter-provenance'
+    assert prefix.count('[Harness:') == 1, 'letter-header'
     assert not case.folds() and not case.work()['checkpoint_work'][1]['complete']
     log('ordinary input, same-Turn steer and numbered Session delivery while held')
 
