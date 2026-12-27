@@ -138,10 +138,19 @@ export const TopicRow = memo(function TopicRow({
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic) : null;
-  const swipe = useCardSwipe({
+  const {
+    sliderRef,
+    actionRef,
+    open: swipeOpen,
+    dragging: swipeDragging,
+    close: closeSwipe,
+    cancel: cancelSwipe,
+    isOpenNow: isSwipeOpenNow,
+    row: swipeRow,
+  } = useCardSwipe({
     end: leaveAction ? { mode: 'open', width: TOPIC_ROW_SWIPE_WIDTH } : null,
   });
-  useHoldTopicList(swipe.open || swipe.dragging);
+  useHoldTopicList(swipeOpen || swipeDragging);
 
   const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
@@ -154,10 +163,10 @@ export const TopicRow = memo(function TopicRow({
   }, []);
 
   useEffect(() => {
-    if (swipe.dragging || swipe.open) {
+    if (swipeDragging || swipeOpen) {
       cancelLongPress();
     }
-  }, [cancelLongPress, swipe.dragging, swipe.open]);
+  }, [cancelLongPress, swipeDragging, swipeOpen]);
 
   useEffect(
     () => () => {
@@ -195,7 +204,7 @@ export const TopicRow = memo(function TopicRow({
   const handlePointerDown = (event: PointerEvent<HTMLAnchorElement>) => {
     if (!onMenu) return;
     if (event.button !== 0 && event.button !== undefined) return;
-    if (swipe.isOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
+    if (isSwipeOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
     cancelLongPress();
     longPressFiredRef.current = false;
     startRef.current = { x: event.clientX, y: event.clientY };
@@ -213,7 +222,7 @@ export const TopicRow = memo(function TopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
-      swipe.cancel();
+      cancelSwipe();
       clickSwallowCleanupRef.current?.();
       clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
@@ -263,27 +272,27 @@ export const TopicRow = memo(function TopicRow({
   };
 
   const handleLeaveClick = () => {
-    if (!swipe.isOpenNow()) return;
-    swipe.close();
+    if (!isSwipeOpenNow()) return;
+    closeSwipe();
     onLeave?.(topic);
   };
 
   return (
     <div
       data-flip-id={topic.id}
-      {...swipe.row}
+      {...swipeRow}
       className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
     >
       {leaveAction && (
         <TopicSwipeAction
-          ref={swipe.actionRef}
+          ref={actionRef}
           variant="phone"
           action={leaveAction}
-          open={swipe.open}
+          open={swipeOpen}
           onTrigger={handleLeaveClick}
         />
       )}
-      <div ref={swipe.sliderRef} data-swipe-slider="" className="relative flex items-center">
+      <div ref={sliderRef} data-swipe-slider="" className="relative flex items-center">
         <Link
           ref={linkRef}
           to={`/chat/${encodeURIComponent(topic.id)}`}

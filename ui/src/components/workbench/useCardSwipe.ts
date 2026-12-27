@@ -464,6 +464,21 @@ export function useCardSwipe(
     closeImplRef.current(options);
   }, [closeImplRef]);
 
+  const openTo = (side: SwipeSide, fromOffset: number, targetOffset: number) => {
+    openSideRef.current = side;
+    setOpenSide(side);
+    registerOpen(getEntry());
+    animateTo(fromOffset, targetOffset);
+  };
+
+  const closeFrom = (fromOffset: number) => {
+    openSideRef.current = null;
+    setOpenSide(null);
+    unregisterOpen(entryRef.current);
+    arm(false);
+    animateTo(fromOffset, 0);
+  };
+
   const cancelImpl = () => {
     const current = gesture.current;
     if (!current) return;
@@ -480,21 +495,6 @@ export function useCardSwipe(
   const cancel = useCallback(() => {
     cancelImplRef.current();
   }, [cancelImplRef]);
-
-  const openTo = (side: SwipeSide, fromOffset: number, targetOffset: number) => {
-    openSideRef.current = side;
-    setOpenSide(side);
-    registerOpen(getEntry());
-    animateTo(fromOffset, targetOffset);
-  };
-
-  const closeFrom = (fromOffset: number) => {
-    openSideRef.current = null;
-    setOpenSide(null);
-    unregisterOpen(entryRef.current);
-    arm(false);
-    animateTo(fromOffset, 0);
-  };
 
   // Close immediately if the open side is disabled (for example, topic became read-only or archived).
   const startMode = startBehavior?.mode ?? null;

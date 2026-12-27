@@ -147,10 +147,19 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic, { canManageMetadata }) : null;
-  const swipe = useCardSwipe({
+  const {
+    sliderRef,
+    actionRef,
+    open: swipeOpen,
+    dragging: swipeDragging,
+    close: closeSwipe,
+    cancel: cancelSwipe,
+    isOpenNow: isSwipeOpenNow,
+    row: swipeRow,
+  } = useCardSwipe({
     end: leaveAction ? { mode: 'open', width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH } : null,
   });
-  useHoldTopicList(swipe.open || swipe.dragging);
+  useHoldTopicList(swipeOpen || swipeDragging);
 
   const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
@@ -163,10 +172,10 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   }, []);
 
   useEffect(() => {
-    if (swipe.dragging || swipe.open) {
+    if (swipeDragging || swipeOpen) {
       cancelLongPress();
     }
-  }, [cancelLongPress, swipe.dragging, swipe.open]);
+  }, [cancelLongPress, swipeDragging, swipeOpen]);
 
   useEffect(
     () => () => {
@@ -195,7 +204,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     // so a subsequent mouse click or right click never gets blocked by an earlier touch hold.
     longPressFiredRef.current = false;
     if (!onMenu || !canManageMetadata) return;
-    if (swipe.isOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
+    if (isSwipeOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
     const isTouch =
       event.pointerType === 'touch' ||
       (event.pointerType !== 'mouse' && coarseDevice);
@@ -216,7 +225,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
-      swipe.cancel();
+      cancelSwipe();
       clickSwallowCleanupRef.current?.();
       clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
@@ -224,7 +233,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       } catch {
         // Ignore selection clearing errors.
       }
-      onMenu(topic, swipe.sliderRef.current, 'sheet');
+      onMenu(topic, sliderRef.current, 'sheet');
     }, TOPIC_LONG_PRESS_MS);
   };
 
@@ -261,28 +270,28 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   ) : null;
 
   const handleLeaveClick = () => {
-    if (!swipe.isOpenNow()) return;
-    swipe.close();
+    if (!isSwipeOpenNow()) return;
+    closeSwipe();
     onLeave?.(topic);
   };
 
   return (
     <div
       data-flip-id={topic.id}
-      {...swipe.row}
+      {...swipeRow}
       className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
     >
       {leaveAction && (
         <TopicSwipeAction
-          ref={swipe.actionRef}
+          ref={actionRef}
           variant="sidebar"
           action={leaveAction}
-          open={swipe.open}
+          open={swipeOpen}
           onTrigger={handleLeaveClick}
         />
       )}
       <div
-        ref={swipe.sliderRef}
+        ref={sliderRef}
         data-swipe-slider=""
         data-settings-interaction-owner="true"
         data-topic={topic.id}
@@ -293,7 +302,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           // do not open a second popover on top of it.
           if (longPressFiredRef.current || timerRef.current !== null) return;
           closeActiveSwipe();
-          onMenu(topic, triggerRef.current ?? swipe.sliderRef.current, 'popover');
+          onMenu(topic, triggerRef.current ?? sliderRef.current, 'popover');
         }}
         className={clsx(
           'group/sess relative flex items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
@@ -358,7 +367,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
               onClick={(event) => {
                 event.stopPropagation();
                 closeActiveSwipe();
-                onMenu(topic, triggerRef.current ?? swipe.sliderRef.current, 'popover');
+                onMenu(topic, triggerRef.current ?? sliderRef.current, 'popover');
               }}
             />
           </span>
