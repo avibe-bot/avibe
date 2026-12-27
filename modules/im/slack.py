@@ -128,6 +128,7 @@ class _AccountSocket(SocketModeClient):
 class SlackBot(BaseIMClient):
     """Slack implementation of the IM client"""
 
+    max_upload_bytes = _MAX_UPLOAD_BYTES
     # A static select holds at most 100 options, each value at most 150 characters.
     route_option_limit = 100
     route_option_value_limit = 150

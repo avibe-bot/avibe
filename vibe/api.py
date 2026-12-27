@@ -1683,6 +1683,7 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
+            "attachment_max_bytes": config.runtime.attachment_max_bytes,
             # Preserve owner choices in the save merge base. Only their
             # dedicated settings endpoints expose them to browser clients.
             **(

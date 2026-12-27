@@ -1,0 +1,147 @@
+"""MESSAGE-DELIVERY-348: which local files an Agent may send to IM through a ``file://`` link.
+
+``core.reply_attachments.admit`` is the one admission both the final reply and a
+Bot's ``reply`` tool use. It decides from the path's name and ``stat`` alone, so a
+refused file is never opened.
+"""
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from core.reply_attachments import DEFAULT_MAX_BYTES, AttachmentRefused, admit, upload_limit
+from core.reply_enhancer import FileLink
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = tmp_path / "avibe"
+    monkeypatch.setenv("AVIBE_HOME", str(root))
+    monkeypatch.delenv("AVAULT_HOME", raising=False)
+    return root
+
+
+def _file(path, data=b"x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _refusal(path, max_bytes=None):
+    with pytest.raises(AttachmentRefused) as caught:
+        admit(FileLink("f", str(path)), max_bytes=max_bytes)
+    return caught.value
+
+
+@pytest.mark.parametrize("relative", [
+    "state/vibe.sqlite", "state/vault/system/model_hub.source", "state/settings.json", "run/vibe.sock",
+    "runtime/status.json", "config/config.json", "logs/vibe_remote.log", "show-git/ses1.git/HEAD",
+])
+def test_avibe_internal_directories_are_refused(home, relative):
+    assert _refusal(_file(home / relative)).reason == "protected_path"
+
+
+def test_protected_place_is_refused_before_its_existence_is_checked(home):
+    assert _refusal(home / "state" / "absent.json").reason == "protected_path"
+
+
+def test_legacy_and_default_homes_are_protected_beside_a_custom_one(home):
+    default = os.path.expanduser("~/.avibe/state/settings.json")
+    legacy = os.path.expanduser("~/.vibe_remote/config/config.json")
+    for path in (default, legacy):
+        assert _refusal(path).reason == "protected_path"
+
+
+def test_the_vault_store_named_by_avault_home_is_refused(tmp_path, home, monkeypatch):
+    store = tmp_path / "vault-store"
+    monkeypatch.setenv("AVAULT_HOME", str(store))
+    assert _refusal(_file(store / "secrets.db")).reason == "protected_path"
+
+
+@pytest.mark.parametrize("name,reason", [
+    ("machine.key", "secret_file"), ("server.pem", "secret_file"), ("tls.KEY", "secret_file"),
+    ("bundle.p12", "secret_file"), ("id_rsa", "secret_file"), ("id_ed25519_sk", "secret_file"),
+    (".env", "secret_file"), (".env.local", "secret_file"), ("credentials", "secret_file"),
+    ("credentials.json", "secret_file"), (".netrc", "secret_file"), (".git-credentials", "secret_file"),
+    (".ssh/config", "protected_path"), (".gnupg/pubring.kbx", "protected_path"),
+])
+def test_secret_files_are_refused_anywhere(tmp_path, home, name, reason):
+    assert _refusal(_file(tmp_path / "work" / name)).reason == reason
+
+
+@pytest.mark.parametrize("target,reason", [
+    ("avibe/state/settings.json", "protected_path"), ("elsewhere/machine.key", "secret_file"),
+])
+def test_a_symlink_is_judged_by_its_real_target(tmp_path, home, target, reason):
+    real = _file(tmp_path / target)
+    link = tmp_path / "out" / "report.txt"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    assert _refusal(link).reason == reason
+
+
+def test_a_generated_image_link_into_state_is_refused(home):
+    images = home / "state" / "media" / "generated-images"
+    images.mkdir(parents=True)
+    (images / "image-1.png").symlink_to(_file(home / "state" / "settings.json"))
+    assert _refusal(images / "image-1.png").reason == "protected_path"
+    assert _refusal(images / ".." / ".." / "settings.json").reason == "protected_path"
+
+
+def test_a_symlinked_directory_into_the_home_is_refused(tmp_path, home):
+    _file(home / "config" / "config.json")
+    (tmp_path / "share").symlink_to(home / "config", target_is_directory=True)
+    assert _refusal(tmp_path / "share" / "config.json").reason == "protected_path"
+
+
+def test_missing_paths_directories_and_special_files_are_refused(tmp_path, home):
+    assert _refusal(tmp_path / "missing.txt").reason == "not_found"
+    (tmp_path / "dangling.txt").symlink_to(tmp_path / "gone.txt")
+    assert _refusal(tmp_path / "dangling.txt").reason == "not_found"
+    assert _refusal(tmp_path).reason == "directory"
+    os.mkfifo(tmp_path / "pipe")
+    assert _refusal(tmp_path / "pipe").reason == "not_regular_file"  # Never opened, so it never blocks.
+    assert _refusal("/dev/null").reason == "not_regular_file"
+
+
+def test_a_file_over_the_limit_is_refused_with_its_size(tmp_path, home):
+    big = _file(tmp_path / "big.bin", b"x" * 11)
+    refusal = _refusal(big, max_bytes=10)
+    assert (refusal.reason, refusal.size, refusal.limit) == ("too_large", 11, 10)
+    assert admit(FileLink("big", str(big)), max_bytes=11).size == 11
+
+
+@pytest.mark.parametrize("relative", [
+    "attachments/upload.png", "bots/research/chart.png", "show/ses1/index.html",
+    "state/media/generated-images/image-1.png", "state/agent_core/media/" + "a" * 64 + ".png",
+])
+def test_user_content_in_the_home_stays_sendable(home, relative):
+    path = _file(home / relative)
+    admitted = admit(FileLink("chart", str(path)), max_bytes=None)
+    assert admitted.path == os.path.realpath(path)
+    assert admitted.title == "chart" + path.suffix
+
+
+@pytest.mark.parametrize("name", ["id_card.png", "id_rsa.pub", "keys.txt", "environment.md", "my.env.md", "report.pdf"])
+def test_ordinary_names_are_not_secrets(tmp_path, home, name):
+    assert admit(FileLink("", str(_file(tmp_path / name))), max_bytes=None).title == name
+
+
+def test_the_limit_is_the_smaller_of_the_platform_and_the_setting():
+    from modules.im.discord import DiscordBot
+    from modules.im.feishu import FeishuBot
+    from modules.im.telegram import TelegramBot
+
+    def limit(client, configured):
+        return upload_limit(client, None, SimpleNamespace(runtime=SimpleNamespace(attachment_max_bytes=configured)))
+
+    discord, telegram, lark = (object.__new__(cls) for cls in (DiscordBot, TelegramBot, FeishuBot))
+    assert limit(discord, None) == DEFAULT_MAX_BYTES
+    assert limit(telegram, None) == telegram.max_upload_bytes == 50 * 1024 * 1024
+    assert limit(lark, 10**9) == 30 * 1024 * 1024
+    assert limit(discord, 1000) == 1000
+    unstated = SimpleNamespace(upload_limit_bytes=lambda _context: None)  # WeChat states none.
+    assert limit(unstated, 10**10) == 10**10
+    for invalid in (0, -1, "1000", True):
+        assert limit(unstated, invalid) == DEFAULT_MAX_BYTES

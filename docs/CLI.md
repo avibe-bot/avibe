@@ -1574,6 +1574,52 @@ Each command prints a `bot` object with `handle`, `display_name`, `avatar`,
 `last_user_message_at` (when you last sent the Bot a message, or `null`), and
 `directory` (`list` prints `bots`; `remove` prints `bot_removed`).
 
+#### Replies in a bound room
+
+In a Turn with a message from an IM room bound to the Bot, the Bot answers there
+with its `reply` tool; its final reply stays in its own conversation. A reply is
+text, and it can carry files written as `![](file:///abs/path)` (an image) or
+`[label](file:///abs/path)` links, the same links an Agent's final reply uses:
+the label stays in the text and the file is uploaded after the text, into the
+same room and thread. Buttons and secret requests are refused as `unsupported`.
+
+Before anything is sent, every file must pass the admission the final reply
+also uses. The path is resolved through symlinks, and the reply is refused as
+`attachment_refused` (nothing sent) when a file
+
+- is inside the Avibe home's `config`, `state` (Vault storage included), `run`,
+  `runtime`, `logs` or `show-git`, or the Vault store `AVAULT_HOME` names, or in
+  a `.ssh` or `.gnupg` directory (`protected_path`);
+- looks like a key or credential: `machine.key`, `*.pem`, `*.key`, `*.p12`,
+  `*.pfx`, an SSH private key `id_rsa`/`id_ecdsa`/`id_ed25519`/`id_dsa`, `.env`,
+  `.env.*`, `credentials`, `credentials.json`, `.netrc`, `.pgpass`,
+  `.git-credentials` (`secret_file`);
+- does not exist (`not_found`), is a directory (`directory`), or is a FIFO,
+  socket or device (`not_regular_file`);
+- is larger than the platform's limit (Discord 100 MiB, Slack 1 GiB, Telegram
+  50 MiB, Lark 30 MiB) or `runtime.attachment_max_bytes` in `config.json`
+  (default 104857600, 100 MiB), whichever is smaller (`too_large`, with `size`
+  and `limit`).
+
+The final reply skips such a file and sends the rest. Files in the Bot's
+directory, in `attachments`, in `show`, and generated images in
+`state/media/generated-images` and `state/agent_core/media` are sent normally. A room whose
+platform cannot take files refuses the whole reply as `attachments_unsupported`.
+
+The receipt keeps its meaning for text: `message_id` is the first text
+message, `parts` the number of text messages, and after a failure `parts_sent`
+the number that arrived. A reply with files adds `files`, one entry per link in
+order: `file` (the path as written), `status` and, for some, `reason`, or `id`
+(the platform's id for the upload: a message id on Discord, Telegram and Lark,
+a file id on Slack and WeChat). `status` is `sent`, `failed` (definitely not
+delivered), `uncertain` (may have arrived), `refused` or `not_sent` (never
+tried). When every text part arrived and a file did not, the receipt is
+`failed`, or `uncertain` if any file is; send again only the files marked
+`failed` or `not_sent`, as a reply of just those links with empty labels, so
+the text is not sent twice. An image upload that may have arrived is never
+retried as a file. A reply of only file links sends no text and has no
+`message_id`.
+
 ### `vibe watch`
 
 Create, update, inspect, pause, resume, or remove a managed background watch. A watch

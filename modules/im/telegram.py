@@ -114,6 +114,8 @@ class _TelegramUpdateScopeGate:
 class TelegramBot(BaseIMClient):
     """Telegram adapter using Bot API long polling."""
 
+    # Bot API sendDocument/sendVideo accept files up to 50 MB.
+    max_upload_bytes = 50 * 1024 * 1024
     _MAX_IN_FLIGHT_UPDATE_TASKS = 100
     # The routing picker pages its options, so a route menu offers its whole list here (no ``route_option_limit``).
     _MAX_IN_FLIGHT_MESSAGE_CALLBACK_TASKS = 100

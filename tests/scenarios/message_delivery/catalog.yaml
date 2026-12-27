@@ -652,5 +652,23 @@ scenarios:
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
       - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
+  - id: MESSAGE-DELIVERY-348
+    name: An Agent's file:// links reach IM through one admission and upload path for the final reply and a Bot's reply tool; a file in Avibe's internal state, the Vault store or a credential place, a key or credential file (judged after resolving symlinks), a missing path, a directory, a FIFO or device, or a file over the smaller of the platform's and the configured limit is never sent, and the reply tool refuses the whole reply before any text with the file and its reason, uploads the rest after its text into the same room and thread, never resends text or an uncertain image, and reports each file's status
+    status: covered
+    kind: contract
+    layer: contract
+    test:
+      - tests/test_reply_attachments.py::test_avibe_internal_directories_are_refused
+      - tests/test_reply_attachments.py::test_secret_files_are_refused_anywhere
+      - tests/test_reply_attachments.py::test_a_symlink_is_judged_by_its_real_target
+      - tests/test_reply_attachments.py::test_missing_paths_directories_and_special_files_are_refused
+      - tests/test_reply_attachments.py::test_a_file_over_the_limit_is_refused_with_its_size
+      - tests/test_message_dispatcher_file_uploads.py::MessageDispatcherFileUploadTests::test_final_reply_applies_the_bot_reply_admission
+      - tests/test_vibey_bot_reply.py::test_discord_reply_sends_its_text_then_an_image_and_a_file
+      - tests/test_vibey_bot_reply.py::test_discord_reply_with_a_refused_file_sends_nothing
+      - tests/test_vibey_bot_reply.py::test_discord_partial_failure_reports_each_file_and_a_retry_sends_only_the_failed_one
+      - tests/test_vibey_bot_reply.py::test_an_uncertain_image_is_never_sent_again_as_a_file
+      - tests/test_vibey_bot_reply.py::test_a_room_that_cannot_take_files_refuses_before_sending_text
+      - tests/test_vibey_bot_reply.py::test_slack_reply_files_go_into_the_thread_the_reply_opens
 next_priority:
   - MESSAGE-DELIVERY-342

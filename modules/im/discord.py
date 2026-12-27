@@ -56,6 +56,7 @@ def _choice(value: Optional[str]) -> Optional[str]:
 class DiscordBot(BaseIMClient):
     """Discord implementation of the IM client."""
 
+    max_upload_bytes = _MAX_UPLOAD_BYTES
     # A select menu holds at most 25 options, each value at most 100 characters.
     route_option_limit = 25
     route_option_value_limit = 100
@@ -580,6 +581,22 @@ class DiscordBot(BaseIMClient):
             body = body[:keep]
         return f"{body}{suffix}"
 
+    async def _send_target(self, context: MessageContext):
+        """Where a message or file goes; an exact room is never redirected or widened."""
+        exact = (context.platform_specific or {}).get("exact_room")
+        target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
+        if target is None:
+            raise RuntimeError("Discord channel not found")
+        if exact:
+            if context.thread_id and str(target.parent_id) != context.channel_id:
+                raise RoomNotBound("Discord thread does not belong to the addressed channel")
+            if context.platform_specific.get("is_dm"):
+                if not isinstance(target, discord.DMChannel) or str(getattr(target.recipient, "id", "")) != context.user_id:
+                    raise RoomNotBound("Discord DM recipient mismatch")
+            elif not getattr(target, "guild", None) or not self._is_allowed_guild(str(target.guild.id)):
+                raise RoomNotBound("Discord guild unavailable")
+        return target
+
     async def send_message(
         self,
         context: MessageContext,
@@ -593,18 +610,7 @@ class DiscordBot(BaseIMClient):
         async def _impl() -> str:
             if not content:
                 raise ValueError("Discord send_message requires non-empty text")
-            exact = (context.platform_specific or {}).get("exact_room")
-            target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
-            if target is None:
-                raise RuntimeError("Discord channel not found")
-            if exact:
-                if context.thread_id and str(target.parent_id) != context.channel_id:
-                    raise RoomNotBound("Discord thread does not belong to the addressed channel")
-                if context.platform_specific.get("is_dm"):
-                    if not isinstance(target, discord.DMChannel) or str(getattr(target.recipient, "id", "")) != context.user_id:
-                        raise RoomNotBound("Discord DM recipient mismatch")
-                elif not getattr(target, "guild", None) or not self._is_allowed_guild(str(target.guild.id)):
-                    raise RoomNotBound("Discord guild unavailable")
+            target = await self._send_target(context)
             # suppress_embeds at creation sets the persistent SUPPRESS_EMBEDS
             # flag, so later edit_message() content edits stay embed-free
             # without needing edit(suppress=True) (which requires Manage Messages).
@@ -845,9 +851,7 @@ class DiscordBot(BaseIMClient):
             with await attachment_stream(file_path, max_bytes=_MAX_UPLOAD_BYTES) as stream:
                 file_obj = discord.File(stream, filename=os.path.basename(file_path))
                 try:
-                    target = await self._resolve_target(context)
-                    if target is None:
-                        raise RuntimeError("Discord channel not found")
+                    target = await self._send_target(context)
                     message = await target.send(file=file_obj)
                     return str(message.id)
                 finally:

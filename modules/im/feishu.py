@@ -140,6 +140,8 @@ def _normalize_emoji(emoji: str) -> str:
 class FeishuBot(BaseIMClient):
     """Feishu/Lark implementation of the IM client."""
 
+    # The Open Platform file upload accepts files up to 30 MB.
+    max_upload_bytes = 30 * 1024 * 1024
     # Bounds a routing card's select to the size OpenCode's model list always used.
     route_option_limit = 100
 

@@ -178,6 +178,8 @@ DEFAULT_HARNESS_RUN_QUEUED_TTL_SECONDS = 1800
 # How long a workbench queue hold may go unrefreshed. Deliberately the longest of the
 # three: a session actively recovering its queue keeps touching the row.
 DEFAULT_HARNESS_RUN_HOLD_TTL_SECONDS = 3600
+# ``runtime.attachment_max_bytes``: some transports read an upload into memory.
+DEFAULT_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024
 
 # Repair stale Codex adapter-local active flags only after durable ownership
 # allows reclamation. Silence never overrides an owned Turn or Activity.
@@ -2066,6 +2068,10 @@ class RuntimeConfig:
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
     computer_use_desktop_enabled: bool = False
+    # Largest file an Agent may send to IM through a ``file://`` link, in bytes;
+    # a platform's own smaller limit still applies (``core/reply_attachments.py``).
+    # Not a positive integer reads as the default. No UI.
+    attachment_max_bytes: int = DEFAULT_ATTACHMENT_MAX_BYTES
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
@@ -5437,6 +5443,7 @@ class V2Config:
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
                 "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
+                "attachment_max_bytes": self.runtime.attachment_max_bytes,
             },
             "agents": {
                 "opencode": self.agents.opencode.__dict__,

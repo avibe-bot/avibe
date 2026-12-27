@@ -11,6 +11,7 @@ import copy
 import functools
 import hashlib
 import logging
+import os
 import re
 import tempfile
 import time
@@ -2655,10 +2656,6 @@ class ConsolidatedMessageDispatcher:
         return self._capabilities(context).markdown_upload_returns_message_id
 
     @staticmethod
-    def _is_video_path(path: str) -> bool:
-        return Path(path).suffix.lower() in {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
-
-    @staticmethod
     def _build_result_summary(text: str, max_chars: int) -> str:
         if len(text) <= max_chars:
             return text
@@ -4906,18 +4903,10 @@ class ConsolidatedMessageDispatcher:
         context: MessageContext,
         files,
     ) -> None:
-        """Upload local files referenced by ``file://`` links."""
-        import os
-        from pathlib import Path
-        from core.folder_health import FolderTimeout, read_folder
-        from core.live_database_files import DatabaseReadDenied, require_non_database_file
-
-        def check(path):
-            if not os.path.isfile(path):
-                raise FileNotFoundError(path)
-            resolved = Path(path).resolve(strict=True)
-            require_non_database_file(resolved)
-            return resolved
+        """Upload local files referenced by ``file://`` links (``core.reply_attachments``)."""
+        from core.folder_health import FolderTimeout
+        from core.live_database_files import DatabaseReadDenied
+        from core.reply_attachments import AttachmentRefused, admit_file, upload, upload_limit
 
         lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
         if one_try := ONE_TRY.get():
@@ -4928,70 +4917,38 @@ class ConsolidatedMessageDispatcher:
             return
 
         notify_wechat_failure = self._is_wechat_context(context)
+        limit = upload_limit(im_client, context, getattr(self.controller, "config", None))
 
         for fl in files:
             upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
             try:
-                resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
+                admitted = await admit_file(fl, max_bytes=limit)
             except FolderTimeout:
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                continue
+            except AttachmentRefused as refused:
+                logger.warning("Not sending file link %s: %s", fl.path, refused.reason)
+                if refused.reason == "too_large" and notify_wechat_failure:
+                    # The download link is the way such a file still reaches the user.
+                    await self._send_file_upload_failure_notice(
+                        im_client, context, file_path=refused.path, file_name=upload_title,
+                    )
                 continue
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
-            # Use link label as title, but preserve file extension so users can
-            # download/open files correctly on all platforms.
-            src_ext = resolved.suffix
-            if src_ext and not Path(upload_title).suffix:
-                upload_title = f"{upload_title}{src_ext}"
-
+            upload_title = admitted.title
             try:
-                upload_result = None
-                if self._is_video_path(str(resolved)):
-                    upload_result = await im_client.upload_video_from_path(
-                        context,
-                        file_path=str(resolved),
-                        title=upload_title,
-                    )
-                elif getattr(fl, "is_image", False):
-                    try:
-                        upload_result = await im_client.upload_image_from_path(
-                            context,
-                            file_path=str(resolved),
-                            title=upload_title,
-                        )
-                        if notify_wechat_failure and not upload_result:
-                            raise RuntimeError("image upload returned no message id")
-                    except (DatabaseReadDenied, FolderTimeout):
-                        raise  # Never retry a protected or unavailable attachment as another type.
-                    except NotImplementedError:
-                        raise
-                    except Exception as image_err:
-                        logger.warning(
-                            "Image upload failed for %s, fallback to file upload: %r",
-                            fl.path,
-                            image_err,
-                        )
-                        upload_result = await im_client.upload_file_from_path(
-                            context,
-                            file_path=str(resolved),
-                            title=upload_title,
-                        )
-                else:
-                    upload_result = await im_client.upload_file_from_path(
-                        context,
-                        file_path=str(resolved),
-                        title=upload_title,
-                    )
+                upload_result = await upload(im_client, context, admitted, require_id=notify_wechat_failure)
                 if upload_result and name in lost:
                     lost.remove(name)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,
                         context,
-                        file_path=str(resolved),
+                        file_path=admitted.path,
                         file_name=upload_title,
                     )
             except DatabaseReadDenied:
@@ -5008,7 +4965,7 @@ class ConsolidatedMessageDispatcher:
                     await self._send_file_upload_failure_notice(
                         im_client,
                         context,
-                        file_path=str(resolved),
+                        file_path=admitted.path,
                         file_name=upload_title,
                     )
 

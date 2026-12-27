@@ -273,6 +273,33 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(im_client.image_uploads, [("C1", resolved_path, "preview.png")])
         self.assertEqual(im_client.video_uploads, [])
 
+    async def test_final_reply_applies_the_bot_reply_admission(self):
+        """MESSAGE-DELIVERY-348: the final reply refuses what a Bot's reply tool refuses."""
+        import os
+        from unittest.mock import patch
+
+        im_client = _StubIMClient()
+        context = MessageContext(user_id="U1", channel_id="C1")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            controller = _StubController()
+            controller.config.runtime = SimpleNamespace(attachment_max_bytes=10)
+            dispatcher = ConsolidatedMessageDispatcher(controller)
+            for relative, data in (("avibe/state/settings.json", b"{}"), ("work/machine.key", b"k"),
+                                   ("work/big.bin", b"x" * 11), ("work/report.txt", b"hello")):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_bytes(data)
+            (root / "work" / "notes.txt").symlink_to(root / "avibe" / "state" / "settings.json")
+            links = [FileLink(label="", path=str(root / name)) for name in (
+                "avibe/state/settings.json", "work/machine.key", "work/big.bin", "work/notes.txt", "work",
+                "work/report.txt",
+            )]
+            with patch.dict(os.environ, {"AVIBE_HOME": str(root / "avibe")}):
+                await dispatcher._upload_file_links(im_client, context, links)
+            resolved = str((root / "work" / "report.txt").resolve())
+
+        self.assertEqual(im_client.file_uploads, [("C1", resolved, "report.txt")])
+
     async def test_upload_video_link_uses_video_channel_even_for_image_syntax(self):
         dispatcher = ConsolidatedMessageDispatcher(_StubController())
         im_client = _StubIMClient()
@@ -444,7 +471,7 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
             image_path.write_bytes(b"png")
             resolved_path = str(image_path.resolve())
 
-            with self.assertLogs("core.message_dispatcher", level="WARNING") as logs:
+            with self.assertLogs("core.reply_attachments", level="WARNING") as logs:
                 await dispatcher._upload_file_links(
                     im_client,
                     context,

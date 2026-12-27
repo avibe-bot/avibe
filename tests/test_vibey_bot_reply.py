@@ -477,8 +477,9 @@ async def test_one_call_even_on_timeout_or_concurrent_retry(send, engine, error,
     ("lark::channel::C", {"reply_to": 123}, "unknown_reply_to"),
     ("lark::channel::C::thread::other", {}, "unknown_thread"),
     ("lark::channel::C", {"reply_to": "other"}, "unknown_reply_to"),
-    ("lark::channel::C", {"body": "[private](file:///missing)"}, "unsupported"),
     ("lark::channel::C", {"body": "hi\n---\n[OK] | [Cancel]"}, "unsupported"),
+    ("lark::channel::C", {"body": "[report](file:///tmp/report.txt)\n---\n[OK] | [Cancel]"}, "unsupported"),
+    ("lark::channel::C", {"body": "Enter it here: $<openAiKey>"}, "unsupported"),
     ('lark::channel::C', {'body': '<envelope subject="Unsent"/>'}, 'unsupported'),
     ('lark::channel::C', {'body': '<envelope subject="Unsent" closes="Old"/>'}, 'unsupported'),
     ('lark::channel::C', {'body': 'Hi<silent>private</silent>\n<envelope subject="Unsent"/>'}, 'unsupported'),
@@ -813,9 +814,12 @@ async def test_slack_no_broadcast_after_markdown_conversion(send, engine):
         assert "<@U1>" in body
 
 
-async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
+async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch, tmp_path):
     import modules.im.discord as adapter
     from tests.test_discord_indicator_target import _TextChannel, _bot
+
+    attachment = tmp_path / "report.txt"
+    attachment.write_text("report")
 
     target = _TextChannel("100")
     target.guild = SimpleNamespace(id=123)
@@ -825,19 +829,185 @@ async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
     context = MessageContext("", "100", "discord", platform_specific={"exact_room": True})
     with pytest.raises(RoomNotBound, match="guild"):
         await client.send_message(context, "hello")
+    with pytest.raises(RoomNotBound, match="guild"):  # A file goes only where its text may go.
+        await client.upload_file_from_path(context, str(attachment))
     monkeypatch.setattr(adapter.discord, "DMChannel", _TextChannel)
     target.recipient = SimpleNamespace(id=42)
     context.user_id = "43"
     context.platform_specific["is_dm"] = True
     with pytest.raises(RoomNotBound, match="recipient"):
         await client.send_message(context, "hello")
+    with pytest.raises(RoomNotBound, match="recipient"):
+        await client.upload_file_from_path(context, str(attachment))
     target.send.assert_not_awaited()
 
 
 def test_reply_tool_description_keeps_safety_rules():
     desc = ReplyTool.spec.description
-    assert desc.startswith(
-        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included),"
-    )
+    assert desc.startswith("Send into a room bound to you: text, and files as `![](file:///abs/path)` or ")
+    assert "`room` is an IM line's `room=` verbatim (thread included)" in desc
     assert "After `uncertain`, or `failed` with `parts_sent`, some text may have arrived: do not resend." in desc
+    assert "only those `failed` or `not_sent`" in desc
     assert "After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do not guess another address." in desc
+
+
+# MESSAGE-DELIVERY-348: a Bot's reply carries files through the final reply's attachment path.
+
+
+@pytest.fixture
+def discord_room(send, engine, tmp_path, monkeypatch):
+    from tests.test_discord_indicator_target import _TextChannel, _bot
+
+    invoke, _, controller = send
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    channel = _TextChannel("100")
+    channel.guild = SimpleNamespace(id=1)
+    delivered, attempts, failures = [], [], {}
+
+    async def deliver(content=None, file=None, **kwargs):
+        attempts.append(file.filename if file else content)
+        if file is not None:
+            if file.filename in failures:
+                raise failures[file.filename]
+            delivered.append(("file", file.filename, file.fp.read()))
+        else:
+            delivered.append(("text", content))
+        return SimpleNamespace(id=len(delivered))
+
+    channel.send = deliver
+    client = _bot({"100": channel})
+    client.settings_manager = SimpleNamespace(has_guild_scope=lambda: True, is_guild_enabled=lambda _gid: True)
+    controller.im_clients["discord"] = client
+    room = "discord::channel::100"
+    bind(engine, room)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    async def again(body, call_id):
+        harness, sid = invoke.harness, invoke.harness.session_id
+        block = ToolCallBlock(call_id, "reply", {"room": room, "text": body})
+        entry = await harness.agent.store.append_response(sid, assistant("", calls=(block,)), final=False)
+        ctx = ToolContext(sid, call_id, CallInstance(sid, entry.row_id, entry.context_seq, call_id),
+                          str(harness.tmp_path), {}, CancelToken())
+        result = await ReplyTool(harness.controller, engine, sid, lambda: True).execute({"room": room, "text": body}, ctx)
+        return json.loads(result.content[0].text)
+
+    return SimpleNamespace(invoke=lambda body: invoke(room, body), again=again, room=room, client=client, out=out,
+                           delivered=delivered, attempts=attempts, failures=failures)
+
+
+def _write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+async def test_discord_reply_sends_its_text_then_an_image_and_a_file(discord_room):
+    chart, report = _write(discord_room.out / "chart.png", b"png"), _write(discord_room.out / "report.pdf", b"pdf")
+    receipt = await discord_room.invoke(f"Here it is:\n![chart]({chart.as_uri()})\n[the report]({report.as_uri()})")
+    assert discord_room.delivered == [
+        ("text", "Here it is:\nchart\nthe report"), ("file", "chart.png", b"png"), ("file", "report.pdf", b"pdf"),
+    ]
+    assert receipt == {"ok": True, "room": discord_room.room, "message_id": "1", "files": [
+        {"file": str(chart), "status": "sent", "id": "2"}, {"file": str(report), "status": "sent", "id": "3"},
+    ]}
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("secret", "secret_file"), ("state", "protected_path"), ("link", "protected_path"), ("missing", "not_found"),
+    ("directory", "directory"), ("large", "too_large"),
+])
+async def test_discord_reply_with_a_refused_file_sends_nothing(discord_room, tmp_path, case, reason):
+    ok = _write(discord_room.out / "ok.txt", b"ok")
+    bad = {
+        "secret": lambda: _write(discord_room.out / "machine.key", b"secret bytes"),
+        "state": lambda: _write(tmp_path / "avibe" / "state" / "settings.json", b"{}"),
+        "missing": lambda: discord_room.out / "missing.txt",
+        "directory": lambda: discord_room.out,
+        "large": lambda: _write(discord_room.out / "big.bin", b"x" * 11),
+    }.get(case, lambda: None)()
+    if case == "link":
+        bad = discord_room.out / "notes.txt"
+        bad.symlink_to(_write(tmp_path / "avibe" / "config" / "config.json", b"{}"))
+    if case == "large":
+        discord_room.client.max_upload_bytes = 10
+    receipt = await discord_room.invoke(f"Files:\n[ok]({ok.as_uri()})\n[bad]({bad.as_uri()})")
+    refused = {"file": str(bad), "status": "refused", "reason": reason}
+    if case == "large":
+        refused.update(size=11, limit=10)
+    assert receipt == {
+        "ok": False, "code": "attachment_refused",
+        "reason": "Nothing was sent: a file was refused (see files). Drop or replace it and send again.",
+        "files": [{"file": str(ok), "status": "not_sent"}, refused],
+    }
+    assert discord_room.attempts == []
+    assert "secret bytes" not in json.dumps(receipt)
+
+
+async def test_discord_partial_failure_reports_each_file_and_a_retry_sends_only_the_failed_one(discord_room):
+    first, second = _write(discord_room.out / "a.txt", b"a"), _write(discord_room.out / "b.pdf", b"b")
+    discord_room.failures["b.pdf"] = aiohttp.ClientResponseError(None, (), status=413, message="Request entity too large")
+    body = f"Done.\n[a]({first.as_uri()})\n[b]({second.as_uri()})"
+    receipt = await discord_room.invoke(body)
+    assert receipt == {
+        "ok": False, "code": "failed", "reason": "Send again only the files marked failed or not_sent, without the text.",
+        "message_id": "1", "parts_sent": 1, "files": [
+            {"file": str(first), "status": "sent", "id": "2"},
+            {"file": str(second), "status": "failed", "reason": "Request entity too large"},
+        ],
+    }
+    assert await discord_room.invoke(body) == receipt  # The same call never sends again.
+    del discord_room.failures["b.pdf"]
+    retry = await discord_room.again(f"[]({second.as_uri()})", "retry")
+    assert retry == {"ok": True, "room": discord_room.room, "files": [{"file": str(second), "status": "sent", "id": "3"}]}
+    assert discord_room.delivered == [("text", "Done.\na\nb"), ("file", "a.txt", b"a"), ("file", "b.pdf", b"b")]
+    assert discord_room.attempts.count("Done.\na\nb") == 1
+
+
+async def test_an_uncertain_image_is_never_sent_again_as_a_file(discord_room):
+    chart = _write(discord_room.out / "chart.png", b"png")
+    discord_room.failures["chart.png"] = TimeoutError()
+    receipt = await discord_room.invoke(f"![]({chart.as_uri()})")
+    assert receipt == {"ok": False, "code": "uncertain", "files": [{"file": str(chart), "status": "uncertain"}]}
+    assert discord_room.attempts == ["chart.png"]
+
+
+@pytest.mark.parametrize("client", ["without_upload", "removed_platform"])
+async def test_a_room_that_cannot_take_files_refuses_before_sending_text(send, engine, tmp_path, client):
+    from core.controller import RemovedPlatformIMClient
+
+    invoke, fake, controller = send
+    room = "lark::channel::C"
+    bind(engine, room)
+    if client == "removed_platform":
+        controller.im_clients["lark"] = RemovedPlatformIMClient("lark")
+    report = _write(tmp_path / "report.txt", b"report")
+    receipt = await invoke(room, f"See [report]({report.as_uri()})")
+    assert receipt == {"ok": False, "code": "attachments_unsupported",
+                       "reason": "This room cannot receive files; nothing was sent.",
+                       "files": [{"file": str(report), "status": "not_sent"}]}
+    fake.send_message.assert_not_awaited()
+
+
+async def test_slack_reply_files_go_into_the_thread_the_reply_opens(send, engine, bot, tmp_path):
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+
+    invoke, _, controller = send
+    client = SlackBot(SlackConfig(bot_token="xoxb-test"))
+    client._ensure_clients = lambda: None
+    post = AsyncMock(return_value={"ts": "out"})
+    upload = AsyncMock(return_value={"file": {"id": "F1"}})
+    client.web_client = SimpleNamespace(chat_postMessage=post, files_upload_v2=upload)
+    controller.im_clients["slack"] = client
+    bind(engine, "slack::channel::C")
+    with engine.begin() as conn:
+        admit_bot_im_input(conn, MessageContext("A", "C", "slack", None, "123"), session_id=bot[0].session_id,
+                           sender_name="A", text="hello")
+    report = _write(tmp_path / "report.txt", b"report")
+    receipt = await invoke("slack::channel::C", f"Here.\n[report]({report.as_uri()})", reply_to="123")
+    assert post.await_args.kwargs["thread_ts"] == "123"
+    assert upload.await_args.kwargs | {"file": None} == {
+        "channel": "C", "thread_ts": "123", "file": None, "filename": "report.txt", "title": "report.txt",
+    }
+    assert receipt["files"] == [{"file": str(report), "status": "sent", "id": "F1"}]

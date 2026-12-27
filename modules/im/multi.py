@@ -359,6 +359,12 @@ class MultiIMClient(BaseIMClient):
     ) -> str:
         return await self.get_client_for_context(context).upload_markdown(context, title, content, filetype=filetype)
 
+    def upload_limit_bytes(self, context: MessageContext) -> Optional[int]:
+        return self.get_client_for_context(context).upload_limit_bytes(context)
+
+    def supports_file_upload(self, context: MessageContext) -> bool:
+        return self.get_client_for_context(context).supports_file_upload(context)
+
     async def upload_file_from_path(self, context: MessageContext, file_path: str, title: Optional[str] = None) -> str:
         return await self.get_client_for_context(context).upload_file_from_path(context, file_path, title=title)
 

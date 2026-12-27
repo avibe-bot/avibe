@@ -1073,6 +1073,41 @@ Turn 之前（他人的修改）和之后（伙伴自己的修改）自动提交
 一次给它发消息的时间，没有则为 `null`）和 `directory`（`list` 输出 `bots`，`remove`
 输出 `bot_removed`）。
 
+#### 在绑定的房间里回复
+
+当一个 Turn 收到来自绑定给伙伴的 IM 房间的消息时，伙伴用 `reply` 工具在那个房间回复；
+它的最终回复只留在自己的对话里。回复是文字，也可以带文件：写成 `![](file:///绝对路径)`
+（图片）或 `[标签](file:///绝对路径)` 链接，和 Agent 最终回复用的是同一种链接：标签留在
+文字里，文件在文字之后上传到同一个房间和话题。按钮和密钥请求仍以 `unsupported` 拒绝。
+
+发送任何内容之前，每个文件都要通过最终回复也在用的同一套准入检查。路径先沿软链接解析到
+真实位置；只要有一个文件属于下面的情况，整条回复就以 `attachment_refused` 拒绝，什么都不发：
+
+- 位于 Avibe 主目录的 `config`、`state`（包括 Vault 存储）、`run`、`runtime`、`logs`、
+  `show-git` 之内，或在 `AVAULT_HOME` 指定的 Vault 存储里，或在 `.ssh`、`.gnupg` 目录中
+  （`protected_path`）；
+- 看起来是密钥或凭据：`machine.key`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、SSH 私钥
+  `id_rsa`/`id_ecdsa`/`id_ed25519`/`id_dsa`、`.env`、`.env.*`、`credentials`、
+  `credentials.json`、`.netrc`、`.pgpass`、`.git-credentials`（`secret_file`）；
+- 不存在（`not_found`）、是目录（`directory`），或是 FIFO、socket、设备文件
+  （`not_regular_file`）；
+- 超过平台上限（Discord 100 MiB、Slack 1 GiB、Telegram 50 MiB、飞书 30 MiB）和
+  `config.json` 里 `runtime.attachment_max_bytes`（默认 104857600，即 100 MiB）中较小的
+  那个（`too_large`，附 `size` 和 `limit`）。
+
+最终回复遇到这样的文件会跳过它，照常发送其余文件。伙伴目录、`attachments`、`show` 里的
+文件，以及 `state/media/generated-images`、`state/agent_core/media` 里生成的图片，可以正常发送。如果房间所在平台不能接收文件，整条回复以 `attachments_unsupported` 拒绝。
+
+回执里文字部分的含义不变：`message_id` 是第一条文字消息，`parts` 是文字消息条数，失败时
+`parts_sent` 是已经发出的条数。带文件的回复多一个 `files`，按链接顺序每个文件一项：
+`file`（写下的路径）、`status`，有的还带 `reason`，或 `id`（平台给这次上传的 id：在
+Discord、Telegram、飞书上是消息 id，在 Slack、微信上是文件 id）。`status` 取值为
+`sent`、`failed`（确定没有送达）、`uncertain`（可能已送达）、`refused`、`not_sent`
+（没有尝试）。文字全部送达而有文件没送达时，回执是 `failed`，只要有一个文件是 `uncertain`
+就是 `uncertain`；这时只重发标为 `failed` 或 `not_sent` 的文件，回复内容只写这些链接并让
+标签留空，文字就不会再发一遍。可能已送达的图片不会再改成文件重发。只有文件链接的回复不发
+文字，也没有 `message_id`。
+
 ### `vibe watch`
 
 创建、查看、更新、暂停、恢复或删除一个被管理的后台 watch。watch 会运行一个

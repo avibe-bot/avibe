@@ -452,6 +452,16 @@ class BaseIMClient(ABC):
         """Upload markdown content as a file (optional per platform)."""
         raise NotImplementedError
 
+    #: The platform's own size limit for one uploaded file, or None if it states none.
+    max_upload_bytes: Optional[int] = None
+
+    def upload_limit_bytes(self, context: MessageContext) -> Optional[int]:
+        return self.max_upload_bytes
+
+    def supports_file_upload(self, context: MessageContext) -> bool:
+        """Whether ``upload_file_from_path`` is implemented, so a caller can refuse before sending."""
+        return type(self).upload_file_from_path is not BaseIMClient.upload_file_from_path
+
     async def upload_file_from_path(
         self,
         context: MessageContext,
