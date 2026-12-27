@@ -35,12 +35,13 @@ _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
 class Slip:
     """``prose``: what is left of a text without its slips. Where it is the last one, words meant for somebody.
 
-    ``broken``: a slip stood there that nobody can read, or half of one.
+    ``broken``: a slip stood there that nobody can read, or half of one. ``whole``: one that can be read, the empty one too.
     """
 
     facts: Mapping[str, Any] = field(default_factory=dict)
     prose: str = ""
     broken: bool = False
+    whole: bool = False
 
 
 def _behind(text: str, opening: int, limit: int) -> int | None:
@@ -102,7 +103,7 @@ def read(said: str) -> Slip:
     if cut >= 0 and len(rest) - cut < 40 and any(f'{{"{key}":'.startswith("".join(rest[cut:].split())) for key in KEYS):
         rest, broken = _unfenced(rest[:cut]), True  # Cut inside its first key.
     words.append(rest)
-    return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken)
+    return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken, bool(slips))
 
 
 def _known(value: dict) -> dict:

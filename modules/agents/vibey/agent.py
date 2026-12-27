@@ -1503,7 +1503,7 @@ class VibeyAgent(BaseAgent):
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                return closing_slip.bring_back(conn, session_id, turn_id, slip=bool(said.facts))
+                return closing_slip.bring_back(conn, session_id, turn_id, slip=said.whole)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None

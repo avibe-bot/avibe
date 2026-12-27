@@ -58,7 +58,8 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     ('Sent.\n{}', {}, 'Sent.'), ('```json\n{}\n```', {}, ''), ('An empty {} here', {}, 'An empty {} here'),
 ])
 def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
-    assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
+    # A whole one stood there where anything was taken out, also one that says nothing.
+    assert closing_slip.read(said) == closing_slip.Slip(facts, prose, whole=prose != said.strip())
 
 
 @pytest.mark.parametrize('said,prose', [
@@ -147,6 +148,7 @@ FAILED, TASK, WATCH = ('agent_run', 'callback', 'run_1:notice:failed'), ('schedu
 
 @pytest.mark.parametrize('came,final,comes_back', [
     ([LETTER], f'Checked, all is well.\n{SLIP}', False), ([RECEIPT], f'Checked, all is well.\n{SLIP}', False), ([LETTER, RECEIPT], f'Checked.\n{SLIP}', False),
+    ([LETTER], 'Checked, all is well.\n{}', False),
     # Without a whole slip it may believe that somebody reads this.
     ([LETTER], 'Checked, all is well.', True), ([LETTER], 'Checked.\n{"did": "it", "next"', True),
     # What one of these finds may have to be told, and nobody has asked there either.
