@@ -168,6 +168,31 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
             assert conn.exec_driver_sql("SELECT count(*) FROM agent_messages WHERE receiver_session_id=?", (sid,)).scalar() == 0
 
 
+@pytest.mark.parametrize('off', ['every', 'topics'])
+@pytest.mark.asyncio
+async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now(chat, off):
+    """Its final message is shown to nobody any more, so what it sends must not be refused."""
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?', key='one')
+    tid = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        if off == 'every':
+            turn_speech.set_every_session(conn, False)
+        else:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        assert not turn_speech.every_session(conn) and turn_speech.marked(conn, tid)
+    _, word = await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
+    assert word.number and word.ref == f'{sid}/{word.number}'
+    assert end(engine, tid, text='Answered.')
+    send(owner, sid, 'And now?', key='two')
+    after = await begin(engine, wakes[-1], 'turn_after')
+    assert [(row['author'], row['text']) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']] == [
+        ('user', 'What is left?'), ('agent', 'Two things.'), ('user', 'And now?')]
+    with engine.connect() as conn:  # The next one is a Turn as before, and what is said there has no number.
+        assert not turn_speech.marked(conn, after)
+        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
+
+
 def test_the_internal_door(chat):
     from types import SimpleNamespace
 

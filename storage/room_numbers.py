@@ -40,10 +40,16 @@ def record(conn: Connection, row: dict) -> None:
         row['number'] = number
 
 
-def _speaks(conn, sid) -> bool:
+def _speaks(conn, sid, row) -> bool:
+    """A word said in a Turn that speaks is numbered because of that Turn: the switch can have changed since it began, and
+    without a number the word would be refused while its final message is shown to nobody."""
     from storage import turn_speech
 
-    return turn_speech.every_session(conn) and turn_speech.in_web_chat(conn, sid)
+    if not turn_speech.every_session(conn):
+        turn = json.loads(row.get('metadata_json') or '{}').get('turn_id') if row['author'] == 'agent' else None
+        if not turn or not turn_speech.marked(conn, turn):
+            return False
+    return turn_speech.in_web_chat(conn, sid)
 
 
 def _allocate(conn, sid, row):
@@ -54,7 +60,7 @@ def _allocate(conn, sid, row):
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif visible_bot_session_agent_id(conn, sid) if is_bot_session_id(sid) else _speaks(conn, sid):
+    elif visible_bot_session_agent_id(conn, sid) if is_bot_session_id(sid) else _speaks(conn, sid, row):
         sender = sid
     else:
         return
