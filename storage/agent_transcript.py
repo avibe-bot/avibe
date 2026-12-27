@@ -123,6 +123,8 @@ from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
+#: On an input: what Avibe said above it that is not said again while the model sees it (``storage.in_sight``).
+HEADER_SAID = "header_said"
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
 # the row carries its outcome, as the other backends' terminal rows do. A final with
 # nothing to show (a silent reply) is the hidden response type ``assistant``: context,
@@ -416,11 +418,13 @@ class SQLiteTranscriptStore:
                     "files": [list(item) for item in rendered.files],
                     **({"image_lines": list(rendered.image_lines)} if rendered.image_lines else {}),
                     **({"quoted_body": True} if rendered.quoted_body else {}),
+                    **({"line": rendered.line, "letters": list(rendered.letters)} if rendered.letters else {}),
                 }
             if rendered is not None and rendered.handoff_chars:
                 # Even a singleton can be carried: acceptance already spent the
                 # switch marker, so its host context cannot be rebuilt on retry.
                 render["handoff_chars"] = rendered.handoff_chars
+            said = {HEADER_SAID: list(rendered.said)} if rendered is not None and rendered.said else {}
             active_message = message
             active_model = model
             alt_models = [model]
@@ -503,7 +507,7 @@ class SQLiteTranscriptStore:
                 messages.update()
                 .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
                 .values(context_seq=seq, content_json=json.dumps({**content, "model": active_model}), updated_at=utc_now_iso_z(timespec="microseconds"),
-                        **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
+                        **({"metadata_json": json.dumps({**meta, **({"carry_render": render} if render else {}), **said})} if render or said else {}))
             )
             return ContextEntry(
                 session_id, seq, "input", message_id, message=active_message,

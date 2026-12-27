@@ -3102,7 +3102,7 @@ _CLI_OMITTED_RUN_FIELDS = (
 #: ids, and copies of fields the Run prints at the top level.
 _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
     {
-        "message_number", "message_sender", "failed_message_number", "failed_message_target",
+        "message_number", "message_sender", "answers_words", "failed_message_number", "failed_message_target", "failed_message_words",
         "delivery_intent",
         "delivery_outcome",
         "delivered_reports",

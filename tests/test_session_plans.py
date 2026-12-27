@@ -147,7 +147,7 @@ def test_a_plan_that_waits_for_an_answer_is_never_lost(write):
     assert datetime.fromisoformat(ask['run_at']) == NOW + timedelta(days=7) and ask['patient'] and not both.get('patient')
     assert plans.shown(ask, zone=SHANGHAI) == f'"ask" after sesk8m4q2p7x/{number}'
     assert plans.shown(both, zone=SHANGHAI) == f'"both" 12-28 10:00 or after sesk8m4q2p7x/{number}'
-    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00; no answer came]'
+    assert plans.header(ask, came='no answer came', zone=SHANGHAI) == '[Next, written by you 12-27 11:00, no answer came]'
 
 
 @pytest.mark.parametrize('plan,why', [
@@ -317,7 +317,7 @@ def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write)
     answer.accept('dlv_answer')
     [ask] = write.standing().values()  # It comes now, as its own Task, with its own rights.
     assert datetime.fromisoformat(ask['run_at']) <= datetime.now(timezone.utc) and ask['of']['sub'] == 'm1'
-    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00; the answer came]'
+    assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00, the answer came]'
     assert answer.again('msg_merged') == [TELL]
 
 

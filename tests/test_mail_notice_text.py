@@ -66,8 +66,7 @@ def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:
     with_time = SimpleNamespace(include_time_info=True, include_user_info=True)
     now = datetime(2026, 12, 21, 3, 20, 0, tzinfo=timezone(timedelta(hours=8)))
     assert metadata.render(mail_notice_text(2), with_time, now=now) == (
-        "[Harness: Mail]\n"
-        "[Now: 2026-12-21 03:20:00 UTC+08:00]\n"
+        "[Harness: Mail, 2026-12-21 03:20 UTC+08:00]\n"
         "2 unread letters from other Avibes. `vibe inbox read` prints them."
     )
 

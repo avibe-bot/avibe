@@ -208,21 +208,24 @@ def _overtakes(conn: Connection, run) -> int:
     return len(seqs)
 
 
-def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
-    """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
-    from core.agent_input import _mention, _token, format_harness_time
+def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> dict[str, str]:
+    """What the line of an input says of each Run that comes late, or after newer ones: its time here, and how late.
+
+    A Task keeps its due time; a Watch or dispatch keeps its original Run time.
+    """
+    from core.agent_input import _mention, _token
     from storage.background import _parse_iso_instant
 
     now = datetime.now(timezone.utc)
     c = agent_runs.c
     scheduled = trigger == "scheduled"
     if scheduled:
-        rows = conn.execute(select(c.metadata_json, c.created_at).where(
+        rows = conn.execute(select(c.id, c.metadata_json, c.created_at).where(
             c.id.in_(run_ids), c.run_type == "scheduled", c.source_kind == "scheduler",
         ).order_by(c.created_at, c.id))
     else:
         if trigger not in ("watch", "agent_run") or not run_ids:
-            return []
+            return {}
         from storage.background_failure_notices import WATCH_HOOK_OUTCOME_EVENT, WATCH_HOOK_OUTCOME_METADATA_KEY
 
         sources = ("watch",) if trigger == "watch" else ("agent", "cli")
@@ -254,19 +257,20 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
                 written[row.id] = row
         except Exception:
             logging.getLogger(__name__).warning("Late timing lookup failed for Run=%s", run_ids[0])
-            return []
+            return {}
         # Delivery FIFO, not timestamp order. Only the same Run is a duplicate.
-        rows = ((written[key], written[key].created_at) for key in dict.fromkeys(run_ids) if key in written)
+        rows = ((key, written[key], written[key].created_at) for key in dict.fromkeys(run_ids) if key in written)
 
-    result = []
-    for metadata, created_at in rows:
+    result = {}
+    for run_id, metadata, created_at in rows:
         try:
             facts = json.loads(metadata) if scheduled else {}
             due = due_time(facts, created_at) if scheduled else _parse_iso_instant(created_at)
             if due is None:
                 continue
             delay = now - due
-            stamp = due.isoformat() if scheduled else format_harness_time(due.astimezone())
+            here = due.astimezone()
+            when = f"{'due' if scheduled else 'written'} {here:{'%H:%M' if here.date() == now.astimezone().date() else '%m-%d %H:%M'}}"
         except Exception:
             # A missing/legacy timestamp must never prevent dispatch.
             continue
@@ -279,14 +283,12 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
                         # A shadowed Bot handle must keep the Session address captured at admission.
                         saved = deliveries._json_object(metadata.metadata_json).get("message_sender")
                         sender = _token(saved) or _mention(_token(metadata.source_actor))
-                    result.append(f"Written {stamp}, before {count} newer {noun} from {sender} that you already have.")
+                    result[run_id] = f"{when}, before {count} newer {noun} from {sender} that you already have"
                     continue
             except Exception:
                 pass  # Missing evidence of an overtake must not hide a known delay.
         if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
-            prefix = "Scheduled for" if scheduled else "Written"
-            result.append(f"{prefix} {stamp}; delivered {elapsed} late: "
-                          "check that it still applies before acting.")
+            result[run_id] = f"{when}, {elapsed} late"
     return result

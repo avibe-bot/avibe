@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from core.agent_input import (
+    WRITE_BACK_HOW,
     HARNESS_SOURCE_FIELDS,
     AgentInputMetadata,
     harness_hint,
@@ -462,7 +463,7 @@ def test_numbered_headers_and_existing_labels_match_words(spec, expected_header)
 
 
 def test_merged_numbered_headers_keep_fields_and_report_hint():
-    for key in ("message_number", "answers", "message_sender", "failed_message_number", "failed_message_target"):
+    for key in ("message_number", "answers", "answers_words", "message_sender", "failed_message_number", "failed_message_target", "failed_message_words"):
         assert key in HARNESS_SOURCE_FIELDS
 
     first = {
@@ -479,20 +480,20 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     }
     kept = [{k: s[k] for k in HARNESS_SOURCE_FIELDS if s.get(k) is not None} for s in (first, second, third)]
     label = harness_label({"harness_sources": [harness_source(s) for s in kept]})
-    hint = harness_hint(kept[0], receiver="ses_target")
+    hints = [harness_hint(spec, receiver="ses_target") for spec in kept]
     now = datetime(2026, 12, 24, 1, 12, 0, tzinfo=timezone.utc)
-    rendered = AgentInputMetadata(harness_source=label, harness_hints=(hint,)).render(
+    rendered = AgentInputMetadata(
+        harness_source=label, harness_hints=tuple(filter(None, hints)),
+        harness_members=tuple((harness_source(spec), hint, "") for spec, hint in zip(kept, hints)),
+    ).render(
         "The build is done.", SimpleNamespace(include_time_info=True, include_user_info=False), now=now,
     )
     assert rendered.splitlines()[0] == (
-        "[Harness: message from product/50414; "
-        "message from sesr3l8q5w2n7/50415, answers your 50412; "
-        "message 50416 from the CLI]"
+        "[Harness: message from product/50414, write back when done; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412, write back when done; "
+        "message 50416 from the CLI, 2026-12-24 01:12 UTC+00:00]"
     )
-    assert rendered.splitlines()[1] == (
-        "[Write back with `vibe send product/50414 <<'MSG_END'` when the work is done, when you need a decision, "
-        "or when a problem changes the plan; not for progress.]"
-    )
+    assert rendered.splitlines()[1] == WRITE_BACK_HOW
 
 
 def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
