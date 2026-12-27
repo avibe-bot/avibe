@@ -28,6 +28,8 @@ export interface FriendRequestsViewProps {
   requests: readonly LetterIncomingRequest[];
   proposals: readonly LetterFriendProposal[];
   cannotCheck: boolean;
+  /** Letters come in from Avibes that are no friends too. Then an agreement decides what wakes a partner, not what comes in. */
+  strangersWrite?: boolean;
   /** True once at least one full friends read succeeded; when false and `error` is set, never say "none". */
   loaded?: boolean;
   loading?: boolean;
@@ -49,6 +51,7 @@ export function FriendRequestsView({
   requests,
   proposals,
   cannotCheck,
+  strangersWrite = false,
   loaded = true,
   loading = false,
   error = null,
@@ -91,7 +94,9 @@ export function FriendRequestsView({
             proposals: proposals.length,
           })
         : requests.length > 0
-          ? t('contacts.mailFriends.requests.subtitleIncomingOnly', { count: requests.length })
+          ? t(strangersWrite ? 'contacts.mailFriends.requests.subtitleIncomingWakes' : 'contacts.mailFriends.requests.subtitleIncomingOnly', {
+              count: requests.length,
+            })
           : t('contacts.mailFriends.requests.subtitleProposalsOnly', { count: proposals.length });
 
   const handleAgreeRequest = async (id: string) => {

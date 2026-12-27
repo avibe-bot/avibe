@@ -11007,6 +11007,7 @@
         "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
         "summaryPlain": "{{when}}，{{by}}",
         "waitingNote": "对方同意以后，两边才能写信。",
+        "waitingNoteWakes": "对方同意以后，两边来信都会叫醒伙伴。",
         "heldBackNote": "能核对之后会自动发出去。",
         "withdraw": "撤回申请",
         "withdrawing": "正在撤回…",
@@ -11037,6 +11038,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
         "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。你同意以后，它来信就叫醒伙伴。",
+        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。你同意以后，它来信就叫醒伙伴。",
         "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "staleChanged": "这条申请已经不在了。"

@@ -785,10 +785,9 @@ export function ContactsPage({
   });
   const quietRow = showQuietRow ? boxRow('quiet', quietState) : null;
   // Where this Avibe takes no strangers' letters, its server says so and the row is not there.
+  const strangersWrite = lettersEnabled && strangersState.loaded && strangersState.available;
   const strangersRow =
-    lettersEnabled &&
-    strangersState.loaded &&
-    strangersState.available &&
+    strangersWrite &&
     (strangersState.count > 0 ||
       (openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen))
       ? boxRow('strangers', strangersState)
@@ -974,6 +973,7 @@ export function ContactsPage({
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
+        strangersWrite={strangersWrite}
         loaded={friendsState.loaded}
         loading={friendsFirstLoadPending}
         error={friendsState.loadError ? t('contacts.mailFriends.requests.loadFailed') : null}
@@ -1153,6 +1153,7 @@ export function ContactsPage({
           pending={friendsState.isPending(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
+          strangersWrite={strangersWrite}
           now={now}
           resolveBotName={resolveBotName}
           onWithdraw={handleWithdrawSent}
