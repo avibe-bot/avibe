@@ -4,11 +4,12 @@
 // what can be done about the letter stands under that, before the words; then the words, framed as theirs.
 // Security: subject (optional, no subject is normal) and body are plain text inside a framed
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, Info, Paperclip, TriangleAlert } from 'lucide-react';
+import { ArrowRight, Check, Copy, Info, Paperclip, TriangleAlert } from 'lucide-react';
 
 import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
+import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import { formatBytes } from '@/lib/formatBytes';
 import { cn } from '@/lib/utils';
 
@@ -42,6 +43,9 @@ export interface LetterPaperProps {
 
 export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
   const { t } = useTranslation();
+  const copyFeedback = useCopyAddressFeedback();
+  const addressRef = useRef<HTMLElement | null>(null);
+  const copied = copyFeedback.copiedKey === address;
   const cleanSubject = sanitizeDisplayText(subject).trim();
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
   const moreLine = moreLabel ?? t('contacts.mailFriends.quiet.letter.more', { count: more });
@@ -116,7 +120,24 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
             {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
           </div>
           {/* Under the name its address; a writer known by the address alone has the reader on this line. */}
-          {called ? <bdi className="break-all font-mono text-xs text-muted">{address}</bdi> : <span className="text-sm">{reader}</span>}
+          {called ? (
+            // A tap on the address copies it, as on a card.
+            <button
+              type="button"
+              data-letter-address=""
+              aria-label={t(copied ? 'letters.mailbox.card.copiedAddressAria' : 'letters.mailbox.card.copyAddressAria', { address })}
+              onClick={() => void copyFeedback.copy(address, address, addressRef.current)}
+              className="inline-flex max-w-full items-center gap-1.5 self-start text-left text-xs text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <bdi ref={addressRef} className="min-w-0 break-all font-mono">{address}</bdi>
+              {copied ? <Check aria-hidden="true" className="size-3 shrink-0 text-mint-ink" /> : <Copy aria-hidden="true" className="size-3 shrink-0" />}
+            </button>
+          ) : (
+            <span className="text-sm">{reader}</span>
+          )}
+          {copyFeedback.selectFallback ? (
+            <span role="status" className="text-xs text-muted">{t('letters.mailbox.card.selectToCopy')}</span>
+          ) : null}
         </div>
       </div>
 

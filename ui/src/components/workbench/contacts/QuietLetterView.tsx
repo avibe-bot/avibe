@@ -387,7 +387,7 @@ export function QuietLetterView({
   };
 
   // What can be done about this letter stands in one place, under its head. The act he comes for is a plain
-  // button; the rare one (拉黑) is a quiet one at the row's end. What each does is said under the row.
+  // button; the rare one (拉黑) is a quiet one at the row's end.
   const fate = <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>;
   let actions: ReactNode = null;
   let foot: ReactNode = fate;
@@ -438,12 +438,16 @@ export function QuietLetterView({
         {actionError ? (
           <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
         ) : null}
-        <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
-          {outside && !onAddPerson ? null : (
-            <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
-          )}
-          {mayBlock ? <p>{t('contacts.mailFriends.strangers.blockHint')}</p> : null}
-        </div>
+      </div>
+    );
+    // One opens a letter to read it: what the acts do is said at the foot, with what happens if he does nothing.
+    foot = (
+      <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
+        {outside && !onAddPerson ? null : (
+          <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
+        )}
+        {mayBlock ? <p>{t('contacts.mailFriends.strangers.blockHint')}</p> : null}
+        <p>{autoDeleteLine}</p>
       </div>
     );
   } else if (isHandedOver) {

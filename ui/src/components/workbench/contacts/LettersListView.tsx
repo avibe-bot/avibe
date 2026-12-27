@@ -60,7 +60,8 @@ export type LettersTab = 'all' | 'strangers' | 'junk';
 
 export interface LettersListViewProps {
   tab: LettersTab;
-  /** `strangers: null`: this Avibe takes no strangers' letters, and the tab does not stand. */
+  /** `strangers: null`: this Avibe takes no strangers' letters, and the tab does not stand. The numbers
+   *  themselves are not shown. */
   counts: { strangers: number | null; junk: number } | null;
   onTab: (tab: LettersTab) => void;
   /** Opened from a card: only that one's letters. */
@@ -129,9 +130,9 @@ function LetterRowItem({
   // Today's words for how far it got, without their full stop: here they stand before the letter's own words.
   const stateWords = state !== null && (failed || pending) ? t(EXCHANGED_STATE_KEYS[state]).replace(/[。.]\s*$/, '') : null;
   const strange = tab === 'all' && !row.mine && (row.who.kind === 'stranger' || row.who.kind === 'address');
-  // Why it lies where it lies, in today's words. A warning (the address of somebody he knows without proof, a
-  // key that changed) stands in every list, in gold; in 垃圾箱 every row says why it is there.
-  const warns = !row.mine && (row.reason === 'outside_posing' || row.reason === 'new_key');
+  // Why it lies where it lies, in today's words. A warning (the address of somebody he knows, unproven or
+  // not checkable; a key that changed) stands in every list, in gold; in 垃圾箱 every row says why it is there.
+  const warns = !row.mine && (row.reason === 'outside_posing' || row.reason === 'outside_unchecked' || row.reason === 'new_key');
   const reasonWords =
     !row.mine && row.reason && (warns || tab === 'junk')
       ? t(senderReasonKey(row.reason), {
@@ -270,6 +271,9 @@ export function LettersListView({
       <div className={clsx('flex flex-col gap-5', detailOpen && 'md:grid md:grid-cols-2 md:items-start md:gap-10')}>
         <div className={clsx('flex min-w-0 flex-col gap-4', detailOpen && 'max-md:hidden')}>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Opened from a card, the tabs of everybody's letters say nothing about this one: only the chip
+                stands, and its × brings the tabs back. A tab shows no number: it would read as new letters. */}
+            {narrowed ? null : (
             <div
               role="tablist"
               aria-label={t('contacts.mail.title')}
@@ -277,7 +281,6 @@ export function LettersListView({
             >
               {TABS.filter((item) => item !== 'strangers' || !counts || counts.strangers !== null).map((item) => {
                 const active = tab === item;
-                const count = item === 'all' ? null : counts?.[item] ?? null;
                 return (
                   <button
                     key={item}
@@ -292,13 +295,11 @@ export function LettersListView({
                     )}
                   >
                     {t(LETTERS_TAB_KEYS[item])}
-                    {count !== null && count > 0 ? (
-                      <span className={clsx('ml-1 tabular-nums', active ? 'text-mint-ink/70' : 'text-muted/70')}>{count}</span>
-                    ) : null}
                   </button>
                 );
               })}
             </div>
+            )}
             {narrowed ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field py-1 pl-2.5 pr-1.5 text-xs font-medium text-foreground">
                 <Filter aria-hidden="true" className="size-3 shrink-0 text-muted" />
