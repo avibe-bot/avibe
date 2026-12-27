@@ -113,9 +113,10 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         )
         if run["source_kind"] == "callback":
             # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile. One
-            # notice stands for all of a Turn, also for those that are not linked to it yet.
+            # notice stands for all of a Turn, also for those that are not linked to it yet; and one that names no Turn, for
+            # inputs carried on until they were given up, for all that are linked to it.
             covered = agent_runs.alias("covered")
-            stands_for = [covered.c.id == run["parent_run_id"]]
+            stands_for = [covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"]]
             if turn := run["callback_terminal_turn_id"]:  # What ``enqueue_callback_run`` knows the others of this Turn by.
                 stands_for.append(_json_fact(covered.c.metadata_json, "turn_id") == turn)
             reverse = reverse.where(exists(select(covered.c.id).where(covered.c.id == session_delegations.c.run_id, or_(*stands_for))))
