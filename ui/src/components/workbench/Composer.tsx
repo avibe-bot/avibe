@@ -952,6 +952,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       showToast(t(workbenchUploadErrorTranslationKey(error)), 'error');
     }
   }, [showToast, t]);
+  const uploadOneRef = useLatestRef(uploadOne);
 
   const onDraftChangeRef = useLatestRef(onDraftChange);
   const attachmentsRef = useLatestRef(attachments);
@@ -1014,7 +1015,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         const worker = async () => {
           let next = queue.shift();
           while (next) {
-            await uploadOne(next.file, next.localId, sessionId);
+            await uploadOneRef.current(next.file, next.localId, sessionId);
             next = queue.shift();
           }
         };
@@ -1024,7 +1025,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       setAttachments(restored);
     }
     attachmentsHydratedRef.current = true;
-  }, [attachmentsRef, homeVoiceKey, sessionId, uploadOne]);
+  }, [attachmentsRef, homeVoiceKey, sessionId, uploadOneRef]);
 
   useEffect(() => {
     setRealtimeAnnouncement('');

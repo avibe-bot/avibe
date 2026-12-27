@@ -25,8 +25,8 @@ vi.hoisted(() => {
 
 import '@/i18n';
 import i18n from '@/i18n';
-import { ApiProvider, type ApiContextType, type WorkbenchSession } from '@/context/ApiContext';
-import { ApiContext, useApi } from '@/context/apiContextInstance';
+import { ApiProvider, useApi, type ApiContextType, type WorkbenchSession } from '@/context/ApiContext';
+import { ApiContext } from '@/context/apiContextInstance';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
 import { DockProvider } from '@/context/DockProvider';
@@ -533,6 +533,12 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           { status: 202, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
 
@@ -628,6 +634,12 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
 
@@ -701,6 +713,12 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
 
@@ -728,19 +746,28 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
 
     let capturedApi: ApiContextType | null = null;
-    function CaptureApi() {
-      capturedApi = useApi();
+    function CaptureApi({ onReady }: { onReady: (api: ApiContextType) => void }) {
+      const api = useApi();
+      React.useEffect(() => {
+        onReady(api);
+      }, [api, onReady]);
       return null;
     }
 
     render(
       <ToastProvider>
         <ApiProvider>
-          <CaptureApi />
+          <CaptureApi onReady={(api) => { capturedApi = api; }} />
         </ApiProvider>
       </ToastProvider>,
     );
@@ -800,6 +827,12 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
@@ -879,6 +912,12 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;

@@ -476,7 +476,7 @@ export const ChatPage: React.FC = () => {
     if (!isPendingCreate || !pendingTopic?.projectId || pendingTopic.partner !== null) return null;
     const projects = getProjectsTree()?.projects;
     return projects?.find((p) => p.id === pendingTopic.projectId)?.default_agent ?? null;
-  }, [getProjectsTree, isPendingCreate, pendingTopic?.partner, pendingTopic?.projectId]);
+  }, [getProjectsTree, isPendingCreate, pendingTopic]);
   const pendingDefaultAgent = useMemo(() => {
     if (!isPendingCreate || pendingTopic?.partner) return null;
     const botAgents = liveBotAgentNames({ bots, listed: botsListed });
@@ -490,7 +490,7 @@ export const ChatPage: React.FC = () => {
       if (def) return def;
     }
     return selectable[0] ?? null;
-  }, [agents, bots, botsListed, defaultAgentName, isPendingCreate, pendingProjectDefault?.agent_name, pendingTopic?.partner]);
+  }, [agents, bots, botsListed, defaultAgentName, isPendingCreate, pendingProjectDefault, pendingTopic]);
   const optimisticPendingSession = useMemo<WorkbenchSession | null>(() => {
     if (!isPendingCreate || !pendingTopic || !sessionId) return null;
     const now = new Date().toISOString();
@@ -5330,7 +5330,7 @@ export const ChatPage: React.FC = () => {
         if (readPendingTopic(pendingId)?.legacyUncertain) {
           return false;
         }
-        setPendingTopicSending(pendingId, true);
+        setPendingTopicSending(pendingId, true, text);
         const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
         if (!created) {
           setPendingTopicSending(pendingId, false);
@@ -5351,7 +5351,33 @@ export const ChatPage: React.FC = () => {
             if (patched) adoptedRow = patched;
           } catch (err) {
             setError(errorMessage(err) ?? String(err));
+            // Adopt the created session without re-queuing the rejected route PATCH so the
+            // ordinary adoption effect never retries it, while keeping words & attachments intact.
+            if (text.trim().length > 0) {
+              api.cacheSessionDraft(created.id, text);
+              void api.setSessionDraft(created.id, text).catch(() => undefined);
+            }
+            const readyDrafts: SessionDraftAttachment[] = (uploadedAttachments ?? [])
+              .filter((item) => item.token && item.url)
+              .map((item) => ({
+                token: item.token,
+                name: item.name,
+                mime: item.mime,
+                size: item.size,
+                kind: item.kind,
+                url: item.url,
+                ...(typeof item.width === 'number' ? { width: item.width } : {}),
+                ...(typeof item.height === 'number' ? { height: item.height } : {}),
+              }));
+            if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(created.id).length === 0) {
+              sessionDraftAttachmentsCache.write(created.id, readyDrafts);
+            }
+            editedSessionIdRef.current = created.id;
+            markPendingTopicAdopted(pendingId, created);
             setPendingTopicSending(pendingId, false);
+            if (sessionIdRef.current === pendingId) {
+              navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+            }
             return false;
           }
         }

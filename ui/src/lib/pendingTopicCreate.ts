@@ -318,7 +318,10 @@ export function updatePendingTopicDraft(pendingId: string, text: string): void {
   if (!entry) return;
   entry.draftText = text;
   // Persist every edit immediately so a hard page reload mid-create or after a failure never loses words.
-  savePendingDraftForRecovery(entry.partner, entry.projectId, text);
+  // While an optimistic submission is in flight, ignore blank clears so the submitted words stay durable.
+  if (!entry.sending || text.trim().length > 0) {
+    savePendingDraftForRecovery(entry.partner, entry.projectId, text);
+  }
 }
 
 export function updatePendingTopicStagedFiles(pendingId: string, hasFiles: boolean): void {
@@ -341,10 +344,17 @@ export function updatePendingTopicRoute(pendingId: string, changes: Partial<Work
   notify();
 }
 
-export function setPendingTopicSending(pendingId: string, sending: boolean): void {
+export function setPendingTopicSending(
+  pendingId: string,
+  sending: boolean,
+  submittedText?: string,
+): void {
   const entry = entries.get(pendingId);
   if (!entry) return;
   entry.sending = sending;
+  if (sending && submittedText && submittedText.trim().length > 0) {
+    savePendingDraftForRecovery(entry.partner, entry.projectId, submittedText);
+  }
   notify();
 }
 
