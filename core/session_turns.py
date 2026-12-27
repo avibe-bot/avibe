@@ -11205,7 +11205,8 @@ class SessionTurnManager:
                 handle = bot_handle_for_session_id(person)
                 if handle:
                     # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
-                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle})
+                    # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.
+                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         except Exception:
             logger.exception("accepted Delivery publish failed for %s", delivery_id)
 

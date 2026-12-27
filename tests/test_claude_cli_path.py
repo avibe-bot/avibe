@@ -251,6 +251,7 @@ async def test_claude_custom_agent_prompt_preserves_claude_code_preset(
     assert isinstance(result, dict)
     assert result["type"] == "preset"
     assert result["preset"] == "claude_code"
+    assert result["snapshot"] is False  # Changed instructions reach a chat that exists.
     assert "Focus on security boundaries." in result["append"]
 
 

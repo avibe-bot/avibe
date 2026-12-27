@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
+from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
 from storage.state_switches import enabled_switches
@@ -18,7 +19,7 @@ _SLIP = 'experimental.closing_slip'
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
 #: Each of the other backends has a key of its own until it has been tried with its real program. One that is not here has
 #: no shell of ours, or takes its prompt only once, and keeps its final message.
-OTHER_BACKENDS = ('claude', 'codex', 'opencode', 'antigravity')
+OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
 
 
