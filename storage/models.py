@@ -242,7 +242,8 @@ agent_sessions = Table(
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("last_active_at", String, nullable=True),
-    Column("marked_unread_at", String, nullable=True),
+    # Opt in explicitly: legacy readers of select(agent_sessions) also run on pre-0153 databases.
+    Column("marked_unread_at", String, _omit_from_statements=True),
     Index("ix_agent_sessions_marked", "marked_unread_at", "id", "scope_id", "status", "visibility",
           sqlite_where=text("marked_unread_at IS NOT NULL")),
     # A thread is ONE session per (scope, anchor). The invariant shipped in the

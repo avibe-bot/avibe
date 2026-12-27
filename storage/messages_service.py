@@ -2206,13 +2206,14 @@ def unread_counts(
     ``unread_counts_by_session`` and its category/global totals.
     """
 
-    return unread_summary(conn, platform=platform, scope_ids=scope_ids, hidden_session_ids=hidden_session_ids)[0]
+    return unread_summary(conn, platform=platform, scope_ids=scope_ids, hidden_session_ids=hidden_session_ids, scope_only=True)[0]
 
 
 def _marks(*columns, topics, hidden):
     c = agent_sessions.c
-    return select(*columns).where(c.marked_unread_at.is_not(None), c.status != "archived",
-                                  c.visibility.in_(_visibilities(topics)), c.id.not_in(hidden))
+    # Do not let the visibility index turn sparse reminders into a walk of every foreground chat.
+    return select(*columns).where(c.marked_unread_at.is_not(None), c.status != "archived", c.id.not_in(hidden),
+                                  literal_column('+agent_sessions.visibility').in_(_visibilities(topics)))
 
 
 def unread_counts_by_session(
@@ -2311,6 +2312,7 @@ def unread_summary(
     conn: Connection,
     *,
     marked_unread: list[str] | None = None,
+    scope_only: bool = False,
     topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
@@ -2349,6 +2351,8 @@ def unread_summary(
         else ()
     )
     catalog_group_cols = _unread_scope_group_cols(platform)
+    if scope_only:
+        hidden_filters += (messages.c.scope_id.is_not(None),)
 
     arms = [
         select(
@@ -2362,7 +2366,7 @@ def unread_summary(
         .having(_session_not_excluded(topics))
         for predicate in _unread_catalog_predicates()
     ]
-    workspace_predicate = _workspace_notice_unread_predicate()
+    workspace_predicate = None if scope_only else _workspace_notice_unread_predicate()
     special = [_bot_ending_predicate()] if workspace_predicate is not None else []
     for predicate in special:
         arms.append(
@@ -3054,8 +3058,16 @@ def get_inbox_session(
     payloads."""
     from storage import topic_list_setting
     topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
-    rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1,
-                               authorization_context=authorization_context, include_sentence=include_sentence)["sessions"]
+    options = dict(platform=platform, topics=topics, only_session=session_id, limit=1,
+                   authorization_context=authorization_context, include_sentence=include_sentence)
+    try:
+        rows = list_inbox_sessions(conn, **options)["sessions"]
+    except DatabaseError as exc:
+        # A delivery on a pre-cut registry must still commit. Such registries have no reminders.
+        if str(exc.orig) != "no such column: agent_sessions.marked_unread_at":
+            raise
+        real = unread_counts_by_session(conn, platform=platform, topics=topics, only_session=session_id)
+        rows = list_inbox_sessions(conn, **options, unread_by_session=real)["sessions"]
     return rows[0] if rows else None
 
 
@@ -3066,10 +3078,6 @@ def mark_session_unread(conn: Connection, session_id: str, *, topics: bool) -> i
         c.id == session_id, c.marked_unread_at.is_(None), c.status != "archived",
         c.visibility.in_(_visibilities(topics)), _latest_message_value(c.id, "avibe").is_not(None),
     ).values(marked_unread_at=_utc_now_iso())).rowcount
-
-
-def _marked(conn, session_id):
-    return conn.scalar(select(agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == session_id)) is not None
 
 
 def _mark_session_read_filters(
@@ -3126,7 +3134,7 @@ def has_unread_for_mark_read(
     row = conn.execute(
         select(literal(1)).select_from(messages).where(*filters).limit(1)
     ).first()
-    return row is not None or _marked(conn, session_id)
+    return row is not None or conn.scalar(select(agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == session_id)) is not None
 
 
 _MARK_READ_BATCH_SIZE = 500
@@ -3169,7 +3177,7 @@ def mark_session_read(
         total += updated
         if len(ids) < _MARK_READ_BATCH_SIZE or updated == 0:
             break
-    if _marked(conn, session_id):
+    if conn.scalar(select(agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == session_id)) is not None:
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(marked_unread_at=None))
         return max(1, total)
     return total

@@ -188,7 +188,7 @@ def test_reserve_forked_session_copies_row_and_applies_overrides(tmp_path: Path)
     try:
         with engine.connect() as conn:
             row = conn.execute(
-                select(agent_sessions).where(agent_sessions.c.id == result.session_id)
+                select(agent_sessions, agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == result.session_id)
             ).mappings().one()
             assert row["marked_unread_at"] is None
     finally:
