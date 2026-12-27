@@ -15,7 +15,7 @@ import { useIsDesktop } from './useIsDesktop';
  * This is a per-person, per-device view preference — the same tier as the theme
  * — so it lives in localStorage rather than in instance config, where one
  * member's choice would re-lay out every other member's window. Storage
- * conventions mirror agentsViewMemory: versioned `avibe.*` key, injectable
+ * conventions as everywhere: versioned `avibe.*` key, injectable
  * storage for tests, best-effort try/catch so blocked storage degrades to the
  * default instead of throwing.
  */

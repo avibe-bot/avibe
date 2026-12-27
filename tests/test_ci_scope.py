@@ -417,6 +417,7 @@ def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_mast
     dispatch = dict.fromkeys(LINUX, "run")
     fast_needs = {name: {"result": "success"} for name in LINUX}
     fast_needs["ui-browser-targeted"] = {"result": "skipped"}
+    fast_needs["desktop-clippy"] = {"result": "skipped"}
     fast_needs["changes"] = {
         "result": "success",
         "outputs": {
@@ -430,6 +431,7 @@ def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_mast
             "ui_test_selected_files": "[]",
             "ui_browser_targeted_mode": "skip",
             "ui_browser_targeted_specs": "[]",
+            "desktop_clippy": "skip",
         },
     }
     verify("fast-gate", fast_needs)
@@ -457,6 +459,7 @@ def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_ga
         "desktop-cache-maintenance",
         "publish-python-tia-map",
         "ui-browser-targeted",
+        "desktop-clippy",
     } | FAST | PR_TESTS | HEAVY | GATES.keys()
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
@@ -1138,6 +1141,7 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     needs = {name: {'result': 'success'} for name in jobs}
     if gate == 'fast-gate':
         needs['ui-browser-targeted'] = {'result': 'skipped'}
+        needs['desktop-clippy'] = {'result': 'skipped'}
     if gate == 'sensitive-proof':
         needs.update({name: {'result': 'skipped'} for name in GATES})
     needs['changes'] = {
@@ -1153,6 +1157,7 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             'ui_test_selected_files': '[]',
             'ui_browser_targeted_mode': 'skip',
             'ui_browser_targeted_specs': '[]',
+            'desktop_clippy': 'skip',
             'macos_native_checks': json.dumps({'lifecycle': 'skip', 'web_fetch': 'skip', 'installer': 'run'}),
             'macos_native_targets': json.dumps(['macos-15']),
         },
@@ -1535,6 +1540,7 @@ def test_w3_pr_4513_docs_only_preserves_skip_under_portfolio_and_real_required_g
     # Real fast-gate accepts a verified docs-only skip and rejects any failure, forged skip, or non-PR mode.
     fast_needs = {job: {"result": "skipped"} for job in LINUX}
     fast_needs["ui-browser-targeted"] = {"result": "skipped"}
+    fast_needs["desktop-clippy"] = {"result": "skipped"}
     fast_needs["changes"] = {"result": "success", "outputs": outputs}
     verify("fast-gate", fast_needs)
 
@@ -2863,6 +2869,7 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
     ui_dispatch = {job: ("run" if job in {"ui-checks", "ui-tests", "build-linux-artifacts"} else "skip") for job in FAST | PR_TESTS | HEAVY}
     ui_needs = {job: {"result": "success" if ui_dispatch[job] == "run" else "skipped"} for job in LINUX}
     ui_needs["ui-browser-targeted"] = {"result": "skipped"}
+    ui_needs["desktop-clippy"] = {"result": "skipped"}
     ui_needs["changes"] = {
         "result": "success",
         "outputs": {
@@ -2871,6 +2878,7 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
             "dispatch_jobs": json.dumps(ui_dispatch),
             "ui_browser_targeted_mode": "skip",
             "ui_browser_targeted_specs": "[]",
+            "desktop_clippy": "skip",
         },
     }
     verify("fast-gate", ui_needs)
@@ -2878,6 +2886,7 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
     all_skip = dict.fromkeys(FAST | PR_TESTS | HEAVY, "skip")
     forged_needs = {job: {"result": "skipped"} for job in LINUX}
     forged_needs["ui-browser-targeted"] = {"result": "skipped"}
+    forged_needs["desktop-clippy"] = {"result": "skipped"}
     forged_needs["changes"] = {
         "result": "success",
         "outputs": {
@@ -2886,6 +2895,7 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
             "dispatch_jobs": json.dumps(all_skip),
             "ui_browser_targeted_mode": "skip",
             "ui_browser_targeted_specs": "[]",
+            "desktop_clippy": "skip",
         },
     }
     with pytest.raises(ValueError, match="at least one producer"):
@@ -3398,4 +3408,70 @@ def test_windows_startup_preload_paths_dispatch_windows_control_ipc_and_run_guar
     main_groups, main_jobs = selected(scope("main.py"))
     assert "windows-startup-preload" in main_groups
     assert "windows-control-ipc" in main_jobs
+
+
+def test_desktop_clippy_routes_only_for_desktop_rust_and_gates_fast_gate():
+    """PR desktop Clippy runs only for desktop Rust/Cargo edits and is fail-closed in fast-gate."""
+    from scripts.ci_fast_pr import LINUX, verify
+    from scripts.ci_scope import desktop_clippy_route, is_desktop_rust_path
+
+    for rust_path in (
+        "desktop/runtime-host/src/private_runtime.rs",
+        "desktop/src-tauri/build.rs",
+        "desktop/Cargo.toml",
+        "desktop/Cargo.lock",
+        "desktop/runtime-host/Cargo.toml",
+        "desktop/rustfmt.toml",
+    ):
+        assert is_desktop_rust_path(rust_path), rust_path
+        assert desktop_clippy_route("PR", scope(rust_path)) == "run", rust_path
+
+    for non_rust_path in (
+        "desktop/src/main.ts",
+        "desktop/README.md",
+        "desktop/package-lock.json",
+        "vibe/cli_paths.py",
+        ".github/workflows/lint.yml",
+        "docs/README.md",
+    ):
+        assert not is_desktop_rust_path(non_rust_path), non_rust_path
+        assert desktop_clippy_route("PR", scope(non_rust_path)) == "skip", non_rust_path
+
+    # Non-PR modes and docs-only PRs skip; unroutable PRs fail closed to run.
+    assert desktop_clippy_route("MASTER_FULL", None) == "skip"
+    assert desktop_clippy_route("MG_THIN", scope("desktop/Cargo.lock")) == "skip"
+    assert desktop_clippy_route("PR", scope("docs/guide.md"), docs_only=True) == "skip"
+    assert desktop_clippy_route("PR", scope()._replace(routable=False)) == "run"
+
+    # fast-gate enforces desktop-clippy disposition fail-closed.
+    dispatch = dict.fromkeys(LINUX, "run")
+    base_needs = {name: {"result": "success"} for name in LINUX}
+    base_needs["ui-browser-targeted"] = {"result": "skipped"}
+    base_needs["changes"] = {
+        "result": "success",
+        "outputs": {
+            "mode": "PR",
+            "portfolio": "true",
+            "dispatch_jobs": json.dumps(dispatch),
+            "unit_shards": json.dumps(unit_shards(True)),
+            "unit_total": json.dumps([len(unit_shards(True))]),
+            "unit_python": json.dumps(unit_python_versions("PR")),
+            "ui_test_mode": "full",
+            "ui_test_shards": json.dumps(ui_test_shards(True, mode="PR")),
+            "ui_test_selected_files": "[]",
+            "ui_browser_targeted_mode": "skip",
+            "ui_browser_targeted_specs": "[]",
+            "desktop_clippy": "run",
+        },
+    }
+    verify("fast-gate", {**base_needs, "desktop-clippy": {"result": "success"}})
+    for bad in ("failure", "cancelled", "skipped", ""):
+        with pytest.raises(ValueError, match="desktop-clippy"):
+            verify("fast-gate", {**base_needs, "desktop-clippy": {"result": bad}})
+    skip_needs = copy.deepcopy(base_needs)
+    skip_needs["changes"]["outputs"]["desktop_clippy"] = "skip"
+    verify("fast-gate", {**skip_needs, "desktop-clippy": {"result": "skipped"}})
+    with pytest.raises(ValueError, match="desktop-clippy"):
+        verify("fast-gate", {**skip_needs, "desktop-clippy": {"result": "success"}})
+
     assert make_plan("PR", scope("main.py"))["jobs"]["windows-control-ipc"] == "run"

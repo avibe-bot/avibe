@@ -151,7 +151,7 @@
         "endGone": "该对话已不在运行。"
       }
     },
-    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从 Agent 列表中消失，但已有对话和自动化仍会使用已保存的配置。"
+    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从「Agent 模板」里消失，但已有对话和自动化仍会使用已保存的配置。"
   },
   "projectSettings": {
     "description": "设置该项目的工作目录，以及在该项目下新建话题默认使用的 Agent。",

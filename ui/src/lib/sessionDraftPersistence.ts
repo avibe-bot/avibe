@@ -583,6 +583,9 @@ export class SessionDraftPersistence {
         current.pending = null;
         current.pendingRevision = null;
         current.dirty = false;
+        // As the instance holds it, which may name a quote more exactly or without it: a read still on its way is
+        // answered with this.
+        current.text = server.text;
         current.conflict = false;
         current.rebaseOnConflict = false;
         current.rebaseOnConflictServerText = undefined;

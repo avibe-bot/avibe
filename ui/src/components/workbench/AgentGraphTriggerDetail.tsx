@@ -53,7 +53,7 @@ interface AgentGraphTriggerDetailProps {
 // schedule/next-run (task) or command/runtime (watch), the sessions it fired,
 // recent trigger runs, and an in-place enable/disable toggle — a watch's toggle
 // IS its pause/resume. Everything reuses the existing harness API client methods;
-// "Open in Harness" survives as a secondary exit.
+// "Open in Timers & waits" survives as a secondary exit.
 export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = ({
   trigger,
   edges,

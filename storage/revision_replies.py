@@ -224,6 +224,7 @@ def member_keys(rows):
 def execution_facts(conn, sid, members, *, user_id=None):
     """Join only the admitted members, not a Session's changing latest reply."""
     from core.revision_reply_lines import first_line_quote
+    from storage.room_numbers import number_for
 
     result = []
     for i, did in enumerate(members, 1):
@@ -235,7 +236,7 @@ def execution_facts(conn, sid, members, *, user_id=None):
                 continue
             mid = row['answered_message_id'] or row['message_id']
             r, k = row['answered_revision'], row['newer_revision']
-            fact = dict(id=mid, sent=row['submitted_at'], i=i, n=len(members), revised=(row['frozen_revision'] or 0) > 1)
+            fact = dict(id=str(number_for(conn, sid, mid) or mid), sent=row['submitted_at'], i=i, n=len(members), revised=(row['frozen_revision'] or 0) > 1)
             if r:
                 held = _snapshot(conn, sid, mid, r)
                 if not held:

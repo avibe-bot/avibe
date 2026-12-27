@@ -124,7 +124,7 @@ function withoutWithdrawnQuotes(current: WorkbenchMessage[], source: WorkbenchMe
   const quotes = (row: WorkbenchMessage) => row.quote?.message_id === source.id && row.quote.state === 'ok';
   if (!current.some(quotes)) return current;
   return current.map((row) => (
-    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, kind: undefined, name: undefined } } : row
+    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, shown: undefined, sentences: undefined, kind: undefined, name: undefined } } : row
   ));
 }
 

@@ -63,9 +63,11 @@ export interface ComposeProps {
   sendsNow?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
+  /** The quote that goes with the next message. */
+  above?: React.ReactNode;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -89,6 +91,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         readVoiceContext={readVoiceContext}
         readHeldRevision={readHeldRevision}
         layout="stacked"
+        above={above}
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +
         // placeholder props rather than swapping in a notice bar. ``busy`` is NOT

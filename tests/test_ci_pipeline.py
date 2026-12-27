@@ -2313,8 +2313,9 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
         for sub, args, _ in (_split_cargo_args(cmd) for cmd in cu_cmds)
     )
 
-    # Nightly workflow owns full-target Clippy (including all examples) on both
-    # macOS and Windows, is staggered on schedule, and is actionlint-guarded.
+    # Shared reusable desktop-clippy workflow owns full-target Clippy (including
+    # all examples) on both macOS and Windows; nightly and PR lint both call it.
+    assert "desktop-clippy.yml" in WORKFLOW_NAMES
     assert "desktop-shell-nightly.yml" in WORKFLOW_NAMES
     nightly = yaml.safe_load(
         (ROOT / ".github/workflows/desktop-shell-nightly.yml").read_text(encoding="utf-8")
@@ -2324,8 +2325,21 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     assert "workflow_dispatch" in triggers
     assert nightly["permissions"] == {"contents": "read"}
     assert nightly["concurrency"] == {"group": "desktop-shell-nightly", "cancel-in-progress": False}
+    assert nightly["jobs"]["clippy"]["uses"] == "./.github/workflows/desktop-clippy.yml"
 
-    clippy_job = nightly["jobs"]["clippy"]
+    lint_jobs = _jobs()
+    assert lint_jobs["desktop-clippy"]["uses"] == "./.github/workflows/desktop-clippy.yml"
+    assert "desktop-clippy" in lint_jobs["fast-gate"]["needs"]
+    assert "desktop-clippy" not in lint_jobs["master-full-backstop"]["needs"]
+
+    shared = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop-clippy.yml").read_text(encoding="utf-8")
+    )
+    shared_triggers = shared.get(True) or shared.get("on") or {}
+    assert "workflow_call" in shared_triggers
+    assert shared["permissions"] == {"contents": "read"}
+
+    clippy_job = shared["jobs"]["clippy"]
     assert clippy_job["strategy"]["fail-fast"] is False
     oses = {entry["os"]: entry for entry in clippy_job["strategy"]["matrix"]["include"]}
     assert set(oses) == {"macos-26", "windows-latest"}

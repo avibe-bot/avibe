@@ -735,6 +735,12 @@
     "doctor": "Doctor",
     "inbox": "Inbox",
     "capabilities": "Capabilities",
+    "abilities": {
+      "intelligence": "Intelligence",
+      "contacts": "Contacts",
+      "skills": "Skills",
+      "vaults": "Vaults"
+    },
     "more": "More",
     "apps": "Apps",
     "workbench": "Workbench",
@@ -4003,13 +4009,13 @@
         "ownedPointerFile": "From an instruction file — view-only here. Edit the file. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerSkills": "Catalog of installed skills — view-only here. Install or turn off skills on the Skills page. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerMcp": "Catalog of MCP servers — view-only here. Add or remove servers in MCP settings. This session updates after about half an hour of no activity, or when the conversation is condensed.",
-        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in Agent settings; changes apply on the next turn.",
+        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in its settings under Intelligence; changes apply on the next turn.",
         "copyPath": "Copy path",
         "pathCopied": "Copied",
         "openFile": "Open file",
         "openSkillsPage": "Open Skills",
         "openMcpPage": "Open MCP settings",
-        "openAgentsPage": "Open Agent settings",
+        "openAgentsPage": "Open Intelligence",
         "insertTitle": "Add message",
         "insertDraftEmpty": "Type message text to insert…",
         "insertAfterHeading": "Insert after \"{{label}}\"",
@@ -5052,7 +5058,7 @@
           "ask": "Draw this week’s project progress as a page"
         },
         "tasks": {
-          "title": "Tasks and Watches",
+          "title": "Timers & waits",
           "why": "Run on a schedule, or when something happens.",
           "ask": "Every morning at 9, summarize yesterday’s progress across the projects for me"
         },
@@ -5173,7 +5179,7 @@
     "sessionFork": "Fork session",
     "sessionForkUnavailable": "This session has no native agent session to fork yet.",
     "sessionHideToBackground": "Hide to background",
-    "sessionHiddenToast": "Hidden to background · Find it in Agents → Runs",
+    "sessionHiddenToast": "Hidden to background · Find it under Intelligence, Running",
     "sessionShowInForeground": "Show in foreground",
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
@@ -5232,11 +5238,7 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "New chat"
     },
     "search": {
       "roleYou": "You",
@@ -6249,8 +6251,8 @@
     "remoteReadOnly": "Read-only",
     "remoteReadOnlyHint": "This resource is read-only in remote mode.",
     "tabs": {
-      "definitions": "Definitions",
-      "running": "Runs"
+      "definitions": "Templates",
+      "running": "Running"
     },
     "onboarding": {
       "title": "Organization access",
@@ -6314,7 +6316,9 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions"
+        "showBackground": "Show background sessions",
+        "fromPartner": "Started by {{name}}",
+        "clearFrom": "Show all"
       },
       "window": {
         "1h": "Last 1h",
@@ -6346,7 +6350,7 @@
         "watchActiveLabel": "Watching",
         "enabledToast": "Enabled",
         "disabledToast": "Disabled",
-        "openInHarness": "Open in Harness",
+        "openInHarness": "Open in Timers & waits",
         "toggleFailed": "Couldn't update — try again."
       },
       "search": {
@@ -6395,7 +6399,7 @@
           "skipped": "callback skipped"
         },
         "runsTitle": "Runs · this session",
-        "viewAllInHarness": "View all in Harness",
+        "viewAllInHarness": "View the full run history",
         "openChat": "Open chat · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
@@ -6425,7 +6429,7 @@
     "empty": "No agents yet. Create one to start a conversation.",
     "selectPrompt": "Select an agent to view its configuration.",
     "makeDefault": "Make default",
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing sessions and automations keep their saved configuration.",
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
       "on": "On",
@@ -6497,7 +6501,7 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "body": "Its conversation and memory are kept, and it returns to the Agent templates. Make it a Bot again to pick up where you left off.",
       "stops": {
         "waits_one": "The {{count}} Task or Watch it set stops",
         "waits_other": "The {{count}} Tasks and Watches it set stop",
@@ -6549,7 +6553,7 @@
       "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
-      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
+      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one first under Intelligence, Agent templates.",
       "pickAgent": "Choose an Agent.",
       "create": "Add Bot",
       "set": "Set as Bot",
@@ -6790,7 +6794,7 @@
   },
   "harness": {
     "title": "Harness",
-    "subtitle": "Scheduled tasks, watches, and the run history of both.",
+    "subtitle": "Timers, waits, and the record of every run.",
     "create": "Create",
     "searchPlaceholder": "Search…",
     "searchRunsPlaceholder": "Search runs…",
@@ -6846,9 +6850,9 @@
     "unknownSchedule": "unknown schedule",
     "pageLabel": "page {{page}}",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "Timers",
+      "watches": "Waits",
+      "runs": "Run history"
     },
     "detail": {
       "schedule": "Schedule",
@@ -6873,7 +6877,7 @@
       "session": "Session",
       "sessionPolicy": "Session mode",
       "delivery": "Delivery",
-      "openInAgents": "Open in Agents",
+      "openInAgents": "Open in Agent templates",
       "agentInherit": "Inherits default agent",
       "sessionNone": "No bound session",
       "sessionDeleted": "Session deleted",
@@ -7038,6 +7042,7 @@
       "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
     },
     "runsRow": "Run history",
+    "emptyWaiting": "Nothing is waiting right now.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7212,7 +7217,7 @@
     },
     "titlePlaceholder": "Session title",
     "pickAgent": "Pick an agent",
-    "noAgents": "No enabled agents. Create one on the Agents page.",
+    "noAgents": "No enabled agents. Create one under Intelligence, Agent templates.",
     "modelPlaceholder": "Model override",
     "changesPersist": "changes apply on the next reply",
     "sessionOverrideHint": "New sessions inherit the project's defaults; changes here apply immediately and only to this session.",
@@ -7338,7 +7343,8 @@
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
-      "back": "Back to where you were"
+      "back": "Back to where you were",
+      "drop": "Remove the quote"
     },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
@@ -7575,8 +7581,8 @@
       "running": "Background tasks · {{count}}",
       "delivering": "Delivering background output · {{count}}",
       "toggle": "Toggle background tasks",
-      "manageInHarness": "Manage in Harness",
-      "openHarness": "Open in Harness · {{kind}}",
+      "manageInHarness": "Manage in Timers & waits",
+      "openHarness": "Open · {{kind}}",
       "status": {
         "running": "Running"
       },
