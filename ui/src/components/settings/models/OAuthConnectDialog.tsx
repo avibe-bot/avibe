@@ -48,6 +48,7 @@ import {
   PASTE_REJECTED_KEY,
   SUBMISSION_REJECTED_FAILURE,
   callbackValueCarriesResult,
+  oauthCredentialStorageFailureKey,
   oauthFailureKey,
   oauthStartFailureKey,
   pasteRejectedKey,
@@ -436,7 +437,7 @@ export const OAuthConnectDialog: React.FC<{
               transition({ kind: 'reset' });
               const step = transition({
                 kind: 'error',
-                errorKey: oauthFailureKey(failure?.code, journey),
+                errorKey: oauthFailureKey(failure?.code, journey, failure?.detail),
                 failureClass,
               });
               rowsBehindAreStale(failure, failureLanded(step.action));
@@ -487,7 +488,7 @@ export const OAuthConnectDialog: React.FC<{
         // owed whatever it answers.
         const step = transition({
           kind: 'error',
-          errorKey: oauthFailureKey(failure?.code, journey),
+          errorKey: oauthFailureKey(failure?.code, journey, failure?.detail),
           failureClass,
         });
         rowsBehindAreStale(failure, failureLanded(step.action));
@@ -581,7 +582,7 @@ export const OAuthConnectDialog: React.FC<{
         // position moves.
         const step = transition({
           kind: 'error',
-          errorKey: isReauth ? 'settings.models.oauth.error.start' : oauthStartFailureKey(failure?.detail ?? failure?.code),
+          errorKey: oauthCredentialStorageFailureKey(failure?.detail) ?? (isReauth ? 'settings.models.oauth.error.start' : oauthStartFailureKey(failure?.detail ?? failure?.code)),
           failureClass,
         });
         if (!isReauth) setStartFailureCode(failure?.detail ?? failure?.code ?? 'start_failed');
@@ -696,7 +697,7 @@ export const OAuthConnectDialog: React.FC<{
       const failureClass = classifyOAuthFailure(failure);
       const step = authority.transition({
         kind: 'error',
-        errorKey: oauthFailureKey(failure?.code, journey),
+        errorKey: oauthFailureKey(failure?.code, journey, failure?.detail),
         failureClass,
       });
       rowsBehindAreStale(failure, failureLanded(step.action));

@@ -17,7 +17,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NoReturn, Sequence
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -30,6 +30,7 @@ from config.v2_config import (
     validate_model_hub_protocol_vendor,
 )
 from core import private_fs
+from core.os_errors import local_error_detail
 from core.handlers.model_hub.events import contains_credential_material
 from core.handlers.model_hub.identifiers import model_id_without_credential_address
 from storage.lock import MigrationFileLock
@@ -83,7 +84,7 @@ class EngineCredentialHelperUnavailableError(EngineStateError):
 
 
 class EngineCredentialStorageError(EngineCredentialHelperUnavailableError):
-    """A Model Hub API key could not be sealed into local credential custody."""
+    """A Model Hub credential could not be sealed into or read from local custody."""
 
     def __init__(self, reason: str, message: str = "unable to seal API key credential") -> None:
         super().__init__(message)
@@ -1284,19 +1285,36 @@ class EngineStateStore:
             raise EngineStateError("API key credential is unavailable")
         return values[credential_ref]
 
+    @staticmethod
+    def _raise_credential_read_failure(
+        code: str,
+        error: BaseException | None = None,
+        *,
+        error_label: str | None = None,
+    ) -> NoReturn:
+        fields = [f"code={code}", f"error={error_label or (type(error).__name__ if error is not None else 'unknown')}"]
+        if error is not None and (detail := local_error_detail(error)):
+            fields.append(f"os={detail}")
+        logger.warning("Model Hub credential could not be read %s", " ".join(fields))
+        raise EngineCredentialStorageError("credential_unreadable", "credential is unavailable")
+
     def read_api_keys(self, refs: Sequence[str]) -> dict[str, str]:
         """Resolve one render's API keys together. OAuth grants never enter this batch."""
         values, pending = {}, {}
         items = []
         for ref in dict.fromkeys(refs):
-            payload = self.credential_metadata(ref)
+            try:
+                payload = self.credential_metadata(ref)
+            except EngineStateError as exc:
+                code = "credential_missing" if str(exc) == "credential is unavailable" else "credential_damaged"
+                self._raise_credential_read_failure(code, exc)
             if payload["kind"] != "api_key":
                 continue
             identity = _sealed_identity(ref, payload)
             if identity is None:
                 value = payload.get("value")
                 if not isinstance(value, str) or not value:
-                    raise EngineStateError("API key credential is unavailable")
+                    self._raise_credential_read_failure("credential_damaged", error_label="CredentialRecord")
                 values[ref] = value
                 continue
             key, generation = identity
@@ -1306,27 +1324,27 @@ class EngineStateStore:
                 if (doc["schema_version"] != 1 or doc["key"] != key or doc["generation"] != generation
                         or not isinstance(doc["envelope"], dict)):
                     raise ValueError
-            except (KeyError, ValueError, TypeError, OSError, EngineStateError, RecursionError):
-                raise EngineStateError("API key credential is unavailable") from None
+            except FileNotFoundError as exc:
+                self._raise_credential_read_failure("credential_missing", exc)
+            except EngineStateError as exc:
+                code = "credential_missing" if str(exc) == "OAuth credential is unavailable" else "credential_damaged"
+                self._raise_credential_read_failure(code, exc)
+            except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
+                self._raise_credential_read_failure("credential_damaged", exc)
             pending[key] = ref, payload
             items.append({"key": key, "envelope": doc["envelope"]})
         if items:
             try:
                 results = system_secrets._unseal(items)
-            except Exception:
-                raise EngineStateError("API key credential is unavailable") from None
-            if any(
-                isinstance(result, dict)
-                and not result.get("ok")
-                and result.get("code") == "avault_unavailable"
-                for result in results
-            ):
-                raise EngineCredentialHelperUnavailableError("API key credential is unavailable")
+            except Exception as exc:
+                self._raise_credential_read_failure(system_secrets._error_code(exc), exc)
+            for result in results:
+                if not isinstance(result, dict) or not result.get("ok"):
+                    code = str(result.get("code") or "avault_unavailable") if isinstance(result, dict) else "avault_unavailable"
+                    self._raise_credential_read_failure(code, error_label="AvaultResult")
             try:
                 for result in results:
                     ref, payload = pending.pop(result["key"])
-                    if not result["ok"]:
-                        raise ValueError
                     value = result["plaintext_bytes"].decode("utf-8")
                     if not value:
                         raise ValueError
@@ -1336,8 +1354,8 @@ class EngineStateStore:
                     values[ref] = value
                 if pending:
                     raise ValueError
-            except Exception:
-                raise EngineStateError("API key credential is unavailable") from None
+            except Exception as exc:
+                self._raise_credential_read_failure("credential_damaged", exc)
         return values
 
     def oauth_auth_name(self, credential_ref: str) -> str | None:

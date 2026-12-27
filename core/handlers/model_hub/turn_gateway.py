@@ -478,6 +478,22 @@ class _OwnedGatewayRequest:
     done: asyncio.Future[None]
 
 
+_LOCAL_CREDENTIAL_DETAIL_KEYS = frozenset({
+    "modelHub.errors.credential_storage_keychain",
+    "modelHub.errors.credential_storage_unavailable",
+    "modelHub.errors.credential_storage_unreadable",
+    "modelHub.errors.avault_authorization_required",
+    "modelHub.errors.outside_gui_session",
+    "modelHub.errors.stale_login_session",
+})
+
+
+def _local_credential_message_key(error: "ModelHubError") -> str | None:
+    if error.code == "credential_storage_unavailable" and error.detail in _LOCAL_CREDENTIAL_DETAIL_KEYS:
+        return error.detail
+    return None
+
+
 class ModelHubTurnGateway:
     """Expose the controller-owned resolver to backend CLI HTTP clients."""
 
@@ -1516,6 +1532,7 @@ class ModelHubTurnGateway:
                     code=exc.code,
                     turn_outcome=turn_outcome,
                     thread_fields=exc.data.get("thread_error_fields"),
+                    message_key=_local_credential_message_key(exc),
                 )
             response.headers.update(_response_origin_headers(exc))
             if execution.vibey_stream:
@@ -2098,6 +2115,7 @@ class ModelHubTurnGateway:
         turn_outcome: TurnOutcomeProjectionInput | None,
         *,
         fallback_code: str | None = None,
+        fallback_key: str | None = None,
     ) -> _RenderedTurnOutcome:
         """Commit terminal history before deriving any user-visible copy."""
 
@@ -2120,8 +2138,8 @@ class ModelHubTurnGateway:
             # Refine the local admission error without changing its turn outcome.
             key = "modelHub.errors.request_too_large"
             message = i18n_t(key, language, limit_mib=f"{_MAX_REQUEST_BYTES / (1024 * 1024):g}")
-        elif message is None and fallback_code is not None:
-            fallback_key = f"modelHub.errors.{fallback_code}"
+        elif message is None and (fallback_key is not None or fallback_code is not None):
+            fallback_key = fallback_key or f"modelHub.errors.{fallback_code}"
             fallback_message = i18n_t(fallback_key, language)
             if fallback_message == fallback_key:
                 fallback_key = "modelHub.errors.upstream_error"
@@ -2142,12 +2160,14 @@ class ModelHubTurnGateway:
         code: str,
         turn_outcome: TurnOutcomeProjectionInput | None,
         thread_fields: dict | None = None,
+        message_key: str | None = None,
     ) -> web.Response:
         rendered = self._commit_and_render_turn_outcome(
             execution,
             terminalizer,
             turn_outcome,
             fallback_code=code,
+            fallback_key=message_key,
         )
         delay = self._cooldown_retry_delay(turn_outcome)
         if delay is not None and status == 409:

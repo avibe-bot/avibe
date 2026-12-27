@@ -12,6 +12,14 @@ from types import SimpleNamespace
 import pytest
 
 from config import paths
+from config.v2_config import (
+    ModelHubModelConfig,
+    ModelHubRouteConfig,
+    ModelHubRouteHopConfig,
+    ModelHubSourceConfig,
+    ModelHubSourceStateConfig,
+)
+from core.handlers.model_hub.oauth import OAuthFlowState
 from vibe import api, system_secrets
 from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateError, EngineStateStore
 
@@ -291,6 +299,22 @@ def _storage_adapter(custody):
         async def revoke_credential(self, credential_ref):
             await asyncio.to_thread(custody.revoke_credential, credential_ref)
 
+        async def sync_sources(self, bindings):
+            self.synced.append(tuple(bindings))
+            refs = []
+            for binding in bindings:
+                try:
+                    metadata = await asyncio.to_thread(
+                        custody.credential_metadata_if_present, binding.credential_ref,
+                    )
+                except EngineStateError:
+                    refs.append(binding.credential_ref)
+                    continue
+                if metadata and metadata.get("kind") == "api_key":
+                    refs.append(binding.credential_ref)
+            if refs:
+                await asyncio.to_thread(custody.read_api_keys, refs)
+
     return Adapter()
 
 
@@ -463,3 +487,298 @@ def test_replace_credential_with_unstorable_key_keeps_the_old_key_working(
         assert sorted(_envelopes().glob("*")) == envelopes_before
 
     asyncio.run(scenario())
+
+@pytest.mark.parametrize(
+    "code",
+    ["avault_unavailable", "keychain_authorization_required", "corrupt_envelope"],
+)
+def test_read_api_key_reports_custody_read_failure_with_real_cause(
+    custody, monkeypatch, caplog, code,
+):
+    secret = "sk-fixture-unreadable-secret"
+    ref = custody.store_api_key(secret)
+
+    def fail_unseal(items):
+        return [{"key": item["key"], "ok": False, "code": code} for item in items]
+
+    monkeypatch.setattr(system_secrets, "_unseal", fail_unseal)
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as error:
+            custody.read_api_key(ref)
+
+    assert error.value.reason == "credential_unreadable"
+    assert f"code={code}" in caplog.text and "error=AvaultResult" in caplog.text
+    assert secret not in caplog.text
+
+
+def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_log(
+    custody, caplog,
+):
+    missing_ref = custody.store_api_key("sk-fixture-missing-envelope")
+    [missing_envelope] = _envelopes().glob("*")
+    missing_envelope.unlink()
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as error:
+            custody.read_api_key(missing_ref)
+    assert error.value.reason == "credential_unreadable"
+    assert "code=credential_missing" in caplog.text
+    assert "sk-fixture-missing-envelope" not in caplog.text
+    assert str(missing_envelope) not in caplog.text
+
+    damaged_ref = custody.store_api_key("sk-fixture-damaged-envelope")
+    [damaged_envelope] = _envelopes().glob("*")
+    damaged_envelope.write_text("{not-json")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as damaged:
+            custody.read_api_key(damaged_ref)
+    assert damaged.value.reason == "credential_unreadable"
+    assert "code=credential_damaged" in caplog.text
+    assert "error=JSONDecodeError" in caplog.text
+    assert "sk-fixture-damaged-envelope" not in caplog.text
+    assert str(damaged_envelope) not in caplog.text
+
+
+async def _create_damaged_anthropic_source(service, store, custody):
+    source = (
+        await service.create_source(
+            {
+                "kind": "api_key",
+                "vendor": "anthropic",
+                "display_name": "Damaged",
+                "key": "sk-fixture-damaged-source",
+            }
+        )
+    )["source"]
+    agent = store.config.agents["claude"]
+    agent.sources.order = [source["id"]]
+    route_model = "claude-opus-4-6"
+    source_row = next(item for item in store.config.sources if item.id == source["id"])
+    source_row.models = [ModelHubModelConfig(id=route_model, provenance="discovered")]
+    agent.routes[route_model] = ModelHubRouteConfig(
+        hops=(ModelHubRouteHopConfig(source["id"], route_model),)
+    )
+    return source
+
+
+def test_adding_a_source_names_an_unreadable_stored_key(custody, monkeypatch, tmp_path, caplog):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+
+    service, store, _adapter = _service(tmp_path / "service", _storage_adapter(custody))
+
+    async def scenario():
+        damaged = await _create_damaged_anthropic_source(service, store, custody)
+        before = [source.id for source in store.config.sources]
+        for envelope in _envelopes().glob(f"{damaged['credential_ref']}.*"):
+            envelope.unlink()
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(ModelHubError) as error:
+                await service.create_source(_source_payload("sk-fixture-new-key"))
+        assert (error.value.code, error.value.status, error.value.detail) == (
+            "credential_storage_unavailable", 503, "modelHub.errors.credential_storage_unreadable",
+        )
+        assert [source.id for source in store.config.sources] == before
+        assert "could not be read" in caplog.text and "credential_missing" in caplog.text
+        assert "sk-fixture-damaged-source" not in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_model_call_names_an_unreadable_stored_key(custody, monkeypatch, tmp_path, caplog):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+
+    service, store, _adapter = _service(tmp_path / "service", _storage_adapter(custody))
+
+    async def scenario():
+        await _create_damaged_anthropic_source(service, store, custody)
+        service._engine_synced = False
+
+        def fail_unseal_items(items):
+            return [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items]
+
+        monkeypatch.setattr(system_secrets, "_unseal", fail_unseal_items)
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(ModelHubError) as error:
+                await service.resolve(
+                    backend="claude",
+                    model_id="claude-opus-4-6",
+                    request={"protocol": "anthropic", "messages": [{"role": "user", "content": "hi"}]},
+                )
+        assert (error.value.code, error.value.status, error.value.detail) == (
+            "credential_storage_unavailable", 503, "modelHub.errors.credential_storage_unreadable",
+        )
+        assert "could not be read" in caplog.text and "avault_unavailable" in caplog.text
+        assert "sk-fixture-damaged-source" not in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_subscription_sign_in_names_an_unreadable_stored_key(custody, monkeypatch, tmp_path, caplog):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+
+    service, store, adapter = _service(tmp_path / "service", _storage_adapter(custody))
+
+    async def scenario():
+        await _create_damaged_anthropic_source(service, store, custody)
+        started = await service.oauth_start({"vendor": "anthropic", "channel": "hub"})
+        flow_id = started["flow"]["flow_id"]
+        adapter.flows[flow_id] = OAuthFlowState(
+            **{
+                **adapter.flows[flow_id].__dict__,
+                "state": "success",
+                "credential_ref": "cred_oauth_new",
+            }
+        )
+
+        def fail_unseal_items(items):
+            return [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items]
+
+        monkeypatch.setattr(system_secrets, "_unseal", fail_unseal_items)
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(ModelHubError) as error:
+                await service.oauth_status(flow_id)
+        assert (error.value.code, error.value.status, error.value.detail) == (
+            "credential_storage_unavailable", 503, "modelHub.errors.credential_storage_unreadable",
+        )
+        assert [source.kind for source in store.config.sources] == ["api_key"]
+        assert "could not be read" in caplog.text and "avault_unavailable" in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_replacing_a_key_repairs_a_damaged_credential_without_deleting_the_source(
+    custody, monkeypatch, tmp_path,
+):
+    from tests.test_model_hub_api import _service
+
+    service, store, adapter = _service(tmp_path / "service", _storage_adapter(custody))
+
+    async def scenario():
+        source = await _create_damaged_anthropic_source(service, store, custody)
+        old_ref = source["credential_ref"]
+        for envelope in _envelopes().glob(f"{old_ref}.*"):
+            envelope.unlink()
+
+        result = await service.replace_credential(source["id"], {"key": "sk-fixture-repaired-key"})
+        repaired = result["source"]
+        assert repaired["id"] == source["id"]
+        assert repaired["credential_ref"] != old_ref
+        assert custody.read_api_key(repaired["credential_ref"]) == "sk-fixture-repaired-key"
+        assert [row.id for row in store.config.sources] == [source["id"]]
+
+    asyncio.run(scenario())
+
+
+def test_local_failure_reported_as_engine_down_logs_class_and_code_without_content(
+    caplog, tmp_path,
+):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import FakeAdapter, _service
+
+    service, _store, _adapter = _service(tmp_path / "service", FakeAdapter())
+
+    async def fail_os():
+        raise OSError(13, "/private/secret-path/key-material")
+
+    async def fail_state():
+        raise EngineStateError("credential permissions are unsafe")
+
+    async def fail_runtime():
+        raise RuntimeError("value sk-secret-should-not-be-logged /private/path")
+
+    with caplog.at_level(logging.WARNING, logger="core.handlers.model_hub.service"):
+        with pytest.raises(ModelHubError) as os_error:
+            asyncio.run(service._engine_call(fail_os()))
+        with pytest.raises(ModelHubError) as state_error:
+            asyncio.run(service._engine_call(fail_state()))
+        with pytest.raises(ModelHubError) as runtime_error:
+            asyncio.run(service._engine_call(fail_runtime()))
+
+    assert all(error.value.code == "engine_down" for error in (os_error, state_error, runtime_error))
+    assert "class=PermissionError code=[Errno 13] Permission denied" in caplog.text
+    assert "class=EngineStateError code=credential_permissions_are_unsafe" in caplog.text
+    assert "class=RuntimeError code=unclassified" in caplog.text
+    assert "/private/secret-path" not in caplog.text
+    assert "sk-secret-should-not-be-logged" not in caplog.text
+
+def test_signing_in_again_replaces_a_damaged_subscription_without_deleting_source(
+    custody, tmp_path,
+):
+    from tests.test_model_hub_api import _refresh_fixture_routes, _service
+
+    adapter = _storage_adapter(custody)
+
+    async def sync_custody(bindings):
+        adapter.synced.append(tuple(bindings))
+        await asyncio.to_thread(custody.sync_sources, bindings)
+
+    adapter.sync_sources = sync_custody
+    service, store, _adapter = _service(tmp_path / "service", adapter)
+
+    async def scenario():
+        source_id = "src_huboauth01"
+        old_ref = custody.bind_oauth_credential(source_id, "anthropic", "old-account.json")
+        source = ModelHubSourceConfig(
+            id=source_id,
+            kind="subscription",
+            vendor="anthropic",
+            display_name="Hub subscription",
+            protocol="anthropic",
+            supply_channel="hub",
+            billing="monthly",
+            state=ModelHubSourceStateConfig(status="standby"),
+            models=[ModelHubModelConfig(id="claude-opus-4-6", provenance="discovered")],
+            credential_ref=old_ref,
+        )
+        store.config.sources.append(source)
+        _refresh_fixture_routes(store.config)
+        # The stored subscription credential is damaged (its record cannot be read).
+        (custody.root / "credentials" / f"{old_ref}.json").unlink()
+
+        replacement_ref = custody.bind_oauth_credential(
+            source_id, "anthropic", "new-account.json",
+        )
+        flow_id = (
+            await service.reauth_source(source_id, {"acknowledge_irreversible": True})
+        )["flow"]["flow_id"]
+        adapter.flows[flow_id] = OAuthFlowState(
+            **{
+                **adapter.flows[flow_id].__dict__,
+                "state": "success",
+                "credential_ref": replacement_ref,
+            }
+        )
+        result = await service.oauth_status(flow_id)
+        assert result["source"]["id"] == source_id
+        assert [item.id for item in store.config.sources] == [source_id]
+        [repaired] = store.config.sources
+        assert repaired.credential_ref == replacement_ref != old_ref
+        assert (custody.root / "credentials" / f"{replacement_ref}.json").exists()
+        assert (custody.root / "credentials" / f"{old_ref}.json").exists() is False
+
+    asyncio.run(scenario())
+
+
+def test_local_oauth_failure_reports_engine_down_and_logs_class_and_code_without_content(
+    caplog, tmp_path,
+):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import FakeAdapter, _service
+
+    service, _store, _adapter = _service(tmp_path / "service", FakeAdapter())
+
+    async def fail_runtime():
+        raise RuntimeError("value sk-oauth-secret-should-not-be-logged /private/path")
+
+    with caplog.at_level(logging.WARNING, logger="core.handlers.model_hub.service"):
+        with pytest.raises(ModelHubError) as error:
+            asyncio.run(service._oauth_call(fail_runtime()))
+
+    assert error.value.code == "engine_down"
+    assert "Model Hub OAuth operation failed locally and is reported as engine_down" in caplog.text
+    assert "class=RuntimeError code=unclassified" in caplog.text
+    assert "sk-oauth-secret-should-not-be-logged" not in caplog.text
+    assert "/private/path" not in caplog.text

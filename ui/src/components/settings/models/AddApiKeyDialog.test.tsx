@@ -304,6 +304,26 @@ describe('AddApiKeyDialog · save reconciliation', () => {
     expect((screen.getByLabelText(/^API key$/i) as HTMLInputElement).disabled).toBe(false);
   });
 
+  it('shows the unreadable stored credential sentence at 503 and keeps the form editable', async () => {
+    vi.spyOn(modelsApi, 'createApiKeySource').mockRejectedValue(
+      new ApiCallError(
+        'credential_storage_unavailable',
+        'modelHub.errors.credential_storage_unreadable',
+        true, [], [], [], 503,
+      ),
+    );
+    renderDialog();
+    const user = await fillCredentials();
+    await clickConfirm(user);
+    expect(await screen.findByText(
+      "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, "
+      + "unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
+    )).toBeTruthy();
+    expect(screen.queryByText(/Model Hub is not responding/)).toBeNull();
+    expect(screen.queryByText('The API key wasn\'t saved')).toBeNull();
+    expect((screen.getByLabelText(/^API key$/i) as HTMLInputElement).disabled).toBe(false);
+  });
+
   it('keeps the format choice reachable after a refused detection, and saves a picked format', async () => {
     vi.spyOn(modelsApi, 'observeApiKeySource').mockResolvedValue(unrecognisedObservation('rejected'));
     const create = vi.spyOn(modelsApi, 'createApiKeySource').mockResolvedValue({ source, added_to: [], adopted_by: [] });
