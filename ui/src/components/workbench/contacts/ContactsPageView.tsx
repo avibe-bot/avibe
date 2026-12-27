@@ -53,6 +53,8 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
+  /** Bottom 「邮件」 row: the one door to every letter. Given, it stands in place of the two rows below. */
+  mailRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「陌生人的来信」 row, where this Avibe takes strangers' letters. */
   strangersRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「垃圾箱」 row (owner with `letters` on and open mailbox or letters in it). */
@@ -91,6 +93,7 @@ export function ContactsPageView({
   partnersLoading = false,
   listError = null,
   waitsRow,
+  mailRow = null,
   strangersRow = null,
   quietRow = null,
   selectedHandle,
@@ -302,7 +305,7 @@ export function ContactsPageView({
             </section>
           ) : null}
 
-          {waitsRow || strangersRow || quietRow ? (
+          {waitsRow || mailRow || strangersRow || quietRow ? (
             <ContactsGroup>
               {waitsRow ? (
                 <ContactsValueRow
@@ -313,7 +316,17 @@ export function ContactsPageView({
                   onNavigate={onNavigate}
                 />
               ) : null}
-              {strangersRow ? (
+              {mailRow ? (
+                <ContactsValueRow
+                  dataDoor="mail"
+                  label={t('contacts.mail.title')}
+                  value={mailRow.value}
+                  loading={mailRow.loading}
+                  selected={mailRow.selected}
+                  onClick={mailRow.onOpen}
+                />
+              ) : null}
+              {!mailRow && strangersRow ? (
                 <ContactsValueRow
                   dataDoor="strangers"
                   label={t('contacts.mailFriends.strangers.title')}
@@ -323,7 +336,7 @@ export function ContactsPageView({
                   onClick={strangersRow.onOpen}
                 />
               ) : null}
-              {quietRow ? (
+              {!mailRow && quietRow ? (
                 <ContactsValueRow
                   dataDoor="quiet"
                   label={t('contacts.mailFriends.quiet.rowLabel')}

@@ -10895,6 +10895,18 @@
       "dealingLine_one": "{{address}} · {{count}} 封信",
       "dealingLine_other": "{{address}} · {{count}} 封信"
     },
+    "mail": {
+      "title": "邮件",
+      "tabs": {
+        "all": "全部",
+        "strangers": "陌生人",
+        "junk": "垃圾箱"
+      },
+      "to": "写给",
+      "files_one": "{{count}} 个附件",
+      "files_other": "{{count}} 个附件",
+      "more": "加载更多"
+    },
     "mailFriends": {
       "addButton": "添加",
       "requestsRow": "好友申请",

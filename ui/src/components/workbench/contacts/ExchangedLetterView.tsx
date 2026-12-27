@@ -10,29 +10,13 @@ import {
   defaultFriendsClient,
   FriendsApiError,
   type ExchangedLetter,
-  type ExchangedLetterState,
 } from '@/components/workbench/letters/friendsApi';
 
 import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import { LetterPaper } from './LetterPaper';
-
-const STATE_KEYS = {
-  waiting: 'contacts.mailFriends.exchanged.waiting',
-  uncertain: 'contacts.mailFriends.exchanged.uncertain',
-  accepted: 'contacts.mailFriends.exchanged.accepted',
-  taken: 'contacts.mailFriends.exchanged.taken',
-  noMailbox: 'contacts.mailFriends.exchanged.noMailbox',
-  full: 'contacts.mailFriends.exchanged.full',
-  refused: 'contacts.mailFriends.exchanged.refused',
-  unreadable: 'contacts.mailFriends.exchanged.unreadable',
-  keyReplaced: 'contacts.mailFriends.exchanged.keyReplaced',
-  keyChanged: 'contacts.mailFriends.exchanged.keyChanged',
-  expired: 'contacts.mailFriends.exchanged.expired',
-  notSent: 'contacts.mailFriends.exchanged.notSent',
-  unknown: 'contacts.mailFriends.exchanged.unknown',
-} as const satisfies Record<ExchangedLetterState, string>;
+import { EXCHANGED_STATE_KEYS } from './lettersListModel';
 
 export interface ExchangedLetterViewProps {
   friendId: string;
@@ -138,7 +122,7 @@ export function ExchangedLetterView({
         to={letter.mine ? friend : partner}
         facts={
           letter.state
-            ? t(STATE_KEYS[letter.state])
+            ? t(EXCHANGED_STATE_KEYS[letter.state])
             : letter.outside
               ? t(
                   letter.outside.proof === 'domain'

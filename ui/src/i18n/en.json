@@ -10895,6 +10895,18 @@
       "dealingLine_one": "{{address}} · {{count}} letter",
       "dealingLine_other": "{{address}} · {{count}} letters"
     },
+    "mail": {
+      "title": "Mail",
+      "tabs": {
+        "all": "All",
+        "strangers": "Strangers",
+        "junk": "Junk"
+      },
+      "to": "to",
+      "files_one": "{{count}} file",
+      "files_other": "{{count}} files",
+      "more": "Load more"
+    },
     "mailFriends": {
       "addButton": "Add",
       "requestsRow": "Friend requests",
