@@ -1,0 +1,152 @@
+// 「邮件」 joined to its data: the list of `useLettersList`, the open letter in the view it always had, and the
+// way back. `LettersListView` draws; everything here only decides what is shown and where a tap leads.
+import { useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import type { Bot } from '@/lib/bots';
+
+import type { ListedLetter } from '../letters/lettersListApi';
+import type { UseFriendsState } from '../letters/useFriends';
+import { useLettersList } from '../letters/useLettersList';
+import type { UseQuietMailState } from '../letters/useQuietMail';
+import { ExchangedLetterView } from './ExchangedLetterView';
+import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { LettersListView, type LetterRow } from './LettersListView';
+import type { MailSelection, OpenLetter } from './mailRoute';
+import { QuietLetterView } from './QuietLetterView';
+
+export interface ContactsMailProps {
+  selection: MailSelection;
+  now: number;
+  isDesktop: boolean;
+  botsListed: boolean;
+  botForHandle: (handle: string) => Bot | undefined | null;
+  resolveBotName: (handle: string) => string;
+  friends: UseFriendsState;
+  junk: UseQuietMailState;
+  strangers: UseQuietMailState;
+  /** `replace`: the same place in the list, so that Back does not walk through every letter read. */
+  onGo: (selection: MailSelection, options?: { replace?: boolean; from?: string }) => void;
+  /** Leaves the open letter, back to the list. */
+  onCloseLetter: () => void;
+  /** Leaves the whole page, to where it was opened from. */
+  onLeave: () => void;
+  onOpenCard: (id: string) => void;
+  onOpenPartner: (handle: string) => void;
+  onAddFriend: (address: string) => void;
+}
+
+const opened = (row: ListedLetter): OpenLetter | null => {
+  if (row.box !== 'letters') return { box: row.box, id: row.id };
+  return row.who.id && row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id, bot: row.partner.bot } : null;
+};
+
+/** Mount one per tab and narrowing (`key`). */
+export function ContactsMail({
+  selection,
+  now,
+  isDesktop,
+  botsListed,
+  botForHandle,
+  resolveBotName,
+  friends,
+  junk,
+  strangers,
+  onGo,
+  onCloseLetter,
+  onLeave,
+  onOpenCard,
+  onOpenPartner,
+  onAddFriend,
+}: ContactsMailProps) {
+  const { t } = useTranslation();
+  const { tab, card, bot, open } = selection;
+  const list = useLettersList({ tab, card, bot });
+
+  const friend = card ? friends.friends.find((item) => item.id === card) : undefined;
+  const blocked = card ? friends.blocked.find((item) => item.id === card) : undefined;
+  const other = friend ?? blocked;
+  const otherName = other ? (other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
+  const partnerName = bot ? resolvePartnerDisplayName(bot, null, resolveBotName) : null;
+  const narrowedName = [otherName, partnerName].filter(Boolean).join(' · ');
+
+  // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
+  const elsewhere = list.cardGone ? { ...selection, card: null } : tab === 'strangers' && list.reason === 'not_offered' ? { ...selection, tab: 'all' as const } : null;
+  useEffect(() => {
+    if (elsewhere) onGo(elsewhere, { replace: true });
+  });
+
+  const openLetter = (next: OpenLetter, replace: boolean, from?: string) => onGo({ ...selection, open: next }, { replace, from });
+  const back = isDesktop ? undefined : onCloseLetter;
+  const boxState = open?.box === 'junk' ? junk : strangers;
+
+  const detail = !open ? null : open.box === 'letters' ? (
+    <ExchangedLetterView
+      key={`${open.card}:${open.bot}:${open.id ?? ''}`}
+      friendId={open.card}
+      bot={open.bot}
+      at={open.id}
+      now={now}
+      resolveBotName={resolveBotName}
+      onOpenFriend={() => onOpenCard(open.card)}
+      onOpenPartner={botForHandle(open.bot) ? () => onOpenPartner(open.bot) : undefined}
+      onOpenOlder={(older) => openLetter({ ...open, id: older }, true)}
+      onBack={back}
+    />
+  ) : (
+    <QuietLetterView
+      key={`${open.box}:${open.id}`}
+      box={open.box === 'junk' ? 'quiet' : 'strangers'}
+      letterId={open.id}
+      now={now}
+      botsListed={botsListed}
+      isPartnerActive={(handle) => Boolean(botForHandle(handle))}
+      resolveBotName={resolveBotName}
+      onLoadLetter={boxState.getLetter}
+      onHandOver={open.box === 'junk' ? junk.handOver : undefined}
+      onAddFriend={onAddFriend}
+      onAddPerson={friends.addPerson && ((address) => friends.addPerson!({ address }))}
+      onBlockStranger={friends.blockFriend}
+      onOpenOlderLetter={(older) => openLetter({ ...open, id: older }, true)}
+      onOpenSender={(address) => {
+        const match = friends.blocked.find((item) => item.address === address) ?? friends.friends.find((item) => item.address === address);
+        if (match) onOpenCard(match.id);
+      }}
+      onOpenQuietBox={onCloseLetter}
+      onBack={back}
+    />
+  );
+
+  const rows: readonly LetterRow[] = list.rows.map((row) => ({
+    ...row,
+    partner: { ...row.partner, avatar: (row.partner.bot && botForHandle(row.partner.bot)?.avatar) || null },
+  }));
+
+  return (
+    <LettersListView
+      tab={tab}
+      counts={{ strangers: strangers.count, junk: junk.count }}
+      onTab={(next) => onGo({ ...selection, tab: next, open: null }, { replace: true })}
+      narrowed={narrowedName ? { kind: blocked ? 'blocked' : other ? 'friend' : 'partner', name: narrowedName } : null}
+      onClearNarrowed={() => onGo({ ...selection, card: null, bot: null, open: null }, { replace: true })}
+      rows={rows}
+      hasMore={list.hasMore}
+      loadingMore={list.loadingMore}
+      onMore={() => void list.more()}
+      loading={list.loading}
+      error={list.loadError ? t('contacts.mailFriends.quiet.loadFailed') : null}
+      refreshError={list.refreshError ? t('contacts.mailFriends.quiet.loadFailed') : null}
+      onRetry={() => void list.refresh()}
+      now={now}
+      onOpen={(row) => {
+        const next = opened(list.rows.find((item) => item.id === row.id)!);
+        // From one letter to the next beside the list: in place. The first one is a step that Back takes back.
+        if (next && row.id !== open?.id) openLetter(next, open !== null, `[data-letter="${row.id}"]`);
+      }}
+      selectedId={open?.id ?? null}
+      detail={detail}
+      onBack={onLeave}
+      backLabel={(card && otherName) || (!card && partnerName) || null}
+    />
+  );
+}
