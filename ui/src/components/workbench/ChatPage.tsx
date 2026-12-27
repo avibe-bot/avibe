@@ -467,16 +467,26 @@ export const ChatPage: React.FC = () => {
     useChatSessionRow<WorkbenchSession>();
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
+  const getProjectsTree = useWorkbenchProjectsSnapshotGetter();
+  const pendingProjectDefault = useMemo(() => {
+    if (!isPendingCreate || !pendingTopic?.projectId || pendingTopic.partner !== null) return null;
+    const projects = getProjectsTree()?.projects;
+    return projects?.find((p) => p.id === pendingTopic.projectId)?.default_agent ?? null;
+  }, [getProjectsTree, isPendingCreate, pendingTopic?.partner, pendingTopic?.projectId]);
   const pendingDefaultAgent = useMemo(() => {
     if (!isPendingCreate || pendingTopic?.partner) return null;
     const botAgents = liveBotAgentNames({ bots, listed: botsListed });
     const selectable = agents.filter((agent) => isSelectableAgent(agent, botAgents));
+    if (pendingProjectDefault?.agent_name) {
+      const proj = selectable.find((agent) => agent.name === pendingProjectDefault.agent_name);
+      if (proj) return proj;
+    }
     if (defaultAgentName) {
       const def = selectable.find((agent) => agent.name === defaultAgentName);
       if (def) return def;
     }
     return selectable[0] ?? null;
-  }, [agents, bots, botsListed, defaultAgentName, isPendingCreate, pendingTopic?.partner]);
+  }, [agents, bots, botsListed, defaultAgentName, isPendingCreate, pendingProjectDefault?.agent_name, pendingTopic?.partner]);
   const optimisticPendingSession = useMemo<WorkbenchSession | null>(() => {
     if (!isPendingCreate || !pendingTopic || !sessionId) return null;
     const now = new Date().toISOString();
@@ -517,12 +527,13 @@ export const ChatPage: React.FC = () => {
       project_id: pendingTopic.projectId,
       title: pendingTitle,
       visibility: 'foreground',
-      agent_id: route?.agent_id ?? pendingDefaultAgent?.id ?? null,
-      agent_name: route?.agent_name ?? pendingDefaultAgent?.name ?? null,
-      agent_backend: route?.agent_backend ?? pendingDefaultAgent?.backend ?? null,
-      agent_variant: route?.agent_variant ?? pendingDefaultAgent?.backend ?? null,
-      model: route?.model ?? pendingDefaultAgent?.model ?? null,
-      reasoning_effort: route?.reasoning_effort ?? pendingDefaultAgent?.reasoning_effort ?? null,
+      agent_id: route?.agent_id ?? pendingDefaultAgent?.id ?? pendingProjectDefault?.agent_id ?? null,
+      agent_name: route?.agent_name ?? pendingDefaultAgent?.name ?? pendingProjectDefault?.agent_name ?? null,
+      agent_backend: route?.agent_backend ?? pendingDefaultAgent?.backend ?? pendingProjectDefault?.agent_backend ?? null,
+      agent_variant: route?.agent_variant ?? pendingDefaultAgent?.backend ?? pendingProjectDefault?.agent_variant ?? null,
+      model: route?.model ?? pendingProjectDefault?.model ?? pendingDefaultAgent?.model ?? null,
+      reasoning_effort:
+        route?.reasoning_effort ?? pendingProjectDefault?.reasoning_effort ?? pendingDefaultAgent?.reasoning_effort ?? null,
       speed: route?.speed ?? null,
       status: 'active',
       pinned: pendingPinned,
@@ -540,6 +551,7 @@ export const ChatPage: React.FC = () => {
     pendingPartner,
     pendingPartnerRoute.agent,
     pendingPartnerRoute.session,
+    pendingProjectDefault,
     pendingStoreVersion,
     pendingTopic,
     pendingTopic?.pendingMeta,
@@ -1558,7 +1570,6 @@ export const ChatPage: React.FC = () => {
   // The Session list's live rows (the pulsing status dot), read imperatively
   // without subscribing to tree updates or activating the tree: whatever the
   // sidebar or Projects page already loaded.
-  const getProjectsTree = useWorkbenchProjectsSnapshotGetter();
   const paintChatSnapshot = useCallback((snapshot: ChatSnapshot, partial: boolean) => {
     // A chat remembered on its Show Page reopens there: no transcript flash first.
     if (!showChatSignal && !openedFromNotification && readChatViewMode(snapshot.session.id) === 'show-page') return false;
@@ -4900,6 +4911,14 @@ export const ChatPage: React.FC = () => {
           if (pendingTopic?.partner !== null && pendingPartner) {
             pendingPartnerRoute.change(routeChanges as Parameters<typeof pendingPartnerRoute.change>[0]);
           } else {
+            // Pin the displayed Agent alongside a pending model/effort/speed pick so adoption never
+            // applies a model chosen for one Agent onto a differently defaulted Project Agent.
+            if (!('agent_name' in routeChanges) && !('agent_backend' in routeChanges) && session.agent_name) {
+              routeChanges.agent_id = session.agent_id ?? null;
+              routeChanges.agent_name = session.agent_name;
+              routeChanges.agent_backend = session.agent_backend ?? undefined;
+              routeChanges.agent_variant = session.agent_variant ?? undefined;
+            }
             updatePendingTopicRoute(session.id, routeChanges);
           }
         }

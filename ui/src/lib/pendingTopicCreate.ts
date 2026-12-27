@@ -81,21 +81,19 @@ function clearLegacyNewTopicUncertain(partner: string | null, projectId: string 
 }
 
 /**
- * One-time migration for unsent drafts left in sessionStorage by the retired NewTopicPage
- * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), and recovery for drafts
- * persisted when a failed pending creation is left before retrying.
+ * Reads unsent drafts left in sessionStorage by the retired NewTopicPage
+ * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), or persisted when a failed
+ * pending creation was left before retrying. Never deletes on read so reloading mid-POST or
+ * after failure keeps the durable copy until adoption transfers it into the real session.
  */
 function readLegacyNewTopicDraft(
   partner: string | null,
   projectId: string | null,
-  remove: boolean,
 ): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const key = draftStorageKeyFor(partner, projectId);
-    const saved = window.sessionStorage.getItem(key);
+    const saved = window.sessionStorage.getItem(draftStorageKeyFor(partner, projectId));
     if (typeof saved === 'string' && saved.length > 0) {
-      if (remove) window.sessionStorage.removeItem(key);
       return saved;
     }
   } catch {
@@ -392,6 +390,7 @@ function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSessi
   if (entry.draftText.trim().length > 0) {
     api.cacheSessionDraft?.(session.id, entry.draftText);
     void api.setSessionDraft?.(session.id, entry.draftText)?.catch(() => undefined);
+    clearPendingDraftRecovery(entry.partner, entry.projectId);
   }
   const patch = buildPendingUpdatePayload(entry);
   if (Object.keys(patch).length > 0) {
@@ -462,7 +461,7 @@ export function startPendingTopicCreate({
   const legacyUncertain = readLegacyNewTopicUncertain(partner, projectId);
   const migratedDraft = initialDraft && initialDraft.length > 0
     ? initialDraft
-    : readLegacyNewTopicDraft(partner, projectId, legacyUncertain === null);
+    : readLegacyNewTopicDraft(partner, projectId);
   const seededDraft = migratedDraft && migratedDraft.length > 0 ? migratedDraft : null;
   const entry: PendingTopicEntry = {
     id,
@@ -501,7 +500,6 @@ export function dismissPendingTopicUncertain(
   const entry = entries.get(pendingId);
   if (!entry || entry.discarded || !entry.legacyUncertain) return Promise.resolve(null);
   clearLegacyNewTopicUncertain(entry.partner, entry.projectId);
-  clearPendingDraftRecovery(entry.partner, entry.projectId);
   entry.legacyUncertain = null;
   entry.error = null;
   entry.status = 'creating';

@@ -251,7 +251,7 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     expect(composerKeyForSession('ses_retried')).toBe(entry.id);
   });
 
-  it('migrates legacy NewTopicPage sessionStorage drafts into the new topic and clears the old key', async () => {
+  it('migrates legacy NewTopicPage sessionStorage drafts and retains recovery until adoption completes', async () => {
     setLocalSnapshotPrincipal('local');
     const legacyKey = 'avibe:new-topic-draft:v1:local::with:main@proj_legacy';
     window.sessionStorage.setItem(legacyKey, 'unsent words before upgrade');
@@ -262,8 +262,11 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     const entry = startPendingTopicCreate({ api, partner: 'main', projectId: 'proj_legacy' });
     expect(entry.initialDraft).toBe('unsent words before upgrade');
     expect(entry.draftText).toBe('unsent words before upgrade');
-    expect(window.sessionStorage.getItem(legacyKey)).toBeNull();
+    // Still durable while creation is pending (survives reload before adoption).
+    expect(window.sessionStorage.getItem(legacyKey)).toBe('unsent words before upgrade');
     await entry.promise;
+    markPendingTopicAdopted(entry.id);
+    expect(window.sessionStorage.getItem(legacyKey)).toBeNull();
   });
 
   it('persists unsent words on a failed creation leave and restores them on the next attempt', async () => {
@@ -558,16 +561,18 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     });
     await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_adopted_dom'));
 
-    // Exact same DOM node (Composer NEVER unmounted!), words and staged file both intact!
+    // Exact same DOM node (Composer NEVER unmounted!), words and staged file both intact,
+    // and adoption immediately promotes the staged file into the real session's upload+cache lifecycle!
     const adoptedBox = screen.getByRole('textbox');
     expect(adoptedBox).toBe(pendingBox);
     expect(adoptedBox.textContent ?? '').toContain('keep this node alive');
     expect(screen.getByText('spec.txt')).toBeTruthy();
-
-    // Clicking Send uploads the staged file to ses_adopted_dom and submits the message with its token.
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => expect(uploadedTo.length).toBe(1));
+
+    // Clicking Send submits the message using the already-uploaded attachment token without double-uploading.
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => expect(sentMessages.length).toBe(1));
+    expect(uploadedTo.length).toBe(1);
     expect(sentMessages[0].body.text).toBe('keep this node alive');
   });
 

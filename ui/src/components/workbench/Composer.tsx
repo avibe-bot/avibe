@@ -917,7 +917,46 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // Restore only durable ready chips when the session changes. In-flight uploads
   // intentionally stay in this mount's state and disappear on navigation.
   // When a pending topic adopts its real sessionId on the same mounted Composer
-  // (undefined -> realId), preserve in-memory staged attachments instead of wiping them.
+  // Upload one already-staged file, then flip its chip to ready or retryable.
+  // ``sid`` is threaded in so the fan-out below stays typed after the guard.
+  const uploadOne = useCallback(async (file: File, localId: string, sid: string) => {
+    try {
+      const json = await uploadWorkbenchAttachment(sid, file, localId);
+      if (attachmentFilesRef.current.get(localId) !== file) return;
+      attachmentFilesRef.current.delete(localId);
+      setAttachments((cur) =>
+        cur.map((a) =>
+          a.localId === localId
+            ? {
+                ...a,
+                token: json.token,
+                url: json.url,
+                mime: json.mime || a.mime,
+                size: json.size ?? a.size,
+                kind: json.kind || a.kind,
+                width: typeof json.width === 'number' ? json.width : undefined,
+                height: typeof json.height === 'number' ? json.height : undefined,
+                status: 'ready',
+                retryable: undefined,
+              }
+            : a,
+        ),
+      );
+    } catch (error) {
+      if (attachmentFilesRef.current.get(localId) !== file) return;
+      const retryable = isWorkbenchUploadRetryable(error);
+      if (!retryable) attachmentFilesRef.current.delete(localId);
+      setAttachments((cur) => cur.map((a) => (
+        a.localId === localId ? { ...a, status: 'error', retryable } : a
+      )));
+      showToast(t(workbenchUploadErrorTranslationKey(error)), 'error');
+    }
+  }, [showToast, t]);
+
+  const attachmentsRef = useLatestRef(attachments);
+  // Reset attachments on navigation; when adopting a newly created topic from pending
+  // (undefined -> realId), promote in-memory staged attachments into the normal upload-and-cache
+  // lifecycle so files added before adoption survive navigation just like files added afterward.
   // Split from voiceKey restoration so finishing a voice take (voiceKey: homeVoiceKey -> realId)
   // never resets staged attachments while sessionId stays on the same adopted chat.
   useEffect(() => {
@@ -945,15 +984,39 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         currentVoiceKey.current = sessionId;
         migratedVoiceKeyRef.current = sessionId;
       }
+      const pendingStaged = attachmentsRef.current.filter(
+        (item): item is ComposerAttachment & { file: File } => item.status === 'staged' && Boolean(item.file),
+      );
+      const stagedIds = new Set(pendingStaged.map((item) => item.localId));
+      for (const item of pendingStaged) {
+        attachmentFilesRef.current.set(item.localId, item.file);
+      }
       setAttachments((cur) => {
-        const keptStaged = cur.filter((item) => item.status === 'staged' || item.status === 'uploading');
-        return keptStaged.length > 0 ? [...restored, ...keptStaged] : restored;
+        const kept = cur
+          .filter((item) => item.status === 'staged' || item.status === 'uploading')
+          .map((item) => (
+            stagedIds.has(item.localId)
+              ? { ...item, status: 'uploading' as const, file: undefined }
+              : item
+          ));
+        return kept.length > 0 ? [...restored, ...kept] : restored;
       });
+      if (pendingStaged.length > 0) {
+        const queue = pendingStaged.map(({ file, localId }) => ({ file, localId }));
+        const worker = async () => {
+          let next = queue.shift();
+          while (next) {
+            await uploadOne(next.file, next.localId, sessionId);
+            next = queue.shift();
+          }
+        };
+        void Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, queue.length) }, worker));
+      }
     } else {
       setAttachments(restored);
     }
     attachmentsHydratedRef.current = true;
-  }, [homeVoiceKey, sessionId]);
+  }, [attachmentsRef, homeVoiceKey, sessionId, uploadOne]);
 
   useEffect(() => {
     setRealtimeAnnouncement('');
@@ -997,42 +1060,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setAttachments(next);
     if (sessionId && !pendingRef.current) {
       sessionDraftAttachmentsCache.write(sessionId, readySessionDraftAttachments(next));
-    }
-  };
-
-  // Upload one already-staged file, then flip its chip to ready or retryable.
-  // ``sid`` is threaded in so the fan-out below stays typed after the guard.
-  const uploadOne = async (file: File, localId: string, sid: string) => {
-    try {
-      const json = await uploadWorkbenchAttachment(sid, file, localId);
-      if (attachmentFilesRef.current.get(localId) !== file) return;
-      attachmentFilesRef.current.delete(localId);
-      setAttachments((cur) =>
-        cur.map((a) =>
-          a.localId === localId
-            ? {
-                ...a,
-                token: json.token,
-                url: json.url,
-                mime: json.mime || a.mime,
-                size: json.size ?? a.size,
-                kind: json.kind || a.kind,
-                width: typeof json.width === 'number' ? json.width : undefined,
-                height: typeof json.height === 'number' ? json.height : undefined,
-                status: 'ready',
-                retryable: undefined,
-              }
-            : a,
-        ),
-      );
-    } catch (error) {
-      if (attachmentFilesRef.current.get(localId) !== file) return;
-      const retryable = isWorkbenchUploadRetryable(error);
-      if (!retryable) attachmentFilesRef.current.delete(localId);
-      setAttachments((cur) => cur.map((a) => (
-        a.localId === localId ? { ...a, status: 'error', retryable } : a
-      )));
-      showToast(t(workbenchUploadErrorTranslationKey(error)), 'error');
     }
   };
 
