@@ -523,10 +523,6 @@ export function SidebarTopics({
     [activeSessionId, stableNavigate],
   );
 
-  const handleCreatedProject = useCallback(() => {
-    setTopicsOpen(true);
-  }, [setTopicsOpen]);
-
   const liveRoot = topicList.group(null);
   const held = useHeldTopicTree(hold, {
     root: paging.slice(null),
@@ -573,7 +569,7 @@ export function SidebarTopics({
     [held.projects, held.root.showAll, heldByProjectId, heldProjects, rootRows, topicList],
   );
 
-  const defaultPlus = <TopicPlusMenu variant="sidebar" onProjectCreated={handleCreatedProject} />;
+  const defaultPlus = <TopicPlusMenu variant="sidebar" />;
 
   const showEmpty =
     topicList.projects !== null &&
