@@ -937,7 +937,10 @@ def test_two_who_have_both_given_work_owe_like_any_other(harness):
     _accept(h, _send(h))
     assert _pair(h)["state"] == "open"
     assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
-    # An answer opens nothing, also a late one to somebody who was already told of.
+    # An answer opens nothing, also a late one, without a number, to somebody who has already read that he is idle.
+    from core.scheduled_tasks import TaskExecutionRequest
+    _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(_notices(h)[0]["id"])))
+    assert _pair(h)["state"] == "notified"
     _accept(h, _send(h, sender="sesB", recipient="sesA"))
     assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["state"] == "answered"
 

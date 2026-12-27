@@ -102,16 +102,15 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             select(agent_sessions.c.id).where(agent_sessions.c.id == sender)
         ).scalar_one_or_none():
             continue
+        actor = str(run["source_actor"] or "")
+        if run["source_kind"] == "callback" and actor.startswith(IDLE_NOTICE_ACTOR_PREFIX):
+            continue  # That somebody is idle answers nothing. A word of his that comes later still does.
         reverse = update(session_delegations).where(
             session_delegations.c.sender_session_id == recipient,
             session_delegations.c.recipient_session_id == sender,
             session_delegations.c.state.in_(("open", "notified")),
         )
-        actor = str(run["source_actor"] or "")
-        if run["source_kind"] == "callback" and actor.startswith(IDLE_NOTICE_ACTOR_PREFIX):
-            # A receipt answers only the dispatch it was sent for, not a newer one (#4014 review).
-            reverse = reverse.where(session_delegations.c.run_id == actor[len(IDLE_NOTICE_ACTOR_PREFIX):])
-        elif run["source_kind"] == "callback" and (parent := run["parent_run_id"]):
+        if run["source_kind"] == "callback" and (parent := run["parent_run_id"]):
             from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER
 
             # A delayed cancellation notice is about this Run, not the next dispatch.
