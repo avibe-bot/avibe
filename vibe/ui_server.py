@@ -3567,7 +3567,7 @@ def enforce_project_role_capabilities():
                         or (request.method, suffix) == ("POST", "/mark-read")):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
-    if resource is not None and resource[0] == "session":
+    if resource is not None and resource[0] == "session" and not request.path.endswith("/bootstrap"):
         from sqlalchemy import select as _select
         from storage import empty_topic as _empty_topic
         from storage.models import agent_sessions as _agent_sessions
@@ -3577,7 +3577,7 @@ def enforce_project_role_capabilities():
                 _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
             )
         if meta_json is not None and not _empty_topic.visible_to_context(meta_json, context):
-            return jsonify({"ok": False, "error": "not_found", "code": "not_found"}), 404
+            return jsonify({"ok": False, "error": "not_found"}), 404
     if context is None or manages(context):
         return None
 
@@ -14485,7 +14485,7 @@ async def sessions_discard_empty(session_id: str):
     context = getattr(g, "authorization_context", None)
     token = request.args.get("token")
     if token is None:
-        body = request.get_json(silent=True)
+        body = request.json
         if isinstance(body, dict) and isinstance(body.get("token"), str):
             token = body["token"]
 

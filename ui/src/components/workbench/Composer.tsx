@@ -87,6 +87,7 @@ import { COMPOSER_COLUMN } from './composerColumn';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
+import { registerPendingVoiceChecker } from '../../lib/pendingTopicCreate';
 import {
   sessionDraftAttachmentsCache,
   type SessionDraftAttachment,
@@ -260,10 +261,7 @@ const voiceSessionLocksDraft = (session?: VoiceRecordingSession): boolean => (
   session != null && ['recording', 'transcribing', 'ready'].includes(session.status)
 );
 
-/** True while a session still has active, transcribing, or retryable voice capture in memory. */
-export const hasPendingVoiceForSession = (sessionId: string | undefined | null): boolean => (
-  Boolean(sessionId && voiceSessionsById.has(sessionId))
-);
+registerPendingVoiceChecker((sessionId) => voiceSessionsById.has(sessionId));
 
 const newVoiceDictationId = (): string => (
   globalThis.crypto?.randomUUID?.()
@@ -675,11 +673,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [value, setValue] = useState('');
   const [homeVoiceKey] = useState(() => `draft:${newLocalId()}`);
   const prevSessionIdRef = useRef<string | undefined>(sessionId);
-  // Keep any active or failed-retryable voice capture pinned to homeVoiceKey if a pending topic
-  // adopts its real sessionId mid-capture so neither an active take nor Retry/Discard controls are orphaned.
-  const voiceKey = voiceSessionsById.has(homeVoiceKey)
-    ? homeVoiceKey
-    : (sessionId ?? (stageMedia ? homeVoiceKey : undefined));
+  const migratedVoiceKeyRef = useRef<string | null>(null);
+  const voiceKey = sessionId ?? (stageMedia ? homeVoiceKey : undefined);
   const currentVoiceKey = useRef(voiceKey);
   useEffect(() => { currentVoiceKey.current = voiceKey; }, [voiceKey]);
   // Where a take spoken here is kept until its words land (lib/voiceTakeStore): this Session, or
@@ -939,6 +934,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }))
       : [];
     if (adoptedFromPending) {
+      const liveVoice = voiceSessionsById.get(homeVoiceKey);
+      if (liveVoice) {
+        voiceSessionsById.delete(homeVoiceKey);
+        liveVoice.sessionId = sessionId;
+        liveVoice.keeper?.retarget(sessionId);
+        voiceSessionsById.set(sessionId, liveVoice);
+        currentVoiceKey.current = sessionId;
+        migratedVoiceKeyRef.current = sessionId;
+      }
       setAttachments((cur) => {
         const keptStaged = cur.filter((item) => item.status === 'staged' || item.status === 'uploading');
         return keptStaged.length > 0 ? [...restored, ...keptStaged] : restored;
@@ -947,17 +951,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       setAttachments(restored);
     }
     attachmentsHydratedRef.current = true;
-  }, [sessionId]);
+  }, [homeVoiceKey, sessionId]);
 
   useEffect(() => {
     setRealtimeAnnouncement('');
-    if (!voiceSessionsById.has(homeVoiceKey)) {
-      setVoiceRetainedSession(null);
-      setRestoringRecording(
-        voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
-      );
+    if (voiceKey && migratedVoiceKeyRef.current === voiceKey) {
+      migratedVoiceKeyRef.current = null;
+      return;
     }
-  }, [homeVoiceKey, voiceKey]);
+    setVoiceRetainedSession(null);
+    setRestoringRecording(
+      voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
+    );
+  }, [voiceKey]);
 
   useEffect(() => {
     onAttachmentsChange?.(attachments);

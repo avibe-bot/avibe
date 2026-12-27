@@ -29,6 +29,7 @@ import { ApiProvider, type ApiContextType, type WorkbenchSession } from '@/conte
 import { ApiContext } from '@/context/apiContextInstance';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
+import { DockProvider } from '@/context/DockProvider';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
@@ -433,17 +434,19 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     const rendered = render(
       <ToastProvider>
         <ApiProvider>
-          <WindowManagerProvider>
-            <WorkbenchProjectsProvider>
-              <WorkbenchInboxContext.Provider value={emptyInbox}>
-                <BotsContext.Provider value={EMPTY_BOTS}>
-                  <ComposerBridgeContext.Provider value={bridge}>
-                    <RouterProvider router={router} />
-                  </ComposerBridgeContext.Provider>
-                </BotsContext.Provider>
-              </WorkbenchInboxContext.Provider>
-            </WorkbenchProjectsProvider>
-          </WindowManagerProvider>
+          <DockProvider>
+            <WindowManagerProvider>
+              <WorkbenchProjectsProvider>
+                <WorkbenchInboxContext.Provider value={emptyInbox}>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <ComposerBridgeContext.Provider value={bridge}>
+                      <RouterProvider router={router} />
+                    </ComposerBridgeContext.Provider>
+                  </BotsContext.Provider>
+                </WorkbenchInboxContext.Provider>
+              </WorkbenchProjectsProvider>
+            </WindowManagerProvider>
+          </DockProvider>
         </ApiProvider>
       </ToastProvider>,
     );

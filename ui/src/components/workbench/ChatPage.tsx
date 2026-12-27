@@ -97,6 +97,7 @@ import {
   clearAdoptedSession,
   composerKeyForSession,
   discardPendingTopic,
+  hasPendingVoiceForSession,
   isPendingTopicId,
   markPendingTopicAdopted,
   openedEmptyTokenOf,
@@ -148,7 +149,7 @@ import { VaultProvisionDialogProvider } from '../ui/vault-request-card';
 import { usePendingVaultRequests } from '../../lib/usePendingVaultRequests';
 import { useCoalescedWrite } from '../../lib/useCoalescedWrite';
 import { hasInAppBackEntry } from '../../lib/navigationHistory';
-import { hasPendingVoiceForSession, type ComposerAttachment, type ComposerHandle } from './Composer';
+import type { ComposerAttachment, ComposerHandle } from './Composer';
 import type { MentionReference } from '../../lib/mentions';
 import { activityGroupsForForeground, activityRowFromMessage, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type ActivityRow, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
 import { errorMessage } from '@/lib/errorMessage';

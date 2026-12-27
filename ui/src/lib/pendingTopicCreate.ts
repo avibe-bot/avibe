@@ -226,6 +226,17 @@ export function takeAdoptedSession(sessionId: string): WorkbenchSession | null {
   return session;
 }
 
+let pendingVoiceChecker: ((sessionId: string) => boolean) | null = null;
+
+export function registerPendingVoiceChecker(checker: (sessionId: string) => boolean): void {
+  pendingVoiceChecker = checker;
+}
+
+/** True while a session still has active, transcribing, or retryable voice capture in memory. */
+export function hasPendingVoiceForSession(sessionId: string | undefined | null): boolean {
+  return Boolean(sessionId && pendingVoiceChecker?.(sessionId));
+}
+
 export function openedEmptyTokenOf(session: WorkbenchSession | null | undefined): string | undefined {
   const meta = session?.metadata as Record<string, unknown> | undefined;
   return typeof meta?.opened_empty_token === 'string' && meta.opened_empty_token.length > 0

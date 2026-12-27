@@ -79,6 +79,13 @@ export class VoiceTakeKeeper {
     this.save();
   }
 
+  /** Transfer a kept take from a pending home target to the newly adopted session id. */
+  retarget(target: string): void {
+    if (this.ended || !target || this.take.target === target) return;
+    this.take.target = target;
+    if (this.created) this.save();
+  }
+
   /** Transcribed: the text is kept until it lands. */
   transcribed(text: string): void {
     if (this.ended) return;

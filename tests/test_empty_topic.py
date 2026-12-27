@@ -13,9 +13,16 @@ from vibe.ui_server import _workbench_event_visible_to_context, _workbench_paylo
 
 def _enable_topics_and_project(tmp_path):
     from core.bots import BotService
+    from core.vibe_agents import VibeAgentStore
 
     with BotService() as service:
         service.ensure_main_bot()
+    agent_store = VibeAgentStore()
+    try:
+        agent_store.ensure_builtin_default_agents(["vibey"])
+        agent_store.set_default_agent_name("vibey")
+    finally:
+        agent_store.close()
     with get_cached_sqlite_engine().begin() as conn:
         topic_list_setting.update_settings(conn, {"enabled": True})
         workdir = tmp_path / "proj"
@@ -198,7 +205,7 @@ def test_cli_and_partner_topic_directories_filter_private_empty_before_paginatio
         )
         assert any(r["id"] == fg_sid for r in proj_rows_owner)
 
-        cli_page_member = workbench_sessions_service.list_sessions_for_cli(
+        cli_page_member = workbench_sessions_service.list_sessions_page(
             conn, authorization_context=member_ctx
         )
         assert not any(r["id"] == fg_sid for r in cli_page_member.items)
@@ -221,7 +228,7 @@ def test_show_page_creation_blocks_other_principal_and_promotes_empty_topic(mana
     owner = management_http("owner")
     sid = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
 
-    store = ShowPageStore(get_cached_sqlite_engine())
+    store = ShowPageStore()
     member_ctx = AuthorizationContext(instance_role="member", subject="member", is_remote=True)
     owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
 
@@ -268,7 +275,7 @@ def test_deferred_mailbox_partner_delivery_and_agent_events_prevent_discard_or_r
                 id="deliv_room_1",
                 session_id="ses_main",
                 room_id=top_deliv,
-                priority="user",
+                priority="p1",
                 state="queued",
                 snapshot_sha256="0" * 64,
                 dispatch_sha256="0" * 64,
