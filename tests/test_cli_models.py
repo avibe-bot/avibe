@@ -171,7 +171,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     monkeypatch.setattr(model_hub_client.internal_client, "_resolve_endpoint_async", endpoint)
     monkeypatch.setattr(model_hub_client.internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
     (tmp_path / "in.png").write_bytes(base64.b64decode(PNG))
-    (tmp_path / "prompt").write_text("A café", encoding="utf-8")
+    (tmp_path / "prompt").write_bytes("A café".encode() + b"\xff")
     result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", "prompt", "--image", "in.png",
                   "--image", "in.png", "--size", "1024x1024", "--option", "quality=high", "--option", "seed=43",
                   "--options-json", '{"background":"transparent","extra":[1,null]}', "--option", "future=true",
@@ -179,6 +179,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     assert result["kind"] == "generated_images" and result["model_id"] == "gpt-image-2"
     assert result["source_id"] == OPENAI and result["source_name"] == "Live token=[redacted]"
     assert result["cost"] == {"usd": None, "basis": None, "billing": "metered"}
+    assert "--prompt-file" in result["notes"][0]
     assert result["revised_prompt"] is None
     path = tmp_path / "art/one.png"
     assert result["files"] == [{"path": str(path), "mime_type": "image/png", "width": 1, "height": 1,
@@ -188,7 +189,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
         assert path.stat().st_mode & 0o777 == 0o600
     assert _usage_of(service, OPENAI)
     assert dict(service.adapter.requests[0]) == {
-        "prompt": "A café", "size": "1024x1024", "n": 1, "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 2,
+        "prompt": "A café�", "size": "1024x1024", "n": 1, "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 2,
         "background": "transparent", "output_format": "png", "quality": "high", "seed": 43, "extra": [1, None], "future": True,
     }
 
@@ -361,10 +362,9 @@ def test_image_bad_arguments_never_reach_the_controller(tmp_path, monkeypatch, c
     assert result["code"] == "invalid_arguments"
 
 
-@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537], ids=["not-utf8", "over-limit"])
-def test_image_rejects_invalid_prompt_file(tmp_path, monkeypatch, capsys, content):
+def test_image_rejects_oversized_prompt_file(tmp_path, monkeypatch, capsys):
     path = tmp_path / "prompt"
-    path.write_bytes(content)
+    path.write_bytes(b"x" * 65537)
     monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
     result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", str(path), code=1)
     assert result["code"] == "invalid_arguments"

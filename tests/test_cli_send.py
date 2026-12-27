@@ -115,8 +115,6 @@ def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
     closed.close()
     empty_file = tmp_path / "empty"
     empty_file.write_text(" \n", encoding="utf-8")
-    bad_utf8 = tmp_path / "bad"
-    bad_utf8.write_bytes(b"\xff")
 
     cases = [
         (("product",), _Tty("ignored"), no_text),
@@ -128,8 +126,6 @@ def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
         (("product", "--text-file", ""), "brief\n", no_text),
         (("product", "--text-file", str(empty_file)), "brief\n", no_text),
         (("product", "--text-file", str(tmp_path / "missing")), "brief\n", "Not sent: the file cannot be read: No such file or directory.\n"),
-        (("product",), io.TextIOWrapper(io.BytesIO(b"\xff")), "Not sent: the text is not UTF-8.\n"),
-        (("product", "--text-file", str(bad_utf8)), "brief\n", "Not sent: the text is not UTF-8.\n"),
     ]
     for argv, stdin, expected in cases:
         assert run(*argv, stdin=stdin) == (1, expected)
@@ -540,8 +536,6 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     captured.append(("empty", err.rstrip("\n")))
     _, err = run("product", "--text-file", str(tmp_path / "missing"))
     captured.append(("unreadable", err.rstrip("\n")))
-    _, err = run("product", stdin=io.TextIOWrapper(io.BytesIO(b"\xff")))
-    captured.append(("non_utf8", err.rstrip("\n")))
 
     submit.side_effect = internal_client.InternalServerUnavailable
     _, err = run("product")
@@ -607,7 +601,6 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["extra"] == "Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file."
     assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
-    assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
     assert expected["service_away"] == "Not sent: the Avibe service is not running."
     assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
     assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."

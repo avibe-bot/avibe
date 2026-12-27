@@ -44,6 +44,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
     is_native_cli_backend,
 )
+from vibe import cli_text
 from core.caller_context import (
     caller_context_from_env,
     caller_resource_user_context,
@@ -730,6 +731,9 @@ def _json_text(payload: Mapping[str, Any], *, stream: Any) -> str:
     legacy code page) still gets valid JSON rather than an encoding error.
     """
 
+    if pending := cli_text.notes.get():
+        payload = {**payload, "notes": [*(payload.get("notes") or []), *pending]}
+        pending.clear()
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     encoding = getattr(stream, "encoding", None) or "utf-8"
     try:
@@ -2738,14 +2742,10 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
         )
         raise SystemExit(1)
     if path != "-":
-        return Path(path).read_text(encoding="utf-8")
-    if sys.stdin is None:
-        return ""
-    data = getattr(sys.stdin, "buffer", sys.stdin).read()
-    try:
-        return data.decode("utf-8") if isinstance(data, bytes) else data
-    except UnicodeDecodeError as exc:
-        raise OSError(f"{flag} - is not valid UTF-8.") from exc
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+    else:
+        data = getattr(sys.stdin, "buffer", sys.stdin).read() if sys.stdin is not None else ""
+    return cli_text.text(data, "stdin" if path in {"-", "/dev/stdin"} else flag)
 
 
 def _resolve_message_input(args, *, help_command: str, example_command: str, materialized: bool = False) -> str:
@@ -5140,7 +5140,8 @@ def _read_optional_text(path: str | None, *, field_name: str) -> str | None:
     if not path:
         return None
     try:
-        return Path(path).read_text(encoding="utf-8").strip() or None
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.text(data, "--system-prompt-file").strip() or None
     except OSError as exc:
         raise TaskCliError(
             f"failed to read {field_name} file: {exc}",
@@ -7180,6 +7181,8 @@ def _vault_edit_payload_from_args(args, *, current: dict, help_command: str) -> 
                 code="invalid_metadata",
                 help_command=help_command,
             )
+        if isinstance(payload.get("description"), str):
+            payload["description"] = cli_text.text(payload["description"], "--metadata-json")
         return payload
 
     payload: dict[str, object] = {}
@@ -19756,6 +19759,10 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
 
 
 def main():
+    return cli_text.run(_main)
+
+
+def _main():
     """Parse static public arguments before loading the executing command's authority.
 
     Raw MCP and internal activations retain admission-before-parsing: their own
@@ -19822,6 +19829,7 @@ def main():
         # Ordinary invocations keep the static parser and its call contract.
         parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
+        cli_text.prepare(args)
         if args.command == "version":
             sys.exit(cmd_version(args))
         if args.command == "show" and args.show_command is None:

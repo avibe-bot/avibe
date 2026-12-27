@@ -195,7 +195,7 @@ def test_preparing_a_file_error_keeps_the_client_db_free(monkeypatch, tmp_path, 
     ("source_kind", "expected_code"),
     [("missing-file", "message_file_read_failed"), ("empty-name", "missing_message"),
      ("empty-file", "empty_message"), ("whitespace-file", "empty_message"),
-     ("non-utf8", "task_command_failed"), ("directory", "message_file_read_failed"),
+     ("directory", "message_file_read_failed"),
      ("nul-path", "task_command_failed")],
 )
 @pytest.mark.parametrize("remote", [False, True])
@@ -208,8 +208,6 @@ def test_file_error_preserves_service_admission_precedence(
         input_path.write_bytes(b"")
     elif source_kind == "whitespace-file":
         input_path.write_text(" \n\t", encoding="utf-8")
-    elif source_kind == "non-utf8":
-        input_path.write_bytes(b"\xff")
     elif source_kind == "directory":
         input_path.mkdir()
     argument = "" if source_kind == "empty-name" else str(input_path)

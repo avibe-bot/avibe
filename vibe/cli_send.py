@@ -357,7 +357,8 @@ def _read_words(text_file: str | None) -> tuple[str, str | None]:
                 data = ""
         else:
             data = Path(text_file).read_bytes() if text_file else ""
-        text = data.decode("utf-8") if isinstance(data, bytes) else data
+        from vibe.cli_text import text as read_text
+        text = read_text(data, "stdin" if text_file in (None, "-", "/dev/stdin") else "--text-file")
     except UnicodeDecodeError:
         return "", "the text is not UTF-8."
     except (OSError, ValueError) as exc:
