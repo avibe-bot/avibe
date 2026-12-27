@@ -202,7 +202,19 @@ def _looks_for_words(statement: str) -> bool:
 
 #: ``at`` from a time on, and that time where it is written out.
 _SINCE = re.compile(r"""\bat["`\]]?\s*(?:>=?|\bbetween\b)\s*('[^']*'|\S)|('[^']*')\s*<=?\s*(?:\w+\s*\.\s*)?["`\[]?at\b""", re.IGNORECASE)
-_ORDERED = re.compile(r"\b(?:order|group)\s+by\b|\bcount\s*\(", re.IGNORECASE)
+_ORDERED = re.compile(r"\b(?:order|group)\s+by\b", re.IGNORECASE)
+
+
+def _says_its_order(bare: str) -> bool:
+    """Whether the rows of a statement cannot depend on the order they are read in: its outer part sorts, groups or only
+    counts, and no inner part is cut by a limit without an order of its own. In doubt they can."""
+    while inner := re.findall(r"\(([^()]*)\)", bare):
+        if any(re.search(r"\blimit\b", part, re.IGNORECASE) and not _ORDERED.search(part) for part in inner):
+            return False
+        bare = re.sub(r"\([^()]*\)", " ", bare)
+    return bool(_ORDERED.search(bare) or re.search(r"\bcount\b", bare, re.IGNORECASE) and not re.search(r"\bover\b", bare, re.IGNORECASE))
+
+
 #: What was said since long ago is much, and reading the whole table in its own order becomes the shorter way. On a
 #: database of 21 GB: 28 minutes 1.4 s instead of 82, two weeks 41 s, a month as long as all.
 _LONG_AGO = timedelta(days=14)
@@ -211,10 +223,10 @@ _LONG_AGO = timedelta(days=14)
 def _looks_for_a_time(statement: str) -> bool:
     """Whether ``transcript`` is asked what was said since some recent time, in all Sessions. A wrong answer costs time, never a row.
 
-    The statement must say its order, or count: without that it had the rows as they were written, and a limit cut them there.
+    The statement must say its order: without that it had the rows as they were written, and a limit cut them there.
     """
     bare = re.sub(r"'[^']*'", "''", statement)
-    if _ADDRESSED.search(bare) or not _ORDERED.search(bare):
+    if _ADDRESSED.search(bare) or not _says_its_order(bare):
         return False
     for right, left in _SINCE.findall(re.sub(r"'(?!\d{4}-\d\d)[^']*'", "''", statement)):  # Of what is quoted only the times.
         try:

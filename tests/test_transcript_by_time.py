@@ -85,5 +85,15 @@ NOW, EDGE, OLD = ((date.today() - timedelta(days=days)).isoformat() for days in 
 def test_when_it_goes_this_way(where, chosen):
     assert read_only_query._looks_for_a_time(f"SELECT * FROM transcript t WHERE {where} ORDER BY at DESC LIMIT 20") is chosen
     assert read_only_query._looks_for_a_time(f"SELECT role, count(*) FROM transcript t WHERE {where}") is chosen
+
+
+@pytest.mark.parametrize("statement,chosen", [
     # Without an order the rows came as they were written. They still do.
-    assert not read_only_query._looks_for_a_time(f"SELECT * FROM transcript t WHERE {where} LIMIT 20")
+    ("SELECT * FROM transcript WHERE {} LIMIT 20", False), ("SELECT message_id, count(*) OVER () AS n FROM transcript WHERE {} LIMIT 1", False),
+    ("SELECT *, row_number() OVER (ORDER BY at) AS n FROM transcript WHERE {}", False), ("SELECT * FROM (SELECT * FROM transcript WHERE {} ORDER BY at) LIMIT 5", False),
+    ("WITH x AS (SELECT * FROM transcript WHERE {} LIMIT 20) SELECT * FROM x ORDER BY at", False), ("SELECT (SELECT text FROM transcript WHERE {} LIMIT 1) AS t, count(*) FROM sessions", False),
+    ("WITH x AS (SELECT * FROM transcript WHERE {}) SELECT * FROM x ORDER BY at LIMIT 20", True), ("SELECT count(*) FROM (SELECT DISTINCT session_id FROM transcript WHERE {})", True),
+    ("SELECT role, count(*) FROM transcript WHERE {} GROUP BY role", True), ("SELECT * FROM transcript WHERE {} ORDER BY at, message_id LIMIT 20", True),
+])
+def test_only_where_the_order_of_reading_cannot_show(statement, chosen):
+    assert read_only_query._looks_for_a_time(statement.format(f"at >= '{NOW}'")) is chosen
