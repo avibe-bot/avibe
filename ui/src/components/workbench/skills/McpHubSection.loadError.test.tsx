@@ -28,7 +28,7 @@ const realBotsAgents = createBotsAgentsApi(transport);
 const api = {
   listMcpServers: (project?: string | null) => realBotsAgents.listMcpServers(project),
   addMcp: vi.fn(),
-  discoverMcp: vi.fn(),
+  discoverMcp: vi.fn().mockResolvedValue({ ok: true }),
   refreshMcp: vi.fn(),
   removeMcp: vi.fn(),
   approveMcp: vi.fn(),

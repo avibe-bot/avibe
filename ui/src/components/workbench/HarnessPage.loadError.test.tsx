@@ -128,9 +128,9 @@ describe('HarnessPage load errors and refusal handling', () => {
     expect(showToast).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
-    expect(await screen.findByText('Nightly report')).toBeTruthy();
+    expect((await screen.findAllByText('Nightly report')).length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByText('Nightly report'));
+    fireEvent.click(screen.getAllByText('Nightly report')[0]);
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.open.loadError));
     expect(showToast).not.toHaveBeenCalled();
   });
@@ -149,11 +149,11 @@ describe('HarnessPage load errors and refusal handling', () => {
       connectWorkbenchEvents: vi.fn().mockReturnValue(() => {}),
     });
 
-    expect(await screen.findByText('Nightly report')).toBeTruthy();
+    expect((await screen.findAllByText('Nightly report')).length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.loadError));
-    expect(screen.getByText('Nightly report')).toBeTruthy();
+    expect(screen.getAllByText('Nightly report').length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button', { name: en.common.refresh }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.loadErrorInitial));

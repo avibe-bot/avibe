@@ -460,6 +460,10 @@ export const HarnessPage: React.FC = () => {
     [resetPaging],
   );
 
+  const onRetry = useCallback(() => {
+    void refreshRef.current();
+  }, [refreshRef]);
+
   const onSelectRun = useCallback((id: string) => setSelectedRunId(id), []);
   const onRunsPageChange = useCallback((page: number) => {
     setRunsPage(page);
@@ -646,35 +650,21 @@ export const HarnessPage: React.FC = () => {
         )}
       >
         <div className={clsx('flex min-w-0 flex-col gap-2', hasSelection && 'max-lg:hidden')}>
-          {!loaded && loading ? (
-            <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[13px] text-muted">
-              <Loader2 className="size-4 animate-spin" />
-              <span>{t('common.loading')}</span>
-            </div>
-          ) : !loaded && loadFailed ? (
-            <div
-              role="alert"
-              className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
-            >
-              <div className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</div>
-              <Button type="button" variant="outline" size="xs" onClick={() => void refresh()}>
-                {t('common.retry')}
-              </Button>
-            </div>
-          ) : (
-            <RunsList
-              runs={runs}
-              agentsByName={agentsByName}
-              loading={loading}
-              hasStoredRows={runCounts.all > 0}
-              selectedId={selectedRunId}
-              onSelect={onSelectRun}
-              page={runsPage}
-              hasMore={runsHasMore}
-              onPageChange={onRunsPageChange}
-              sliceResetKey={runsResetKey}
-            />
-          )}
+          <RunsList
+            runs={runs}
+            agentsByName={agentsByName}
+            loading={loading}
+            loaded={loaded}
+            loadFailed={loadFailed}
+            onRetry={onRetry}
+            hasStoredRows={runCounts.all > 0}
+            selectedId={selectedRunId}
+            onSelect={onSelectRun}
+            page={runsPage}
+            hasMore={runsHasMore}
+            onPageChange={onRunsPageChange}
+            sliceResetKey={runsResetKey}
+          />
         </div>
 
         {hasSelection && selectedRun && (
@@ -1275,6 +1265,9 @@ interface RunsListProps {
   runs: HarnessRun[];
   agentsByName: Record<string, VibeAgentBrief>;
   loading: boolean;
+  loaded: boolean;
+  loadFailed: boolean;
+  onRetry: () => void;
   hasStoredRows: boolean;
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -1288,6 +1281,9 @@ const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   runs,
   agentsByName,
   loading,
+  loaded,
+  loadFailed,
+  onRetry,
   hasStoredRows,
   selectedId,
   onSelect,
@@ -1309,6 +1305,27 @@ const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   );
   const visibleRuns = useMemo(() => runs.slice(0, visibleCount), [runs, visibleCount]);
 
+  if (!loaded && loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[13px] text-muted">
+        <Loader2 className="size-4 animate-spin" />
+        <span>{t('common.loading')}</span>
+      </div>
+    );
+  }
+  if (!loaded && loadFailed) {
+    return (
+      <div
+        role="alert"
+        className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
+      >
+        <div className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</div>
+        <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+          {t('common.retry')}
+        </Button>
+      </div>
+    );
+  }
   if (runs.length === 0 && !loading) return <EmptyState i18nKey={harnessRunsEmptyStateKey(hasStoredRows)} />;
   return (
     <>

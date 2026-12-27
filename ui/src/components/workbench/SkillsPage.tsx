@@ -108,18 +108,38 @@ export const SkillsPage: React.FC = () => {
   }, [api]);
 
   useEffect(() => {
-    void refreshProjects();
-  }, [refreshProjects]);
+    const seq = (projectsReqRef.current += 1);
+    api
+      .listProjects(false, { quiet: true })
+      .then((res) => {
+        if (seq !== projectsReqRef.current) return;
+        if (!Array.isArray(res?.projects)) {
+          throw new Error('Invalid projects list response');
+        }
+        setProjects(res.projects);
+        setProjectId((prev) => prev ?? res.projects[0]?.id ?? null);
+        setProjectsState('loaded');
+      })
+      .catch((err) => {
+        if (seq !== projectsReqRef.current) return;
+        if (isAuthorizationRefusal(err)) {
+          setProjects([]);
+          setProjectId(null);
+        }
+        setProjectsState('failed');
+      });
+  }, [api]);
 
   const listReq = useRef(0);
   const loadedTargetRef = useRef<string | null>(null);
   const [loadedTarget, setLoadedTarget] = useState<string | null>(null);
-  const target = scope === 'global' ? 'global' : `project:${projectId ?? ''}`;
+  const activeProjectId = scope === 'project' ? projectId : null;
+  const target = scope === 'global' ? 'global' : `project:${activeProjectId ?? ''}`;
   const setTargetLoaded = useCallback((value: string | null) => { loadedTargetRef.current = value; setLoadedTarget(value); }, []);
   const refresh = useCallback(async () => {
     // Global tab → just global skills. Project tab → list everything for the
     // project (cwd) so we can split project-local vs inherited-from-global.
-    if (scope === 'project' && !projectId) {
+    if (scope === 'project' && !activeProjectId) {
       setSkills([]);
       setTargetLoaded(null);
       setLoading(false);
@@ -140,7 +160,7 @@ export const SkillsPage: React.FC = () => {
       const res = await api.listSkills(
         scope === 'global'
           ? { scope: 'global', quiet: true }
-          : { scope: 'all', projectId: projectId ?? undefined, quiet: true },
+          : { scope: 'all', projectId: activeProjectId ?? undefined, quiet: true },
       );
       if (reqId !== listReq.current) return; // superseded by a newer refresh
       if (res?.ok && Array.isArray(res.skills)) {
@@ -175,7 +195,7 @@ export const SkillsPage: React.FC = () => {
     } finally {
       if (reqId === listReq.current) setLoading(false);
     }
-  }, [api, scope, projectId, target, setTargetLoaded]);
+  }, [api, scope, activeProjectId, target, setTargetLoaded]);
 
   useEffect(() => {
     refresh();
