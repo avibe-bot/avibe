@@ -8,6 +8,12 @@ from core.agent_core.ai.wire_json import utf8
 notes: ContextVar[list[str] | None] = ContextVar("cli_text_notes", default=None)
 
 
+def _notice(argument: str) -> str:
+    return (f"Some characters in {argument} were not valid text; � stands in their place. "
+            "The shell often does this when text follows $NAME directly, and then the value is missing too: "
+            "write ${NAME}. What you sent or made stands as it arrived: correct that one.")
+
+
 def text(value: str | bytes, argument: str) -> str:
     if isinstance(value, bytes):
         value = value.decode("utf-8", "surrogateescape")
@@ -18,9 +24,7 @@ def text(value: str | bytes, argument: str) -> str:
         return value
     pending = notes.get()
     if pending is not None:
-        note = (f"Some characters in {argument} were not valid text and were replaced with �. "
-                "The shell often does this to a character right after $NAME; write ${NAME} or use stdin. "
-                "Send it again if it matters.")
+        note = _notice(argument)
         if note not in pending:
             pending.append(note)
     return repaired
@@ -52,12 +56,15 @@ def run(main):
     token = notes.set(pending)
     try:
         return main()
+    except SystemExit as exit:
+        # JSON consumes its notes at serialization. Keep failed and binary/child stdout untouched.
+        stream = sys.stdout if sys.argv[1:2] in (["send"], ["topic"], ["who"]) else sys.stderr
+        if not exit.code:
+            for note in pending:
+                try:
+                    print(note, file=stream)
+                except UnicodeEncodeError:
+                    print(note.encode("ascii", "backslashreplace").decode(), file=stream)
+        raise
     finally:
         notes.reset(token)
-        # JSON consumes its notes at serialization. Keep binary/child stdout untouched.
-        stream = sys.stdout if sys.argv[1:2] in (["send"], ["topic"], ["who"]) else sys.stderr
-        for note in pending:
-            try:
-                print(note, file=stream)
-            except UnicodeEncodeError:
-                print(note.encode("ascii", "backslashreplace").decode(), file=stream)

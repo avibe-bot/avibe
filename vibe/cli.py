@@ -731,7 +731,7 @@ def _json_text(payload: Mapping[str, Any], *, stream: Any) -> str:
     legacy code page) still gets valid JSON rather than an encoding error.
     """
 
-    if pending := cli_text.notes.get():
+    if stream is sys.stdout and (pending := cli_text.notes.get()):
         payload = {**payload, "notes": [*(payload.get("notes") or []), *pending]}
         pending.clear()
     text = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -2741,10 +2741,13 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    human = flag in {"--message-file", "--title", "who set", "who set --when"}
     if path != "-":
-        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape" if human else "strict")
     else:
         data = getattr(sys.stdin, "buffer", sys.stdin).read() if sys.stdin is not None else ""
+    if not human:
+        return data.decode("utf-8") if isinstance(data, bytes) else data
     return cli_text.text(data, "stdin" if path in {"-", "/dev/stdin"} else flag)
 
 
@@ -9324,6 +9327,14 @@ def cmd_vault_request(args):
         if not vault_crypto.is_valid_secret_name(name):
             raise TaskCliError(f"invalid secret name: {name!r} (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name", help_command=help_command)
         spec = _load_vault_request_spec(args, help_command=help_command)
+        if spec and isinstance(spec.get("description"), str) and not spec["description"].isascii():
+            try:
+                spec["description"].encode()
+            except UnicodeEncodeError:
+                vault_service.normalize_provision_spec(spec)  # Reject secret material before repairing any text.
+                path = getattr(args, "spec", None)
+                source = "stdin" if path in ("-", "/dev/stdin") else "--spec" if path else "--spec-json"
+                spec["description"] = cli_text.text(spec["description"], source)
         engine = _open_vault_engine()
         with engine.begin() as conn:
             req = vault_service.create_provision_request(
@@ -9778,10 +9789,12 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
     elif getattr(args, "spec", None):
         spec_arg = str(args.spec)
         if spec_arg == "-":
-            raw = sys.stdin.read()
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "surrogateescape")
         else:
             try:
-                raw = Path(spec_arg).read_text(encoding="utf-8")
+                raw = Path(spec_arg).read_text(encoding="utf-8", errors="surrogateescape")
             except OSError as exc:
                 raise TaskCliError(f"cannot read --spec: {exc}", code="spec_unreadable", help_command=help_command) from exc
 
@@ -9793,6 +9806,12 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
         raise TaskCliError(f"invalid request spec JSON: {exc}", code="invalid_spec", help_command=help_command) from exc
     if not isinstance(parsed, dict):
         raise TaskCliError("request spec must be a JSON object", code="invalid_spec", help_command=help_command)
+    if getattr(args, "spec", None):
+        # A file is still strict UTF-8 outside the one permitted human field.
+        try:
+            json.dumps({k: v for k, v in parsed.items() if k != "description"}, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise TaskCliError("invalid request spec JSON", code="invalid_spec", help_command=help_command) from None
     return parsed
 
 

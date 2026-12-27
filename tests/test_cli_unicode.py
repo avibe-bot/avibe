@@ -14,9 +14,9 @@ from vibe import _fast_cli, api, cli, internal_client
 
 RAW = b"private-marker\x80\x82"
 BAD = RAW.decode("utf-8", "surrogateescape")
-NOTE = ("Some characters in %s were not valid text and were replaced with �. "
-        "The shell often does this to a character right after $NAME; write ${NAME} or use stdin. "
-        "Send it again if it matters.")
+NOTE = ("Some characters in %s were not valid text; � stands in their place. "
+        "The shell often does this when text follows $NAME directly, and then the value is missing too: "
+        "write ${NAME}. What you sent or made stands as it arrived: correct that one.")
 
 
 @pytest.fixture
@@ -25,13 +25,13 @@ def run(monkeypatch, capsys):
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_caller")
 
-    def invoke(*argv, stdin=b""):
+    def invoke(*argv, stdin=b"", code=0):
         monkeypatch.setattr(sys, "argv", ["vibe", *argv])
         monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8", errors="surrogateescape"))
         with pytest.raises(SystemExit) as exit:
             _fast_cli.main()
         out, err = capsys.readouterr()
-        assert exit.value.code == 0, err
+        assert exit.value.code == code, err
         return out, err
 
     return invoke, submit
@@ -135,6 +135,43 @@ def test_topic_words_are_not_a_child_command(run):
     out, err = invoke("topic", "title", "top123", "first", BAD, BAD)
     assert submit.call_args.args[0]["arguments"]["title"] == "first private-marker�� private-marker��"
     assert not err and out.splitlines()[1:] == [NOTE % "title"]
+
+
+@pytest.mark.parametrize("source", ["--spec-json", "--spec", "stdin"])
+def test_vault_request_description_only(run, tmp_path, source, monkeypatch):
+    invoke, _ = run
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kw: None)
+    data = b'{"description":"a\x80","tags":["work"]}'
+    path = tmp_path / "spec"
+    path.write_bytes(data)
+    flags = [source, data.decode("utf-8", "surrogateescape")] if source == "--spec-json" else [
+        "--spec", "-" if source == "stdin" else str(path)]
+    out, err = invoke("vault", "request", "WANTED", *flags, stdin=data)
+    response = json.loads(out)
+    assert not err and response["notes"] == [NOTE % source]
+    spec = response["request"]["card"]["spec"]
+    assert spec["description"] == "a�" and spec["tags"] == ["work"]
+    out, err = invoke("vault", "request", "BAD", "--spec-json", json.dumps({"description": BAD, "value": BAD}), code=1)
+    assert not out and "notes" not in json.loads(err) and "private-marker" not in err
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_structured_show_input_remains_strict(tmp_path, indirect):
+    from vibe.cli_show import _read_event_json_argument
+
+    path = tmp_path / "event"
+    path.write_bytes(b'{"type":"custom.\x80"}')
+    args = ("@" + str(path), None) if indirect else (None, str(path))
+    with pytest.raises(UnicodeDecodeError):
+        _read_event_json_argument(*args)
+
+
+def test_failed_send_keeps_stdout_empty(run):
+    invoke, submit = run
+    submit.side_effect = internal_client.InternalServerUnavailable
+    out, err = invoke("send", "product", stdin=RAW, code=1)
+    assert not out and "not running" in err
 
 
 def test_vault_child_argv_is_opaque(run, monkeypatch):
