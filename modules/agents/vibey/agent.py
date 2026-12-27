@@ -1435,6 +1435,30 @@ class VibeyAgent(BaseAgent):
         )
         turn.cwd = cwd
 
+    def _keep_plans(self, run: _Run, plans: Mapping[str, Any]) -> list[str]:
+        """Through the commands ``vibe task add`` and ``remove``, as this Session could run them itself in this Turn."""
+        from argparse import Namespace
+
+        from core import session_plans
+        from core.handlers.cli_requests import _command_schema, _warm_stores
+        from vibe import cli
+        from vibe.authorization import invocation_authority
+
+        env = self._turn_environment(run.request, run.cwd or None)
+        invocation = cli._ServiceInvocation(caller_env=env, cwd=run.cwd or "", stores=_warm_stores(self.controller))
+        zone = cli._default_timezone_name()
+
+        def command(path: tuple[str, str], **values: Any) -> Any:
+            words, _, defaults = _command_schema(path)
+            cli._require_command_path_admission(path)
+            return cli._SERVICE_COMMANDS[".".join(path)](Namespace(**{**defaults, **words, **values}), invocation)
+
+        with invocation_authority(cli._cli_invocation_authority(env)):
+            return session_plans.keep(
+                self._engine, run.session_id, plans, read_time=lambda value: cli._normalize_run_at(value, zone),
+                add=lambda **plan: command(("task", "add"), timezone=zone, **plan),
+                remove=lambda task_id: command(("task", "remove"), task_id=task_id))
+
     def _came_back(self, turn_id: str) -> bool:
         from core import closing_slip
 
@@ -1455,7 +1479,12 @@ class VibeyAgent(BaseAgent):
             with self._engine.begin() as conn:
                 if facts := closing_slip.of_turn(conn, run.session_id, run.turn_id):
                     reserve_write_lock(conn)
-                    closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc))
+                    if not closing_slip.take(conn, run.session_id, run.final_row, facts, datetime.now(timezone.utc)):
+                        return
+            if facts and (plans := facts.get("next")):
+                if told := self._keep_plans(run, plans):
+                    with self._engine.begin() as conn:
+                        closing_slip.tell(conn, run.final_row, told)
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
@@ -2727,7 +2756,20 @@ class VibeyAgent(BaseAgent):
             fields["model"] = route.model
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
+        if runtime is not None and runtime.run is not None and runtime.run.slip:
+            fields["plans"] = tuple(self._plan_lines(session_id))
         return fields
+
+    def _plan_lines(self, session_id: str) -> list[str]:
+        """Names and times only, as for the Watches: after a checkpoint it must still know what it can change or drop."""
+        from core import session_plans
+
+        try:
+            with self._engine.connect() as conn:
+                return [session_plans.shown(plan) for plan in session_plans.standing(conn, session_id).values()]
+        except Exception:
+            logger.warning("Vibey could not list the plans of Session=%s", session_id, exc_info=True)
+            return []
 
     def _watch_lines(self, session_id: str) -> list[str]:
         service = getattr(self.controller, "watch_service", None)

@@ -34,7 +34,7 @@ from sqlalchemy.engine import Engine
 from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query, record_place
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
-from modules.agents.vibey.prompt import EnvironmentValue, instructions_notice_for, render_environment
+from modules.agents.vibey.prompt import ENVIRONMENT_LISTS, EnvironmentValue, instructions_notice_for, render_environment
 from storage.models import media_objects, messages
 
 #: Chunk size for primary-key ``IN (...)`` lookups against ``media_objects`` so SQLite variable limits are never hit.
@@ -180,9 +180,9 @@ class VibeyContextHost:
 
 
 def _environment(fields: Mapping[str, EnvironmentValue]) -> str:
-    """The environment's core fields, bounded by construction (section 7): no Watches, and each field displayed as
+    """The environment's core fields, bounded by construction (section 7): no Watches or plans, and each field displayed as
     every input's block displays it (``render_environment``)."""
-    return render_environment({name: value for name, value in fields.items() if name != "watches"})
+    return render_environment({name: value for name, value in fields.items() if name not in ENVIRONMENT_LISTS})
 
 
 class _SkillLoadMarking:

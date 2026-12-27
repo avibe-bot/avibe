@@ -122,3 +122,38 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
         delivery = wakes[0]['id'] if number == other else wakes[1]['id']
         _letter(engine, 'sesk8m4q2p7x', SID, answers=number, delivery=delivery)
         assert [name for name in answered(delivery) if name == 'letter'] == found
+
+
+@pytest.fixture
+def partner_run(talk):  # noqa: F811
+    """A Turn of the main partner that ends, with the stores its own commands would use."""
+    from types import SimpleNamespace
+
+    from core.scheduled_tasks import ScheduledTaskStore, TaskExecutionStore
+    from core.vibe_agents import VibeAgentStore
+    from modules.agents.vibey.agent import VibeyAgent
+
+    engine, *_ = talk
+    agents = VibeAgentStore()
+    controller = SimpleNamespace(vibe_agent_store=agents, watch_service=None, cli_control_stores=None, scheduled_task_service=SimpleNamespace(
+        store=ScheduledTaskStore(), request_store=TaskExecutionStore()))
+    agent = SimpleNamespace(_engine=engine, controller=controller, _turn_environment=lambda request, cwd: {'AVIBE_SESSION_ID': SID})
+    run = SimpleNamespace(session_id=SID, request=None, cwd='')
+    yield engine, controller, lambda **next_: VibeyAgent._keep_plans(agent, run, next_)
+    agents.close()
+
+
+def test_a_plan_is_set_by_the_command_of_the_session_itself(partner_run):
+    engine, controller, keep = partner_run
+    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec='minutes')
+    assert keep(quote={'at': tomorrow, 'message': 'Finish the quote'}, bad={'message': 'x'}) == [
+        'Your plan "bad" was not kept: it has neither a time nor a message to wait for.']
+    [task] = controller.scheduled_task_service.store.list_tasks()
+    assert (task.name, task.session_id, task.schedule_type, task.prompt or task.message) == ('quote', SID, 'at', 'Finish the quote')
+    # What a Task set by command would carry as well: who it runs for.
+    assert task.metadata[plans.PLAN]['name'] == 'quote' and task.metadata.get('created_by') == controller.scheduled_task_service.store.get_task(task.id).metadata.get('created_by')
+    first = task.id
+    assert keep(quote={'message': 'Send it'}) == []
+    [task] = controller.scheduled_task_service.store.list_tasks()
+    assert task.id != first and (task.prompt or task.message) == 'Send it'
+    assert keep(quote=None) == [] and controller.scheduled_task_service.store.list_tasks() == []

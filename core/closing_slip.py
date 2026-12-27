@@ -170,3 +170,9 @@ def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any
         with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
             who.set_line(conn, session_id, doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…", now)
     return True
+
+
+def tell(conn: Connection, row_id: str, lines: list[str]) -> None:
+    """What of the slip was not kept, for the next input of this Session and for no other."""
+    conn.execute(sql(f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told', json(:lines)) WHERE id = :row"),
+                 {"lines": json.dumps(lines, ensure_ascii=False), "row": row_id})
