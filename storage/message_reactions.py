@@ -4,23 +4,32 @@ They stand beside the message in ``runtime_records`` (``reaction:<message>``) an
 read the message sees them. What a person puts there is also a word to the partner: it is owed for a few seconds,
 in which it can still be changed or taken back unheard, and then told (``core.reactions``).
 
+An emoji on some of the words is one more entry of the same person: the words, and which of the places where they stand is
+meant. Where they stand is looked up anew each time, so it stays with them when the partner changes the message; where
+they are gone, or stand there more or less often than before, nobody is shown an emoji on other words. An earlier
+version of Avibe does not know these entries, and passes them by.
+
 Every change is counted, and the count is told with them: a page that asked before a change and is answered after it
 sees which of the two is the later one. So a row stays once it is there, also with no emoji left.
 """
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from hashlib import sha256
 import json
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
+from storage import message_quotes
 from storage.models import runtime_records
 
 _KEY = "reaction:"
 AGENT = "agent"
 OWNER = "owner"
 _COUNT = "#"  # Beside the people in the payload; no person is called that.
+_ON = "\n"  # Who, and on which of the words. No person is called that either.
+_OTHERWISE = {"emoji": "mark", "owed": "owes"}  # How an entry on words says it: under these names nobody else reads it.
 
 
 def person(context) -> str:
@@ -31,9 +40,20 @@ def person(context) -> str:
     return f"remote:{subject}"
 
 
+def on_words(who: str, nth: int, letters: str) -> str:
+    """The entry of ``who`` for these words, at the ``nth`` place where they stand."""
+    return f"{who}{_ON}{nth}:{sha256(letters.encode()).hexdigest()[:16]}"
+
+
+def whose(key: str) -> str:
+    return key.partition(_ON)[0]
+
+
 def _people(raw: str | None) -> tuple[dict[str, dict], int]:
     everyone = json.loads(raw) if raw else {}
-    return everyone, everyone.pop(_COUNT, 0)
+    count = everyone.pop(_COUNT, 0)
+    names = {theirs: ours for ours, theirs in _OTHERWISE.items()}
+    return {key: {names.get(name, name): value for name, value in entry.items()} if _ON in key else entry for key, entry in everyone.items()}, count
 
 
 def _read(conn: Connection, message_id: str) -> tuple[dict[str, dict], int]:
@@ -41,7 +61,8 @@ def _read(conn: Connection, message_id: str) -> tuple[dict[str, dict], int]:
 
 
 def held(conn: Connection, message_id: str, who: str) -> dict:
-    """What ``who`` has on this message: ``emoji``, and what the partner was told of it (``heard``, ``delivery``)."""
+    """What ``who`` has on this message, or on some words (``on_words``): ``emoji``, and what the partner was told of it
+    (``heard``, ``delivery``)."""
     return _read(conn, message_id)[0].get(who, {})
 
 
@@ -55,6 +76,7 @@ def write(conn: Connection, chat: str, message_id: str, who: str, entry: dict, a
     if any(entry.get(key) for key in ("emoji", "heard", "owed", "delivery")):
         everyone[who] = entry
     owes = any(each.get("owed") for each in everyone.values())
+    everyone = {key: {_OTHERWISE.get(name, name): value for name, value in each.items()} if _ON in key else each for key, each in everyone.items()}
     conn.exec_driver_sql(
         """INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
@@ -74,20 +96,52 @@ def owed(conn: Connection) -> Iterator[tuple[str, str, str, dict]]:
                 yield chat, mid.removeprefix(_KEY), who, entry
 
 
+def told_with(conn: Connection, chat: str, delivery: str) -> list[tuple[str, str, dict]]:
+    """(message, key, entry) of all this chat's entries that went to the partner in one input."""
+    r = runtime_records.c
+    rows = conn.execute(select(r.id, r.payload_json).where(
+        r.record_type.in_(("reaction", "reaction_owed")), r.record_key >= f"{chat}/", r.record_key < f"{chat}0")).all()
+    return [(mid.removeprefix(_KEY), key, entry) for mid, raw in rows if delivery in raw
+            for key, entry in _people(raw)[0].items() if entry.get("delivery") == delivery]
+
+
 def of_a_person(conn: Connection, message_id: str) -> str | None:
-    """An emoji a person has put on this message: his answer to these very words."""
-    return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")), None)
+    """An emoji a person has put on this message as a whole: his answer to these very words."""
+    return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and _ON not in who and each.get("emoji")), None)
+
+
+def marks(conn: Connection, message_id: str, who: str) -> dict[str, dict]:
+    """What ``who`` has on words of this message."""
+    return {key: each for key, each in _read(conn, message_id)[0].items() if _ON in key and whose(key) == who and each.get("emoji")}
+
+
+def place(text: str, mark: dict) -> tuple[int, int] | None:
+    """Where the words of a mark stand in the shown text now. None where that is not certain."""
+    found = message_quotes.standing(text, mark["text"])
+    return found[mark["nth"]] if len(found) == mark["of"] else None
+
+
+def _shown_marks(conn: Connection, row: dict, entries: list[tuple[str, dict]], me: str) -> list[dict]:
+    """Their words as the message writes them: the page finds a mention by whom it names."""
+    source = message_quotes.source(conn, row["session_id"], row["id"])
+    text = message_quotes.shown(source) if source and not row.get("withdrawn") else ""
+    return [{"emoji": each["emoji"], "by": "user", **({"mine": True} if whose(key) == me else {}), "text": each["text"], "nth": each["nth"]}
+            for key, each in entries if text and place(text, each)]
 
 
 def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:
-    """``reactions`` of rows the reader may already see, in the order they were put there, and ``reactions_count``."""
+    """``reactions`` of rows the reader may already see, in the order they were put there, ``marks``, those on some of the
+    words, and ``reactions_count``."""
     by_id = {_KEY + row["id"]: row for row in rows if row.get("id")}
     if not by_id:
         return
     r, me = runtime_records.c, person(context)
     for key, raw in conn.execute(select(r.id, r.payload_json).where(r.id.in_(by_id))).all():
         everyone, by_id[key]["reactions_count"] = _people(raw)
+        there = [one for one in sorted(everyone.items(), key=lambda one: one[1].get("at") or "") if one[1].get("emoji")]
         shown = [{"emoji": each["emoji"], "by": AGENT if who == AGENT else "user", **({"mine": True} if who == me else {})}
-                 for who, each in sorted(everyone.items(), key=lambda one: one[1].get("at") or "") if each.get("emoji")]
+                 for who, each in there if _ON not in who]
         if shown:
             by_id[key]["reactions"] = shown
+        if (words := [one for one in there if _ON in one[0]]) and (stand := _shown_marks(conn, by_id[key], words, me)):
+            by_id[key]["marks"] = stand

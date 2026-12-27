@@ -7287,6 +7287,7 @@
     "seen": "已看到",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
+      "onWords": "{{emoji}} {{words}}",
       "more": "更多表情",
       "failed": "表情没有放上，请重试。",
       "changed": "这条消息刚刚改过，请看过新的再回应。"

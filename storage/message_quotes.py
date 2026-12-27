@@ -96,6 +96,11 @@ def _letters(text):
     return ''.join(text[i] for i in places), places
 
 
+def letters(words):
+    """These words for comparing, however spaces, cells and mentions are written."""
+    return _letters(_fold(words))[0]
+
+
 def _place(text, selection):
     """Where exactly these words stand: (start, how many).
 
@@ -115,6 +120,19 @@ def _place(text, selection):
         end = next((mention.end() for mention in _MENTION.finditer(text) if mention.start() < end <= mention.end()), end)
         selection = text[start:end]
     return [start, min(len(selection), 501)]
+
+
+def standing(text, words):
+    """Each place where these words stand in a shown text, in its order: (start, end). Letter by letter, as ``_place``."""
+    text = _fold(text)
+    letters, places = _letters(text)
+    bare, _ = _letters(_fold(words))
+    found, at = [], letters.find(bare) if bare else -1
+    while at >= 0:
+        start, end = places[at], places[at + len(bare) - 1] + 1
+        found.append((start, next((mention.end() for mention in _MENTION.finditer(text) if mention.start() < end <= mention.end()), end)))
+        at = letters.find(bare, at + 1)
+    return found
 
 
 def capture(conn, sid, value, *, previous=None):

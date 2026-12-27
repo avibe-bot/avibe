@@ -217,6 +217,8 @@ def test_the_words_counted_are_the_words_the_page_shows(case):
     for picked in case.get("picked", []):
         start, size = message_quotes._place(shown, picked)
         assert shown[start:start + size] == picked
+    for words, nth, before in case.get("places", []):  # As many letters stand before it on the page.
+        assert len(message_quotes.letters(shown[:message_quotes.standing(shown, words)[nth][0]])) == before
 
 
 def test_a_card_and_a_picture_in_the_chat_are_no_words():

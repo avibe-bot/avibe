@@ -296,6 +296,8 @@ export type WorkbenchEventHandlers = {
 
 /** `by`: the partner whose chat it is, or a person. `mine`: this reader's own. */
 export type MessageReaction = { emoji: string; by: 'agent' | 'user'; mine?: boolean };
+/** An emoji on some of the words, as the message writes them, at the `nth` place where they stand. */
+export type MessageMark = MessageReaction & { text: string; nth: number };
 
 /** The message another one points at, as this reader may see it now. */
 export type MessageQuote = {
@@ -337,6 +339,7 @@ export type WorkbenchMessage = {
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
+  marks?: MessageMark[];
   /** How often they have changed. The higher one is the later one, whichever comes in last. */
   reactions_count?: number;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */

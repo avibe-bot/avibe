@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { MessageReaction, WorkbenchMessage } from '../context/ApiContext';
+import type { MessageMark, MessageReaction, WorkbenchMessage } from '../context/ApiContext';
 import { applyMessageUpdateById, fenceWindowAgainstHeld, inPlaceOf, patchReadProvenance, withStanding } from './messageRevision';
 import { ReactionTaps, type Stands } from './reactions';
 import { mergeById } from './transcriptOrder';
@@ -13,24 +13,25 @@ const settle = () => new Promise((done) => { setTimeout(done); });
 function chat() {
   const taps = new ReactionTaps();
   let row = { id: 'm' } as WorkbenchMessage;
-  let over: MessageReaction[] | null = null;
+  let over: Pick<WorkbenchMessage, 'reactions' | 'marks'> | null = null;
   const sent: Array<string | null> = [];
   const answer: Array<{ ok: (stands: Stands) => void; no: (error: Error) => void }> = [];
   const failed = vi.fn();
-  const seen = () => (over ?? row.reactions ?? []).map((each) => each.emoji).join(' ');
+  const now = () => ({ ...row, ...over });
+  const seen = () => [...(now().reactions ?? []).map((each) => each.emoji), ...(now().marks ?? []).map((each) => `${each.emoji} ${each.text}`)].join(' ');
   return {
     seen, sent, failed,
-    tap: async (emoji: string) => {
-      taps.put({ ...row, reactions: over ?? row.reactions }, emoji, {
-        send: (mine) => { sent.push(mine); return new Promise((ok, no) => { answer.push({ ok, no }); }); },
-        show: (reactions) => { over = reactions; },
+    tap: async (emoji: string, text?: string) => {
+      taps.put(now(), emoji, text ? { text, nth: 0 } : null, {
+        send: (mine) => { sent.push(text ? `${mine} ${text}` : mine); return new Promise((ok, no) => { answer.push({ ok, no }); }); },
+        show: (stands) => { over = stands; },
         saved: (stands) => { row = withStanding(row, stands); },
         failed,
       });
       await settle();
     },
     comes: (reactions: MessageReaction[], reactions_count: number) => { row = inPlaceOf(row, { ...row, reactions, reactions_count }); },
-    ok: async (at: number, reactions: MessageReaction[], reactions_count: number) => { answer[at].ok({ reactions, reactions_count }); await settle(); },
+    ok: async (at: number, reactions: MessageReaction[], reactions_count: number, marks: MessageMark[] = []) => { answer[at].ok({ reactions, marks, reactions_count }); await settle(); },
     no: async (at: number) => { answer[at].no(new Error('busy')); await settle(); },
   };
 }
@@ -78,6 +79,23 @@ describe('his taps on one message', () => {
     expect(page.failed).toHaveBeenCalledTimes(1);
   });
 
+  it('on several words all go out, one after the other, and all stand there until the last is answered', async () => {
+    const page = chat();
+    const on = (emoji: string, text: string): MessageMark => ({ ...his(emoji), text, nth: 0 });
+    await page.tap('✅', 'title'); await page.tap('✅', 'hint'); await page.tap('👍'); await page.tap('❤️', 'hint'); await page.tap('✅', 'end');
+    expect(page.sent).toEqual(['✅ title']);
+    const all = '👍 ✅ title ❤️ hint ✅ end';
+    expect(page.seen()).toBe(all);
+    await page.ok(0, [], 1, [on('✅', 'title')]);
+    await page.ok(1, [his('👍')], 2, [on('✅', 'title')]);
+    expect(page.seen()).toBe(all);
+    await page.ok(2, [his('👍')], 3, [on('✅', 'title'), on('❤️', 'hint')]);
+    await page.no(3);
+    expect(page.sent).toEqual(['✅ title', '👍', '❤️ hint', '✅ end']);
+    expect(page.seen()).toBe('👍 ✅ title ❤️ hint');
+    expect(page.failed).toHaveBeenCalledTimes(1);
+  });
+
   it('go on after one that failed, without a word about it', async () => {
     const page = chat();
     await page.tap('✅'); await page.tap('👍');
@@ -105,5 +123,23 @@ describe.each([['its words may change', 1], ['a message of his', null]])('a copy
     expect(put(row([], 4, same)).reactions).toEqual([]);
     // Nothing changed but the count: a copy older than that one is still told apart.
     expect(put(row([his('✅')], 5, same)).reactions_count).toBe(5);
+  });
+});
+
+describe('emojis on words, when the message changes', () => {
+  const on = (text: string): MessageMark => ({ ...his('✅'), text, nth: 0 });
+  const row = (revision: number, marks: MessageMark[], reactions_count = 2) => ({
+    id: 'm', session_id: 's', author: 'agent', type: 'result', text: `Version ${revision}`, content: {}, metadata: {}, created_at: '2026-12-27T01:00:00Z', revision, marks, reactions_count,
+  }) as unknown as WorkbenchMessage;
+  const marks = (each: WorkbenchMessage) => each.marks?.map(({ text }) => text);
+
+  it('go with the words of the version that stays', () => {
+    const held = row(2, [on('title')]);
+    expect(marks(applyMessageUpdateById([held], row(3, []))[0])).toEqual([]);
+    // An older version is not taken, nor what was found in it.
+    expect(marks(mergeById([held], [row(1, [on('title'), on('gone')])])[0])).toEqual(['title']);
+    expect(marks(fenceWindowAgainstHeld([held], [row(1, [on('title'), on('gone')])])[0])).toEqual(['title']);
+    expect(marks(applyMessageUpdateById([held], row(2, [on('title'), on('hint')], 3))[0])).toEqual(['title', 'hint']);
+    expect(marks(withStanding(held, { marks: [], reactions_count: 1 }))).toEqual(['title']);
   });
 });

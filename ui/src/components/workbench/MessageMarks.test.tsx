@@ -18,9 +18,17 @@ const other: MessageReaction = { emoji: '👍', by: 'user' };
 
 describe('what a tap does', () => {
   it('puts one there, changes it, and takes it back', () => {
-    expect(afterMyTap({}, '👍')).toEqual({ mine: '👍', reactions: [his] });
-    expect(afterMyTap({ reactions: [his, its] }, '❤️')).toEqual({ mine: '❤️', reactions: [its, { emoji: '❤️', by: 'user', mine: true }] });
-    expect(afterMyTap({ reactions: [other, his] }, '👍')).toEqual({ mine: null, reactions: [other] });
+    expect(afterMyTap({}, '👍')).toEqual({ mine: '👍', stands: { reactions: [his], marks: [] } });
+    expect(afterMyTap({ reactions: [his, its] }, '❤️')).toEqual({ mine: '❤️', stands: { reactions: [its, { emoji: '❤️', by: 'user', mine: true }], marks: [] } });
+    expect(afterMyTap({ reactions: [other, his] }, '👍')).toEqual({ mine: null, stands: { reactions: [other], marks: [] } });
+  });
+
+  it('does the same for some words, however their spaces are written, and leaves the rest alone', () => {
+    const [here, there] = [{ ...his, text: 'the end', nth: 0 }, { ...his, text: 'the end', nth: 1 }];
+    const message = { reactions: [his], marks: [here, there, { ...other, text: 'the end', nth: 0 }] };
+    expect(afterMyTap(message, '👍', { text: 'theend', nth: 0 })).toEqual({ mine: null, stands: { reactions: [his], marks: message.marks.slice(1) } });
+    expect(afterMyTap(message, '❤️', { text: 'the end', nth: 1 }).stands.marks).toEqual([here, message.marks[2], { ...there, emoji: '❤️' }]);
+    expect(afterMyTap(message, '👍', { text: 'end', nth: 0 }).mine).toBe('👍');
   });
 
   it('counts each once', () => {
