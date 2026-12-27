@@ -255,8 +255,8 @@ const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open,
         >
           {/* The whole row opens the project, and the folder opens with it: no chevron. */}
           {open
-            ? <FolderOpen data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
-            : <Folder data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-muted" />}
+            ? <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
+            : <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-muted" />}
           <span className="min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
           {state.sessions !== null && !state.error && (
             <SessionCountBadge count={state.sessions.length} hasMore={Boolean(state.cursor)} />

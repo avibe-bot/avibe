@@ -16,6 +16,7 @@ import { createSourceCollectionReadAuthority } from '../../src/components/settin
 import { modelsApi } from '../../src/components/settings/models/modelsApi';
 import { readSurfaceLanding, type TrackSourceMutation } from '../../src/components/settings/models/mutationSettlement';
 import { CONTRACT_VERSION, type Source } from '../../src/components/settings/models/types';
+import { DragFixture, installDragFixtureApi } from './dragFixture';
 
 const params = new URLSearchParams(location.search);
 const language = createInstance();
@@ -133,4 +134,14 @@ function IdentityFixture() {
   </I18nextProvider>;
 }
 
-createRoot(document.getElementById('root')!).render(<ToastProvider>{params.has('identity') ? <IdentityFixture /> : <Fixture />}</ToastProvider>);
+if (params.get('view') === 'drag') installDragFixtureApi();
+
+createRoot(document.getElementById('root')!).render(
+  <ToastProvider>
+    {params.get('view') === 'drag'
+      ? <DragFixture language={language} />
+      : params.has('identity')
+        ? <IdentityFixture />
+        : <Fixture />}
+  </ToastProvider>,
+);

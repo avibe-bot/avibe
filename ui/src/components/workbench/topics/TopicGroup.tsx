@@ -217,9 +217,9 @@ export const TopicGroup = memo(function TopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
           >
             {open ? (
-              <FolderOpen data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-muted" />
             )}
             <span className="pointer-events-none min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
             <TopicCount count={headerUnread} className="pointer-events-none" />

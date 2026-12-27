@@ -201,9 +201,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             {open ? (
-              <FolderOpen data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-muted" />
             )}
             <span className="pointer-events-none flex-1 truncate text-scope-body font-medium text-foreground">
               {project.display_name}
