@@ -457,6 +457,29 @@ def test_subfile_splitting_skips_non_stragglers_on_saturated_shards_and_unsplitt
     assert len(balanced_batches) == 10
     assert all(t.batch_count == 1 for t in balanced_batches)
 
+    # Even on heavily saturated 8-shard runs (per_lane_avg ~512s, where 0.42 * avg > 215s),
+    # effective_threshold is capped at DEFAULT_SPLIT_MAX_THRESHOLD_SECONDS (180s) so ~190s
+    # files (e.g. test_browser_channel_identity.py) still split into 2 batches well below the
+    # 300s watchdog.
+    heavy_rel = "tests/test_browser_channel_identity.py"
+    (tmp_path / heavy_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
+    heavy_timings = {f"tests/test_balanced_{idx:02d}.py": 160.0 for idx in range(12)}
+    heavy_timings[heavy_rel] = 190.74
+    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+        json.dumps({"durations_seconds": heavy_timings}),
+        encoding="utf-8",
+    )
+    heavy_planned = [
+        lanes_mod._PlannedFile(path=heavy_rel, budget=300, baseline=""),
+        *[
+            lanes_mod._PlannedFile(path=f"tests/test_balanced_{idx:02d}.py", budget=300, baseline="160")
+            for idx in range(12)
+        ],
+    ]
+    heavy_tasks = lanes_mod._expand_and_order_tasks(heavy_planned, lanes=4)
+    heavy_batches = [t for t in heavy_tasks if t.path == heavy_rel]
+    assert sorted((t.batch_index, t.batch_count) for t in heavy_batches) == [(0, 2), (1, 2)]
+
     # Unsplittable files (whole-repo scan or fixed loopback port) never split
     # even as the sole file on a 4-lane shard.
     for unsplittable_rel in (
