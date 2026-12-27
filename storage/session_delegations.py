@@ -89,6 +89,7 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         run = conn.execute(select(
             agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.session_id,
             agent_runs.c.source_kind, agent_runs.c.source_actor, agent_runs.c.metadata_json, agent_runs.c.parent_run_id,
+            agent_runs.c.callback_terminal_turn_id,
         ).where(agent_runs.c.id == source.get("task_execution_id"))).mappings().first()
         if run is None or run["run_type"] != "agent_run" or run["session_id"] != recipient:
             continue
@@ -111,12 +112,13 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             session_delegations.c.state.in_(("open", "notified")),
         )
         if run["source_kind"] == "callback":
-            # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile.
+            # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile. One
+            # notice stands for all of a Turn, also for those that are not linked to it yet.
             covered = agent_runs.alias("covered")
-            reverse = reverse.where(exists(select(covered.c.id).where(
-                covered.c.id == session_delegations.c.run_id,
-                or_(covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"]),
-            )))
+            stands_for = [covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"]]
+            if turn := run["callback_terminal_turn_id"]:  # What ``enqueue_callback_run`` knows the others of this Turn by.
+                stands_for.append(_json_fact(covered.c.metadata_json, "turn_id") == turn)
+            reverse = reverse.where(exists(select(covered.c.id).where(covered.c.id == session_delegations.c.run_id, or_(*stands_for))))
         answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
         facts = _object(run["metadata_json"])
         # A word back opens nothing, whether it names the letter it answers or only settles one. It can hold a question or be
@@ -172,8 +174,12 @@ def _has_rows(conn: Connection, query) -> bool:
     return bool(conn.execute(select(exists(query))).scalar())
 
 
+def _json_fact(column, key: str):
+    return func.json_extract(case((func.json_valid(column) == 1, column)), f"$.{key}")
+
+
 def _run_fact(key: str):
-    return func.json_extract(case((func.json_valid(agent_runs.c.metadata_json) == 1, agent_runs.c.metadata_json)), f"$.{key}")
+    return _json_fact(agent_runs.c.metadata_json, key)
 
 
 #: Nobody has taken this letter in yet: only once somebody has does the pair say who owes an answer.
