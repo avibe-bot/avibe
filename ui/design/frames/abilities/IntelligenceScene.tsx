@@ -113,7 +113,6 @@ export function IntelligenceScene({
       canReadTemplates={canReadTemplates}
       selectedHandle={selectedHandle}
       detail={detail}
-      onGlobalPrompts={canReadTemplates ? () => {} : undefined}
     />
   );
 

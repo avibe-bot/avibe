@@ -12,7 +12,7 @@ import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsA
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import { cn } from '@/lib/utils';
 
-import { ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { formatFriendsRefusal, formatShortLocalDate, sanitizeStrangerName } from './friendsModel';
 
 export interface BlockedCardViewProps {
@@ -119,19 +119,19 @@ export function BlockedCardView({
     <div className="flex w-full flex-col gap-5">
       {onBack ? <BackButton onBack={onBack} /> : null}
 
-      <div className="flex items-center gap-3.5">
+      <div className="flex items-center gap-3.5 md:gap-3">
         <span
           aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-muted/60"
+          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-muted/60 md:size-10"
         >
-          <Ban className="size-6" />
+          <Ban className="size-6 md:size-5" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex min-w-0 items-baseline gap-2">
             <h2
               className={cn(
-                'min-w-0 shrink truncate font-bold leading-tight text-muted',
-                monoHeading ? 'font-mono text-lg' : 'text-xl',
+                'min-w-0 shrink truncate font-bold leading-tight text-muted md:font-semibold',
+                monoHeading ? 'font-mono text-lg md:text-sm' : 'text-xl md:text-base',
               )}
             >
               {headingTitle}
@@ -140,7 +140,7 @@ export function BlockedCardView({
               <span className="max-w-[45%] shrink truncate text-xs text-muted">{entry.avibe}</span>
             ) : null}
           </div>
-          <span className="truncate text-sm text-muted">{subtitle}</span>
+          <span className="truncate text-sm text-muted md:text-xs">{subtitle}</span>
         </div>
       </div>
 
@@ -177,6 +177,7 @@ export function BlockedCardView({
             type="button"
             variant="secondary"
             size="sm"
+            className={CARD_BUTTON}
             disabled={busy}
             onClick={() => void handleUnblock()}
           >

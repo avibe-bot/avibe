@@ -334,15 +334,9 @@ export function resolvePartnerRowLine(
     };
   }
 
+  // Written more than a day ago, it is no longer what the partner is doing now: the row reads as if there were none.
   const ownLine = typeof partner.line === 'string' ? normalizeSingleLine(partner.line) : '';
-  if (ownLine) {
-    if (isOlderThanOneDay(partner.line_set_at, now)) {
-      const age = formatRelativeTimestamp(partner.line_set_at, t, now);
-      return {
-        text: age ? `${age} · ${ownLine}` : ownLine,
-        tone: 'default',
-      };
-    }
+  if (ownLine && !isOlderThanOneDay(partner.line_set_at, now)) {
     return { text: ownLine, tone: 'default' };
   }
 
@@ -464,7 +458,7 @@ export function resolvePartnerCardModel({
     : null;
 
   const doingText = typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
-  const doing: PartnerCardOwnLine | null = doingText
+  const doing: PartnerCardOwnLine | null = doingText && !isOlderThanOneDay(activity.line_set_at, now)
     ? {
         text: doingText,
         when: formatRelativeTimestamp(activity.line_set_at, t, now),

@@ -44,6 +44,7 @@ import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
+import { contactCardPath } from './contacts/contactsModel';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
 import { NewAgentDialog } from './NewAgentDialog';
@@ -285,6 +286,8 @@ export const AgentsPage: React.FC = () => {
     canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
+    botForHandle,
+    displayName,
   } = useBots();
   const {
     capabilities,
@@ -296,6 +299,8 @@ export const AgentsPage: React.FC = () => {
   // "Agent needs attention" list), so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
   const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
+  // ``?from=`` is the partner from whose card 运行中 was opened: the way back leads to that card.
+  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam?.trim()) : undefined;
   const selectAgentsTab = useCallback(
     (next: AgentsTabKey) => {
       setSearchParams(
@@ -1534,6 +1539,7 @@ export const AgentsPage: React.FC = () => {
         activeTab={activeTab}
         runningCount={runningActiveCount}
         onSelectTab={selectAgentsTab}
+        back={openedFrom ? { to: contactCardPath(openedFrom.handle), label: displayName(openedFrom) } : null}
         running={
           capabilities.can_use_agents && activeTab === 'running' ? (
             <AgentGraphTab fromHandle={fromParam} onClearFrom={fromParam ? clearFromFilter : undefined} />
