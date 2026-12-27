@@ -187,9 +187,9 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
 #: On a step that only said something in a room of this Session. It can be read there, so no reader of Activity counts or
 #: shows it.
 OWN_WORDS = "own_words"
-#: How ``vibe send`` answers what was done (``vibe/cli_send.py``). A changed word has no record that names its call. With the
-#: number, since a refusal gives the words back, and a line of those can begin with "Changed" too.
-_DONE = re.compile(r"^(?:Sent as|Changed) \S+/[0-9]+\b|^\S+ is on \S+/[0-9]+\b|^\S+/[0-9]+ says that already", re.M)
+#: How an answer of ``vibe send`` begins when it was done (``vibe/cli_send.py``). A changed word has no record that names its
+#: call. Only the beginning counts: a refusal begins with "Not" and gives the words back, which can hold anything.
+_DONE = re.compile(r"(?:Sent as|Changed) \S+/[0-9]+\b|\S+ is on \S+/[0-9]+\b|\S+/[0-9]+ says that already")
 
 
 def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -236,7 +236,7 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
                     str(block.get("text") or "") for block in message.get("content") or () if isinstance(block, dict))
             for step in open_[response_id]:
                 answer = told.get(unquote(step["id"].rpartition(":")[2]))
-                if answer is None and step["turn_id"] in live or answer is not None and _DONE.search(answer):
+                if answer is None and step["turn_id"] in live or answer is not None and _DONE.match(answer):
                     own.add(step["id"])
     return own
 
