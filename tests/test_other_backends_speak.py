@@ -1,5 +1,6 @@
 """Claude Code, Codex, OpenCode and Antigravity on the road of Vibey: who speaks is decided by facts, and where a program
 has no step of ours, a word belongs to the Turn its Session has running."""
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -108,7 +109,10 @@ def test_that_the_way_has_changed_stands_above_the_first_input(chat):
     for tid, told in (('turn_one', True), ('turn_two', False)):
         begin(chat, tid, tid, taken=False)
         lines = _read(chat.engine, chat.wakes[-1:], tid)
-        assert (lines[0] == SPEAKING_TRANSITION_LINE) is told and lines[int(told)].startswith(f'[Topic {chat.sid}')
+        assert (lines[0] == SPEAKING_TRANSITION_LINE) is told
+        # It reads the words just once, so their number stands above them although nobody has shown them yet.
+        number = int(re.match(rf'\[Topic {chat.sid}/(\d+)\b', lines[int(told)])[1])
         with chat.engine.begin() as conn:
             assert accept(conn, tid)
+        assert [row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == tid] == [number]
         assert end(chat.engine, tid)
