@@ -9,7 +9,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
+from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
@@ -122,12 +122,12 @@ def propose(store: MailStore, session_id: str, args) -> dict:
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        history = action in ("list", "quiet", "letter", "read", "strangers", "stranger")
+        history = reading and action != "count"
         with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
             cloud, status = resolve_remote_access(config)
@@ -150,6 +150,12 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 if strangers and not mail_names.strangers_released(conn):
                     raise MailError("not_offered")
                 return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"), strangers=strangers)
+            if action == "letters":
+                settings.validate(action, data)
+                strangers = mail_names.strangers_released(conn)
+                if data.get("box") == "strangers" and not strangers:
+                    raise MailError("not_offered")
+                return mail_list.page(conn, book, settings._partners(conn), strangers=strangers, **data)
             if action == "read":
                 settings.validate(action, data)
                 return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))
