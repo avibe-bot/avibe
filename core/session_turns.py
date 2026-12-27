@@ -16044,10 +16044,12 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             head = delivery_store.ordering_head(conn, session_id)
         if head is not None and expected_delivery_id not in (None, head["id"]):
-            with run_update_event_transaction(self._sqlite_engine()) as conn:
-                reserve_write_lock(conn)
-                delivery_store.behind_emojis(conn, session_id, expected_delivery_id)
-                head = delivery_store.ordering_head(conn, session_id)
+            def behind() -> None:
+                with run_update_event_transaction(self._sqlite_engine()) as conn:
+                    reserve_write_lock(conn)
+                    delivery_store.behind_emojis(conn, session_id, expected_delivery_id)
+
+            await self._run_off_loop(behind)
         if head is None:
             return {"ok": True, "session_id": session_id, "status": "empty"}
         result = await self.deliver(

@@ -743,17 +743,17 @@ def _fifo_candidates(
 
 
 def behind_emojis(conn: Connection, session_id: str, delivery_id: str) -> None:
-    """Emojis that wait before this row go behind it: the page shows none of them, and offers to send this one now."""
+    """Emojis that wait go behind this row: the page shows none of them, and offers to send this one now."""
     wanted = get_delivery(conn, delivery_id)
     if not wanted or wanted["session_id"] != session_id or wanted["state"] != "queued":
         return
-    # Whole seconds: within the same one the older id would stay ahead.
+    # Whole seconds: within the same one the older id would stay ahead. And one with priority always would.
     behind = (_utc_instant(wanted["submitted_at"]) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    while (head := ordering_head(conn, session_id)) and head["id"] != delivery_id and head["state"] == "queued" and (
-            _json_object(_json_object(head.get("snapshot_json")).get("metadata_json")).get("reaction") is True):
-        if not cas_delivery(conn, head["id"], expected_version=int(head["version"]), expected_states=("queued",),
-                            values={"submitted_at": behind}):
-            return
+    c = message_deliveries.c
+    for row in conn.execute(select(c.id, c.version, c.snapshot_json).where(c.session_id == session_id, c.state == "queued")).mappings().all():
+        if _json_object(_json_object(row["snapshot_json"]).get("metadata_json")).get("reaction") is True:
+            cas_delivery(conn, row["id"], expected_version=int(row["version"]), expected_states=("queued",),
+                         values={"submitted_at": behind, "priority": wanted["priority"]})
 
 
 def ordering_head(

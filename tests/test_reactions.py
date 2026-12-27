@@ -2,6 +2,7 @@
 import asyncio
 import sqlite3
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -250,7 +251,7 @@ async def test_a_card_stands_where_he_spoke_not_where_he_put_an_emoji(talk, cloc
         assert card_topic_unnamed(conn, instance_owner_context(), PERSON) == elsewhere
 
 
-@pytest.mark.parametrize("waits", ["emojis", "a word", "only an emoji"])
+@pytest.mark.parametrize("waits", ["emojis", "emojis first in line", "a word", "only an emoji"])
 def test_his_message_behind_an_emoji_can_be_sent_now(managers, waits):  # noqa: F811
     """No page shows that the emoji waits, so his message is the first one there."""
     manager, _, engine, *_ = managers
@@ -267,15 +268,38 @@ def test_his_message_behind_an_emoji_can_be_sent_now(managers, waits):  # noqa: 
                 reserve_write_lock(conn)
                 row = reactions._admit(conn, Place("ses_fsm", "ses_fsm"), "ses_fsm", f'The user put {emoji} on your message: "x".',
                                        {"scope_id": None, "author_id": "person", "metadata": {}, "steer": False})
-                assert store.cas_delivery(conn, row["id"], expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"})
+                assert store.cas_delivery(conn, row["id"], expected_version=row["version"], expected_states=("reserved",),
+                                          values={"state": "queued", "priority": "p1" if waits == "emojis first in line" else "p3"})
     mine = words("my message") if waits != "only an emoji" else "msg_gone"
     with engine.connect() as conn:
         assert [row["text"] for row in store.list_queued(conn, "ses_fsm", include_steering=True)][-1:] == (["my message"] if mine != "msg_gone" else [])
     result = asyncio.run(asyncio.wait_for(manager.send_now("ses_fsm", expected_delivery_id=mine), 20))
-    assert (result.get("code") == "stale_head") is (waits != "emojis"), result
+    assert (result.get("code") == "stale_head") is (not waits.startswith("emojis")), result
     with engine.connect() as conn:
         waiting_now = [row["text"] for row in store.list_queued(conn, "ses_fsm")]
         assert sum(text.startswith("The user put") for text in waiting_now) == (0 if waits == "a word" else 2)
+
+
+def test_the_service_goes_on_while_send_now_waits_for_the_database(managers):  # noqa: F811
+    manager, _, engine, *_ = managers
+    asyncio.run(_activate(manager, text="at work"))
+    mine = [asyncio.run(manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content=text), context=_context())).delivery_id
+            for text in ("an earlier word", "my message")][1]
+
+    async def press():
+        other = sqlite3.connect(engine.url.database, isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")
+        pressed = asyncio.create_task(manager.send_now("ses_fsm", expected_delivery_id=mine))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert not pressed.done()  # It waits, and this went on beside it.
+        other.execute("ROLLBACK")
+        other.close()
+        return await asyncio.wait_for(pressed, 20)
+
+    began = time.monotonic()
+    assert asyncio.run(press())["code"] == "stale_head"
+    assert time.monotonic() - began < 4
 
 
 async def test_a_request_that_names_no_emoji_takes_none_back(talk):  # noqa: F811
