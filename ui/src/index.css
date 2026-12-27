@@ -1794,6 +1794,9 @@ pre,
   line-height: 1.25rem;
   cursor: pointer;
 }
+/* Words of another message within his own text. */
+.vr-markdown .vr-passage { color: var(--muted); cursor: pointer; }
+.vr-markdown .vr-passage:hover { color: var(--foreground); }
 .vr-markdown :not(.vr-quoted-sentence) + .vr-quoted-sentence { margin-top: 1em; }
 .vr-markdown .vr-quoted-sentence p { display: inline; margin: 0; }
 .vr-markdown hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }

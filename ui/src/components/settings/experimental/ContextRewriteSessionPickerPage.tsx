@@ -20,6 +20,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { SearchBox } from '@/components/ui/search-box';
 import { useBots } from '@/context/BotsContext';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { resolveSessionDisplayTitle } from '@/lib/bots';
 import { SettingsPageShell } from '../SettingsPageShell';
 import { contextRewriteSettingApi } from './contextRewriteApi';
@@ -32,37 +33,44 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
   const navigate = useNavigate();
   const { botForSession, displayName: botDisplayName } = useBots();
 
-  const [featureEnabled, setFeatureEnabled] = useState<boolean | null>(null);
+  const [featureState, setFeatureState] = useState<'loading' | 'enabled' | 'disabled' | 'failed'>('loading');
+  const [settingRetryNonce, setSettingRetryNonce] = useState(0);
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [listState, setListState] = useState<{
     key: string;
+    query: string;
     sessions: SourceFilterSessionEntry[];
     nextPage: number | null;
+    loaded: boolean;
     error: boolean;
   } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const listControllerRef = useRef<AbortController | null>(null);
 
   const requestKey = `${debouncedQuery}::${refreshNonce}`;
-  const sessions = listState?.key === requestKey ? listState.sessions : [];
-  const nextPage = listState?.key === requestKey ? listState.nextPage : null;
+  const sameQuery = listState !== null && listState.query === debouncedQuery;
+  const sessions = sameQuery ? listState.sessions : [];
+  const nextPage = sameQuery ? listState.nextPage : null;
+  const loaded = sameQuery ? listState.loaded : false;
   const error = listState?.key === requestKey ? listState.error : false;
-  const loading = featureEnabled === null || listState?.key !== requestKey;
+  const loading = featureState === 'loading' || (featureState === 'enabled' && listState?.key !== requestKey);
 
   useEffect(() => {
     const controller = new AbortController();
     contextRewriteSettingApi
       .get(controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) setFeatureEnabled(res.enabled);
+        if (!controller.signal.aborted) {
+          setFeatureState(res.enabled ? 'enabled' : 'disabled');
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setFeatureEnabled(false);
+        if (!controller.signal.aborted) setFeatureState('failed');
       });
     return () => controller.abort();
-  }, []);
+  }, [settingRetryNonce]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
@@ -70,7 +78,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
   }, [query]);
 
   useEffect(() => {
-    if (featureEnabled !== true) return;
+    if (featureState !== 'enabled') return;
     listControllerRef.current?.abort();
     const controller = new AbortController();
     listControllerRef.current = controller;
@@ -81,26 +89,34 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
         if (controller.signal.aborted) return;
         setListState({
           key: requestKey,
+          query: debouncedQuery,
           sessions: res.sessions.filter((entry) => entry.selectable),
           nextPage: res.next_page,
+          loaded: true,
           error: false,
         });
       })
-      .catch(() => {
+      .catch((err) => {
         if (controller.signal.aborted) return;
-        setListState({
-          key: requestKey,
-          sessions: [],
-          nextPage: null,
-          error: true,
+        const refused = isAuthorizationRefusal(err);
+        setListState((prev) => {
+          const keepPrior = !refused && prev !== null && prev.query === debouncedQuery && prev.loaded;
+          return {
+            key: requestKey,
+            query: debouncedQuery,
+            sessions: keepPrior ? prev.sessions : [],
+            nextPage: keepPrior ? prev.nextPage : null,
+            loaded: keepPrior,
+            error: true,
+          };
         });
       });
 
     return () => controller.abort();
-  }, [debouncedQuery, featureEnabled, requestKey]);
+  }, [debouncedQuery, featureState, requestKey]);
 
   const handleLoadMore = async () => {
-    if (!nextPage || loadingMore) return;
+    if (!nextPage || loadingMore || loading) return;
     setLoadingMore(true);
     try {
       const res = await sourceFilterApi.listSessions({
@@ -120,7 +136,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
         };
       });
     } catch {
-      setListState((prev) => (prev ? { ...prev, error: true } : prev));
+      setListState((prev) => (prev && prev.key === requestKey ? { ...prev, error: true } : prev));
     } finally {
       setLoadingMore(false);
     }
@@ -141,7 +157,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
         title={t('settings.experimental.contextRewrite.pickerTitle')}
         subtitle={t('settings.experimental.contextRewrite.pickerSubtitle')}
       >
-        {featureEnabled === false ? (
+        {featureState === 'disabled' ? (
           <div className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-5 shadow-elevation-0">
             <p className="flex items-start gap-2.5 text-[13px] leading-relaxed text-foreground">
               <Info className="mt-0.5 size-4 shrink-0 text-cyan-ink" aria-hidden="true" />
@@ -153,6 +169,24 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
             >
               {t('settings.experimental.contextRewrite.openExperimentalSettings')}
             </Link>
+          </div>
+        ) : featureState === 'failed' ? (
+          <div
+            role="alert"
+            className="flex flex-col items-center gap-3 rounded-xl border border-edge bg-surface p-6 text-center shadow-elevation-0"
+          >
+            <p className="text-[13px] text-muted">{t('settings.experimental.contextRewrite.loadFailed')}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setFeatureState('loading');
+                setSettingRetryNonce((n) => n + 1);
+              }}
+            >
+              {t('common.retry')}
+            </Button>
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-edge bg-surface/85 shadow-elevation-1 backdrop-blur-xl">
@@ -178,20 +212,43 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
               </Button>
             </div>
 
-            {error && (
+            {error && loaded && (
               <div
                 role="alert"
-                className="flex items-center gap-2 border-b border-destructive/25 bg-destructive/10 px-4 py-2.5 text-[12.5px] text-destructive-ink"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/25 bg-destructive/10 px-4 py-2.5 text-[12.5px] text-destructive-ink"
               >
-                <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
-                <span>{t('settings.experimental.contextRewrite.errors.unavailable')}</span>
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+                  <span>{t('waits.loadError')}</span>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={loading}
+                  onClick={() => setRefreshNonce((nonce) => nonce + 1)}
+                >
+                  {t('common.retry')}
+                </Button>
               </div>
             )}
 
-            {loading || featureEnabled === null ? (
+            {loading && !loaded ? (
               <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-muted">
                 <Loader2 className="size-4 animate-spin" aria-hidden="true" />
                 <span>{t('settings.experimental.contextRewrite.pickerLoading')}</span>
+              </div>
+            ) : error && !loaded ? (
+              <div role="alert" className="flex flex-col items-center gap-3 px-4 py-10 text-center text-[13px] text-muted">
+                <span>{t('settings.experimental.contextRewrite.errors.unavailable')}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setRefreshNonce((nonce) => nonce + 1)}
+                >
+                  {t('common.retry')}
+                </Button>
               </div>
             ) : sessions.length === 0 ? (
               <p className="px-4 py-10 text-center text-[13px] text-muted">
@@ -278,7 +335,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={loadingMore}
+                  disabled={loadingMore || loading}
                   onClick={() => void handleLoadMore()}
                 >
                   {loadingMore && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
