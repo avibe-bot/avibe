@@ -7,6 +7,7 @@ filters. Unknown runner expressions require review, not a silent exemption.
 """
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -212,6 +213,25 @@ def test_only_testflight_can_use_ios_release_credentials():
             assert (environment == "ios-release") == approved_job, location
 
 
+# One-time: remove together with .github/workflows/custody-copy-once.yml, after its one run. Any other content is refused.
+CUSTODY_COPY_ONCE = ("custody-copy-once.yml", "d45511ad365eac8348089fa688ab5efa8cbe1d624d3ef90aa966da177480f99f")
+
+
+def android_credential_jobs(workflow_name, content):
+    approved = {("android-release.yml", "sign")}
+    if (workflow_name, hashlib.sha256(content).hexdigest()) == CUSTODY_COPY_ONCE:
+        approved.add((workflow_name, "android"))
+    return approved
+
+
+def test_custody_copy_exception_holds_for_one_exact_file_and_job():
+    name = CUSTODY_COPY_ONCE[0]
+    content = (WORKFLOWS / name).read_bytes()
+    assert android_credential_jobs(name, content) == {("android-release.yml", "sign"), (name, "android")}
+    assert android_credential_jobs(name, content + b"\n") == {("android-release.yml", "sign")}
+    assert android_credential_jobs("other.yml", content) == {("android-release.yml", "sign")}
+
+
 def test_only_android_sign_can_use_android_release_credentials():
     workflows = repository_workflows()
     android = workflows["android-release.yml"]["jobs"]
@@ -230,7 +250,7 @@ def test_only_android_sign_can_use_android_release_credentials():
         assert not references.search(json.dumps(workflow)), f"{name}: Android credentials outside a job"
         for job_id, job in jobs.items():
             location = (name, job_id)
-            approved_job = location == ("android-release.yml", "sign")
+            approved_job = location in android_credential_jobs(name, (WORKFLOWS / name).read_bytes())
             assert bool(references.search(json.dumps(job))) == approved_job, location
             environment = job.get("environment")
             if isinstance(environment, dict):
