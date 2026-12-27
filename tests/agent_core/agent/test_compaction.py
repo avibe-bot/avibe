@@ -2812,6 +2812,23 @@ async def test_a_mind_past_a_section_limit_is_kept_whole_shown_cut_and_given_who
     assert third.payload["mind"] == whole
 
 
+async def test_a_large_route_shares_mind_room_without_a_repair_or_a_cut_copy(tmp_path):
+    # A long Lessons used to force a repair and then lose its tail in the very next request. The whole file
+    # still fits, so the row, outward context and disk must agree that no cut was needed.
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 8)
+    lessons = tokens(6_500) + " KEEP THE TAIL"
+    edit = _edit("m", tmp_path / "scratch" / MIND_FILE, (MIND_PLACEHOLDERS["# 4. Lessons"], lessons))
+    model = Model([[Done(assistant("after"))]], [_batch(edit), [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, store=store, selection=LARGE, context=_v5(tmp_path))
+    await run(agent, tokens(133_000), row="next")
+    (row,) = [row for row in await store.load("session") if row.kind == "compaction"]
+    assert len(model.checkpoint_requests) == 2
+    assert row.payload["mind"] == MIND_TEMPLATE.replace(MIND_PLACEHOLDERS["# 4. Lessons"], lessons)
+    assert not row.payload["mind_truncated"] and not (tmp_path / "checkpoints").exists()
+    assert lessons in checkpoint_message(model.conversation_requests[-1])
+
+
 async def test_a_mind_piled_past_twice_its_budget_is_not_kept(tmp_path):
     scratch = tmp_path / "scratch"
     lessons = "\n".join(f"- lesson {index}: " + "l" * 400 for index in range(130))  # ~13,000 tokens
