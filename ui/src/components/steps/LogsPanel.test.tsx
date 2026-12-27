@@ -158,4 +158,48 @@ describe('LogsPanel windowing and visibility-aware refresh', () => {
     expect(screen.queryByText('booted cleanly')).toBeNull();
     vi.restoreAllMocks();
   });
+
+  it('skips overlapping auto-refresh polls while a slow read is still in flight', async () => {
+    let resolveSlow!: (v: unknown) => void;
+    api.getLogs
+      .mockResolvedValueOnce({
+        logs: makeLogs(1),
+        total: 1,
+        source: 'all',
+        sources: [{ key: 'all', filename: 'all', path: '', exists: true, total: 1 }],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlow = resolve;
+          }),
+      );
+
+    render(<LogsPanel />);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(1));
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: 'logs.autoRefresh' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(api.getLogs).toHaveBeenCalledTimes(2);
+
+    // Next 5s tick arrives while the 2nd read is still pending: must skip instead of superseding it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(api.getLogs).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveSlow({
+        logs: [{ timestamp: '2026-12-27 10:05:00', level: 'INFO', logger: 'core', message: 'slow-reply-landed' }],
+        total: 1,
+        source: 'all',
+        sources: [{ key: 'all', filename: 'all', path: '', exists: true, total: 1 }],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('slow-reply-landed')).toBeTruthy();
+  });
 });

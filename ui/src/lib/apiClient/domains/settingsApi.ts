@@ -262,14 +262,25 @@ export function createSettingsApi(
         domain: domain || 'feishu',
         proxy_url: proxyUrl || undefined,
       }),
-    larkChats: (appId: string, appSecret?: string, domain?: string, force?: boolean, includeNotReturned?: boolean) =>
-      postJson('/api/lark/chats', {
-        app_id: appId,
-        app_secret: appSecret,
-        domain: domain || 'feishu',
-        force: force || false,
-        include_not_returned: includeNotReturned || false,
-      }, { quiet: true }),
+    larkChats: (
+      appId: string,
+      appSecret?: string,
+      domain?: string,
+      force?: boolean,
+      includeNotReturned?: boolean,
+      options?: { quiet?: boolean },
+    ) =>
+      postJson(
+        '/api/lark/chats',
+        {
+          app_id: appId,
+          app_secret: appSecret,
+          domain: domain || 'feishu',
+          force: force || false,
+          include_not_returned: includeNotReturned || false,
+        },
+        options?.quiet ? { quiet: true } : undefined,
+      ),
     deleteChannel: (platform: string, id: string, scopeType?: string) =>
       postJson('/api/channels/delete', { platform, id, scope_type: scopeType || 'channel' }),
     larkTempWsStart: (appId: string, appSecret?: string, domain?: string) =>

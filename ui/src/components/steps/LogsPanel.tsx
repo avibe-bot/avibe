@@ -73,9 +73,11 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   const [autoRefresh, setAutoRefresh] = useState(false);
   const logsContainerRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
 
   const readLogs = useCallback(async (source: string) => {
     const seq = (loadSeqRef.current += 1);
+    inFlightRef.current = true;
     try {
       const res = await api.getLogs(2000, source);
       if (seq !== loadSeqRef.current) return;
@@ -99,7 +101,10 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
       }
       setLoadFailed(true);
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (seq === loadSeqRef.current) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [api]);
 
@@ -117,7 +122,7 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     if (!autoRefresh) return undefined;
     let skipInitial = true;
     const stop = startVisibleTicker(() => {
-      if (skipInitial) return;
+      if (skipInitial || inFlightRef.current) return;
       void readLogs(selectedSource);
     }, LOG_AUTO_REFRESH_MS);
     skipInitial = false;

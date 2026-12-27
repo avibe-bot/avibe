@@ -614,7 +614,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     setChannelsLoadFailed(false);
     try {
       if (platform === 'lark') {
-        const result = await api.larkChats(larkAppId, larkAppSecret, larkDomain, force, showUnavailable);
+        const result = await api.larkChats(larkAppId, larkAppSecret, larkDomain, force, showUnavailable, { quiet: true });
         if (channelRequestVersionRef.current !== requestVersion) return;
         recordRefreshMeta(platform, result);
         if (result.ok) {
@@ -1092,8 +1092,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       const results = await Promise.all(
         platforms.map(async (p) => {
           let channelsList: any[] | null = [];
-          let configsMap: Record<string, ChannelConfig> | null = {};
-          let threadConfigsMap: Record<string, Record<string, ChannelConfig>> | null = {};
+          let configsMap: Record<string, ChannelConfig> | null = null;
+          let threadConfigsMap: Record<string, Record<string, ChannelConfig>> | null = null;
           let refreshing = false;
           let failed = false;
           let refused = false;
@@ -1108,7 +1108,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               const appSecret = config.lark?.app_secret || '';
               const domain = config.lark?.domain || 'feishu';
               if (appId && hasChannelCredentials('lark')) {
-                const result = await api.larkChats(appId, appSecret, domain, force, showUnavailable);
+                const result = await api.larkChats(appId, appSecret, domain, force, showUnavailable, { quiet: true });
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
