@@ -1,5 +1,6 @@
 """Large files of an ordinary mail: from the sealed pieces at avibe.bot to a file beside the letter."""
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -93,6 +94,26 @@ def _works(homes):  # noqa: F811
 
 def _data(size, seed=1):
     return random.Random(seed).randbytes(size)
+
+
+def test_what_avibe_bot_makes_of_a_real_mail_becomes_its_files(homes, post, lane, monkeypatch):  # noqa: F811
+    """`fixtures/mail_large.json` was written by avibe-backend's own code (lib/mail/outside/letter.ts): both halves meet here, at full size."""
+    monkeypatch.setattr(mail_outside, "PIECE", 983_040)
+    made = json.loads((Path(__file__).parent / "fixtures/mail_large.json").read_text())
+    files = [bytes((i * f["step"] + (i >> 8)) & 255 for i in range(f["size"])) for f in made["files"]]
+    assert [hashlib.sha256(data).hexdigest() for data in files] == [f["sha256"] for f in made["files"]]
+    _contact(homes, "li@acme.example")
+    for piece in made["pieces"]:
+        sealed, at = _b64(os.urandom(4144)), piece["at"]
+        homes.pipes.letters[sealed] = homes.relay.keys["Two"].key_id, piece["id"], dict(
+            status="opened", kind=2, sender_id="smtp.avibe.email", sender_seal_key=None, sender_sign_key=KEY, sender_key_id=KEY,
+            content=_b64(base64.b64decode(piece["head"]) + files[piece["file"]][at:at + piece["length"]]))
+        homes.relay.pieces["Two", PLACE, piece["id"]] = sealed
+    post(base64.b64decode(made["letter"]), letter_id=made["letter_id"])
+    row = _last(homes)
+    assert _wakes(homes, "Two") and _states(homes, row.id) == ["coming", "coming"] and lane.run() == len(made["pieces"]) == 5
+    kept = {f["name"]: Path(f["path"]).read_bytes() for f in _facts(homes, row.id)["files"]}
+    assert list(kept) == ["small.png", "scan.pdf", "照片 1.jpg"] and [kept["scan.pdf"], kept["照片 1.jpg"]] == files and not homes.relay.pieces
 
 
 def test_from_somebody_he_knows_they_come_by_themselves_after_the_letter_has_woken(homes, post, large, lane):  # noqa: F811
