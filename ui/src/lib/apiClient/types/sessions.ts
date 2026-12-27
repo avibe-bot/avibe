@@ -1,5 +1,6 @@
 import type { MentionReference } from '../../mentions';
 import type { InboxCategory } from '../../notificationPreferences';
+import type { RowSummary } from '../../conversationRowSummary';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
 import type { VibeAgentBrief } from './botsAgents';
@@ -547,7 +548,7 @@ export type WorkbenchSessionBootstrap = {
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the latest reply the
-// chat shows. ``last_activity_at`` (the sort key) is the time of the last message
+// chat shows, also when somebody has written since; a row says ``summary``. ``last_activity_at`` (the sort key) is the time of the last message
 // a person can see in that chat, theirs or the Agent's: no step, no unseen final
 // text and no machine input moves it. ``last_message_author`` wrote that message.
 export type InboxSession = {
@@ -561,8 +562,8 @@ export type InboxSession = {
   /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
   partner?: string | null;
   agent_backend?: string | null;
-  /** Short first-sentence summary computed by the server; absent on older servers. */
-  summary?: { text: string; kind?: 'image' } | null;
+  /** The words of the message ``last_activity_at`` is the time of, short, and who wrote them. */
+  summary?: RowSummary | null;
   /** Preview message id for bounded `until_message_id` mark-read writes. */
   preview_message_id?: string | null;
   preview_text: string;

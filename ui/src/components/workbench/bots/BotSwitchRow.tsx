@@ -5,7 +5,7 @@ import clsx from 'clsx';
 import { useBots } from '../../../context/BotsContext';
 import { useWorkbenchInbox } from '../../../context/WorkbenchInboxContext';
 import { botRole, type Bot } from '@/lib/bots';
-import { messageExcerpt } from '@/lib/messageExcerpt';
+import { formatRowSummary } from '@/lib/conversationRowSummary';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { BotFace } from './BotFace';
 
@@ -33,7 +33,7 @@ export function BotSwitchRow({
   const row = inboxSessions.find((session) => session.session_id === bot.session_id);
   const running = !disabled && statusBySession[bot.session_id] === 'running';
   const unread = disabled ? 0 : (unreadBySession[bot.session_id] ?? 0);
-  const said = disabled ? t('workbench.home.mainBotUnavailable') : (messageExcerpt(row?.preview_text) || role);
+  const said = disabled ? t('workbench.home.mainBotUnavailable') : (formatRowSummary(row?.summary, t) || role);
   return (
     <button
       type="button"

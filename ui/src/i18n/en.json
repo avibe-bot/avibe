@@ -10589,7 +10589,10 @@
     "unreadCount": "{{count}} unread",
     "summary": {
       "image": "Image",
-      "imageNamed": "Image: {{name}}"
+      "imageNamed": "Image: {{name}}",
+      "annotation": "Annotation",
+      "you": "You: {{words}}",
+      "person": "{{name}}: {{words}}"
     },
     "ended": "Topic ended",
     "endedPlaceholder": "Write here and the topic comes back",

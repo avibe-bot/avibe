@@ -10589,7 +10589,10 @@
     "unreadCount": "{{count}} 条未读",
     "summary": {
       "image": "图片",
-      "imageNamed": "图片：{{name}}"
+      "imageNamed": "图片：{{name}}",
+      "annotation": "批注",
+      "you": "你：{{words}}",
+      "person": "{{name}}：{{words}}"
     },
     "ended": "话题已结束",
     "endedPlaceholder": "接着说，话题会回到列表",
