@@ -852,6 +852,11 @@ final class WebViewController: UIViewController {
     /// The live navigation replacing a stale cached page. Until it commits,
     /// the cached page stays on screen; a failure leaves it as it was.
     private var staleReplacementNavigation: WKNavigation?
+    /// The primary main-frame navigation currently in flight, remembered at
+    /// `didStartProvisionalNavigation` so `decidePolicyFor navigationResponse`
+    /// (which carries no `WKNavigation`) can test identity against
+    /// `staleReplacementNavigation`.
+    private weak var activePrimaryNavigation: WKNavigation?
     /// Instance builds (origin and the page's digest) whose stale cached page
     /// this process has replaced once: never twice for the same build in a
     /// launch, whatever happens to the replacement.
@@ -2208,6 +2213,7 @@ final class WebViewController: UIViewController {
         cachedPageProbe = nil
         cachedNavigation = nil
         cachedPageUncovered = false
+        activePrimaryNavigation = nil
         primaryNavigationInProgress = false
         blockedBackForwardNavigation = false
         accountFallbackWorkItem?.cancel()
@@ -2418,7 +2424,8 @@ final class WebViewController: UIViewController {
     private func finishPrimaryLoadFailure(
         in webView: WKWebView,
         destination: NavigationDestination?,
-        isStaleReplacement: Bool
+        isStaleReplacement: Bool,
+        receivedHTTPResponse: Bool = false
     ) {
         if isPrimaryWebView(webView) {
             primaryNavigationInProgress = false
@@ -2449,7 +2456,8 @@ final class WebViewController: UIViewController {
         runtimeNavigationChanged(
             RuntimeNavigationEvent(
                 stage: .failed,
-                destination: destination
+                destination: destination,
+                receivedHTTPResponse: receivedHTTPResponse
             )
         )
     }
@@ -3159,10 +3167,14 @@ extension WebViewController: WKNavigationDelegate {
                     let destination = navigationResponse.response.url.map {
                         navigationPolicy.destination(for: $0)
                     } ?? runtimeDestination(in: webView)
+                    let isStale = staleReplacementNavigation != nil
+                        && activePrimaryNavigation === staleReplacementNavigation
+                    activePrimaryNavigation = nil
                     finishPrimaryLoadFailure(
                         in: webView,
                         destination: destination,
-                        isStaleReplacement: staleReplacementNavigation != nil
+                        isStaleReplacement: isStale,
+                        receivedHTTPResponse: true
                     )
                 } else {
                     popupRecords[ObjectIdentifier(webView)]?.controller.showLoadFailure(
@@ -3293,6 +3305,7 @@ extension WebViewController: WKNavigationDelegate {
             primaryNavigationHops = webView.url.map { [$0] }
             primaryNavigationRedirects = 0
             preparePrimaryNavigationSettlement(for: webView, isMainFrame: true)
+            activePrimaryNavigation = navigation
             primaryWebContentTerminationHandled = false
             primaryNavigationInProgress = true
             accountFallbackWorkItem?.cancel()
@@ -3366,6 +3379,9 @@ extension WebViewController: WKNavigationDelegate {
             if navigation !== cachedNavigation, cachedNavigation != nil {
                 // A live document replaced the cached page.
                 leaveCachedPage()
+            }
+            if navigation == nil || navigation === activePrimaryNavigation {
+                activePrimaryNavigation = nil
             }
             if navigation !== staleReplacementNavigation {
                 // Another document committed first (the user's own
@@ -3447,6 +3463,9 @@ extension WebViewController: WKNavigationDelegate {
             if let navigation {
                 navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
             }
+            if navigation == nil || navigation === activePrimaryNavigation {
+                activePrimaryNavigation = nil
+            }
             primaryNavigationInProgress = false
         } else {
             let nsError = error as NSError
@@ -3468,6 +3487,9 @@ extension WebViewController: WKNavigationDelegate {
         if isPrimaryWebView(webView) {
             if let navigation {
                 navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
+            }
+            if navigation == nil || navigation === activePrimaryNavigation {
+                activePrimaryNavigation = nil
             }
             primaryNavigationInProgress = false
         }
@@ -3515,6 +3537,7 @@ extension WebViewController: WKNavigationDelegate {
             // dead load must not take the restart's settlement.
             hasPendingStaleReplacement = false
             staleReplacementNavigation = nil
+            activePrimaryNavigation = nil
             if showsCachedPageAgain {
                 hasUsedCache = false
             }
@@ -3924,25 +3947,22 @@ struct PopupLoadFailureView: View {
             locale: locale,
             targetName
         )
-        let content = ContentUnavailableView {
-            Label(title, systemImage: "exclamationmark.triangle")
-        } actions: {
-            if canRetry {
-                Button("browser.error.retry", action: retry)
-                    .buttonStyle(.borderedProminent)
-                    .tint(AvibeStyle.accent)
-                    .foregroundStyle(AvibeStyle.onAccent)
-                    .accessibilityIdentifier("popup-load-failure-retry")
-            }
-        }
-        ViewThatFits(in: .vertical) {
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { proxy in
             ScrollView {
-                content
-                    .padding(.vertical, 24)
-                    .frame(maxWidth: .infinity)
+                ContentUnavailableView {
+                    Label(title, systemImage: "exclamationmark.triangle")
+                } actions: {
+                    if canRetry {
+                        Button("browser.error.retry", action: retry)
+                            .buttonStyle(.borderedProminent)
+                            .tint(AvibeStyle.accent)
+                            .foregroundStyle(AvibeStyle.onAccent)
+                            .accessibilityIdentifier("popup-load-failure-retry")
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
@@ -4072,7 +4092,9 @@ private final class PopupWebViewController: UIViewController {
         showsLoadFailure = false
         failureHostingController?.view.isHidden = true
         webView.accessibilityElementsHidden = false
-        webView.load(URLRequest(url: url))
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        webView.load(request)
     }
 
     private func applyLoadFailureViewIfNeeded() {
@@ -4092,6 +4114,10 @@ private final class PopupWebViewController: UIViewController {
             hostingController.rootView = failureView
             hostingController.view.isHidden = false
             view.bringSubviewToFront(hostingController.view)
+            UIAccessibility.post(
+                notification: .screenChanged,
+                argument: hostingController.view
+            )
             return
         }
         let hostingController = UIHostingController(rootView: failureView)
@@ -4115,6 +4141,10 @@ private final class PopupWebViewController: UIViewController {
         ])
         hostingController.didMove(toParent: self)
         failureHostingController = hostingController
+        UIAccessibility.post(
+            notification: .screenChanged,
+            argument: hostingController.view
+        )
     }
 
     private static func displayTarget(for url: URL?) -> String {

@@ -6499,7 +6499,7 @@ extension NavigationPolicyTests {
         let server = try LocalHTTPServer { request in
             if request.path == "/show/123/point" {
                 let n = attempts.next()
-                if n == 1 {
+                if n <= 2 {
                     return LocalHTTPResponse(
                         status: 404,
                         headers: [
@@ -6565,12 +6565,19 @@ extension NavigationPolicyTests {
         let forbiddenBody = String(localized: "browser.error.body")
 
         var retryElement: NSObject?
-        try await waitUntil("Popup shows failure view with title and Retry button") {
-            nav.view.layoutIfNeeded()
-            let elements = self.accessibilityItems(in: nav.view)
-            let hasTitle = elements.contains { $0.label == expectedTitle }
-            retryElement = elements.first { $0.label == expectedRetry }?.object
-            return hasTitle && retryElement != nil
+        var lastSeenLabels: [String] = []
+        do {
+            try await waitUntil("Popup shows failure view with title and Retry button") {
+                popupController.view.layoutIfNeeded()
+                let elements = self.accessibilityItems(in: popupController.view)
+                lastSeenLabels = elements.map(\.label)
+                let hasTitle = elements.contains { $0.label == expectedTitle }
+                retryElement = elements.first { $0.label == expectedRetry }?.object
+                return hasTitle && retryElement != nil
+            }
+        } catch {
+            XCTFail("Expected title=\(expectedTitle) retry=\(expectedRetry); saw labels=\(lastSeenLabels)")
+            throw error
         }
 
         // Wait briefly to confirm no share sheet or external browser opens.
@@ -6597,7 +6604,7 @@ extension NavigationPolicyTests {
         )
         XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
 
-        let shownLabels = accessibilityItems(in: nav.view).map(\.label)
+        let shownLabels = accessibilityItems(in: popupController.view).map(\.label)
         XCTAssertFalse(
             shownLabels.contains(forbiddenBody),
             "Popup failure view must not show connection error copy: \(shownLabels)"
@@ -6618,7 +6625,7 @@ extension NavigationPolicyTests {
         }
         window.overrideUserInterfaceStyle = .unspecified
 
-        // Trigger the real "Try Again" button through accessibility activation.
+        // First "Try Again" hits another 404: the failure view returns.
         let retryButton = try XCTUnwrap(retryElement)
         XCTAssertTrue(
             retryButton.accessibilityTraits.contains(.button),
@@ -6626,24 +6633,38 @@ extension NavigationPolicyTests {
         )
         XCTAssertTrue(retryButton.accessibilityActivate())
 
+        try await waitUntil("Failed retry hits server again and keeps failure view visible") {
+            guard attempts.count >= 2 else { return false }
+            popupController.view.layoutIfNeeded()
+            let elements = self.accessibilityItems(in: popupController.view)
+            let hasTitle = elements.contains { $0.label == expectedTitle }
+            retryElement = elements.first { $0.label == expectedRetry }?.object
+            return hasTitle && retryElement != nil && childWebView.accessibilityElementsHidden
+        }
+
+        // Second "Try Again" succeeds and clears the failure overlay.
+        let secondRetryButton = try XCTUnwrap(retryElement)
+        XCTAssertTrue(secondRetryButton.accessibilityActivate())
+
         try await waitForTitle("Recovered", in: childWebView)
-        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.count, 3)
         XCTAssertFalse(childWebView.accessibilityElementsHidden)
         XCTAssertFalse(
-            accessibilityItems(in: nav.view).contains { $0.label == expectedTitle },
+            accessibilityItems(in: popupController.view).contains { $0.label == expectedTitle },
             "Failure overlay should clear after retry commits."
         )
 
-        // Verify both languages and Large Text (Dynamic Type) layout.
+        // Verify both languages and Large Text (Dynamic Type) layout & reachability.
         for (language, wantTitle, wantRetry) in [
             ("en", "Couldn't open alice-app.avibe.bot", "Try Again"),
             ("zh-Hans", "无法打开 alice-app.avibe.bot", "重试"),
         ] {
+            var largeTextRetried = 0
             let hosting = UIHostingController(
                 rootView: PopupLoadFailureView(
                     targetName: "alice-app.avibe.bot",
                     canRetry: true,
-                    retry: {}
+                    retry: { largeTextRetried += 1 }
                 )
                 .environment(\.locale, Locale(identifier: language))
                 .environment(\.dynamicTypeSize, .accessibility3)
@@ -6653,13 +6674,190 @@ extension NavigationPolicyTests {
                 previewWindow.rootViewController = nil
                 previewWindow.isHidden = true
             }
+            var largeRetryElement: NSObject?
             try await waitUntil("[\(language)] PopupLoadFailureView renders localized labels") {
                 hosting.view.layoutIfNeeded()
-                let labels = self.accessibilityItems(in: hosting.view).map(\.label)
-                return labels.contains(wantTitle) && labels.contains(wantRetry)
+                let items = self.accessibilityItems(in: hosting.view)
+                let hasTitle = items.contains { $0.label == wantTitle }
+                largeRetryElement = items.first { $0.label == wantRetry }?.object
+                return hasTitle && largeRetryElement != nil
             }
+            let retryControl = try XCTUnwrap(largeRetryElement)
+            XCTAssertTrue(retryControl.accessibilityTraits.contains(.button))
+            XCTAssertTrue(retryControl.accessibilityActivate())
+            XCTAssertEqual(largeTextRetried, 1, "[\(language)] Retry must be reachable at Large Text")
             XCTAssertGreaterThan(hosting.view.bounds.height, 0)
         }
+    }
+
+    @MainActor
+    func testClosingPopupDuringRetryIgnoresLateResponse() async throws {
+        let attempts = LockedCounter()
+        let retryHeadersSent = FixtureEvent(description: "retry response started")
+        let releaseRetry = DispatchSemaphore(value: 0)
+        let server = try LocalHTTPServer { request in
+            if request.path == "/show/slow/point" {
+                let n = attempts.next()
+                if n == 1 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data()
+                    )
+                }
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data(),
+                    headersSentEvent: retryHeadersSent,
+                    bodyRelease: releaseRetry
+                )
+            }
+            return .html("""
+                <!doctype html><html><head><title>Workbench</title></head><body>
+                  <a id="open-slow" href="/show/slow/point" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                </body></html>
+                """)
+        }
+        let baseURL = try await server.start()
+        defer { releaseRetry.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-slow').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup appears") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let expectedRetry = String(localized: "browser.error.retry")
+        var retryElement: NSObject?
+        try await waitUntil("Popup shows Retry") {
+            nav.view.layoutIfNeeded()
+            retryElement = self.accessibilityItems(in: nav.view)
+                .first { $0.label == expectedRetry }?.object
+            return retryElement != nil
+        }
+
+        // Start retry, then close popup while retry is still in flight.
+        XCTAssertTrue(try XCTUnwrap(retryElement).accessibilityActivate())
+        await fulfillment(of: [retryHeadersSent.expectation], timeout: 15)
+
+        nav.dismiss(animated: false)
+        try await waitUntil("Popup dismissed") {
+            controller.presentedViewController == nil
+        }
+        releaseRetry.signal()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(
+            controller.presentedViewController,
+            "Closing popup during retry must ignore the late response."
+        )
+    }
+
+    @MainActor
+    func testUserNavigationErrorDuringStaleReplacementStillEndsAsFailed() async throws {
+        let cached = "<!doctype html><title>cached</title>"
+        let rootLoads = LockedCounter()
+        let releaseReplacement = DispatchSemaphore(value: 0)
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/api/session":
+                return .json(#"{"authenticated":true}"#)
+            case "/":
+                let n = rootLoads.next()
+                if n == 1 {
+                    return .html("<!doctype html><title>new build</title>")
+                }
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: [
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data("<!doctype html><title>replaced</title>".utf8),
+                    bodyRelease: releaseReplacement
+                )
+            case "/user-missing":
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data()
+                )
+            default:
+                return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { releaseReplacement.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let page = RuntimeCachedPage(
+            url: origin.url,
+            headers: ["Content-Type": "text/html; charset=utf-8"],
+            body: Data(cached.utf8),
+            capturedAt: Date()
+        )
+        var events: [RuntimeNavigationEvent] = []
+        var failCallbacks = 0
+        var startedUserNavigation = false
+        var controllerRef: WebViewController?
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            runtimeNavigationChanged: { event in
+                events.append(event)
+                // As soon as stale replacement A starts, supersede it with
+                // the user's own navigation B so A cancels (leaving
+                // `staleReplacementNavigation` pointing at A) while B gets 404.
+                if !startedUserNavigation, event.stage == .started, !event.fromCache,
+                   let controller = controllerRef,
+                   let webView = controller.view.subviews.compactMap({ $0 as? WKWebView }).first {
+                    startedUserNavigation = true
+                    DispatchQueue.main.async {
+                        webView.load(URLRequest(url: baseURL.appendingPathComponent("user-missing")))
+                    }
+                }
+            },
+            pageCache: RuntimePageCacheAccess(load: { page }, store: { _ in }, remove: {}),
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: { failCallbacks += 1 }
+        )
+        controllerRef = controller
+        let window = host(controller)
+        defer { window.isHidden = true }
+
+        try await waitUntil("User navigation B settles as failed instead of being treated as stale replacement A") {
+            startedUserNavigation
+                && failCallbacks == 1
+                && events.contains { $0.stage == .failed && $0.receivedHTTPResponse }
+        }
+        XCTAssertEqual(failCallbacks, 1)
     }
 
     @MainActor
@@ -6709,6 +6907,7 @@ extension NavigationPolicyTests {
         let failedEvents = events.filter { $0.stage == .failed }
         XCTAssertEqual(failedEvents.count, 1, "Primary navigation must settle once as .failed: \(events)")
         XCTAssertEqual(failedEvents.first?.destination, .instance)
+        XCTAssertEqual(failedEvents.first?.receivedHTTPResponse, true)
         XCTAssertNil(
             controller.presentedViewController,
             "Primary 404 response must not present a share sheet or external browser."
