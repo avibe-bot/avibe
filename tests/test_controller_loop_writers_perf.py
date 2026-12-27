@@ -533,6 +533,49 @@ def test_schedule_native_start_enforces_happens_before_with_fast_terminal_and_st
     asyncio.run(_exercise_steer_join())
 
 
+@pytest.mark.parametrize("busy, recorded", [(3, True), (4, False)])
+def test_a_busy_database_does_not_cost_a_turn_the_record_of_its_start(isolated_loop_census, monkeypatch, busy, recorded):
+    """Until it is on record, no other program than Vibey may speak in that Turn, and what it writes instead reaches nobody."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_busy", backend="codex", workdir=str(tmp_path))
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="codex"))
+    ctrl.session_turns = manager
+
+    async def _noop_run(session_id, context, text, **kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+    monkeypatch.setattr(manager, "NATIVE_START_RECORD_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+    real, tries = manager._commit_native_start_db, []
+
+    def _busy(**kwargs):
+        tries.append(1)
+        if len(tries) <= busy:
+            raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", _busy)
+
+    async def _exercise() -> str:
+        admitted = await manager.deliver(DeliveryRequest(session_id="ses_busy", priority="p1", content="Hello"), context=_context("ses_busy", backend="codex"))
+        context = _context("ses_busy", backend="codex")
+        context.platform_specific["turn_token"] = str(admitted.turn_id)
+        await manager.schedule_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+        return str(admitted.turn_id)
+
+    turn_id = asyncio.run(_exercise())
+    with engine.connect() as conn:
+        assert (delivery_store.get_turn(conn, turn_id)["state"] == "active") is recorded
+    assert len(tries) == 4
+
+
+
 def test_concurrent_same_session_p3_admissions_preserve_fifo_without_deadlock(
     isolated_loop_census,
     monkeypatch,

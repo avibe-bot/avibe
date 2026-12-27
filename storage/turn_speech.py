@@ -191,6 +191,12 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     return json.dumps(facts, separators=(',', ':'))
 
 
+def begun_by_its_program(conn: Connection, turn_id: str) -> bool:
+    """Nobody asked for this Turn: something its program had in the background is done, or it had set itself an alarm."""
+    return conn.exec_driver_sql("""SELECT m.type FROM session_turns t JOIN message_deliveries d ON d.id=t.initial_delivery_id
+        JOIN messages m ON m.id=d.message_id WHERE t.id=?""", (turn_id,)).scalar() == 'agent_initiated'
+
+
 def _runs_on(conn: Connection, session_id: str) -> bool:
     """Whether something the program of this Session has started in the background still runs. Such a program is not started
     anew for the next Turn: that would end the work. So it keeps the prompt and the shell it has."""
@@ -281,13 +287,16 @@ def marked(conn: Connection, turn_id: str) -> bool:
     return facts(conn, turn_id).get('speaks_by_send') is True
 
 
-def of_a_shell(conn: Connection, session_id: str) -> str | None:
-    """The Turn a command of another backend than Vibey speaks in: the one its Session has running. Only once its program has
-    confirmed the start: until then it can turn out never to have begun, and a command left over from before would speak in it."""
+def of_a_shell(conn: Connection, session_id: str) -> tuple[str | None, bool]:
+    """The Turn a command of another backend than Vibey speaks in: the one its Session has running, and whether it may already.
+    Only once its program has confirmed the start: until then the Turn can turn out never to have begun, and a command left
+    over from before would speak in it."""
     from storage.message_deliveries import active_turn
 
     turn = active_turn(conn, session_id)
-    return turn['id'] if turn and turn['backend'] != 'vibey' and turn['state'] == 'active' and marked(conn, turn['id']) else None
+    if not turn or turn['backend'] == 'vibey' or not marked(conn, turn['id']):
+        return None, False
+    return turn['id'], turn['state'] == 'active'
 
 
 def keep_slip(conn: Connection, turn_id: str, asked: bool) -> bool:
