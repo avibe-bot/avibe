@@ -207,7 +207,7 @@ export type WorkbenchEventHandlers = {
   onProjectsChanged?: () => void;
   /** The Owner's Bots changed (created, set, edited, reordered, removed): refetch
    *  ``GET /api/bots``. ``handle`` is a hint, not a filter; ``order_only`` marks a
-   *  recency-only reorder from a user message (route and profile did not change). */
+   *  recency or status-line update where route and profile did not change. */
   onBotsChanged?: (data: { handle?: string; order_only?: boolean }) => void;
   /** This account's notification switches changed, on this device or another.
    *  The server sends it only to the account's own streams; it is taken as a
