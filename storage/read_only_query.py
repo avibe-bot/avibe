@@ -132,14 +132,8 @@ def _asked_ids(statement: str) -> list[str]:
             for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
-SESSIONS_WITH_WORDS_SQL = """WITH RECURSIVE ids(id) AS (
-        SELECT NULL UNION ALL SELECT min(session_id) FROM main.messages
-        UNION ALL SELECT (SELECT min(session_id) FROM main.messages WHERE session_id > ids.id) FROM ids WHERE ids.id IS NOT NULL
-    ) SELECT DISTINCT id FROM ids"""
-
-
 def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False,
-                    by_time: bool = False) -> str:
+                    by_time: str | None = None) -> str:
     """Everything said, each word once. The one place that knows how a partner's words are kept.
 
     What is said in a topic stands in the topic; the partner remembers its user's words in a copy of its own. Here all of it is
@@ -148,7 +142,7 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     in this statement, unless its partner is asked for as well. They stand there INSTEAD of under the partner's: whatever the
     statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came
     after it, also what its topics still show, by whichever id they are asked for. ``by_words``: read the compact copy of the words first and only then the messages that have them.
-    ``by_time``: go from Session to Session, whose index knows the time. The rows are the same; without these two a
+    ``by_time``: go from Session to Session, whose index knows the time; its value names that step. The rows are the same; without these two a
     search for a word, or for a time in all Sessions, reads every message.
     """
     turn = MESSAGE_TURN_ID_SQL
@@ -180,8 +174,11 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
-    # ``IS``: a message can stand in no Session. The ids come from the index, one step each, the first of them being none.
-    everywhere = f"({SESSIONS_WITH_WORDS_SQL}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
+    # The ids come from the index, one step each. ``IS``: a message can stand in no Session, which is the first of them.
+    everywhere = f"""(WITH RECURSIVE {by_time}(id) AS (
+            SELECT NULL UNION ALL SELECT min(session_id) FROM main.messages
+            UNION ALL SELECT (SELECT min(session_id) FROM main.messages WHERE session_id > i.id) FROM {by_time} i WHERE i.id IS NOT NULL
+        ) SELECT DISTINCT id FROM {by_time}) s CROSS JOIN messages m ON m.session_id IS s.id""" if by_time and not by_words else said
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
@@ -450,7 +447,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                     returned=recall.mask is not None,
                     asked=_asked_ids(statement),
                     by_words=_looks_for_words(statement) and _words_are_ready(conn),
-                    by_time=recall.mask is None and _looks_for_a_time(statement),  # What it forgot is hidden from the bare table.
+                    by_time=recall.private("sessions_there_are") if _looks_for_a_time(statement) else None,
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"

@@ -67,8 +67,8 @@ def test_the_time_is_sought_in_each_session(ask, talk):  # noqa: F811
             view = read_only_query.transcript_view(by_time=by_time)
             return [row[3] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN SELECT at, text FROM ({view}) WHERE at>='2026-12-20' AND at<'2026-12-21' ORDER BY at")]
 
-    assert any(step.startswith("SCAN m") for step in steps(False))
-    found = steps(True)
+    assert any(step.startswith("SCAN m") for step in steps(None))
+    found = steps("ids")
     assert not any(step.startswith("SCAN m") for step in found), found
     assert "SEARCH m USING INDEX ix_messages_session_transcript_id (session_id=? AND <expr>>? AND <expr><?)" in found
 
