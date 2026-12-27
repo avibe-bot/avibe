@@ -919,4 +919,32 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(await screen.findByRole('button', { name: /垃圾箱/ })).toBeTruthy();
     expect(screen.queryByText('陌生人的来信')).toBeNull();
   });
+
+  it('says what an agreement changes: what comes in, or, where strangers may write too, what wakes a partner', async () => {
+    const at = '2026-12-24T12:00:00Z';
+    const requests = [{ id: 'rq_1', avibe: 'nimbus', address: 'books@nimbus', name: null, wants: { bot: 'release', name: '' }, note: '',
+      at, same_owner_claim: false, warning: null, key_changed_on: null }] as never;
+    const sent = [{ id: 'se_1', avibe: 'cedar', address: 'ops@cedar', name: null, note: '', by: { kind: 'owner', bot: null }, at, state: 'waiting' }] as never;
+    const says = async (strangers: boolean, entry: string, line: string) => {
+      wireServers(createFakeFriendsServer({ initial: { requests, sent, ...(strangers ? { strangerLetters: [] } : {}) } }), createFakePartnerMailboxServer(MAILBOX));
+      const view = renderContacts({ isDesktop: false, initialEntry: entry });
+      expect(await screen.findByText(line)).toBeTruthy();
+      view.unmount();
+    };
+    await says(false, '/contacts?view=requests', '1 位想给你的伙伴写信。你同意了，信才进得来。');
+    await says(true, '/contacts?view=requests', '1 位想加你为好友。同意后，来信会叫醒伙伴。');
+    await says(false, '/contacts?sent=se_1', '对方同意以后，两边才能写信。');
+    await says(true, '/contacts?sent=se_1', '对方同意后，两边的来信都会叫醒伙伴。');
+    // Nothing is claimed while the page does not know yet, or cannot.
+    for (const [entry, there] of [['/contacts?view=requests', 'books@nimbus'], ['/contacts?sent=se_1', 'ops@cedar']]) {
+      wireServers(createFakeFriendsServer({ initial: { requests, sent, strangerLetters: [] } }), createFakePartnerMailboxServer(MAILBOX));
+      const real = apiFetchMock.getMockImplementation()!;
+      apiFetchMock.mockImplementation((path, init) =>
+        String(path).startsWith('/api/mail/strangers') ? Promise.resolve(new Response('{"error":"later"}', { status: 503 })) : real(path, init));
+      const view = renderContacts({ isDesktop: false, initialEntry: entry });
+      expect((await screen.findAllByText(new RegExp(there))).length).toBeGreaterThan(0);
+      expect(screen.queryByText(/才进得来|才能写信|叫醒伙伴/)).toBeNull();
+      view.unmount();
+    }
+  });
 });
