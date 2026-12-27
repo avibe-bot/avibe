@@ -1,0 +1,50 @@
+name: PR 6658 hosted Mac scene
+on:
+  push:
+    branches: ['scratch/pr6658-scene']
+permissions:
+  contents: read
+env:
+  HEAD_SHA: '784a457a535a5d508093ac8af7ea2670117b4a0e'
+jobs:
+  scene:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/pr6658-scene'
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: candidate-src
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.1'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Build wheel from PR head
+        working-directory: candidate-src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test -z "$(git status --porcelain)"
+          (cd ui && npm ci && npm run build)
+          python -m pip install build
+          python scripts/prepare_local_show_runtime_manifest.py
+          python -m build --wheel --outdir "$RUNNER_TEMP/candidate"
+          ls -l "$RUNNER_TEMP/candidate"
+      - name: Run PR 6658 unreadable-credential scene
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pr6658-venv"
+          uv venv --python "$(command -v python3)" "$dir"
+          uv pip install --python "$dir/bin/python" --only-binary=:all: "$RUNNER_TEMP"/candidate/*.whl
+          python3 -I scripts/diag_pr6658_scene.py "$dir"
