@@ -1469,7 +1469,9 @@ class VibeyAgent(BaseAgent):
 
         async def closing(message: AssistantMessage) -> Optional[AgentInput]:
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-            if run is None or run.came_back or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+            from core.speaking_texts import asks_for_a_slip
+
+            if run is None or run.came_back or run.stop_requested or not asks_for_a_slip(str(run.agent and run.agent.system)) or message.stop_reason not in {"stop", "tool_use"}:
                 return None
             line = await asyncio.to_thread(self._bring_back, request.context, session_id, run.turn_id, message)
             if line is None:
@@ -2583,10 +2585,13 @@ class VibeyAgent(BaseAgent):
                 getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
                 cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
-            topics = False
+            topics = slip = False
             if speaks_by_send and bot is not None:
+                tid = (context.platform_specific or {}).get("turn_token")
                 with self._engine.connect() as conn:
                     topics = topic_list_setting.enabled(conn)
+                    slip = (turn_speech.facts(conn, tid).get("slip") is True if tid
+                            else "slip" in turn_speech.snapshot(conn, bot.session_id, BACKEND))
             return build_system_prompt_blocks(
                 bot=bot,
                 agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
@@ -2604,6 +2609,7 @@ class VibeyAgent(BaseAgent):
                 model=model,
                 speaks_by_send=speaks_by_send,
                 topics=topics,
+                slip=slip,
             )
 
         sections = build()

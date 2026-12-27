@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from core import closing_slip
+from core import closing_slip, speaking_texts
 from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
@@ -49,7 +49,9 @@ def test_no_final_message_can_harm_the_end_of_a_turn(final):
 
 
 @pytest.fixture
-def slip(engine, speech_partner):  # noqa: F811
+def slip(engine, speech_partner, monkeypatch):  # noqa: F811
+    """On, for a partner that reads the words. These Sessions have no Bot, so what their prompt says is told here."""
+    monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: True)
     with engine.begin() as conn:
         turn_speech.set_slip(conn, True)
 
@@ -97,6 +99,35 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     # Neither the words nor the line stand in the chat, on the page or in any event.
     assert final not in repr(published) or not final
     assert 'Nobody reads' not in repr(published)
+
+
+async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    """A prompt still cached from before asks for no slip, and every silent Turn would end in prose."""
+    monkeypatch.undo()
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Nothing new, so I told nobody.'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Look', **FROM_A_TASK))
+    assert len(harness.provider.requests) == 1
+
+
+@pytest.mark.parametrize('topics', [False, True])
+def test_the_words_take_the_place_of_two_sentences_and_change_nothing_else(topics):
+    from core.system_prompt_injection import BotPromptInfo, build_system_prompt_blocks
+
+    def blocks(**facts):
+        bot = BotPromptInfo(handle='product', display_name='P', session_id='ses_product', **{
+            name: '' for name in BotPromptInfo.__dataclass_fields__ if name not in ('handle', 'display_name', 'session_id')})
+        return {block.module_id: block.text for block in build_system_prompt_blocks(
+            backend='vibey', folder_blocks=[], bot=bot, speaks_by_send=True, topics=topics, **facts)}
+
+    before, after = blocks(), blocks(slip=True)
+    assert before.keys() == after.keys()
+    changed = {name for name in before if before[name] != after[name]}
+    assert changed <= {'base-capabilities-body', 'harness-agents-prompt'} and 'base-capabilities-body' in changed
+    body = after['base-capabilities-body']
+    assert speaking_texts.asks_for_a_slip(body) and not speaking_texts.asks_for_a_slip(before['base-capabilities-body'])
+    assert 'is lost' not in body and '"after": "product/50434"' in body and '{{' not in body
+    example = body[body.index('{"doing"'):body.index('\nnext holds')]
+    assert set(json.loads(example)) == set(closing_slip.KEYS)
 
 
 async def test_off_is_nothing(engine, speech_partner, tmp_path):  # noqa: F811
