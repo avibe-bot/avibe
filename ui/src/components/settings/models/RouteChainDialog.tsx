@@ -912,7 +912,7 @@ export const RouteChainDialog: React.FC<{
       <div
         aria-hidden="true"
         data-editable=""
-        className="model-hub-route-hop model-hub-drag-overlay flex items-center border border-edge"
+        className="model-hub-route-hop model-hub-drag-overlay flex items-center"
       >
         <span className="model-hub-route-grip">
           <GripVertical aria-hidden="true" />
