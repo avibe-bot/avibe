@@ -470,7 +470,7 @@ interface Opening {
   variant: SeenVariant;
   /** The conversation in which messages point at messages; the lab's own seen signs are off. */
   point?: boolean;
-  /** Where his emoji on words stands. Not given: as the address says (`?form=b`), else in the line. */
+  /** Where his emoji on words stands. Not given: as the address says (`?form=a`, `?form=b`), else on the corner. */
   form?: LabState['form'];
   /** The conversation with its changed messages, and which mark they carry. */
   changed?: ChangedVariant;
@@ -500,7 +500,7 @@ function begin(opening: Opening) {
     signs: !opening.point,
     reactions: past.reactions,
     marks: past.marks,
-    form: opening.form ?? (asked.get('form') === 'b' ? 'edge' : 'inline'),
+    form: opening.form ?? ({ a: 'inline', b: 'edge' } as const)[asked.get('form') ?? ''] ?? 'corner',
     eyes: asked.get('eyes') === 'drawn' ? 'drawn' : 'noto',
     changed: opening.changed,
     versions: past.versions,
@@ -688,9 +688,9 @@ const designFrames = frames([
       );
     },
   })),
-  // His emoji on some words, at rest, in its two forms: the list of four at the end of the conversation
+  // His emoji on some words, at rest, in its three forms: the list of four at the end of the conversation
   // (three answered, which one is open?), and a taller page that also shows the table above it.
-  ...(['inline', 'edge'] as const).flatMap((form) =>
+  ...(['corner', 'inline', 'edge'] as const).flatMap((form) =>
     [
       { name: '', size: phone },
       { name: '-tall', size: { width: 390, height: 1320 } },
@@ -698,8 +698,8 @@ const designFrames = frames([
     ].map(({ name, size }): FrameSpec => ({
       ...revising,
       ...size,
-      name: `point-words-${form === 'inline' ? 'a' : 'b'}${name}`,
-      title: `表情落在几个字上 · ${form === 'inline' ? 'A 行内：跟在这几个字后面' : 'B 边上：在气泡边上，和这几个字同一行'}`,
+      name: `point-words-${{ corner: 'c', inline: 'a', edge: 'b' }[form]}${name}`,
+      title: `表情落在几个字上 · ${{ corner: '角上：小一点，浮在这几个字的右上角，不占行', inline: 'A 行内：跟在这几个字后面', edge: 'B 边上：在气泡边上，和这几个字同一行' }[form]}`,
       wait: 900,
       render: () => {
         begin({ variant: 'emoji', point: true, changed: 'line', form });

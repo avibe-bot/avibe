@@ -84,8 +84,9 @@ export interface LabState {
   reactions: Record<string, Reaction[]>;
   /** His emojis on words, by message. */
   marks: Record<string, WordMark[]>;
-  /** Where an emoji on words stands: in the line, after the words; or on the bubble's edge, beside their line. */
-  form: 'inline' | 'edge';
+  /** Where an emoji on words stands: small on the upper right corner of the words, out of the flow; in the
+   *  line, after the words; or on the bubble's edge, beside their line. */
+  form: 'corner' | 'inline' | 'edge';
   /** What he is about to quote: a message, and the words picked from it (null: the whole message). */
   draft: { id: string; text: string | null } | null;
   /** The eyes: the animated set's own pair, played once when his message is seen; or the drawn pair, which
@@ -115,7 +116,7 @@ interface LabSetup {
   signs?: boolean;
   reactions?: Record<string, Reaction[]>;
   marks?: Record<string, WordMark[]>;
-  form?: 'inline' | 'edge';
+  form?: LabState['form'];
   eyes?: 'noto' | 'drawn';
   changed?: ChangedVariant;
   versions?: Record<string, Version[]>;
@@ -272,7 +273,7 @@ function createLab() {
       };
     },
     setEyes: (eyes: 'noto' | 'drawn') => set({ eyes }),
-    setForm: (form: 'inline' | 'edge') => set({ form }),
+    setForm: (form: LabState['form']) => set({ form }),
     /** His emoji on some words. The same one again on the same words takes it back, another one takes its
      *  place; words that reach into words marked already take that mark's place. */
     markWords(id: string, next: WordMark) {

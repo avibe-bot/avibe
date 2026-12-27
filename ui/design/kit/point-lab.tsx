@@ -232,7 +232,7 @@ function dress(el: HTMLElement, emoji: string, once: boolean) {
       // Once through, ending on the frame it stands on.
       const start = () => {
         const ms = (((STANDS[emoji] ?? run.totalFrames) / (run.frameRate || 60)) * 1000) * times;
-        grow(el.closest('[data-point-pill], [data-words-chip], [data-words-emoji]'), Math.max(900, ms));
+        grow(el.closest('[data-point-pill], [data-words-chip], [data-words-emoji], [data-words-corner]'), Math.max(900, ms));
         if (STANDS[emoji]) run.playSegments([0, STANDS[emoji]], true);
         else run.play();
       };
@@ -722,9 +722,61 @@ function lightUp(parts: Parts, text: string) {
 
 // ----- His emoji on some words -----
 // The words get a pale mint line under them, in both forms. The emoji stands
+//   corner   smaller than the letters, on the upper right corner of the words' last line, out of the flow:
+//            nothing moves. Words and emoji are one thing to the finger and to the pointer;
 //   inline   small, in the line, right after the words: the rest of that line makes room for it;
 //   edge     on a small chip on the bubble's inner edge, beside the line the words end on: nothing moves.
 // A tap on it lights its words and brings the emojis: the same one takes it back, another takes its place.
+
+/** The emoji on the corner: its size, how far its middle stands right of and above the upper right corner of the
+ *  words' last line, and the width of the ring of ground around it (`?corner=12,3,-1,1.5`, for comparing). */
+const CORNER = (() => {
+  const given = new URLSearchParams(window.location.search).get('corner')?.split(',').map(Number) ?? [];
+  const pick = (index: number, usual: number) => (Number.isFinite(given[index]) ? given[index] : usual);
+  return { size: pick(0, 12), dx: pick(1, 3), dy: pick(2, -1), ring: pick(3, 1.5) };
+})();
+/** The opaque colour that stands under some words: every ground from the page down to their block, one over the
+ *  other. The emoji's ring is of this colour, so that it stands clear of the letters it touches. */
+function groundOf(node: Node, bubble: HTMLElement): string {
+  let el = node.parentElement;
+  while (el && el !== bubble && getComputedStyle(el).display.startsWith('inline')) el = el.parentElement;
+  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  if (!el || !context) return 'transparent';
+  const grounds: string[] = [];
+  for (let at: HTMLElement | null = el; at; at = at.parentElement) grounds.push(getComputedStyle(at).backgroundColor);
+  context.canvas.width = context.canvas.height = 1;
+  context.fillStyle = 'white';
+  context.fillRect(0, 0, 1, 1);
+  for (const ground of grounds.reverse()) {
+    // A colour the canvas does not read leaves nothing, not the one before it again.
+    context.fillStyle = 'transparent';
+    context.fillStyle = ground;
+    context.fillRect(0, 0, 1, 1);
+  }
+  const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+  return `rgb(${red} ${green} ${blue})`;
+}
+/** Where his passages stand in a bubble, for a finger or a pointer: the words line by line, and the emoji. */
+interface Spot {
+  key: string;
+  lines: Line[];
+  emoji: Line | null;
+}
+const spots = new WeakMap<HTMLElement, Spot[]>();
+/** The passage at a point of the window: on its words, the whole height of their lines, or on its emoji with a
+ *  little room around it. */
+function spotAt(bubble: HTMLElement, x: number, y: number): Spot | null {
+  const all = spots.get(bubble);
+  if (!all) return null;
+  const home = bubble.getBoundingClientRect();
+  const px = x - home.left - bubble.clientLeft;
+  const py = y - home.top - bubble.clientTop;
+  return (
+    all.find((each) => each.lines.some((line) => px >= line.left - 1 && px <= line.right + 1 && py >= line.top - 3 && py <= line.bottom + 3)) ??
+    all.find((each) => each.emoji && px >= each.emoji.left - 5 && px <= each.emoji.right + 5 && py >= each.emoji.top - 5 && py <= each.emoji.bottom + 5) ??
+    null
+  );
+}
 
 const keyOf = (mark: { start: number; length: number }) => `${mark.start}:${mark.length}`;
 const sigOf = (mark: WordMark) => `${mark.words.replace(/\s+/g, '')}|${mark.emoji}`;
@@ -787,14 +839,24 @@ function cutOf(bubble: HTMLElement, node: Node, origin: number) {
   return { left, right };
 }
 
-function openWords(id: string, key: string, el: HTMLElement, bubble: HTMLElement) {
+function openWords(id: string, key: string, el: HTMLElement | null, bubble: HTMLElement) {
   const mark = (lab.get().marks[id] ?? []).find((each) => keyOf(each) === key);
   if (!mark) return;
   if (closed && closed.id === `${id}:${key}` && performance.now() - closed.at < 600) return;
-  const box = el.getBoundingClientRect();
-  const x = box.left + box.width / 2;
-  ui.set({ bar: { id, top: box.top, bottom: box.bottom, left: x, right: x, end: false, emojisOnly: true, words: { start: mark.start, length: mark.length, words: mark.words } } });
-  lightWords(bubble, linesOf(bubble, lettersOf(bubble), mark));
+  const lines = linesOf(bubble, lettersOf(bubble), mark);
+  let box: { top: number; bottom: number; x: number } | null = null;
+  if (el && el.dataset.wordsCorner === undefined) {
+    const at = el.getBoundingClientRect();
+    box = { top: at.top, bottom: at.bottom, x: at.left + at.width / 2 };
+  } else if (lines.length) {
+    // On the corner the emoji stands above its line: the row goes under the words, at their end.
+    const home = bubble.getBoundingClientRect();
+    const last = lines[lines.length - 1];
+    box = { top: home.top + bubble.clientTop + lines[0].top, bottom: home.top + bubble.clientTop + last.bottom, x: home.left + bubble.clientLeft + last.right };
+  }
+  if (!box) return;
+  ui.set({ bar: { id, top: box.top, bottom: box.bottom, left: box.x, right: box.x, end: false, emojisOnly: true, words: { start: mark.start, length: mark.length, words: mark.words } } });
+  lightWords(bubble, lines);
 }
 const CHIP = "absolute z-10 grid size-5 place-items-center border border-edge bg-surface shadow-elevation-0 after:absolute after:-inset-y-3 after:content-['']";
 /** Several on one line are one pill: round at its two ends only, no line between its emojis. */
@@ -949,12 +1011,78 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
     el.style.clipPath = place === 'single' ? '' : `inset(-12px ${parts.end ? inner : outer} -12px ${parts.end ? outer : inner})`;
   }
 
+  const home = bubble.getBoundingClientRect();
+  const origin = home.left + bubble.clientLeft;
+
+  // On the corner: smaller than the letters, its middle just outside the upper right corner of the words' last
+  // line. It stands on the bubble, not in the text: no letter changes its place.
+  const corner = new Map(form === 'corner' ? live.map((each, index) => [keyOf(each), { mark: each, line: lines[index][lines[index].length - 1] }] as const) : []);
+  for (const el of Array.from(bubble.querySelectorAll<HTMLElement>(':scope > [data-words-corner]'))) {
+    if (!corner.get(el.dataset.wordsCorner ?? '')?.line) el.remove();
+  }
+  const pill = bubble.querySelector<HTMLElement>(':scope > [data-point-pill]')?.getBoundingClientRect();
+  const emojis = new Map<string, Line>();
+  for (const [key, { mark, line }] of corner) {
+    if (!line) continue;
+    let el = bubble.querySelector<HTMLElement>(`:scope > [data-words-corner="${key}"]`);
+    const lands = fresh(mark);
+    const isNew = !el;
+    if (!el) {
+      const before = lands ? placesOf(bubble, letters) : null;
+      el = document.createElement('button');
+      (el as HTMLButtonElement).type = 'button';
+      el.dataset.wordsCorner = key;
+      el.className = 'absolute z-10 grid place-items-center transition-[scale] duration-150 data-[hot]:scale-125 motion-reduce:transition-none';
+      el.style.width = el.style.height = `${CORNER.size}px`;
+      const self = el;
+      el.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openWords(id, key, self, bubble);
+      });
+      bubble.appendChild(el);
+      if (before) measure('corner', mark, before, placesOf(bubble, letters));
+    }
+    if (el.dataset.emoji !== mark.emoji) {
+      el.dataset.emoji = mark.emoji;
+      el.setAttribute('aria-label', `${mark.emoji} ${mark.words}`);
+      el.innerHTML = glyph(mark.emoji, CORNER.size);
+      dress(el.firstElementChild as HTMLElement, mark.emoji, lands);
+      if (lands && isNew) play(el, POP, 300);
+    }
+    // Its words' end is out of sight (a table pushed sideways): it is not shown at another place.
+    const end = letters[mark.start + mark.length - 1].node;
+    const cut = cutOf(bubble, end, origin);
+    const hidden = line.right > cut.right + 1 || line.right < cut.left;
+    el.style.display = hidden ? 'none' : '';
+    let left = line.right + CORNER.dx - CORNER.size / 2;
+    const top = line.top + CORNER.dy - CORNER.size / 2;
+    // The bubble's corner is the whole message's: beside its pill, never under it.
+    if (pill) {
+      const pillLeft = pill.left - origin;
+      const pillBottom = pill.bottom - home.top - bubble.clientTop;
+      if (top - CORNER.ring < pillBottom + 1 && left + CORNER.size + CORNER.ring > pillLeft - 1) left = pillLeft - 2 - CORNER.ring - CORNER.size;
+    }
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    const ground = CORNER.ring ? groundOf(end, bubble) : '';
+    el.style.filter = ground
+      ? [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([x, y]) => `drop-shadow(${x * CORNER.ring}px ${y * CORNER.ring}px 0 ${ground})`).join(' ')
+      : '';
+    if (!hidden) emojis.set(key, { left, right: left + CORNER.size, top, bottom: top + CORNER.size });
+  }
+
   // The line under the words. It stops where their box is cut: a table wider than its bubble scrolls in its own box.
-  const origin = bubble.getBoundingClientRect().left + bubble.clientLeft;
   const shown = live.map((each, index) => {
     const cut = cutOf(bubble, letters[each.start + each.length - 1].node, origin);
-    return lines[index].map((line) => ({ ...line, left: Math.max(line.left, cut.left), right: Math.min(line.right, cut.right) })).filter((line) => line.right - line.left > 1);
+    // On the corner, two passages that touch are two lines: the later one begins a little later.
+    const touches = form === 'corner' && index > 0 && live[index - 1].start + live[index - 1].length === each.start;
+    return lines[index]
+      .map((line, row) => ({ ...line, left: Math.max(line.left + (touches && row === 0 ? 3 : 0), cut.left), right: Math.min(line.right, cut.right) }))
+      .filter((line) => line.right - line.left > 1);
   });
+  // What a finger or a pointer finds: on the corner, the words and their emoji are one thing.
+  if (form === 'corner' && live.length) spots.set(bubble, live.map((each, index) => ({ key: keyOf(each), lines: shown[index], emoji: emojis.get(keyOf(each)) ?? null })));
+  else spots.delete(bubble);
   let holder = bubble.querySelector<HTMLElement>(':scope > [data-words-lines]');
   const drawn = JSON.stringify(shown.map((each) => each.map((line) => [Math.round(line.left), Math.round(line.right), Math.round(line.bottom)])));
   if (live.length === 0) holder?.remove();
@@ -969,7 +1097,8 @@ function drawWords(id: string, parts: Parts, marks: WordMark[], form: LabState['
       ...shown.flatMap((each, index) =>
         each.map((line, row) => {
           const under = document.createElement('span');
-          under.className = 'absolute rounded-full bg-mint/60';
+          under.dataset.wordsOf = keyOf(live[index]);
+          under.className = 'absolute rounded-full bg-mint/60 transition-colors duration-150 data-[hot]:bg-mint';
           under.style.left = `${line.left}px`;
           under.style.top = `${line.bottom - 1}px`;
           under.style.width = `${line.right - line.left}px`;
@@ -1349,10 +1478,38 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       if (!window.getSelection()?.isCollapsed) return;
       const hit = bubbleOf(event.target);
       if (!hit) return;
+      // His marked words and their emoji are one thing to the finger: a tap on either lights the passage and
+      // brings its emojis. (A link inside the words was let through above: it opens.)
+      const spot = spotAt(hit.parts.bubble, event.clientX, event.clientY);
+      if (spot) {
+        openWords(hit.id, spot.key, hit.parts.bubble.querySelector<HTMLElement>(`:scope > [data-words-corner="${spot.key}"]`), hit.parts.bubble);
+        return;
+      }
       if (closed && closed.id === hit.id && performance.now() - closed.at < 600) return;
       barAt(hit.id, hit.parts);
     };
     root.addEventListener('click', tap);
+    // With a mouse: the pointer over the words or over their emoji shows that both belong together.
+    const fine = window.matchMedia('(hover: hover) and (pointer: fine)');
+    let hot: { bubble: HTMLElement; key: string } | null = null;
+    const cool = () => {
+      if (!hot) return;
+      for (const el of hot.bubble.querySelectorAll<HTMLElement>('[data-hot]')) delete el.dataset.hot;
+      hot.bubble.style.cursor = '';
+      hot = null;
+    };
+    const point = (event: MouseEvent) => {
+      if (!fine.matches) return;
+      const hit = event.target instanceof Element && !event.target.closest('a') ? bubbleOf(event.target) : null;
+      const spot = hit ? spotAt(hit.parts.bubble, event.clientX, event.clientY) : null;
+      if (hot && (!hit || !spot || hot.key !== spot.key || hot.bubble !== hit.parts.bubble)) cool();
+      if (!hit || !spot) return;
+      hot = { bubble: hit.parts.bubble, key: spot.key };
+      hit.parts.bubble.style.cursor = 'pointer';
+      for (const el of hit.parts.bubble.querySelectorAll<HTMLElement>(`[data-words-of="${spot.key}"], [data-words-corner="${spot.key}"]`)) el.dataset.hot = '';
+    };
+    root.addEventListener('mousemove', point);
+    root.addEventListener('mouseleave', cool);
     // A table scrolled sideways inside a bubble with his marks: the lines follow its words.
     const inside = (event: Event) => {
       if (event.target instanceof Element && event.target.closest('[data-message-bubble]')?.querySelector(':scope > [data-words-lines]')) sync();
@@ -1369,6 +1526,8 @@ export function PointLayer({ partner }: { partner: { name: string; avatar: BotAv
       stopUi();
       stopHover();
       root.removeEventListener('click', tap);
+      root.removeEventListener('mousemove', point);
+      root.removeEventListener('mouseleave', cool);
       root.removeEventListener('scroll', inside, true);
       window.removeEventListener('resize', sync);
     };
@@ -1457,17 +1616,17 @@ export function PointStrip({ own, acts, sights }: { own: string[]; acts: Partner
   return (
     <div data-agent-hidden="" className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-background px-2 py-1.5">
       <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">
-        {(['inline', 'edge'] as const).map((form) => (
+        {(['corner', 'inline', 'edge'] as const).map((form) => (
           <button
             key={form}
             type="button"
             className={chip(state.form === form)}
             onClick={() => {
               lab.setForm(form);
-              remember('form', form === 'inline' ? 'a' : 'b');
+              remember('form', { corner: 'c', inline: 'a', edge: 'b' }[form]);
             }}
           >
-            {form === 'inline' ? 'A 行内' : 'B 边上'}
+            {{ corner: '角上', inline: 'A 行内', edge: 'B 边上' }[form]}
           </button>
         ))}
         <span className="mx-1 h-3 w-px shrink-0 bg-border" />

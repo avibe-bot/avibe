@@ -166,10 +166,11 @@ async function shoot(frame, t) {
 
 // SCRATCH (the seen lab), never merged.
 const seenLines = [];
-// An emoji on some words of a message: both forms walked as a hand would, and what moved when it landed.
-async function wordsWalk(dir, walkTheme) {
+// An emoji on some words of a message: each form walked as a hand would, and what moved when it landed.
+// `c`: small, on the upper right corner of the words (what the page opens with); `a` in the line, `b` on the edge.
+async function wordsWalk(dir, walkTheme, forms) {
   const all = {};
-  for (const form of ['a', 'b']) {
+  for (const form of forms) {
     const page = await context.newPage();
     const notes = [];
     page.on('console', (message) => {
@@ -216,6 +217,13 @@ async function wordsWalk(dir, walkTheme) {
             return letter && Math.abs((letter.top + letter.bottom) / 2 - (box.top + box.bottom) / 2) > 8;
           }).length,
           chips: [...bubble.querySelectorAll(':scope > [data-words-chip]')].map((el) => `${el.dataset.emoji}@${rel(el)}`),
+          corner: [...bubble.querySelectorAll(':scope > [data-words-corner]')].filter((el) => el.style.display !== 'none').map((el) => `${el.dataset.emoji}@${rel(el)}`),
+          // An emoji on words that stands under the pill of the whole message.
+          clash: [...bubble.querySelectorAll(':scope > [data-words-corner]')].filter((el) => {
+            const pill = bubble.querySelector(':scope > [data-point-pill]')?.getBoundingClientRect();
+            const box = el.getBoundingClientRect();
+            return pill && box.left < pill.right && box.right > pill.left && box.top < pill.bottom && box.bottom > pill.top;
+          }).length,
           lines: [...bubble.querySelectorAll('[data-words-lines] > span')].map(rel),
           pill: bubble.querySelector(':scope > [data-point-pill]') ? rel(bubble.querySelector(':scope > [data-point-pill]')) : null,
         };
@@ -244,9 +252,11 @@ async function wordsWalk(dir, walkTheme) {
         await snap(`${name}-landed`);
       } else await page.waitForTimeout(700);
     };
-    const mark = (key, emoji) => (form === 'a'
-      ? `[data-point-case="${key}"] [data-words-mark][data-emoji="${emoji}"] [data-words-emoji]`
-      : `[data-point-case="${key}"] [data-words-chip][data-emoji="${emoji}"]`);
+    const mark = (key, emoji) => ({
+      a: `[data-point-case="${key}"] [data-words-mark][data-emoji="${emoji}"] [data-words-emoji]`,
+      b: `[data-point-case="${key}"] [data-words-chip][data-emoji="${emoji}"]`,
+      c: `[data-point-case="${key}"] [data-words-corner][data-emoji="${emoji}"]`,
+    })[form];
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1&form=${form}`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
@@ -285,7 +295,7 @@ async function wordsWalk(dir, walkTheme) {
     await step('other form', async () => {
       await chip(form === 'a' ? 'B 边上' : 'A 行内');
       await page.waitForTimeout(500); await snap('other-form'); seen.otherForm = await facts();
-      await chip(form === 'a' ? 'A 行内' : 'B 边上');
+      await chip({ a: 'A 行内', b: 'B 边上', c: '角上' }[form]);
       await page.waitForTimeout(300);
     });
     await step('clear', async () => {
@@ -319,6 +329,123 @@ async function wordsWalk(dir, walkTheme) {
       await put('four', '只选它回答里的一句话', '🎉', 'given-third'); seen.givenThird = await facts();
       seen.movedGiven = await page.evaluate(() => window.__wordsMoved ?? []);
     });
+    if (form === 'c') {
+      const open = async (extra = '', touch = true) => {
+        await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh${touch ? '&touch=1' : ''}&form=c${extra}`);
+        await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('never ready'));
+        await page.waitForTimeout(1000);
+      };
+      // Where a passage stands in the window: the lines under its words, and its emoji.
+      const passage = (key, words) => page.evaluate(([k, w]) => {
+        const bubble = document.querySelector(`[data-point-case="${k}"] [data-message-bubble]`);
+        const emoji = [...(bubble?.querySelectorAll(':scope > [data-words-corner]') ?? [])].find((el) => el.getAttribute('aria-label')?.endsWith(` ${w}`));
+        if (!emoji) return null;
+        const box = emoji.getBoundingClientRect();
+        return {
+          lines: [...bubble.querySelectorAll(`[data-words-of="${emoji.dataset.wordsCorner}"]`)].map((el) => { const at = el.getBoundingClientRect(); return { left: at.left, right: at.right, y: at.top - 8 }; }),
+          emoji: { x: box.left + box.width / 2, y: box.top + box.height / 2 },
+        };
+      }, [key, words]);
+      const away = async () => { await page.mouse.click(4, 420); await page.waitForTimeout(700); };
+      // The words and their emoji are one thing to the finger: a tap on the words does what a tap on the emoji does.
+      await step('tap on the words', async () => {
+        await open();
+        const at = await passage('four', '只留两个字');
+        await page.mouse.click((at.lines[0].left + at.lines[0].right) / 2, at.lines[0].y);
+        await page.waitForTimeout(350); await snap('words-tapped'); seen.wordsTapped = await facts();
+        await page.mouse.click((at.lines[0].left + at.lines[0].right) / 2, at.lines[0].y);
+        await page.waitForTimeout(350); seen.wordsTappedAgain = await facts();
+        await page.waitForTimeout(700);
+        await page.mouse.click((at.lines[0].left + at.lines[0].right) / 2, at.lines[0].y);
+        await page.waitForTimeout(350);
+        await page.click('[data-point-bar] button[aria-label="✅"]', { timeout: 3000 });
+        await page.waitForTimeout(500); seen.wordsTakenBack = await facts();
+        await put('four', '只留两个字', '✅');
+      });
+      // Two passages that touch; one right under another; the end of the first line beside the whole message's pill.
+      await step('side by side', async () => { await put('four', '先看标题。', '🎉', 'side-by-side'); seen.sideBySide = await facts(); });
+      await step('one under another', async () => {
+        await put('four', '「多久更新」', '❤️');
+        await put('four', '现在是五分钟', '👍', 'stacked'); seen.stacked = await facts();
+      });
+      await step('beside the pill', async () => {
+        await page.click('[data-point-case="four"] [data-message-bubble]', { position: { x: 150, y: 5 }, timeout: 3000 });
+        await page.waitForTimeout(350);
+        await page.click('[data-point-bar] button[aria-label="❤️"]', { timeout: 3000 });
+        await page.waitForTimeout(900);
+        await put('four', '就在这个话题', '😂', 'first-line-edge'); seen.besidePill = await facts();
+      });
+      // A heading, a code word, a link inside marked words, and an emoji that stands over a link's corner.
+      await step('heading, code, link', async () => {
+        const given = {
+          text: [
+            '### 新版可以试了',
+            '',
+            '**三分钟：** https://example.com ，页面还开着就先刷新。',
+            '',
+            '1. 先问它一句，**碰一下它的气泡**。',
+            '2. 或者敲 `vibe send`，再碰一次就收回。',
+          ].join('\n'),
+          marks: [
+            { words: '新版可以试了', emoji: '🎉' },
+            { words: '三分钟：', emoji: '✅' },
+            { words: 'https://example.com，页面还开着', emoji: '👍' },
+            { words: 'vibe send', emoji: '❤️' },
+          ],
+        };
+        await open(`&four=${encodeURIComponent(JSON.stringify(given))}`);
+        await page.evaluate(() => {
+          window.__linkTaps = 0;
+          document.addEventListener('click', (event) => {
+            if (event.target instanceof Element && event.target.closest('a[href]')) { window.__linkTaps += 1; event.preventDefault(); }
+          }, true);
+        });
+        await snap('heading-code-link'); seen.given2 = await facts();
+        const link = await page.locator('[data-point-case="four"] [data-message-bubble] a[href^="https://example.com"]').first().boundingBox();
+        // The link inside marked words opens; the row of emojis does not come.
+        await page.mouse.click(link.x + link.width / 2, link.y + link.height / 2);
+        await page.waitForTimeout(350);
+        seen.linkInWords = { taps: await page.evaluate(() => window.__linkTaps), bar: (await facts()).bar };
+        // The same passage's other words bring the row.
+        const words = await passage('four', 'https://example.com，页面还开着');
+        const last = words.lines[words.lines.length - 1];
+        await page.mouse.click(last.right - 16, last.y);
+        await page.waitForTimeout(350); await snap('words-beside-link'); seen.wordsBesideLink = { taps: await page.evaluate(() => window.__linkTaps), bar: (await facts()).bar };
+        await away();
+        // The emoji that stands over the link's corner takes a tap on its drawing; the link keeps the rest.
+        const before = await passage('four', '三分钟：');
+        await page.mouse.click(before.emoji.x, before.emoji.y);
+        await page.waitForTimeout(350); seen.emojiOverLink = { taps: await page.evaluate(() => window.__linkTaps), bar: (await facts()).bar, emoji: before.emoji, link };
+        await away();
+        await page.mouse.click(link.x + 14, link.y + link.height / 2 + 2);
+        await page.waitForTimeout(350); seen.linkBesideEmoji = { taps: await page.evaluate(() => window.__linkTaps), bar: (await facts()).bar };
+      });
+      // With a mouse: the pointer over the words or over the emoji shows both as one.
+      await step('pointer', async () => {
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await open('', false);
+        const at = await passage('four', '只留两个字');
+        const hot = () => page.evaluate(() => [...document.querySelectorAll('[data-hot]')].map((el) => (el.dataset.wordsCorner !== undefined ? 'emoji' : 'line')).join(' '));
+        await page.mouse.move((at.lines[0].left + at.lines[0].right) / 2, at.lines[0].y);
+        await page.waitForTimeout(300); await snap('pointer-on-words');
+        seen.pointerOnWords = await hot();
+        await page.mouse.move(at.emoji.x, at.emoji.y);
+        await page.waitForTimeout(300); seen.pointerOnEmoji = await hot();
+        await page.mouse.move(at.lines[0].left - 60, at.lines[0].y);
+        await page.waitForTimeout(300); seen.pointerAway = await hot();
+        await page.setViewportSize({ width: 390, height: 844 });
+      });
+      // For choosing: size, how far it stands right of and above the corner, the ring.
+      for (const variant of ['11,3,-2,1.5', '12,3,-1,1.5', '13,2,-1,1.5', '12,4,-3,1.5', '12,3,-1,0', '14,3,-1,1.5']) {
+        await step(`variant ${variant}`, async () => {
+          const name = `variant-${variant.replace(/[^0-9]+/g, '_')}`;
+          await open(`&corner=${variant}`);
+          await put('four', '现在是五分钟', '🎉');
+          await snap(name);
+          await chip('表格'); await page.waitForTimeout(1300); await snap(`${name}-table`);
+        });
+      }
+    }
     all[form] = { notes, seen };
     await page.close();
   }
@@ -458,7 +585,7 @@ async function seenWalk() {
   await mkdir(dir, { recursive: true });
   const walkTheme = theme ?? 'light';
   if (prefixes.every((each) => each.startsWith('chat/seen/point-words'))) {
-    await wordsWalk(dir, walkTheme);
+    await wordsWalk(dir, walkTheme, prefixes.every((each) => each.startsWith('chat/seen/point-words-c')) ? ['c'] : ['a', 'b', 'c']);
     return;
   }
   if (prefixes.every((each) => each.startsWith('chat/seen/point'))) {
