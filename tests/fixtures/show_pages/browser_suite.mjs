@@ -31,6 +31,7 @@ async function openAndCheck(browser, label, url, check) {
   const badResponses = []
   const seenUrls = []
   const hmrSockets = []
+  let ignoringReloadAbort = false
 
   page.on("console", (msg) => {
     if (msg.type() === "error") consoleErrors.push(msg.text())
@@ -39,7 +40,9 @@ async function openAndCheck(browser, label, url, check) {
     pageErrors.push(String(err))
   })
   page.on("requestfailed", (req) => {
-    failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`)
+    const errText = req.failure()?.errorText ?? "failed"
+    if (ignoringReloadAbort && (errText.includes("cancelled") || errText.includes("ERR_ABORTED"))) return
+    failedRequests.push(`${req.method()} ${req.url()} (${errText})`)
   })
   page.on("response", (res) => {
     seenUrls.push({ status: res.status(), url: res.url() })
@@ -51,11 +54,20 @@ async function openAndCheck(browser, label, url, check) {
     if (ws.url().includes("__vite_hmr")) hmrSockets.push(ws)
   })
 
+  const reloadCleanly = async () => {
+    ignoringReloadAbort = true
+    try {
+      return await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 })
+    } finally {
+      ignoringReloadAbort = false
+    }
+  }
+
   try {
     const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
     assert(response, `${label}: no main document response for ${url}`)
     assert.equal(response.status(), 200, `${label}: expected 200 for ${url}, got ${response.status()}`)
-    await check(page, { seenUrls, hmrSockets })
+    await check(page, { seenUrls, hmrSockets, reloadCleanly })
     assert.deepEqual(failedRequests, [], `${label}: failed requests on ${url}`)
     assert.deepEqual(badResponses, [], `${label}: HTTP >=400 responses on ${url}`)
     assert.deepEqual(pageErrors, [], `${label}: page errors on ${url}`)
@@ -335,11 +347,11 @@ async function checkOwnRouteNavigation(browser, engine, surface, baseUrl) {
     await waitForText(page, "#route-form", "form=b")
   })
   // Direct open with two parameters, then reload.
-  await openAndCheck(browser, `${engine}:11-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page) => {
+  await openAndCheck(browser, `${engine}:11-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page, { reloadCleanly }) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
     await waitForText(page, "#route-view", "view=detail")
-    const reloadResp = await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 })
+    const reloadResp = await reloadCleanly()
     assert(reloadResp && reloadResp.status() === 200, `${engine}:11-route-reload:${surface}: expected 200, got ${reloadResp?.status()}`)
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
