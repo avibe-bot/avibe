@@ -645,13 +645,15 @@ export const ChatPage: React.FC = () => {
   const quoteSelectionToComposer = useCallback(
     (words: SelectedWords, message?: WorkbenchMessage) => {
       const { text, marked } = markWords(words.text, i18n?.language ?? '');
-      const before = composerRef.current?.insertText(marked);
+      const around = composerRef.current?.insertText(marked);
       composerRef.current?.focusInput();
       // Words across several messages, or no one's in this chat, are only words.
-      if (!sessionId || typeof before !== 'string' || !canBeQuoted(message)) return;
+      if (!sessionId || !around || !canBeQuoted(message)) return;
       // Marks inside the words have changed their form: then the message writes them otherwise than the box.
       const source = words.source ?? (text === words.text ? undefined : words.text);
-      passages.add(sessionId, { ...words, ...(source ? { source } : {}), message_id: message.id, text }, before);
+      passages.add(sessionId, {
+        ...words, ...(source ? { source } : {}), ...(message.revision ? { revision: message.revision } : {}), message_id: message.id, text,
+      }, around);
     },
     [i18n?.language, sessionId],
   );
@@ -5019,8 +5021,9 @@ export const ChatPage: React.FC = () => {
       const reader = sessionDraftQuotes.reader();
       const quote = sessionId ? sessionDraftQuotes.get(sessionId) : null;
       const inside = sessionId ? passages.in(sessionId, text) : [];
+      const known = sessionId ? passages.known(sessionId) : [];
       const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote, inside }).then((outcome) => {
-        if (sessionId && outcome !== false) passages.sent(sessionId, inside);
+        if (sessionId && outcome !== false) passages.sent(sessionId, known);
         return outcome;
       });
       if (!quote || !sessionId) return sent;

@@ -15872,9 +15872,12 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
+        authorization, certain = getattr(g, "authorization_context", None), []
+        if passages and isinstance(text, str):  # Many long messages may have to be read for it.
+            with engine.connect() as conn:
+                certain = message_quotes.passages(conn, session_id, text, passages, authorization)
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            authorization = getattr(g, "authorization_context", None)
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
@@ -15972,7 +15975,7 @@ async def sessions_messages_create(session_id: str):
             stored = content if isinstance(content, dict) else None
             if quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
-            if passages and isinstance(text, str) and (certain := message_quotes.passages(conn, session_id, text, passages)):
+            if certain:
                 stored = {**(stored or {}), message_quotes.PASSAGES: certain}
             envelope = InputEnvelope(
                 session_id=where.person,

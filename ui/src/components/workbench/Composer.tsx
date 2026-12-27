@@ -572,7 +572,7 @@ export interface ComposerHandle {
    *  would run together; words he has selected stay. The text that stood before it,
    *  or null, changing nothing, while voice capture owns the draft or without the
    *  mention editor (the plain-textarea home composer). */
-  insertText: (text: string) => string | null;
+  insertText: (text: string) => { before: string; after: string } | null;
   /** Append text on its own line after whatever is already there (typed text
    *  and staged attachments stay), then focus with the caret at the end. It
    *  never sends. False while voice capture owns the draft. */
@@ -2225,7 +2225,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     },
     insertText: (text: string) => {
       const at = voiceDraftLocked() ? undefined : mentionRef.current?.captureSelection();
-      return at && mentionRef.current!.replaceSelection({ ...at, start: at.end }, text) ? at.text.slice(0, at.end) : null;
+      return at && mentionRef.current!.replaceSelection({ ...at, start: at.end }, text) ? { before: at.text.slice(0, at.end), after: at.text.slice(at.end) } : null;
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;

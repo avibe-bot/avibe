@@ -81,12 +81,12 @@ describe('Composer insertText', () => {
       window.getSelection()!.setBaseAndExtent(words, 4, words, 8);
       document.dispatchEvent(new Event('selectionchange'));
     });
-    let before: string | null = null;
-    await act(async () => { before = handle.current!.insertText('“one”'); });
-    expect(before).toBe('And what');
+    let around: ReturnType<ComposerHandle['insertText']> = null;
+    await act(async () => { around = handle.current!.insertText('“one”'); });
+    expect(around).toEqual({ before: 'And what', after: ' of now?' });
     await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('And what “one” of now?'));
-    await act(async () => { before = handle.current!.insertText('「二」'); });
-    expect(before).toBe('And what “one”');
+    await act(async () => { around = handle.current!.insertText('「二」'); });
+    expect(around).toEqual({ before: 'And what “one”', after: ' of now?' });
     await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('And what “one”「二」 of now?'));
   });
 });

@@ -207,7 +207,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const draft = drafts.persistence.reconcileRead(sessionId, read, server);
         if (reader === sessionDraftQuotes.reader()) {
           sessionDraftQuotes.read(sessionId, draft, payload?.draft?.quote);
-          passages.read(sessionId, payload?.draft?.passages);
+          passages.read(sessionId, payload?.draft?.passages, draft === server.text);
         }
         void drafts.persistence.retry(
           sessionId,
@@ -554,7 +554,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         const draft = drafts.persistence.reconcileRead(sessionId, read, server);
         if (reader === sessionDraftQuotes.reader()) {
           sessionDraftQuotes.read(sessionId, draft, payload?.quote);
-          passages.read(sessionId, payload?.passages);
+          passages.read(sessionId, payload?.passages, draft === server.text);
         }
         void drafts.persistence.retry(
           sessionId,

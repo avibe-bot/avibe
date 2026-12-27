@@ -201,61 +201,89 @@ def capture(conn, sid, value, *, previous=None):
                         updated_at=coalesce(?,(SELECT composer_draft_updated_at FROM agent_sessions WHERE id=?))''',
                         ('draft-quote:' + sid, previous, sid)).scalar()
                     old = json.loads(raw) if raw else None
-                    if old and old['message_id'] == mid and old['version'] != body.get('revision'):
+                    if old and old.get('message_id') == mid and old['version'] != body.get('revision'):
                         quoted = _render(conn, sid, old, row, None, True)
                         if (quoted.get('selection') or '') == selection:
                             return old
-            version, span, _ = _found(conn, sid, row, body, text, selection)
+            version, span, _ = _found(conn, sid, row, body, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
 
 
-def _found(conn, sid, row, body, text, selection):
-    """(version, span, its text) of these words: in what stands there now, or in an earlier version he still had."""
-    version, span = body.get('revision') if row['author'] == 'agent' else None, _place(_fold(text), selection)
+def _as_of(conn, sid, row, body, version):
+    """The message as it stood in this version, (row, body). None where that is not kept."""
+    if not version or body.get('revision') == version:
+        return row, body
+    saved = conn.exec_driver_sql('''SELECT display_json FROM message_revisions
+        WHERE message_id=? AND revision=? AND author_session_id=?''', (row['id'], version, sid)).scalar()
+    return (dict(row, content_text=None), json.loads(saved)) if saved else None
+
+
+def _found(conn, sid, row, body, selection, held=None):
+    """(version, span, its text) of these words: in the version he had before him where the page says which, else in what
+    stands there now, else in an earlier one."""
+    version = body.get('revision') if row['author'] == 'agent' else None
+    if held and version and held < version and (then := _as_of(conn, sid, row, body, held)) and not then[1].get('withdrawn'):
+        text = _display(*then)[0]
+        if span := _place(_fold(text), selection):
+            return held, span, text
+    text = _display(row, body)[0]
+    span = _place(_fold(text), selection)
     if version and selection and not span:
         version, span, text = _earlier(conn, sid, row, version, selection) or (version, None, text)
     return version, span, text
 
 
 def targets(value):
-    """(message, words, spelling, place) of each passage: as it stands between the marks, and as the message writes it
-    where that differs. A mention is a name to him, and in the message it is whom it names. The place says which one he
-    picked where the message has the same words more than once, as with an emoji on words."""
+    """(message, words, spelling, place, version) of each passage: as it stands between the marks, and as the message
+    writes it where that differs. A mention is a name to him, and in the message it is whom it names. The place says which
+    one he picked where the message has the same words more than once, as with an emoji on words, and the version which
+    one he had before him."""
     if not isinstance(value, list):
         return []
     return [(each['message_id'], each['text'], source if isinstance(source := each.get('source'), str) and source.strip() else None,
-             nth if type(nth := each.get('nth')) is int and nth >= 0 else None)
+             *(value if type(value := each.get(key)) is int and value >= least else None for key, least in (('nth', 0), ('revision', 1))))
             for each in value[:_MOST] if isinstance(each, dict)
             and isinstance(each.get('message_id'), str) and isinstance(each.get('text'), str) and each['text'].strip()]
 
 
-def passages(conn, sid, text, value):
+def _read(words):
+    """Words as they are read, for comparing: a name with or without its sign, a mark in either form."""
+    return re.sub(r'[\s|@#]+', '', words).translate(_ALIKE)
+
+
+def passages(conn, sid, text, value, context=None):
     """The passages of ``text`` that are certain: put in with 「引用」, unchanged there, and standing in their message.
 
-    Every other one is his own text, and nothing is said about it. The same words from two messages are told apart by
-    the order in which he put them in.
+    Every other one is his own text, and nothing is said about it: also where the words between his marks and those of
+    the message are not the same but for names, as ``context``, who writes, is shown them. The same words from two
+    messages are told apart by the order in which he put them in. Placed as on the page (``ui/src/lib/passages.ts``): the
+    longest first, and none within another.
     """
-    found, taken, standing = [], set(), {}
+    from core.mention_resolution import render_plain_mentions_in_conn
+
+    found, taken, standing = [], [], {}
     with _optional(conn):
         wished = targets(value)
         rows = _sources(conn, {(sid, mid) for mid, *_ in wished}) if wished else {}
-        for mid, words, source, nth in wished:
+        for mid, words, source, nth, held in sorted(wished, key=lambda one: -len(one[1])):
             row = rows.get((sid, mid))
             body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
-            place = next(((at, at + len(words) + 2) for before, after in _MARKS for at in _all(text, before + words + after)
-                          if at not in taken), None)
-            if body.get('withdrawn') or not place:
+            size, standing_there = len(words) + 2, sorted(at for before, after in _MARKS for at in _all(text, before + words + after))
+            place = next(((at, at + size) for at in standing_there if all(at + size <= start or at >= stop for start, stop in taken)), None)
+            if not place:
                 continue
-            version, span, shown = _found(conn, sid, row, body, _display(row, body)[0], _fold(source or words))
+            taken.append(place)  # Also where nothing certain can be said of it: it is not another one's.
+            if body.get('withdrawn') or source and _read(render_plain_mentions_in_conn(conn, source, authorization_context=context)) != _read(words):
+                continue
+            version, span, shown = _found(conn, sid, row, body, _fold(source or words), held)
             if span:
-                taken.add(place[0])
                 told = {}
-                if nth is not None:
+                if nth is not None and version == held:  # Counted in just these words of the message.
                     spots = (standing.get((mid, version)) or standing.setdefault((mid, version), places(shown)))(source or words)
                     if len(spots) > 1 and nth < len(spots):
                         start, end = spots[nth]
-                        span, told = [start, min(end - start, 501)], dict(nth=nth, which=which(shown, start, end, nth, len(spots)))
+                        span, told = [start, min(end - start, 501)], dict(nth=nth)
                 found.append(dict(place=place, message_id=mid, author=row['author'], at=row['created_at'],
                                   version=version, span=span, form=2, **told))
     return sorted(found, key=lambda each: each['place'])
@@ -271,7 +299,7 @@ def _all(text, words):
 def _earlier(conn, sid, row, version, selection):
     """The newest version before this one that has these words: he picked them while the partner changed the message.
 
-    The page is not asked which one it showed. Nothing before a withdrawal is looked at.
+    For a page that does not say which one it showed. Nothing before a withdrawal is looked at.
     """
     saved = conn.exec_driver_sql('''SELECT revision, display_json FROM message_revisions
         WHERE message_id=? AND author_session_id=? AND revision<? ORDER BY revision DESC LIMIT ?''', (row['id'], sid, version, _NEAR)).all()
@@ -295,14 +323,10 @@ def _quoted(conn, sid, ref, row):
     if body.get('withdrawn'):
         return None
     span = ref['span']
-    if ref['version'] and body.get('revision') != ref['version']:
-        saved = conn.exec_driver_sql('''SELECT display_json FROM message_revisions
-            WHERE message_id=? AND revision=? AND author_session_id=?''', (ref['message_id'], ref['version'], sid)).scalar()
-        if saved:
-            body = json.loads(saved)
-            row = dict(row, content_text=None)
-        else:
-            span = None
+    if then := _as_of(conn, sid, row, body, ref['version']):
+        row, body = then
+    else:
+        span = None
     shown, attachments = _display(row, body, old=bool(span) and ref.get('form') != 2)
     if span:
         start, size = span
@@ -377,9 +401,22 @@ def named(conn, sid, content):
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
             said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
-        numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}{each.get('which') or ''}" for each in inside]
+        rows = _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) if any('nth' in each for each in inside) else {}
+        numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
+                   f"{_which_of(conn, sid, each, rows.get((sid, each['message_id'])))}" for each in inside]
         said += numbers if len(set(numbers)) > 1 else numbers[:1]
     return ', '.join(said) or None
+
+
+def _which_of(conn, sid, ref, row):
+    """Which of the doubled words a passage is, read from the message itself. Nothing once that is taken back."""
+    body = json.loads(row['content_json'] or '{}') if row and 'nth' in ref else {'withdrawn': True}
+    then = None if body.get('withdrawn') else _as_of(conn, sid, row, body, ref['version'])
+    if not then:
+        return ''
+    shown, (start, size), nth = _display(*then)[0], ref['span'], ref['nth']
+    spots = places(shown)(_fold(shown)[start:start + size])
+    return which(shown, *spots[nth], nth, len(spots)) if nth < len(spots) else ''
 
 
 def heard(conn, sid, content):
@@ -499,19 +536,24 @@ def project(conn, rows, context=None, *, editable=False):
         with _optional(conn):
             sources = _sources(conn, {(row.get('session_id'), each['message_id']) for row, refs in inside for each in refs})
             for row, refs in inside:
-                row['passages'] = [found for each in refs if (row.get('session_id'), each['message_id']) in sources
-                                   and (found := _shown_place(row.get('text') or '', each))]
+                row['passages'] = [found for each in refs if (source := sources.get((row.get('session_id'), each['message_id'])))
+                                   and (found := _shown_place(conn, row['session_id'], row.get('text') or '', each, source))]
     return rows
 
 
-def _shown_place(text, ref):
-    """Where the page finds the passage: it counts in units of UTF-16. None when his text says something else there now."""
+def _shown_place(conn, sid, text, ref, row):
+    """Where the page finds the passage: it counts in units of UTF-16. None when his text says something else there now.
+    With it what the page said of it (``targets``), so that it can say it again when the message comes back into the box."""
     start, end = ref['place']
     if (text[start:start + 1], text[end - 1:end]) not in _MARKS:
         return None
-    before = len(text[:start].encode('utf-16-le')) // 2
+    before, words = len(text[:start].encode('utf-16-le')) // 2, text[start + 1:end - 1]
+    # Only names and marks are written otherwise there.
+    written = _quoted(conn, sid, ref, row) if re.search('[@#「」『』“”‘’]', words) else None
+    source = written[0] if written and written[0] != _fold(words) else None
     return dict(start=before, end=before + len(text[start:end].encode('utf-16-le')) // 2, message_id=ref['message_id'],
-                **({'nth': ref['nth']} if 'nth' in ref else {}))
+                **({'nth': ref['nth']} if 'nth' in ref else {}), **({'revision': ref['version']} if ref['version'] else {}),
+                **({'source': source} if source else {}))
 
 
 def _name(conn, quote, context):
@@ -557,9 +599,9 @@ def save_draft(conn, sid, stamp, value, previous, inside=None):
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
         elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
-                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, **({'source': source} if source else {}),
-                                                         **({'nth': nth} if nth is not None else {}))
-                                                    for mid, text, source, nth in targets(inside)]) else {})}:
+                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, 
+                                                         **{key: said for key, said in (('source', source), ('nth', nth), ('revision', held)) if said is not None})
+                                                    for mid, text, source, nth, held in targets(inside)]) else {})}:
             conn.exec_driver_sql('''INSERT INTO runtime_records(id,record_type,record_key,payload_json,created_at,updated_at)
                 VALUES (?,'draft_quote',?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 payload_json=excluded.payload_json, updated_at=excluded.updated_at''',

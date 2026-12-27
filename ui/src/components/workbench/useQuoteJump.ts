@@ -1,6 +1,7 @@
 // A tap on a quote goes to the quoted message, and one button brings the reader back to where he was.
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 
+import type { Passage } from '../../lib/letters';
 import { lightUp } from '../../lib/lightUp';
 import { isElementPartlyInScrollViewport } from '../../lib/messageRevision';
 
@@ -20,10 +21,10 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
   const [way, setWay] = useState<Way | null>(null);
   const mine = way?.session === sessionId ? way : null;
   const { from = null, to = null, away = false } = mine ?? {};
-  const words = useRef<{ in: string; text: string; nth?: number } | null>(null);
-  const open = useCallback((at: string, quoted: string, text?: string, nth?: number) => {
+  const words = useRef<{ in: string; text: string; exact?: Passage } | null>(null);
+  const open = useCallback((at: string, quoted: string, text?: string, exact?: Passage) => {
     setWay({ session: sessionId, from: at, to: quoted, away: false });
-    words.current = text ? { in: quoted, text, nth } : null;
+    words.current = text ? { in: quoted, text, exact } : null;
     goTo?.(quoted);
   }, [goTo, sessionId]);
   /** He went somewhere else by another road. */
@@ -59,7 +60,7 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
     lighting.current = window.setTimeout(() => {
       const row = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(wanted.in)}"]`);
       const bubble = row?.querySelector<HTMLElement>('[data-message-bubble], [data-own-bubble]');
-      if (bubble) lightUp(bubble, wanted.text, wanted.nth);
+      if (bubble) lightUp(bubble, wanted.text, wanted.exact);
     }, LIGHT_AFTER_MS);
   }, [jumpTarget, scrollRef]);
   useEffect(() => () => window.clearTimeout(lighting.current ?? undefined), []);

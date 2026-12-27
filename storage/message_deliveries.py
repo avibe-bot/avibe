@@ -1132,6 +1132,7 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         if "message_kind" in value
         else message_kind_from_metadata(metadata)
     )
+    content = value.get("content") or _json_object(value.get("content_json"))
     return (
         *(value.get(field) for field in _MESSAGE_MERGE_IDENTITY_FIELDS[:-1]),
         kind,
@@ -1149,9 +1150,10 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
-        # One materialized Message has room for exactly one quote, and passages stand at a place in their own text.
-        *(_canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(key))
-          for key in (message_quotes.KEY, message_quotes.PASSAGES)),
+        # One materialized Message has room for exactly one quote.
+        _canonical_json(content.get(message_quotes.KEY)),
+        # Passages stand at a place in their own text, so a message with some is taken by itself.
+        value.get("id") if content.get(message_quotes.PASSAGES) else None,
         # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
         _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.

@@ -4,10 +4,12 @@
 import type { PlacedPassage, WorkbenchMessage } from '../context/ApiContext';
 
 /** `source`: how the message writes the words, where that is not how he sees them. A mention is a name to him.
- *  `nth`: which of the places where they stand in the message. */
-export type QuotedPassage = { message_id: string; text: string; source?: string; nth?: number };
+ *  `nth`: which of the places where they stand in it, and `revision`: in which version of it he picked them. */
+export type QuotedPassage = { message_id: string; text: string; source?: string; nth?: number; revision?: number };
 /** The same words, from the same place. */
-const same = (one: QuotedPassage, other: QuotedPassage) => one.message_id === other.message_id && one.text === other.text && one.nth === other.nth;
+const same = (one: QuotedPassage, other: QuotedPassage) => (
+  one.message_id === other.message_id && one.text === other.text && one.nth === other.nth && one.revision === other.revision
+);
 
 const MARKS = [['「', '」'], ['“', '”']] as const;
 const INSIDE = [{ '「': '『', '」': '』' }, { '“': '‘', '”': '’' }] as Record<string, string>[];
@@ -28,38 +30,52 @@ function places(text: string, words: string): number[] {
   return at.sort((one, other) => one - other);
 }
 
+/** Where each of these passages stands in the text: the longest first, and none within another. The same words are told
+ *  apart by the order in which he put them in; once one of them is gone, nobody can say which, unless they are the same
+ *  anyway. The instance places them alike (`message_quotes.passages`). */
+function match(text: string, all: readonly QuotedPassage[]): Map<QuotedPassage, number> {
+  const found = new Map<QuotedPassage, number>();
+  const taken: [number, number][] = [];
+  for (const words of [...new Set(all.map((each) => each.text))].sort((one, other) => other.length - one.length)) {
+    const alike = all.filter((each) => each.text === words);
+    const free = places(text, words).filter((at) => taken.every(([start, end]) => at >= end || at + words.length + 2 <= start));
+    if (free.length < alike.length && !alike.every((each) => same(each, alike[0]))) continue;
+    alike.slice(0, free.length).forEach((each, index) => {
+      found.set(each, free[index]);
+      taken.push([free[index], free[index] + words.length + 2]);
+    });
+  }
+  return found;
+}
+
+/** What he put in, in each chat. It outlives its place in the text: what he cuts he may put elsewhere. */
 const put = new Map<string, QuotedPassage[]>();
 
 export const passages = {
-  /** He put it in, or it came back with its text at the end. `before` is what stood before it: the same words from two
-   *  messages are told apart by their order. */
-  add(sessionId: string, passage: QuotedPassage, before?: string) {
-    const all = put.get(sessionId) ?? [];
-    const alike = all.filter((each) => each.text === passage.text);
-    const next = before === undefined ? undefined : alike[places(before, passage.text).length];
+  /** He put it in, or it came back with its text at the end. `around` is what stood before and behind it: the same words
+   *  from two messages are told apart by their order, and those of which none stands there any more are forgotten. */
+  add(sessionId: string, passage: QuotedPassage, around?: { before: string; after: string }) {
+    const count = (text: string) => places(text, passage.text).length;
+    const known = put.get(sessionId) ?? [];
+    const all = around && !count(around.before) && !count(around.after) ? known.filter((each) => each.text !== passage.text) : known;
+    const next = around && all.filter((each) => each.text === passage.text)[count(around.before)];
     put.set(sessionId, next ? all.flatMap((each) => (each === next ? [passage, each] : [each])) : [...all, passage]);
   },
-  /** What a draft says it holds, beside what this page knows already. */
-  read(sessionId: string, saved: unknown) {
+  /** What the saved draft says it holds. `shown`: the page shows just that text now, so this is all there is. Else only
+   *  words are taken that this page knows nothing of. */
+  read(sessionId: string, saved: unknown, shown = false) {
     const held = Array.isArray(saved) ? (saved as QuotedPassage[]) : [];
-    const count = (list: readonly QuotedPassage[], one: QuotedPassage) => list.filter((other) => same(one, other)).length;
-    for (const each of held) {
-      const all = put.get(sessionId) ?? [];
-      if (count(held, each) > count(all, each)) put.set(sessionId, [...all, each]);
-    }
+    const known = shown ? [] : put.get(sessionId) ?? [];
+    put.set(sessionId, [...known, ...held.filter((each) => !known.some((other) => other.text === each.text))]);
   },
-  /** Those that stand in this text as they were put in. Of the same words from two places none, once one of them is gone:
-   *  nobody can say which. */
+  /** Those that stand in this text as they were put in. */
   in(sessionId: string, text: string): QuotedPassage[] {
     const all = put.get(sessionId) ?? [];
-    return all.filter((each, index) => {
-      const alike = all.filter((other) => other.text === each.text);
-      const there = places(text, each.text).length;
-      return there >= alike.length || (alike.every((other) => same(other, each))
-        && all.slice(0, index).filter((other) => other.text === each.text).length < there);
-    });
+    const found = match(text, all);
+    return all.filter((each) => found.has(each));
   },
-  /** They went out with a message. The same words typed later are his own. */
+  known: (sessionId: string): readonly QuotedPassage[] => put.get(sessionId) ?? [],
+  /** The box went out with these known, whether they stood in it or not. The same words typed later are his own. */
   sent(sessionId: string, gone: readonly QuotedPassage[]) {
     put.set(sessionId, (put.get(sessionId) ?? []).filter((each) => !gone.includes(each)));
   },
@@ -68,32 +84,27 @@ export const passages = {
 
 /** Where each stands in the text, as the instance will say it (`WorkbenchMessage.passages`). */
 export function placed(text: string, found: readonly QuotedPassage[]): PlacedPassage[] {
-  const taken = new Set<number>();
-  return found.flatMap(({ message_id, text: words, nth }) => {
-    const start = places(text, words).find((at) => !taken.has(at));
-    if (start === undefined) return [];
-    taken.add(start);
-    return [{ start, end: start + words.length + 2, message_id, ...(nth === undefined ? {} : { nth }) }];
-  }).sort((one, other) => one.start - other.start);
+  return [...match(text, found)].map(([{ text: words, ...said }, start]) => ({ start, end: start + words.length + 2, ...said }))
+    .sort((one, other) => one.start - other.start);
 }
 
 /** The passages of a message of his that comes back into the box. */
-export const passagesOf = (row: WorkbenchMessage): QuotedPassage[] => (row.passages ?? []).map(({ start, end, message_id, nth }) => (
-  { message_id, text: (row.text ?? '').slice(start + 1, end - 1), ...(nth === undefined ? {} : { nth }) }
+export const passagesOf = (row: WorkbenchMessage): QuotedPassage[] => (row.passages ?? []).map(({ start, end, ...said }) => (
+  { ...said, text: (row.text ?? '').slice(start + 1, end - 1) }
 ));
 
 /** One passage in a drawn text: which of its marks opens and which closes it, counted. Marks go through Markdown
  *  unchanged, while everything between them may be drawn otherwise. */
-export type MarkedPassage = { open: string; close: string; first: number; last: number; message_id: string; words: string; nth?: number };
+export type MarkedPassage = { open: string; close: string; first: number; last: number; message_id: string; words: string; source?: string; nth?: number };
 
 export function markedPassages(text: string, found: readonly PlacedPassage[] | undefined): { marks: Record<string, number>; found: MarkedPassage[] } | undefined {
   if (!found?.length) return undefined;
   const count = (mark: string, until = text.length) => text.slice(0, until).split(mark).length - 1;
   return {
     marks: Object.fromEntries(MARKS.flat().map((mark) => [mark, count(mark)])),
-    found: found.map(({ start, end, message_id, nth }) => ({
+    found: found.map(({ start, end, message_id, source, nth }) => ({
       open: text[start], close: text[end - 1], first: count(text[start], start), last: count(text[end - 1], end - 1),
-      message_id, words: text.slice(start + 1, end - 1), nth,
+      message_id, words: text.slice(start + 1, end - 1), source, nth,
     })),
   };
 }

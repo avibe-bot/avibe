@@ -1,5 +1,5 @@
 // The quoted words light up once where they stand (ui/design: chat/quote).
-import { linesOf, spanOf, spanRead, wordsOf, type Line } from './letters';
+import { linesOf, spanOf, spanRead, wordsOf, type Line, type Passage } from './letters';
 
 const ONCE = { duration: 1800, easing: 'ease-out', fill: 'forwards' } as const;
 
@@ -22,11 +22,11 @@ export function lightLines(bubble: HTMLElement, lines: readonly Line[]) {
   }
 }
 
-/** `nth`: which of the places, where they stand there more than once. */
-export function lightUp(bubble: HTMLElement, words: string, nth = 0): boolean {
-  const written = nth ? wordsOf(bubble) : null;
-  const meant = written && spanOf(written, { text: words, nth });
-  if (meant) {
+/** `exact`: the words as the message writes them, and which of the places where they stand there. */
+export function lightUp(bubble: HTMLElement, words: string, exact?: Passage): boolean {
+  const written = exact ? wordsOf(bubble) : null;
+  const meant = exact && written && spanOf(written, exact);
+  if (written && meant) {
     lightLines(bubble, linesOf(bubble, written, meant));
     return true;
   }

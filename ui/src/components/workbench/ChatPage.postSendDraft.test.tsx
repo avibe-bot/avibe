@@ -121,7 +121,7 @@ vi.mock('./Composer', async () => {
           const before = mocks.boxText;
           mocks.boxText += text;
           props.onDraftChange?.(mocks.boxText);
-          return before;
+          return { before, after: '' };
         },
         appendText: (text: string) => {
           mocks.boxText += text;

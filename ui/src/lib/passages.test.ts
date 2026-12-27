@@ -23,8 +23,8 @@ describe('passages', () => {
 
   it('tells the same words from two messages apart by their order, and not at all once one is gone', () => {
     passages.add('s', from('a', 'yes'));
-    passages.add('s', from('b', 'yes'), ''); // Before the first.
-    passages.add('s', from('c', 'yes'), '「yes」 「yes」 ');
+    passages.add('s', from('b', 'yes'), { before: '', after: '「yes」' }); // Before the first.
+    passages.add('s', from('c', 'yes'), { before: '「yes」 「yes」 ', after: '' });
     expect(placed('「yes」 「yes」 “yes”', passages.in('s', '「yes」 「yes」 “yes”')).map((each) => each.message_id)).toEqual(['b', 'a', 'c']);
     expect(passages.in('s', '「yes」 「yes」')).toEqual([]);
   });
@@ -47,6 +47,27 @@ describe('passages', () => {
     expect(passages.in('s', 'only 「yes」')).toEqual([]);
   });
 
+  it('lets go of the same words from another message once he has deleted them and quotes them anew', () => {
+    passages.add('s', from('a', 'yes'));
+    expect(passages.in('s', 'moved to here: 「yes」')).toEqual([from('a', 'yes')]); // Cut, and put in elsewhere.
+    passages.add('s', from('b', 'yes'), { before: 'So ', after: '?' });
+    expect(passages.in('s', 'So 「yes」?')).toEqual([from('b', 'yes')]);
+  });
+
+  it('places the longest first, and none within another', () => {
+    const [outer, inner] = [from('a', '「yes」 he said'), from('b', 'yes')];
+    expect(placed('“「yes」 he said”', [inner, outer])).toEqual([{ start: 0, end: 15, message_id: 'a' }]);
+    expect(placed('“「yes」 he said” 「yes」', [inner, outer]).map(({ start, message_id }) => [start, message_id])).toEqual([[0, 'a'], [16, 'b']]);
+  });
+
+  it('holds what the saved draft holds, once the page shows just that', () => {
+    passages.add('s', from('a', 'yes'));
+    passages.read('s', [from('b', 'yes')]); // The page is ahead: its own word counts.
+    expect(passages.in('s', '「yes」')).toEqual([from('a', 'yes')]);
+    passages.read('s', [from('b', 'yes'), from('a', 'yes')], true);
+    expect(placed('「yes」, 「yes」', passages.in('s', '「yes」, 「yes」')).map((each) => each.message_id)).toEqual(['b', 'a']);
+  });
+
   it('forgets those that went out, and keeps what he put in meanwhile', () => {
     passages.add('s', from('a', 'one'));
     const gone = passages.in('s', '「one」');
@@ -67,6 +88,8 @@ describe('passages', () => {
     const text = '🍵 「one」, “two”';
     const row = { text, passages: placed(text, [from('b', 'two'), from('a', 'one')]) };
     expect(passagesOf(row as never)).toEqual([from('a', 'one'), from('b', 'two')]);
+    const named = { ...from('a', 'ask @Cheese'), source: 'ask @<bot:main>', nth: 1, revision: 2 };
+    expect(passagesOf({ text: '「ask @Cheese」', passages: placed('「ask @Cheese」', [named]) } as never)).toEqual([named]);
     expect(markedPassages(text, row.passages)!.found[1]).toMatchObject({ open: '“', close: '”', first: 0, last: 0, words: 'two' });
   });
 });
