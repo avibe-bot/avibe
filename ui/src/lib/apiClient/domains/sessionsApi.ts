@@ -383,7 +383,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     getMessageVersions: (sessionId: string, messageId: string): Promise<MessageVersions> =>
       getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/versions`,
-        { handleError: false },
+        { quiet: true },
       ),
     findSessionMessages: (
       sessionId: string,
@@ -395,7 +395,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (opts?.includeHarness === false) search.set('include_harness', '0');
       return getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
-        { handleError: false, signal: opts?.signal },
+        { quiet: true, signal: opts?.signal },
       );
     },
     sendSessionMessage: (
@@ -580,6 +580,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       onlySession?: string;
       cache?: boolean;
       handleError?: boolean;
+      quiet?: boolean;
       backgroundPush?: boolean;
     }): Promise<InboxFeedResult> => {
       const search = new URLSearchParams();
@@ -592,11 +593,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
         return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
-          if (!response.ok) throw new Error(`Background Inbox refresh failed (${response.status})`);
+          if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
           return response.json();
         });
       }
-      const options = { handleError: params?.handleError };
+      const options = { handleError: params?.handleError, quiet: params?.quiet };
       const epoch = getLocalSnapshotEpoch();
       const asked = inFlightGetSince(path) ?? Date.now();
       const answer = params?.cache === false

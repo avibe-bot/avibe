@@ -217,7 +217,7 @@ export function createInitialVaultApi(transport: ApiTransport) {
   return {
     getVaultRequests: (
       params?: { status?: string; type?: string; limit?: number; session?: string },
-      opts?: { handleError?: boolean },
+      opts?: { handleError?: boolean; quiet?: boolean },
     ): Promise<{ ok: boolean; requests: VaultRequest[] }> => {
       const search = new URLSearchParams();
       if (params?.status) search.set('status', params.status);
@@ -228,7 +228,7 @@ export function createInitialVaultApi(transport: ApiTransport) {
       return getCachedJson(qs ? `/api/vault/requests?${qs}` : '/api/vault/requests', 1500, opts);
     },
     getPendingDeviceRequests: (
-      opts?: { handleError?: boolean },
+      opts?: { handleError?: boolean; quiet?: boolean },
     ): Promise<{ requests: PendingDeviceRequest[] }> =>
       getCachedJson('/api/devices/requests/pending', 1500, opts),
   };
