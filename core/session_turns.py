@@ -11374,10 +11374,10 @@ class SessionTurnManager:
                     try:
                         result = step.result()
                         break
-                    except OperationalError:
+                    except OperationalError as exc:
                         # A busy database must not cost the Turn its voice: until its start is on record, no other program
                         # than Vibey may speak in it (``turn_speech.of_a_shell``).
-                        if wait is None or last:
+                        if wait is None or last or not _is_sqlite_busy(exc):
                             raise
                         logger.warning("the start of Turn=%s is recorded again in %ss", logical_turn_id, wait, exc_info=True)
                     try:

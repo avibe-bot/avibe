@@ -3222,8 +3222,8 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        # What a Task posts elsewhere is its final message, whatever its Session does.
-        marked = (context.platform_specific or {}).get('speaks_by_send') is True and not (context.platform_specific or {}).get('delivery_override')
+        # What a Task was told to post somewhere is its final message, whatever its Session does.
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True and not (context.platform_specific or {}).get('posts_final')
         speech_end = marked and mutates_turn_lifecycle
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).

@@ -5067,6 +5067,15 @@ class AdoptPendingTurnTokenTests(unittest.TestCase):
         ClaudeAgent._adopt_pending_turn_token(ctx, disposable)
         self.assertTrue(ctx.platform_specific["close_after"])
 
+    def test_where_it_posts_follows_the_matched_turn(self):
+        elsewhere = {"channel_id": "C2", "platform": "slack"}
+        ctx = SimpleNamespace(platform_specific={"turn_token": "T1"})
+        ClaudeAgent._adopt_pending_turn_token(ctx, SimpleNamespace(context=SimpleNamespace(
+            platform_specific={"turn_token": "T2", "delivery_override": elsewhere, "posts_final": True})))
+        self.assertEqual((ctx.platform_specific["delivery_override"], ctx.platform_specific["posts_final"]), (elsewhere, True))
+        ClaudeAgent._adopt_pending_turn_token(ctx, SimpleNamespace(context=SimpleNamespace(platform_specific={"turn_token": "T3"})))
+        self.assertFalse({"delivery_override", "posts_final"} & set(ctx.platform_specific))
+
     def test_noop_without_pending_request(self):
         ctx = SimpleNamespace(platform_specific={"turn_token": "T1"})
         ClaudeAgent._adopt_pending_turn_token(ctx, None)
