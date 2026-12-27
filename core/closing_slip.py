@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
 
+from core.reply_enhancer import strip_silent_blocks
 from storage.models import MESSAGE_TURN_ID_SQL
 
 KEYS = ("doing", "did", "next")
@@ -235,6 +236,14 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
 LAST_WORDS = "last_words"
+
+
+def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, list[str]]:
+    """What a program wrote about something it had in the background, for the empty end of the Turn it began for that: whose
+    Runs it was about, or nothing where it wrote nothing."""
+    if not strip_silent_blocks(text or "").strip():
+        return {}
+    return {LAST_WORDS: sorted({run for activity in activities or () for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})}
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:

@@ -10,6 +10,7 @@ from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
 from core.backend_failure import backend_failure_notification_output, emit_backend_failure, harness_failure_origin_run_id
+from core.closing_slip import said_at_last
 from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
@@ -4301,6 +4302,7 @@ class ClaudeAgent(BaseAgent):
         *,
         owner: AgentRequest | None,
         is_error: bool = False,
+        last_words: dict[str, Any] | None = None,
     ) -> bool:
         """Release this output's captured owner, never the current runtime owner.
 
@@ -4308,6 +4310,8 @@ class ClaudeAgent(BaseAgent):
         owner's terminal boundary: it ends the agent-initiated Turn through the
         canonical silent result before the gate opens for the next Turn. The
         Run, if any, stays with the detached output that already settled it.
+        ``last_words``: what that output was, for a Session whose words are not
+        shown (``core.closing_slip.ask_again``).
         """
 
         synthetic = owner
@@ -4346,7 +4350,7 @@ class ClaudeAgent(BaseAgent):
                 owner_context,
                 TurnEnd(
                     outcome=TurnOutcome.FAILED if is_error else TurnOutcome.DONE,
-                    output=MessageOutput(completes_turn=True, completes_run=False),
+                    output=MessageOutput(completes_turn=True, completes_run=False, metadata=last_words or {}),
                 ),
             )
         except BaseException as exc:
@@ -5972,6 +5976,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
+                last_words=said_at_last(record.text, record.activities),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)

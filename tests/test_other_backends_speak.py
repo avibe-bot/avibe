@@ -213,7 +213,7 @@ def ends_with_words(chat, tid, outcome='completed'):
         return [store.get_delivery(conn, row['id']) for row in store.list_queued(conn, chat.sid)]
 
 
-def test_an_answer_that_was_only_written_comes_back_once(chat):
+def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
     from tests.test_quotes_both_ways import _read
 
     tid = begin(chat)
@@ -225,7 +225,10 @@ def test_an_answer_that_was_only_written_comes_back_once(chat):
     number = next(row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'What is left?')
     line, his = ends_with_words(chat, tid)
     assert his['id'] == waits  # The line is about the Turn before, so it comes first.
-    assert f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]' in _read(chat.engine, [line], 'turn_back')
+    monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=True, include_user_info=True))
+    above, words = _read(chat.engine, [line], 'turn_back')
+    assert words == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]'
+    assert re.fullmatch(r'\[Now: [^,]+\]', above)  # From nobody: it is the system's.
     page = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()
     assert said(chat) == before and 'Nobody reads' not in str(page)
     with chat.engine.begin() as conn:
@@ -267,6 +270,28 @@ async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeyp
     if why == 'it has an answer on a page':
         monkeypatch.setattr('core.closing_slip.reached_nobody', lambda *_, **__: False)
     assert ends_with_words(chat, 'turn_other', 'failed' if why == 'it failed' else 'completed') == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('about, asked', [([], True), (['run_letter'], True), (['run_script'], False), (None, False)])
+async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, about, asked):
+    """Claude goes on by itself about something in the background: its words go first, and its Turn ends without any."""
+    from core.closing_slip import LAST_WORDS
+    from core.message_output import MessageOutput
+    from tests.test_vibey_agent import _context, _Harness
+
+    now = '2026-12-28T00:00:00Z'
+    with chat.engine.begin() as conn:
+        for run, kind, actor in (('run_letter', 'agent', 'ses_main'), ('run_script', 'cli', None)):
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, source_actor, created_at, updated_at, metadata_json) "
+                                 "VALUES (?, 'agent_run', 'running', ?, ?, ?, ?, ?, '{}')", (run, chat.sid, kind, actor, now, now))
+    tid = begin(chat)
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
+    await h.controller.emit_agent_message(context, 'result', '', output=MessageOutput(
+        completes_turn=True, completes_run=False, metadata={} if about is None else {LAST_WORDS: about}))
+    assert h.controller.terminal_evidence[-1].get('last_words') is (True if asked else None)
 
 
 def test_what_its_program_found_by_itself_is_his_too(chat):

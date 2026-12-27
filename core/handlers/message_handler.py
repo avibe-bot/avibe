@@ -1763,7 +1763,8 @@ class MessageHandler(BaseHandler):
         origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
         return AgentInputMetadata(
             im_origin=origin,
-            user_id=context.user_id,
+            # A line of the system's own is from nobody (``core.closing_slip.ask_again``).
+            user_id=context.user_id if spec.get("delivery_source") != "harness" else None,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),

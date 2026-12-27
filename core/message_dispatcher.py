@@ -1486,13 +1486,14 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
-    def _who_waits_for_the_end(self, context: MessageContext) -> tuple[bool, bool]:
+    def _who_waits_for_the_end(self, context: MessageContext, runs: list[str] | None = None) -> tuple[bool, bool]:
         """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs: a context
         can be older than its Turn, and one Turn can hold several of them."""
         from storage import turn_speech
         from storage.db import get_cached_sqlite_engine
 
-        runs = list(dict.fromkeys([*_owned_agent_run_ids(context.platform_specific or {}), *self._durable_accepted_agent_run_ids(context)]))
+        if runs is None:
+            runs = list(dict.fromkeys([*_owned_agent_run_ids(context.platform_specific or {}), *self._durable_accepted_agent_run_ids(context)]))
         if not runs:
             return False, False
         with get_cached_sqlite_engine().connect() as conn:
@@ -3229,22 +3230,23 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        another_program = posted = a_script_reads_it = False
+        another_program = posted = a_script_reads_it = last_words = False
         if marked and not is_error and canonical_type in {'result', 'output'}:
             from core.caller_context import caller_context_from_platform_payload
 
             caller = caller_context_from_platform_payload(context.platform_specific, message=context)
             another_program = bool(caller) and caller.backend not in (None, 'vibey')
         if speech_end and another_program:
-            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context)
+            of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
+            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
+            last_words = not a_script_reads_it and (of_its_own is not None or bool(text and text.strip()))
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
-            marked = speech_end = False
+            marked = speech_end = last_words = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
                                  and (current_runtime_turn or output_semantics.detached))
         kept = for_a_script = None
-        last_words = False
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
@@ -3258,7 +3260,6 @@ class ConsolidatedMessageDispatcher:
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and a_script_reads_it:
                     for_a_script = text
-                last_words = speech_end and not for_a_script
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
