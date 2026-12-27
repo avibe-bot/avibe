@@ -90,6 +90,40 @@ async def test_slow_watch_probe_leaves_loop_and_other_owners_free(service_lock, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['once', 'forever'])
+@pytest.mark.parametrize('change', ['none', 'pause', 'rearm', 'external-rearm'])
+async def test_completed_waiter_still_reports_once_across_pause(tmp_path, mode, change):
+    """A waiter can advance its external cursor before the service sees its result."""
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    store, runs = ManagedWatchStore(), TaskExecutionStore()
+    watch = store.add_watch(
+        name='cursor', session_key='slack::channel::C1', command=['unused'], shell_command=None,
+        prefix=None, cwd=None, mode=mode, timeout_seconds=0, lifetime_timeout_seconds=0,
+        retry_exit_codes=[75], retry_delay_seconds=1, post_to=None, deliver_key=None,
+    )
+    service = ManagedWatchService(SimpleNamespace(), store, runs, WatchRuntimeStateStore(tmp_path / 'rt.json'))
+    writer = ManagedWatchStore() if change == 'external-rearm' else store
+
+    async def finish(current, **kwargs):
+        if change != 'none':
+            writer.set_enabled(current.id, False)
+        if change.endswith('rearm'):
+            writer.set_enabled(current.id, True)
+        service._running = False  # End the fixture after this result, before any next cycle.
+        return _CycleResult(0, 'cursor advanced', '', False)
+
+    service._run_cycle = finish
+    service._running = True
+    await service._run_watch(watch.id)
+    [report] = runs.list_pending()
+    assert 'cursor advanced' in report.prompt
+    store.maybe_reload()
+    assert store.get_watch(watch.id).enabled == (mode == 'forever' and change != 'pause')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('during_recovery', [False, True])
 async def test_stop_abandons_only_the_lease_read(service_lock, tmp_path, monkeypatch, during_recovery):
     service, _ = _watches(tmp_path, [])

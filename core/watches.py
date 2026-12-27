@@ -2936,11 +2936,6 @@ class ManagedWatchService:
             metadata_updates={**(_end_retrying(watch) or {}), WATCH_FAILURE_BACKOFF: state}, **notice,
         )
 
-    def _same_activation(self, watch_id: str, activation: str) -> bool:
-        current = self.store.get_watch(watch_id)
-        return bool(current and current.enabled and
-                    str((current.metadata or {}).get(LIFETIME_STARTED_AT_METADATA_KEY) or '') == activation)
-
     async def _run_watch(self, watch_id: str) -> None:
         from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE
 
@@ -3070,7 +3065,7 @@ class ManagedWatchService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if not await self._admit() or not self._same_activation(watch_id, cycle_activation):
+                if not await self._admit():
                     return
                 if monitor and watch.cwd and await monitor.interrupted(watch.cwd):
                     continue
@@ -3093,7 +3088,7 @@ class ManagedWatchService:
                     timed_out=False,
                 )
 
-            if not await self._admit() or not self._same_activation(watch_id, cycle_activation):
+            if not await self._admit():
                 return
 
             if monitor and watch.cwd and result.exit_code and (
