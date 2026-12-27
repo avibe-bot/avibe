@@ -362,8 +362,10 @@ def named(conn, sid, content):
             row, = project(conn, [{'session_id': sid, 'content': {KEY: whole}}])
             quote = row['quote']
             words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
-            said.append(f"all of {quote['number'] or quote['message_id']}" + (
-                f' "{words}"' if words else ' (taken back since)' if quote['state'] != 'ok' else ''))
+            words += '…' if words and quote.get('more') and not words.endswith('…') else ''
+            other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
+            said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
+                                               f'"{words}"' if words else other and f'({other})'))))
         numbers = [str(room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']) for each in inside]
         said += numbers if len(set(numbers)) > 1 else numbers[:1]
     return ', '.join(said) or None

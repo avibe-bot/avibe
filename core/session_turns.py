@@ -4062,10 +4062,13 @@ class SessionTurnManager:
         context.platform_specific.pop('ticked_lines', None)
         if first.get('source') == 'user' and first.get('platform') == 'avibe':
             context.platform_specific['ticked_lines'] = (first.get('metadata') or {}).get(message_reactions.TICKED)
-        if first.get('source') == 'user' and first.get('platform') == 'avibe' and message_quotes.KEY in (first.get('content') or {}):
+        whole, inside = ((first.get('content') or {}).get(key) for key in (message_quotes.KEY, message_quotes.PASSAGES))
+        if first.get('source') == 'user' and first.get('platform') == 'avibe' and (whole or inside):
             with self._sqlite_engine().connect() as conn:
-                context.platform_specific['quoted_words'] = message_quotes.heard(
-                    conn, room_of(deliveries[0]), first['content'])
+                context.platform_specific['quotes'] = message_quotes.named(conn, room_of(deliveries[0]), first['content'])
+                if whole and whole['span']:  # Sent when selected words still hung above the box: not in his text.
+                    context.platform_specific['quoted_words'] = message_quotes.heard(
+                        conn, room_of(deliveries[0]), first['content'])
         if isinstance(members, list) and members and first.get('source') == 'user' and first.get('platform') == 'avibe':
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(

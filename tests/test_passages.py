@@ -112,6 +112,14 @@ async def test_a_whole_message_is_named_with_its_first_words(talk, here):  # noq
     assert named == f'all of {first["number"]} "Green tea likes 80 degrees.…", {second["number"]}'
 
 
+async def test_the_partner_reads_the_numbers_in_the_header_and_nothing_above_his_text(talk, here):  # noqa: F811
+    first, second = await _two(talk, here)
+    text = "「White tea likes 85」, or 「Black tea likes 95.」?"
+    lines, *_ = await _sends(talk, here, text, [(first, "Black tea likes 95."), (second, "White tea likes 85")])
+    assert lines[0].endswith(f"quotes {second['number']}, {first['number']}]") and lines[-1] == text
+    assert not any(line.startswith(">") for line in lines)
+
+
 async def test_a_stop_gives_them_back_with_their_place(talk, here):  # noqa: F811
     """What the partner had not begun waits again, and knows which words are whose."""
     engine, owner, wakes = talk
