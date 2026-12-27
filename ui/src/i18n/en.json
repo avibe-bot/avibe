@@ -11209,7 +11209,13 @@
         "file": "{{name}} ({{size}})",
         "cut": "This letter is too long; the rest was left behind.",
         "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
-        "reallyOpens": "(really opens {{url}})"
+        "reallyOpens": "(really opens {{url}})",
+        "fetch": "Fetch",
+        "fetching": "Fetching…",
+        "fetchGone": "No longer available",
+        "fetchFailed": "That did not work. Try again.",
+        "fetchUntil_one": "Can be fetched for {{count}} more day.",
+        "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
   }

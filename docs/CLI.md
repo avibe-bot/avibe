@@ -1332,6 +1332,7 @@ vibe inbox read
 vibe inbox read 50414
 vibe inbox read product/50414
 vibe inbox wait '*@atlas.example'
+vibe inbox fetch li@acme.example/50414
 ```
 
 - Default `vibe inbox [ADDRESS]` prints unread counts by sender (`from whom, how
@@ -1368,6 +1369,12 @@ vibe inbox wait '*@atlas.example'
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
   number says why. None can be written to such an address yet, and nobody outside is told
   when a mail went to a name nobody has here.
+- A file too large for the letter waits at avibe.bot, sealed for this Avibe, for
+  6 days. From people in Contacts it comes by itself, up to 500 MB a day, after
+  the letter; from anybody else only when somebody wants it. `vibe inbox read`
+  names such files with their state. `vibe inbox fetch ADDRESS/NUMBER` brings
+  them: exit 0 with the path of each, exit 75 while some are still on their way,
+  so the same command goes on waiting.
 - `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
   and at most an hour old, such as a code. Exit 0 and one line for each when
   there is one, a stranger's or one in Junk included, never one of a blocked

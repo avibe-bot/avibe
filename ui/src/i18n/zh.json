@@ -11209,7 +11209,13 @@
         "file": "{{name}}（{{size}}）",
         "cut": "这封信太长，后面的没有带过来。",
         "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。",
-        "reallyOpens": "(实际打开的是 {{url}})"
+        "reallyOpens": "(实际打开的是 {{url}})",
+        "fetch": "取回来",
+        "fetching": "正在取…",
+        "fetchGone": "已经取不到了",
+        "fetchFailed": "没取成，再试一次。",
+        "fetchUntil_one": "{{count}} 天后就取不到了。",
+        "fetchUntil_other": "{{count}} 天后就取不到了。"
       }
     }
   }

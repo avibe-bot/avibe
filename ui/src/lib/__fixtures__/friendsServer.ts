@@ -304,6 +304,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
   };
 
   const client: FriendsClient = {
+    fetchFile: async () => [],
     getCount: async () => {
       rt.checkRefusal('count', makeError);
       return toCountSnapshot(state);

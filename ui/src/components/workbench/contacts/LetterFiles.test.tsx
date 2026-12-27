@@ -2,15 +2,23 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import '@/i18n';
+import i18n from '@/i18n';
 import { FileViewerProvider } from '@/components/ui/file-viewer';
 import { LazyImageViewerLightbox } from '@/components/ui/image-viewer';
 import { parseLetterAttachments } from '@/components/workbench/letters/lettersWire';
 
 import { LetterFiles } from './LetterFiles';
 
+const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+vi.mock('@/lib/apiFetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/apiFetch')>()),
+  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+}));
+const answers = (body: object, status = 200) => apiFetchMock.mockImplementation(async () => new Response(JSON.stringify(body), { status }));
+
 const id = (n: number) => `letter_01KDHV00000000000000000000_${n}`;
 const wire = (...files: unknown[]) => parseLetterAttachments({ files }).files;
+const large = (state: string, n = 0) => ({ n, name: `大图${n}.jpg`, size: 4_200_000, state });
 const show = (files: ReturnType<typeof wire>, veiled = false) =>
   render(<FileViewerProvider><LetterFiles files={files} veiled={veiled} /></FileViewerProvider>);
 const drawn = () => [...document.querySelectorAll('[data-letter-files] img')].map((img) => img.getAttribute('src'));
@@ -18,17 +26,15 @@ const saved = () => [...document.querySelectorAll('[data-letter-files] a')].map(
 /** The pictures the viewer has loaded: neighbours too. */
 const viewed = async () => [...(await screen.findByRole('dialog')).querySelectorAll('img')].map((img) => img.getAttribute('src'));
 
-beforeAll(async () => { await LazyImageViewerLightbox.preload(); });
+beforeAll(async () => { await i18n.changeLanguage('zh'); await LazyImageViewerLightbox.preload(); });
 
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
+  apiFetchMock.mockReset();
 });
 
 describe('LetterFiles', () => {
   it('draws a picture, and offers everything else only to be saved, without asking the server about it', () => {
-    const asked = vi.fn();
-    vi.stubGlobal('fetch', asked);
     show(wire(
       { name: '照片.jpg', size: 900, id: id(0), width: 400, height: 300 },
       ...['报价.pdf', 'page.html', 'x.svg', 'song.mp3', 'film.mp4', 'notes.md', 'list.xlsx'].map((name, n) => ({ name, size: 10, id: id(n + 1) })),
@@ -37,7 +43,7 @@ describe('LetterFiles', () => {
     expect(saved()).toEqual([...Array(8).keys()].map((n) => `/api/media/${id(n)}?download=1`));
     expect(document.querySelector('audio, video, iframe')).toBeNull();
     expect(screen.queryAllByRole('button')).toEqual([]);
-    expect(asked).not.toHaveBeenCalled();
+    expect(apiFetchMock).not.toHaveBeenCalled();
   });
 
   it('opens a drawn picture in the viewer of the chat', async () => {
@@ -69,5 +75,45 @@ describe('LetterFiles', () => {
     expect(drawn()).toEqual([]);
     expect(saved()).toEqual([]);
     expect(screen.getByText('gone.pdf')).toBeTruthy();
+  });
+
+  it('brings a larger file by a tap, looks again while it is on its way, and says how long it can be had', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    answers({ later: [large('coming')] });
+    const again = vi.fn();
+    const letter = (state: string) => parseLetterAttachments({ later: [large(state)], later_until: new Date(Date.now() + 5.5 * 86_400_000).toISOString() });
+    const view = (state: string) => {
+      const { files, later, laterUntil } = letter(state);
+      return <LetterFiles files={files} later={later} until={laterUntil} letterId="01KDHV00000000000000000000" onChanged={again} />;
+    };
+    const { rerender } = render(view('waits'));
+    expect(screen.getByText('6 天后就取不到了。')).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(again).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '取回来' }));
+    expect(screen.getByRole('status').textContent).toBe('正在取…');
+    await vi.waitFor(() => expect(again).toHaveBeenCalledTimes(1));
+    expect(apiFetchMock.mock.calls.map(([path, init]) => [path, JSON.parse(String(init?.body))])).toEqual([
+      ['/api/mail/letters/fetch', { id: '01KDHV00000000000000000000', n: '0' }]]);
+    rerender(view('coming'));
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(again.mock.calls.length).toBeGreaterThanOrEqual(3);
+    rerender(view('gone'));
+    const seen = again.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(again).toHaveBeenCalledTimes(seen);
+    expect(screen.getByRole('status').textContent).toBe('已经取不到了');
+    expect(screen.queryByText(/天后就取不到了/)).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it('says it when the wish did not arrive, and offers it again', async () => {
+    answers({ error: 'later' }, 503);
+    const { later } = parseLetterAttachments({ later: [large('waits'), large('waits', 1), large('nonsense', 2), { n: 'x', name: 'a' }] });
+    expect(later.map((file) => file.state)).toEqual(['waits', 'waits', 'gone']);
+    render(<LetterFiles files={[]} later={later} letterId="01KDHV00000000000000000000" onChanged={() => {}} />);
+    fireEvent.click(screen.getAllByRole('button', { name: '取回来' })[1]);
+    await screen.findByRole('alert');
+    expect(screen.getAllByRole('button', { name: '取回来' })).toHaveLength(2);
   });
 });

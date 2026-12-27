@@ -1,7 +1,7 @@
 // One letter between a friend and a partner, for the owner, read only: opened by a tap on
 // 「3 封信」 on either card, the newest first, then the older ones one by one.
 // Same paper as a quiet letter; the partner's own read state never changes.
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
@@ -72,6 +72,7 @@ export function ExchangedLetterView({
     return () => controller.abort();
   }, [friendId, bot, at, attempt]);
 
+  const readAgain = useCallback(() => setAttempt((n) => n + 1), []);
   const backButton = onBack ? (
     <button
       type="button"
@@ -145,6 +146,8 @@ export function ExchangedLetterView({
         subject={letter.subject}
         text={letter.text}
         attachments={letter.outside}
+        letterId={letter.id}
+        onChanged={readAgain}
         more={letter.more}
         moreLabel={t('contacts.mailFriends.exchanged.more', { count: letter.more })}
         onOpenMore={older && onOpenOlder ? () => onOpenOlder(older) : undefined}
