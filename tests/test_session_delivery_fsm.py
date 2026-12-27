@@ -930,9 +930,9 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
         "spoken one\nspoken two", "typed three\ntyped four", "spoken five",
     ]
     assert rendered_inputs == [
-        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
-        "[Input: from Alice <remote:alice>]\ntyped three\ntyped four",
-        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken five",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
+        "[Input: from \"Alice\" <remote:alice>]\ntyped three\ntyped four",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken five",
     ]
 
     with engine.connect() as conn:
