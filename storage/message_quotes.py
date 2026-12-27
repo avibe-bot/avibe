@@ -15,8 +15,8 @@ KEY = '_chat_quote'
 #: What he put into his own text with 「引用」: where it stands there, and where it comes from.
 PASSAGES = '_chat_passages'
 _MARKS = (('「', '」'), ('“', '”'))
-#: Marks inside the words, so that the end is always the end (``ui/src/lib/passages.ts``).
-_INNER = str.maketrans('『』‘’', '「」“”')
+#: Marks inside the words stand there in their other form, so that the end is always the end (``ui/src/lib/passages.ts``).
+_ALIKE = str.maketrans(dict.fromkeys('「」『』“”‘’', '"'))
 _MOST = 40
 
 
@@ -122,8 +122,8 @@ def _place(text, selection):
     start = text.find(selection)
     if start < 0:
         letters, places = _letters(text)
-        bare, _ = _letters(selection)
-        first = letters.find(bare) if bare else -1
+        bare = _letters(selection)[0].translate(_ALIKE)
+        first = letters.translate(_ALIKE).find(bare) if bare else -1
         if first < 0:
             return None
         start, end = places[first], places[first + len(bare) - 1] + 1
@@ -218,10 +218,12 @@ def _found(conn, sid, row, body, text, selection):
 
 
 def targets(value):
-    """(message, words) of each passage, as they stand between the marks."""
+    """(message, words, spelling) of each passage: as it stands between the marks, and as the message writes it where
+    that differs. A mention is a name to him, and in the message it is whom it names."""
     if not isinstance(value, list):
         return []
-    return [(each['message_id'], each['text']) for each in value[:_MOST] if isinstance(each, dict)
+    return [(each['message_id'], each['text'], source if isinstance(source := each.get('source'), str) and source.strip() else None)
+            for each in value[:_MOST] if isinstance(each, dict)
             and isinstance(each.get('message_id'), str) and isinstance(each.get('text'), str) and each['text'].strip()]
 
 
@@ -234,22 +236,19 @@ def passages(conn, sid, text, value):
     found, taken = [], set()
     with _optional(conn):
         wished = targets(value)
-        rows = _sources(conn, {(sid, mid) for mid, _ in wished}) if wished else {}
-        for mid, words in wished:
+        rows = _sources(conn, {(sid, mid) for mid, *_ in wished}) if wished else {}
+        for mid, words, source in wished:
             row = rows.get((sid, mid))
             body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
             place = next(((at, at + len(words) + 2) for before, after in _MARKS for at in _all(text, before + words + after)
                           if at not in taken), None)
             if body.get('withdrawn') or not place:
                 continue
-            shown = _display(row, body)[0]
-            for selection in dict.fromkeys((_fold(words), _fold(words.translate(_INNER)))):
-                version, span = _found(conn, sid, row, body, shown, selection)
-                if span:
-                    taken.add(place[0])
-                    found.append(dict(place=place, message_id=mid, author=row['author'], at=row['created_at'],
-                                      version=version, span=span, form=2))
-                    break
+            version, span = _found(conn, sid, row, body, _display(row, body)[0], _fold(source or words))
+            if span:
+                taken.add(place[0])
+                found.append(dict(place=place, message_id=mid, author=row['author'], at=row['created_at'],
+                                  version=version, span=span, form=2))
     return sorted(found, key=lambda each: each['place'])
 
 
@@ -544,7 +543,8 @@ def save_draft(conn, sid, stamp, value, previous, inside=None):
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
         elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
-                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text) for mid, text in targets(inside)]) else {})}:
+                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, **({'source': source} if source else {}))
+                                                    for mid, text, source in targets(inside)]) else {})}:
             conn.exec_driver_sql('''INSERT INTO runtime_records(id,record_type,record_key,payload_json,created_at,updated_at)
                 VALUES (?,'draft_quote',?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 payload_json=excluded.payload_json, updated_at=excluded.updated_at''',

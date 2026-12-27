@@ -23,7 +23,8 @@ type SelectionState = {
   // What Quote and Ask in a new session take; empty for an image or a rule alone.
   text: string;
   // The same, as the message it stands in has it.
-  words: string;
+  /** The same words as they go into the box. */
+  quoted: SelectedWords;
   // What Copy writes: the selected Markdown source, or the plain text when the
   // selection reaches no rendered Markdown.
   copyText: string;
@@ -74,14 +75,36 @@ const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
   return { from, passage: from === null ? null : passageOf(bubble, inside) };
 };
 
-/** The words to quote. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
-const wordsToQuote = (range: Range, text: string): string => {
+/** Selected words of one message: as he sees them, a line for each line and row, and `source` as the message writes them
+ *  where that differs. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
+export type SelectedWords = { text: string; source?: string };
+const LINES = 'address, blockquote, div, dd, dt, h1, h2, h3, h4, h5, h6, li, p, pre, table, tr';
+const NOT_WORDS = 'button, .bot-avatar, .select-none, [aria-hidden="true"], [data-message-marks], [data-message-beside]';
+
+const lines = (text: string) => text.split('\n').map((line) => line.trimEnd()).filter((line) => line.trim()).join('\n').trim();
+
+function selectedWords(range: Range): SelectedWords {
   const words = range.cloneContents();
+  const within = range.commonAncestorContainer;
+  const code = Boolean((within instanceof Element ? within : within.parentElement)?.closest('pre'));
+  for (const other of words.querySelectorAll(NOT_WORDS)) other.remove();
+  let text = '';
+  const read = (node: Node) => {
+    if (node instanceof Text) text += code || node.parentElement?.closest('pre') ? node.data : node.data.replace(/\s+/g, ' ');
+    const line = node instanceof Element && (node.matches(LINES) || node.tagName === 'BR');
+    if (line) text += '\n';
+    else if (node instanceof Element && node.matches('td, th') && node.previousElementSibling) text += ' | ';
+    node.childNodes.forEach(read);
+    if (line) text += '\n';
+  };
+  read(words);
   const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
-  if (!mentions.length) return text;
   for (const chip of mentions) chip.replaceWith(writtenOf(chip));
-  return words.textContent!.trim();
-};
+  return {
+    text: lines(text),
+    ...(mentions.length ? { source: words.textContent!.trim() } : {}),
+  };
+}
 
 /** The emojis at hand and, as `null`, the way to all of them. Mounted with the toolbar, so their order stays while it is up. */
 const Hand: React.FC<{ children: (emoji: string | null) => React.ReactNode }> = ({ children }) => (
@@ -103,7 +126,7 @@ export const SelectionQuoteToolbar: React.FC<{
   // ``onQuote`` is omitted for a read-only (archived) transcript, whose composer
   // is disabled — inserting there would only leave an unsendable draft.
   // ``from`` is the message the words stand in, when they stand in one.
-  onQuote?: (text: string, from: string | null) => void;
+  onQuote?: (words: SelectedWords, from: string | null) => void;
   /** The emojis at hand above the actions, when the words stand in one message; `null` is the way to all of them. */
   onReact?: (from: string, emoji: string | null, words: Passage | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
@@ -166,12 +189,14 @@ export const SelectionQuoteToolbar: React.FC<{
       setSel(null);
       return;
     }
+    const where = messageOf(range);
+    const quoted = where.from ? selectedWords(range) : null;
     setSel({
       text,
-      words: wordsToQuote(range, text),
+      quoted: quoted?.text ? quoted : { text: lines(text.replace(/ *\t */g, ' | ')) },
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
-      ...messageOf(range),
+      ...where,
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -273,7 +298,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.from ? sel.words : sel.text, sel.from);
+    onQuote?.(sel.quoted, sel.from);
     dismiss();
   };
   const runAsk = () => {

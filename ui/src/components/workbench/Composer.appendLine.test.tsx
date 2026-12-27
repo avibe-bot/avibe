@@ -68,6 +68,29 @@ beforeEach(() => {
 
 afterEach(() => { cleanup(); sessionStorage.clear(); });
 
+describe('Composer insertText', () => {
+  it('puts the words at the cursor, keeps what he has selected, and stays there for the next ones', async () => {
+    const handle = createRef<ComposerHandle>();
+    const onDraftChange = vi.fn();
+    render(composer({ initialDraft: 'And what of now?', mentions: true, handle }, onDraftChange));
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(box.textContent).toBe('And what of now?'));
+    const words = document.createTreeWalker(box, NodeFilter.SHOW_TEXT).nextNode()!;
+    await act(async () => {
+      box.focus();
+      window.getSelection()!.setBaseAndExtent(words, 4, words, 8);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    let before: string | null = null;
+    await act(async () => { before = handle.current!.insertText('“one”'); });
+    expect(before).toBe('And what');
+    await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('And what “one” of now?'));
+    await act(async () => { before = handle.current!.insertText('「二」'); });
+    expect(before).toBe('And what “one”');
+    await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('And what “one”「二」 of now?'));
+  });
+});
+
 describe.each([
   { path: 'mention editor', mentions: true },
   { path: 'textarea', mentions: false },

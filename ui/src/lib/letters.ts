@@ -99,10 +99,13 @@ export function spanOf({ text }: Words, { text: written, nth }: Passage): Span |
   return start === undefined ? null : { start, end: start + said.length };
 }
 
+/** Quotation marks within quoted words stand in his own text in their other form (`passages.ts`). */
+const alike = (words: string) => words.replace(/[「」『』“”‘’]/g, '"');
+
 /** The first place where words stand as they are read. */
 export function spanRead({ text }: Words, words: string): Span | null {
-  const said = read(words);
-  const start = said ? text.indexOf(said) : -1;
+  const said = alike(read(words));
+  const start = said ? alike(text).indexOf(said) : -1;
   return start < 0 ? null : { start, end: start + said.length };
 }
 

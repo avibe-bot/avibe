@@ -3,12 +3,12 @@ import asyncio
 
 import pytest
 
-from storage import message_quotes
+from storage import message_deliveries as store, message_quotes
 from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _spoken
 from tests.test_rooms import PERSON, here, page  # noqa: F401
-from tests.two_rooms import begin, step
+from tests.two_rooms import begin, hear, heard_id, step
 
 TEA = "Green tea likes 80 degrees. Black tea likes 95.\n\n| Tea | Minutes |\n| --- | --- |\n| Green | two |\n| Black | four |"
 
@@ -77,7 +77,7 @@ async def test_what_is_not_certain_is_his_own_text(talk, here, text, passages): 
 
 async def test_a_table_over_several_lines_and_marks_inside_the_words_are_found(talk, here):  # noqa: F811
     first, second = await _two(talk, here)
-    table, inner = "Green | two\nBlack | four", "says 『the book』"
+    table, inner = "Green | two\nBlack | four", "says ‘the book’"
     text = f"「{table}」\n\n“{inner}”?"
     lines, named, row = await _sends(talk, here, text, [(first, table), (second, inner)])
     assert "\n".join(lines).endswith(text) and named == f"{first['number']}, {second['number']}"
@@ -92,6 +92,19 @@ async def test_the_words_he_saw_are_found_after_the_partner_changed_them(talk, h
     assert [(each["message_id"], each["version"]) for each in certain] == [(second["id"], 1)]
 
 
+async def test_a_name_in_the_words_is_found_by_whom_it_means(talk, here):  # noqa: F811
+    """The box shows him the name. The message has whom it names, and the page says how that is written."""
+    engine, owner, wakes = talk
+    row = await _spoken(engine, owner, wakes, here, "Ask @<bot:main> about it, don’t wait.")
+    text = "Why 「Ask @Cheese about it, don’t wait.」?"
+    with engine.connect() as conn:
+        def certain(**source):
+            return message_quotes.passages(conn, here, text, [{"message_id": row["id"], "text": "Ask @Cheese about it, don’t wait.", **source}])
+
+        assert not certain() and not certain(source="Ask @<bot:other> about it")
+        assert [each["place"] for each in certain(source="Ask @<bot:main> about it, don’t wait.")] == [(4, len(text) - 1)]
+
+
 async def test_a_whole_message_is_named_with_its_first_words(talk, here):  # noqa: F811
     first, second = await _two(talk, here)
     text = "And 「White tea likes 85」?"
@@ -99,10 +112,28 @@ async def test_a_whole_message_is_named_with_its_first_words(talk, here):  # noq
     assert named == f'all of {first["number"]} "Green tea likes 80 degrees.…", {second["number"]}'
 
 
+async def test_a_stop_gives_them_back_with_their_place(talk, here):  # noqa: F811
+    """What the partner had not begun waits again, and knows which words are whose."""
+    engine, owner, wakes = talk
+    first, _ = await _two(talk, here)
+    url = f"/api/sessions/{here}/messages"
+    owner("POST", url, payload={"text": "Go on", "metadata": {"client_message_id": "on"}})
+    turn = await begin(engine, wakes[-1], "turn_long")
+    late = owner("POST", url, payload={"text": "So 「Black tea likes 95.」?", "metadata": {"client_message_id": "late"},
+                                       "passages": [{"message_id": first["id"], "text": "Black tea likes 95."}]}).get_json()
+    await hear(engine, turn, wakes[-1])
+    assert end(engine, turn, "canceled", settled_by="stopped")
+    with engine.connect() as conn:
+        waits = store.get_delivery(conn, heard_id(here, late["id"]) + "~carry")
+        assert message_quotes.named(conn, here, store.delivery_payload(waits)["content"]) == str(first["number"])
+        shown, = message_quotes.project(conn, [store._public_delivery(waits)], None, editable=True)
+        assert _tapped(shown) == [("「Black tea likes 95.」", first["id"])]
+
+
 async def test_the_draft_keeps_which_words_he_put_in(talk, here):  # noqa: F811
     first, _ = await _two(talk, here)
     _, owner, _ = talk
-    url, inside = f"/api/sessions/{here}/draft", [{"message_id": first["id"], "text": "Black tea likes 95."}]
+    url, inside = f"/api/sessions/{here}/draft", [{"message_id": first["id"], "text": "Black tea likes 95.", "source": "Black tea likes 95."}]
     stands = owner("GET", url).get_json()["updated_at"]
     saved = owner("PUT", url, payload={"text": "「Black tea likes 95.」", "quote": None, "passages": inside,
                                        "expected_updated_at": stands}).get_json()["draft"]
