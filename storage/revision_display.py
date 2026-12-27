@@ -13,14 +13,17 @@ PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revis
 class Projection:
     """One lazy setting read per page, including when a window has three slices."""
 
-    def __init__(self, conn, context=None):
+    def __init__(self, conn, context=None, *, on=False):
         self.conn = conn
         self.context = context
+        self.on = on  # The caller has found topics switched on: only the reader's role is asked.
 
     @cached_property
     def enabled(self):
         if self.conn is None:
             return False
+        if self.on:
+            return self.context is None or self.context.has_role('member')
         lost_write = message_revisions.rollback_guard(self.conn)
         try:
             return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
