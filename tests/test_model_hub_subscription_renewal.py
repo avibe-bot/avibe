@@ -43,7 +43,8 @@ def hub(tmp_path):
 
 
 @pytest.mark.parametrize('legacy', [True, False])
-async def test_test_after_refusal_protects_only_through_access_expiry(hub, legacy):
+@pytest.mark.parametrize('deadline', ['present', 'missing', 'unreadable'])
+async def test_test_after_refusal_protects_only_through_access_expiry(hub, legacy, deadline):
     if legacy:
         hub.source.manual_test_identity = identity_digest(hub.source)
     else:
@@ -57,6 +58,10 @@ async def test_test_after_refusal_protects_only_through_access_expiry(hub, legac
         assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
     hub.row['requires_sign_in'] = False
     assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
+    if deadline == 'missing':
+        del hub.row['access_token_expires_at']
+    elif deadline == 'unreadable':
+        hub.row['access_token_expires_at'] = 'bad'
     hub.row.update(requires_sign_in=True, renewal_state='expired_sign_in_required')
     assert (await hub.service.read_sources())[0]['state']['detail_key'] == 'models.source.needs_action.oauth_expired'
     await hub.service.refresh_source(hub.source.id)
@@ -135,6 +140,7 @@ async def test_verified_completion_after_refusal_protects_until_access_rejected(
     assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
     # The same access token was rejected early. No quota status, HTTP code or clock comparison is needed.
     hub.row.update(renewal_state='expired_sign_in_required', next_retry_after=None)
+    del hub.row['access_token_expires_at']  # v8 drops it on rejection even before the original deadline.
     for _ in range(2):
         assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
     assert identity_digest(hub.store.load().sources[0]) == grant

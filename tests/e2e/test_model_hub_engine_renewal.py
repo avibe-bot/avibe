@@ -43,6 +43,8 @@ def _provider(tmp_path):
     access, refresh = secrets.token_hex(20), secrets.token_hex(20)
     pending, respond = threading.Event(), threading.Event()
     replies, messages, errors = [], [], []
+    provider = SimpleNamespace(cert=cert, pending=pending, respond=respond, replies=replies,
+                               messages=messages, errors=errors, rejected_at=None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -94,6 +96,8 @@ def _provider(tmp_path):
                 else:
                     body = {"type": "error", "error": {"type": "authentication_error", "message": "Invalid bearer token"}}
             data = json.dumps(body).encode()
+            if status == 401:
+                provider.rejected_at = datetime.now(timezone.utc)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -105,10 +109,9 @@ def _provider(tmp_path):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            grant = {"type": "claude", "email": "fixture@example.invalid", "access_token": access,
-                     "refresh_token": refresh, "proxy_url": f"http://127.0.0.1:{server.server_port}"}
-            yield SimpleNamespace(cert=cert, grant=grant, pending=pending, respond=respond,
-                                  replies=replies, messages=messages, errors=errors)
+            provider.grant = {"type": "claude", "email": "fixture@example.invalid", "access_token": access,
+                              "refresh_token": refresh, "proxy_url": f"http://127.0.0.1:{server.server_port}"}
+            yield provider
         finally:
             respond.set()
             server.shutdown()
@@ -184,6 +187,7 @@ async def test_refused_renewal_then_verified_access_rejection_and_recovery(tmp_p
             served = await observe("sign_in_required", inference=True)
             assert served["last_inference_verified_at"] > refused["renewal_event"]["occurred_at"]
             assert served["requires_sign_in"] is True and served["unavailable"] is False
+            assert datetime.fromisoformat(served["access_token_expires_at"].replace("Z", "+00:00")) == expires
             await check_source("standby")
 
             assert (await infer()).status_code in (401, 503)
@@ -191,13 +195,15 @@ async def test_refused_renewal_then_verified_access_rejection_and_recovery(tmp_p
             rejected = await observe("expired_sign_in_required", inference=True)
             assert rejected["last_inference_verified_at"] == served["last_inference_verified_at"]
             assert rejected["requires_sign_in"] is True and rejected["unavailable"] is True
-            assert datetime.fromisoformat(rejected["access_token_expires_at"].replace("Z", "+00:00")) == expires
-            assert datetime.now(timezone.utc) < expires
+            assert provider.rejected_at is not None and provider.rejected_at < expires
+            # v8 omits the deadline for a rejected token. Avibe must act on the typed state alone.
+            assert "access_token_expires_at" not in rejected, "v8 now reports expiry on a rejected token"
             await check_source("needs_action")
 
         await asyncio.to_thread(adapter.supervisor.stop)
         # Let this very token expire. No clock substitution or rewriting the watched file.
         await asyncio.sleep(max(0, expires.timestamp() - time.time() + 1))
+        assert datetime.now(timezone.utc) >= expires
         for state in ("expired_sign_in_required", "renewal_verified"):
             client = await start()
             before = await asyncio.to_thread(inventory)
