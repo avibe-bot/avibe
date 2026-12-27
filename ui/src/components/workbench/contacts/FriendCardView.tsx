@@ -2,10 +2,11 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, Mail, Pencil, UserMinus } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import type {
   FriendsEditOutcome,
@@ -28,6 +29,9 @@ import {
   sanitizeDisplayText,
   sanitizeStrangerName,
 } from './friendsModel';
+
+/** A row of the menu behind ⋯, in the form the menus of a chat's head and of a Project's row have. */
+const MENU_ITEM = 'h-auto w-full justify-start gap-2 rounded px-2 py-2 text-left text-[13px] font-normal';
 
 // Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
 // only when its key changed and traffic is stopped (one condition, easy to widen).
@@ -79,12 +83,14 @@ export function FriendCardView({
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const blockBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelBlockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusHandedOnRef = useRef(false);
   const mountedRef = useRef(true);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [blockingId, setBlockingId] = useState<string | null>(null);
   const [confirmBlockForId, setConfirmBlockForId] = useState<string | null>(null);
+  const [menuOpenForId, setMenuOpenForId] = useState<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -246,6 +252,74 @@ export function FriendCardView({
           </h2>
           <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
         </div>
+        {(onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+          // The rare acts: behind ⋯ at the right end of the head, the menu a chat's head has. Under the head
+          // stands only what one does often.
+          <Popover
+            open={menuOpenForId === friend.id}
+            onOpenChange={(next) => setMenuOpenForId(next ? friend.id : null)}
+          >
+            <PopoverTrigger asChild>
+              <Button
+                ref={blockBtnRef}
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-friend-menu=""
+                aria-label={t('contacts.mailFriends.card.moreActions')}
+                className="size-8 shrink-0 text-muted"
+                disabled={busy}
+              >
+                <Ellipsis aria-hidden="true" className="size-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="end"
+              className="w-[200px] p-1"
+              onCloseAutoFocus={(event) => {
+                // 拉黑 hands the focus to the question under the head: leave it there.
+                if (!focusHandedOnRef.current) return;
+                focusHandedOnRef.current = false;
+                event.preventDefault();
+              }}
+            >
+              <div role="group" aria-label={t('contacts.mailFriends.card.moreActions')} className="flex flex-col">
+                {onRemoveFriend && canRemoveFriend ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className={cn(MENU_ITEM, 'text-foreground hover:bg-wash')}
+                    onClick={() => {
+                      setMenuOpenForId(null);
+                      void handleRemove();
+                    }}
+                  >
+                    <UserMinus aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
+                    {t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
+                  </Button>
+                ) : null}
+                {canBlockFriend ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className={cn(MENU_ITEM, 'text-pink-ink hover:bg-pink/[0.08] hover:text-pink-ink')}
+                    onClick={() => {
+                      focusHandedOnRef.current = true;
+                      setMenuOpenForId(null);
+                      setActionErrorState(null);
+                      setConfirmBlockForId(friend.id);
+                    }}
+                  >
+                    <Ban aria-hidden="true" className="size-3.5 shrink-0" />
+                    {t('contacts.mailFriends.card.block')}
+                  </Button>
+                ) : null}
+              </div>
+            </PopoverContent>
+          </Popover>
+        ) : null}
       </div>
 
       {/* What can be done here stands in one place, under the head, as on a partner's card and on a letter. */}
@@ -290,7 +364,7 @@ export function FriendCardView({
             </Button>
           </div>
         </div>
-      ) : onOpenAllLetters || onEditFriend || (onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+      ) : onOpenAllLetters || onEditFriend ? (
         <div className="flex flex-wrap items-center gap-2">
           {onOpenAllLetters ? (
             <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
@@ -310,42 +384,6 @@ export function FriendCardView({
               <Pencil aria-hidden="true" />
               {t('contacts.mailFriends.card.edit')}
             </Button>
-          ) : null}
-          {(onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
-            <span className="ml-auto flex items-center gap-1">
-            {onRemoveFriend && canRemoveFriend ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className={cn(CARD_BUTTON, 'text-muted')}
-                disabled={busy}
-                onClick={() => void handleRemove()}
-              >
-                <UserMinus aria-hidden="true" />
-                {isRemoving
-                  ? t('contacts.mailFriends.card.removing')
-                  : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
-              </Button>
-            ) : null}
-            {canBlockFriend ? (
-              <Button
-                ref={blockBtnRef}
-                type="button"
-                variant="ghost"
-                size="sm"
-                className={cn(CARD_BUTTON, 'text-muted')}
-                disabled={busy}
-                onClick={() => {
-                  setActionErrorState(null);
-                  setConfirmBlockForId(friend.id);
-                }}
-              >
-                <Ban aria-hidden="true" />
-                {t('contacts.mailFriends.card.block')}
-              </Button>
-            ) : null}
-            </span>
           ) : null}
         </div>
       ) : null}

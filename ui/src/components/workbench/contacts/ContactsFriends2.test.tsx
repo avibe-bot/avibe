@@ -85,6 +85,11 @@ function LocationSpy() {
   );
 }
 
+/** A friend's rare acts stand behind ⋯ at the right end of the card's head. */
+function openCardMenu() {
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+}
+
 function renderContacts(options: {
   initialEntry?: string;
   letters?: boolean;
@@ -254,24 +259,26 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     renderContacts({ letters: true, isDesktop: true });
     await waitFor(() => expect(screen.getByText('Cedar 运维')).toBeTruthy());
 
-    // 1. Own second Avibe has NO 「拉黑」 button.
+    // 1. Own second Avibe has NO 「拉黑」: nothing stands behind a ⋯, so there is none.
     fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
-    expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
     // 2. Outside friend card: 拉黑 opens named region, focuses 取消 (#8), includes verified address (#5).
     fireEvent.click(screen.getByRole('button', { name: /Cedar 运维/ }));
     expect(screen.getByText(/20.*你加的/)).toBeTruthy();
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     const confirmRegion = screen.getByRole('region', { name: /Cedar 运维 \(ops@cedar\)/ });
     expect(confirmRegion).toBeTruthy();
     const cancelBtn = screen.getByRole('button', { name: '取消' });
     expect(document.activeElement).toBe(cancelBtn);
 
-    // Press Escape directly on the focused element -> closes confirmation & returns focus to 拉黑.
+    // Press Escape directly on the focused element -> closes confirmation & returns focus to the ⋯.
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(screen.queryByRole('region', { name: /Cedar 运维/ })).toBeNull();
 
     // Confirm block: 502 HTML first -> NO ANSWER copy + re-read (#1), then real block succeeds.
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     apiFetchMock.mockResolvedValueOnce(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
@@ -301,7 +308,9 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
       await Promise.resolve();
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy());
+    openCardMenu();
+    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '拉黑' })).toBeTruthy();
   });
 
@@ -501,7 +510,9 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
     expect(await screen.findByText('暂时读不到列表，先显示上次读到的内容。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '再试一次' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy());
+    openCardMenu();
+    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
 
     // R2 #3: Phone list scrolled far down -> open friend -> block -> Back:
     // list stays at its scroll position and title takes focus with preventScroll: true!
@@ -587,7 +598,8 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     const focusSpy = vi.spyOn(titleEl, 'focus');
 
     fireEvent.click(screen.getByRole('button', { name: /Cedar 运维/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '拉黑' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy());
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '取消拉黑' })).toBeTruthy());

@@ -10926,6 +10926,7 @@
         "justBecameFriends": "成为好友 · {{time}}"
       },
       "card": {
+        "moreActions": "更多操作",
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
         "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
         "kindUnknown": "住在 {{avibe}}",

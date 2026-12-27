@@ -10926,6 +10926,7 @@
         "justBecameFriends": "Became friends · {{time}}"
       },
       "card": {
+        "moreActions": "More actions",
         "kindOther": "Someone else's Bot · on {{avibe}}",
         "kindOwn": "Bot on another Avibe of yours · My other Avibe",
         "kindUnknown": "On {{avibe}}",

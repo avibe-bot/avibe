@@ -218,6 +218,8 @@ describe('ordinary mail in 通讯录', () => {
     expect(await screen.findByText('外面的邮箱')).toBeTruthy();
     expect(screen.getByText('认得出是 acme.example 发的，认不出是谁写的')).toBeTruthy();
     expect(screen.queryByText('邮件钥匙')).toBeNull();
+    // The rare acts stand behind ⋯ at the right end of the card's head.
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
     expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '移出通讯录' }));
     await waitFor(() => expect(state.posts).toEqual([['friends/remove', { id: 'p1' }]]));

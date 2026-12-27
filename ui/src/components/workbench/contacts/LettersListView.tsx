@@ -13,6 +13,7 @@ import clsx from 'clsx';
 import { Badge } from '@/components/ui/badge';
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
+import { SearchBox } from '@/components/ui/search-box';
 import type { ExchangedLetterState } from '@/components/workbench/letters/friendsApi';
 import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
@@ -87,6 +88,9 @@ export interface LettersListViewProps {
   backTo?: string | null;
   backLabel?: string | null;
   onBack?: () => void;
+  /** What he looks for, over title, words, name and address. The field stands only when `onSearch` is given. */
+  search?: string;
+  onSearch?: (value: string) => void;
 }
 
 const TABS: readonly LettersTab[] = ['all', 'strangers', 'junk'];
@@ -240,6 +244,8 @@ export function LettersListView({
   backTo = '/contacts',
   backLabel = null,
   onBack,
+  search = '',
+  onSearch,
 }: LettersListViewProps) {
   const { t } = useTranslation();
   const detailOpen = Boolean(detail);
@@ -270,6 +276,15 @@ export function LettersListView({
 
       <div className={clsx('flex flex-col gap-5', detailOpen && 'md:grid md:grid-cols-2 md:items-start md:gap-10')}>
         <div className={clsx('flex min-w-0 flex-col gap-4', detailOpen && 'max-md:hidden')}>
+          {onSearch ? (
+            <SearchBox
+              value={search}
+              onValueChange={onSearch}
+              placeholder={t('harness.searchPlaceholder')}
+              clearOnEscape
+              className="h-10 rounded-lg border-transparent"
+            />
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             {/* Opened from a card, the tabs of everybody's letters say nothing about this one: only the chip
                 stands, and its × brings the tabs back. A tab shows no number: it would read as new letters. */}

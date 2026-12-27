@@ -79,10 +79,16 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
       : named;
 
   const called = name && name.trim() && name.trim() !== address ? name.trim() : null;
+  const atSign = address.lastIndexOf('@');
   const writer = called ? (
     <bdi>{called}</bdi>
   ) : (
-    <bdi className="break-all font-mono">{address}</bdi>
+    // A long address breaks after its @ or a hyphen before it breaks inside a word.
+    <bdi className="font-mono [overflow-wrap:anywhere]">
+      {address.slice(0, atSign + 1)}
+      <wbr />
+      {address.slice(atSign + 1)}
+    </bdi>
   );
   // The sign says only that a fact follows, or that it is a warning: what the fact is, the words say.
   const FactsIcon = warning ? TriangleAlert : Info;

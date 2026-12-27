@@ -84,6 +84,11 @@ function LocationSpy() {
   );
 }
 
+/** A friend's rare acts stand behind ⋯ at the right end of the card's head. */
+function openCardMenu() {
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+}
+
 function renderContacts(options: {
   initialEntry?: string;
   letters?: boolean;
@@ -589,13 +594,14 @@ describe('ContactsPage Friends slice', () => {
     // #14: First-day invite hint stays visible when only own second Avibes are friends!
     expect(screen.getByText(/把一位伙伴的地址告诉朋友或同事/)).toBeTruthy();
 
-    // Ordinary own second Avibe: NO 「不再是好友」 button.
+    // Ordinary own second Avibe: NO 「不再是好友」, so nothing stands behind a ⋯ and there is none.
     fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
     expect(screen.getByText('你另一台 Avibe 上的伙伴 · 我的另一台')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
     // Stopped own second Avibe: HAS 「不再是好友」 button, removing works, and `find` then returns `found`!
     fireEvent.click(screen.getByRole('button', { name: /旧测试机/ }));
+    openCardMenu();
     const removeBtn = screen.getByRole('button', { name: '不再是好友' });
     expect(removeBtn).toBeTruthy();
     await act(async () => {
@@ -1011,6 +1017,7 @@ describe('ContactsPage Friends slice', () => {
     // Phone removal leaves NO duplicate list in history (pops back to originalListKey!).
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts'));
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);
@@ -1076,6 +1083,7 @@ describe('ContactsPage Friends slice', () => {
     // releasing A's removal must NOT close B's card or unmount B's edit dialog!
     const heldRemove1 = server.pauseNext('remove');
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove1.entered;
 
@@ -1099,6 +1107,7 @@ describe('ContactsPage Friends slice', () => {
     // A2: Start removing Friend B (paused), navigate to `/chat/ses_main` (unmounting ContactsPage),
     // then release removal: user MUST stay on `/chat/ses_main` (never pulled back to `/contacts`)!
     const heldRemove2 = server.pauseNext('remove');
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove2.entered;
 
@@ -1271,7 +1280,8 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
+    // A friend's card now: its ⋯ (不再是好友 stands behind it) and 改名字和备注.
+    expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '撤回申请' })).toBeNull();
 
