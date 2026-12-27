@@ -7,6 +7,12 @@ import { frames } from '../../frame';
 import { consolePage, phoneShell } from '../workbench/fixtures';
 import { secret, vaultApi, vaultFixtures } from './fixtures';
 
+/** What the server answered on 27 December for one broken character in one description. */
+const refused = () => new Response(
+  JSON.stringify({ ok: false, error: "'utf-8' codec can't encode characters in position 76584-76585: surrogates not allowed" }),
+  { status: 400, headers: { 'content-type': 'application/json' } },
+);
+
 const page = consolePage(<VaultsPage />);
 const phone = phoneShell('/vaults', <VaultsPage />);
 const fixtures = vaultFixtures();
@@ -55,6 +61,16 @@ const designFrames = frames([
     route: '/vaults',
     fixtures: vaultFixtures(vaultApi({ secrets: [], grants: [], requests: [] })),
     render: page,
+  },
+  {
+    name: 'unread',
+    title: '保险库 · 手机 · 列表读不到：不说「没有」，也不说多少个',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: vaultFixtures({ ...vaultApi({ grants: [], requests: [] }), '/api/vault/secrets': refused }),
+    render: phone,
   },
   {
     name: 'filtered',
