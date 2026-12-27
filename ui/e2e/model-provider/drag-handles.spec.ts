@@ -21,6 +21,8 @@ async function dispatchSyntheticTouch(
     };
     const event = new Event(args.type, { bubbles: true, cancelable: true });
     Object.defineProperties(event, {
+      clientX: { value: args.x },
+      clientY: { value: args.y },
       touches: { value: args.type === 'touchend' ? [] : [point] },
       targetTouches: { value: args.type === 'touchend' ? [] : [point] },
       changedTouches: { value: [point] },
@@ -232,6 +234,11 @@ test.describe('Model Hub drag handles on phone sheet (touch scroll vs hold-to-dr
     const startY = row0Box.y + row0Box.height / 2;
     const endY = row1Box.y + row1Box.height / 2;
 
+    const shiftedUp = () => movableRows.nth(1).evaluate((el) => {
+      const transform = getComputedStyle(el).transform;
+      return transform === 'none' ? 0 : new DOMMatrixReadOnly(transform).m42;
+    });
+
     if (browserName === 'chromium') {
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: startY }] });
@@ -242,7 +249,7 @@ test.describe('Model Hub drag handles on phone sheet (touch scroll vs hold-to-dr
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }] });
       }
       expect(await translateOf(sheet)).toMatch(/^(none|0px)$/);
-      await expect.poll(() => movableRows.nth(1).evaluate((el) => getComputedStyle(el).transform)).not.toBe('none');
+      await expect.poll(shiftedUp).toBeLessThan(-row1Box.height / 2);
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else {
       await dispatchSyntheticTouch(handle0, 'touchstart', x, startY);
@@ -253,7 +260,7 @@ test.describe('Model Hub drag handles on phone sheet (touch scroll vs hold-to-dr
         await dispatchSyntheticTouch(handle0, 'touchmove', x, y);
       }
       expect(await translateOf(sheet)).toMatch(/^(none|0px)$/);
-      await expect.poll(() => movableRows.nth(1).evaluate((el) => getComputedStyle(el).transform)).not.toBe('none');
+      await expect.poll(shiftedUp).toBeLessThan(-row1Box.height / 2);
       await dispatchSyntheticTouch(handle0, 'touchend', x, endY);
     }
 
