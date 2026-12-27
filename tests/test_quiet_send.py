@@ -1,7 +1,7 @@
-"""A step that only says something in this very chat is neither counted nor shown: its words stand right below the line.
+"""What the user can read in one of a partner's own rooms is no step: new words, a changed message, an emoji.
 
-Product, 2026-12-27. In a partner's chat about half of all Turns consisted of that one step. A sending that failed, and one
-that went to another room or Session, stay steps: nothing in this chat would show them.
+Product, 2026-12-27: a person does not note in one room that it spoke in another. In a partner's chat about half of all
+Turns consisted of that one step. A sending that failed, and a letter to anybody else, stay steps: he sees them nowhere.
 """
 import pytest
 
@@ -9,7 +9,7 @@ from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
 from core.agent_core.tools.jobs import CallInstance
 from core.workbench_media import prepare_reply_media
 from core.speech import speak
-from core.tool_activity import SAYS_AND_MORE, says_to
+from core.tool_activity import Says, says as said
 from storage import agent_activity_service as activity, tool_activity_service
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.background import run_update_event_transaction
@@ -35,13 +35,22 @@ def says(address, words="Two things.", more=""):
     ("vibe send main --text-file /tmp/p.md 2>&1 | tail -1", "main"), ("vibe send main <<'M' | tee log\nhi\nM", None), ("vibe send main <<'M' 2>&1 | tail -1; make\nhi\nM", None),
     # Whatever else a command does is work, or can be.
     (says("main") + "\nrm -rf build", None), (says("main") + "\nrm -rf build\nM", None), ("make && " + says("main"), None), (says("main").replace("'M'", "M"), None), (says("main") + " | head -1", None), ("vibe send main < words.md", "main"), ("vibe send main < words.md; make", None),
-    ("vibe send --edit main/17 <<'M'\nhi\nM", None), ("vibe send --withdraw main/17", None), ("vibe send --react 👍 main/17", None),
+    ("vibe send --withdraw main/17", None), ("vibe send --edit main/17", None), ("vibe send --react 👍 main/17 <<'M'\nhi\nM", None),
+    ("vibe send --react $(make) main/17", None),
     ("vibe send main --when later <<'M'\nhi\nM", None), ("vibe send main --text-file $(make)", None), ("vibe send main", None), ("echo vibe send main", None),
 ])
 def test_only_a_command_that_does_nothing_else_counts_as_words(command, to):
-    assert says_to("bash", {"command": command}) == (to or SAYS_AND_MORE)
-    assert says_to("bash", {"command": "make test"}) is None
-    assert says_to("read", {"command": command}) is None and says_to("bash", {"command": None}) is None
+    assert said("bash", {"command": command}) == (Says("words", to) if to else Says("more"))
+    assert said("bash", {"command": "make test"}) is None
+    assert said("read", {"command": command}) is None and said("bash", {"command": None}) is None
+
+
+@pytest.mark.parametrize("command", [
+    "vibe send --edit top8w9dtxqmbt/17 <<'M' 2>&1 | tail -1\nhi\nM", "vibe send top8w9dtxqmbt/17 --edit <<'M'\nhi\nM", "vibe send --edit top8w9dtxqmbt/17 --text-file /tmp/p.md",
+    "vibe send --react 👍 top8w9dtxqmbt/17", "vibe send top8w9dtxqmbt/17 --react ❤️ 2>&1 | tail -1",
+])
+def test_a_changed_message_and_an_emoji_are_said_too(command):
+    assert said("bash", {"command": command}) == Says("change", "top8w9dtxqmbt")
 
 
 async def call(engine, tid, *commands, spoken=(), told="Sent as main/9.", person=ME):
@@ -99,23 +108,39 @@ async def test_what_was_done_is_counted_and_the_words_are_not(chat):
 
 
 @pytest.mark.asyncio
-async def test_a_sending_that_failed_or_went_elsewhere_stays(chat):
+async def test_what_was_said_in_another_of_its_rooms_is_no_step_either(chat):
+    engine, owner, wakes = chat
+    topic = create(owner, "main")
+    tid = await begin(engine, wakes[-1])
+    await call(engine, tid, says(topic), spoken={0: topic}, told=f"Sent as {topic}/9.")
+    await call(engine, tid, says(topic), says("main"), spoken={0: topic, 1: "main"}, told=(f"Sent as {topic}/10.", "Sent as main/11."))
+    await call(engine, tid, f"vibe send --edit {topic}/9 <<'M'\nbetter\nM", told=f"Changed {topic}/9. The number stays; nobody was notified.")
+    await call(engine, tid, f"vibe send --edit {topic}/9 <<'M'\nbetter\nM", told=f"{topic}/9 says that already.")
+    await call(engine, tid, "vibe send --react 👍 main/1", told="👍 is on main/1. Nobody was notified.")
+    end(engine, tid)
+    assert steps(engine) == []
+
+
+@pytest.mark.asyncio
+async def test_a_sending_that_failed_or_went_to_somebody_else_stays(chat):
     engine, owner, wakes = chat
     topic = create(owner, "main")
     tid = await begin(engine, wakes[-1])
     await call(engine, tid, says("main/99"), told="Not sent: 99 is not a message of this chat.")
-    await call(engine, tid, says(topic), spoken={0: topic}, told=f"Sent as {topic}/9.")
+    await call(engine, tid, f"vibe send --edit {topic}/9 <<'M'\nbetter\nM", told="Not changed: the user has written below it.")
+    await call(engine, tid, "vibe send --react 🦖 main/1", told="No emoji put there: that emoji is not in the set the page can show.")
+    await call(engine, tid, says("product"), told="Sent as product/12.")
     await call(engine, tid, says("sesk8m4q2p7x"), told="Sent as sesk8m4q2p7x/12.")
     # Two in one response, one of them refused: only the one that stands in the chat is left out.
     await call(engine, tid, says("main/1", "first"), says("main/99", "second"), spoken={0: "main"}, told=("Sent as main/9.", "Not sent: no."))
     # The word in the chat is that of the command that did more than say it.
     await call(engine, tid, "make && " + says("main/1", "fifth"), says("main/97", "sixth"), spoken={0: "main"}, told=("Sent as main/11.", "Not sent: no."))
-    # The word that did stand somewhere stands in the other room.
+    # The word that did stand somewhere is that of the other command.
     await call(engine, tid, says("main/98", "third"), says(topic, "fourth"), spoken={1: topic}, told=("Not sent: no.", f"Sent as {topic}/10."))
     end(engine, tid)
     left = steps(engine)
-    assert len(left) == 8
-    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second", "fifth", "sixth", "third", "fourth"), left):
+    assert len(left) == 9
+    for words, line in zip(("main/99", "better", "🦖", "product", "sesk8m4q2p7x", "second", "fifth", "sixth", "third"), left):
         assert words in line
 
 
@@ -151,12 +176,12 @@ async def test_nothing_of_it_is_announced_live_and_a_failed_one_is(chat, monkeyp
 async def test_no_look_at_the_words_where_nobody_said_anything(chat, monkeypatch):
     engine, _, wakes = chat
     tid = await begin(engine, wakes[-1])
-    await call(engine, tid, "make test", says("top8w9dtxqmbt"), told=("ok", "Sent as top8w9dtxqmbt/3."))
+    await call(engine, tid, "make test", says("product"), told=("ok", "Sent as product/3."))
     with engine.connect() as conn:
         steps_ = tool_activity_service.response_steps(conn, session_id=ME, response_ids=())
         assert steps_ == []
         monkeypatch.setattr(conn, "execute", lambda *_: (_ for _ in ()).throw(AssertionError("a read")))
-        assert tool_activity_service.own_words(conn, ME, [{"says_to": "top8w9dtxqmbt", "turn_id": tid}, {"says_to": None, "turn_id": tid}]) == set()
+        assert tool_activity_service.own_words(conn, ME, [{"response_id": "r", "says": Says("words", "product"), "turn_id": tid}, {"response_id": "r", "says": None, "turn_id": tid}]) == set()
 
 
 @pytest.mark.asyncio

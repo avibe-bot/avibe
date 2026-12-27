@@ -7,13 +7,15 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import re
 from typing import Any, Iterable, Mapping
 from urllib.parse import unquote
 
 from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.bots import bot_handle_for_session_id
-from core.tool_activity import PROJECTION_KEY, SAYS_AND_MORE, capability, linked_step, object_value, project_response
+from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
@@ -182,36 +184,43 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
     return [{**_media_urls(event, media_by_token), **({OWN_WORDS: True} if own and event["id"] in own else {})} for event in result]
 
 
-#: On a step that only said words in this very chat. They stand there, so no reader of Activity counts or shows it.
+#: On a step that only said something in a room of this Session. It can be read there, so no reader of Activity counts or
+#: shows it.
 OWN_WORDS = "own_words"
+#: How ``vibe send`` answers a change that was made (``vibe/cli_send.py``). A changed word has no record that names its call.
+_DONE = re.compile(r"^(?:Sent as |Changed )|^\S+ (?:is on \S+|says that already)", re.M)
 
 
 def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:
-    """The steps that did nothing but say something in this chat, and did: the word is on record with its Turn and response.
+    """The steps that did nothing but say something in a room of this Session, and did.
 
-    The pluses keep SQLite on the few words of these Turns instead of all that was ever said here.
+    What the user can read in one of its rooms is no step: new words, a changed message, an emoji. A person does not note in
+    one room that it spoke in another (Product, 2026-12-27). A sending that failed stays, and so does a letter to anybody
+    else: he sees that nowhere. While the command still runs it is not shown, or every answer would begin with a flicker.
 
-    One that failed has no word and stays a step, and so does one that went elsewhere: nothing below the line shows it
-    (Product, 2026-12-27). While the command still runs it is not shown either, or every answer would begin with a flicker.
+    New words are on record with their Turn and response; that record decides, and only where it does not add up the answers
+    of the commands are read. The pluses keep SQLite on the few words of these Turns, not on all that was ever said here.
     """
-    here = {session_id, bot_handle_for_session_id(session_id) or session_id}
+    here, topics = {session_id, bot_handle_for_session_id(session_id) or session_id}, is_bot_session_id(session_id)
     by_response: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
-    mixed = set()  # Responses in which another command may have said something too: a word there can be its.
+    unclear = set()  # Responses whose record of words does not tell which command said them.
     for step in steps:
-        if (address := step.get("says_to")) in here and step.get("turn_id"):
+        if not (said := step.get("says")) or not step.get("turn_id"):
+            continue
+        if said.how != "words":
+            unclear.add(step["response_id"])
+        if said.how != "more" and (said.to in here or topics and is_partner_topic(said.to)):
             by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
-        elif address == SAYS_AND_MORE:
-            mixed.add(step["response_id"])
     if not by_response:
         return set()
     turns = {step["turn_id"] for group in by_response.values() for step in group}
     words = Counter(conn.execute(text("""
         SELECT w.call_seq FROM json_each(:turns) t CROSS JOIN agent_messages w ON w.sender_turn_id = t.value
-        WHERE +w.receiver_session_id = :sid AND +w.sender_session_id = :sid AND +w.room_message_id IS NOT NULL"""),
+        WHERE +w.sender_session_id = :sid AND +w.room_message_id IS NOT NULL"""),
         {"turns": json.dumps(sorted(turns)), "sid": session_id}).scalars())
     own, open_ = set(), {}
     for (response_id, seq), group in by_response.items():
-        if words[seq] >= len(group) and response_id not in mixed:
+        if words[seq] >= len(group) and response_id not in unclear:
             own.update(step["id"] for step in group)
         else:
             open_[response_id] = group
@@ -223,10 +232,10 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
             for result in results:
                 message = object_value(object_value(result.get("content_json")).get("message"))
                 told[message.get("tool_call_id")] = "".join(
-                    str(block.get("text") or "") for block in message.get("content") or () if isinstance(block, dict)).lstrip()
+                    str(block.get("text") or "") for block in message.get("content") or () if isinstance(block, dict))
             for step in open_[response_id]:
                 answer = told.get(unquote(step["id"].rpartition(":")[2]))
-                if answer is None and step["turn_id"] in live or answer is not None and answer.startswith("Sent as "):
+                if answer is None and step["turn_id"] in live or answer is not None and _DONE.search(answer):
                     own.add(step["id"])
     return own
 

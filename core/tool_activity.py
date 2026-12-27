@@ -12,7 +12,7 @@ import os
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 from urllib.parse import quote
 
 from core.agent_core.hosted_continuations import pending_hosted
@@ -54,25 +54,31 @@ def private_topic_reply(name, arguments):
     return room.startswith('avibe::channel::') and is_partner_topic(room.split('::')[2])
 
 
-#: One ``vibe send`` to a room or Session, its words in a quoted here-document or a file, and nothing else in the command
-#: but a shorter output.
+#: One ``vibe send`` and nothing else but a shorter output: new words, a changed message, or an emoji.
 _CUT = r"(?:\ 2>&1)?(?:\ *\|\ *(?:head|tail)\ -(?:n\ ?)?[0-9]+)?\ *"
+_HOW = r"(?:--no-reply|--edit|--react\ [^\s'\"$`;|&<>()]+)"
 _SAYS = re.compile(
-    rf"""\s*vibe\ send\ (?:--no-reply\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?:\ --no-reply)?
-    (?:(?:\ --text-file\ |\ *<\ *)[\w./~-]+{_CUT}\s*|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q){_CUT}\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end)\s*)""", re.X)
+    rf"""\s*vibe\ send\ (?P<before>{_HOW}\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?P<behind>\ {_HOW})?
+    (?:{_CUT}|(?P<file>\ --text-file\ |\ *<\ *)[\w./~-]+{_CUT}|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q){_CUT}\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end))\s*""", re.X)
 
 
-#: What ``says_to`` answers for a command that may say something among other things.
-SAYS_AND_MORE = "?"
+class Says(NamedTuple):
+    """What a command says, and where: ``words``, a ``change`` of what stands there, or ``more`` than just that."""
+
+    how: str
+    to: str = ""
 
 
-def says_to(name: str, arguments: Mapping[str, Any]) -> str | None:
-    """The address, where a command does nothing but say something there; None where it says nothing at all."""
+def says(name: str, arguments: Mapping[str, Any]) -> Says | None:
+    """Whether a command does nothing but say something to somebody; None where it says nothing at all."""
     command = arguments.get("command") if name in ("bash", "powershell") else None
     if not isinstance(command, str) or "vibe" not in command or "send" not in command:
         return None
     said = _SAYS.fullmatch(command)
-    return said["to"] if said else SAYS_AND_MORE
+    flags = f"{said['before'] or ''}{said['behind'] or ''}" if said else ""
+    if not said or bool(said["file"] or said["end"]) == ("--react" in flags):  # Words come from somewhere, an emoji needs none.
+        return Says("more")
+    return Says("change" if "--edit" in flags or "--react" in flags else "words", said["to"])
 
 
 def _reject_nonfinite_json(token: str) -> Any:
@@ -227,14 +233,14 @@ def project_response_summary(
             "order_micros": clock + (-1 if is_native else 1),
             "order_index": index,
             "context_seq": context_seq,
-            "says_to": None if is_native else _said_at(raw_content[index]),
+            "says": None if is_native else _said_at(raw_content[index]),
         }
         for index, call_id, is_native in calls
     ]
 
 
-def _said_at(block: Mapping[str, Any]) -> str | None:
-    return says_to(block.get("name"), object_value(block.get("arguments")))
+def _said_at(block: Mapping[str, Any]) -> Says | None:
+    return says(block.get("name"), object_value(block.get("arguments")))
 
 
 def object_value(value: Any) -> dict:
@@ -461,7 +467,7 @@ def project_response(
             "name": block.tool if is_native else block.name,
             "_media_tokens": media_tokens,
             "arguments": None if is_native else dict(block.arguments),
-            "says_to": None if is_native else says_to(block.name, block.arguments),
+            "says": None if is_native else says(block.name, block.arguments),
             **facts,
         })
     return projected
