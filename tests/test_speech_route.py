@@ -131,6 +131,9 @@ def test_after_an_answer_to_a_script_only_that_the_next_one_is_shown_to_nobody(t
     for tid in ('s1', 's2'):
         assert not turn(tid, script=True)
     assert turn('three') == 'again' and turn('four') is False
+    for n in range(21):  # However many of them: that is no reason to say more than is known.
+        assert not turn(f'r{n}', script=True)
+    assert turn('five') == 'again' and turn('six') is False
     assert SPEAKING_TRANSITION_LINE.startswith(SPEAKING_AGAIN_LINE + ' ') and 'earlier' not in SPEAKING_AGAIN_LINE
 
 

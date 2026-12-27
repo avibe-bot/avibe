@@ -298,6 +298,18 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
     assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
+    # One that did nothing itself but answer a script goes by what it took along, and by its own answer where that is nothing.
+    for source, upto, way in ((sid, heard, 'asker'), (early, 1, 'final'), (new, 0, 'final')):
+        name = fork(f'sesscript{upto}', source, upto)
+        send(owner, name, 'From a script', key=name)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                                 "VALUES (?, 'agent_run', 'running', ?, ?, 'cli', 'n', 'n', '{}')", (f'run_{name}', name, wakes[-1]['id']))
+        ran = await begin(engine, wakes[-1], f'script_{name}')
+        with engine.begin() as conn:
+            assert not turn_speech.marked(conn, ran)
+            messages_service.append(conn, scope_id=None, session_id=name, platform='avibe', author='agent', message_type='result', text='For the script', source='agent')
+        assert end(engine, ran) and pending(name) == way
     # A silent Turn of its own, in which a final message would have been shown, does not hide what it took along.
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, False)
