@@ -1,5 +1,6 @@
 """A message he had read says something else: it is a new message again. One he had not read only changes its words."""
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -267,6 +268,29 @@ async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, he
     assert not await first
     await asyncio.sleep(1.5)
     assert rang == [("One, corrected", False)]
+
+
+@pytest.mark.parametrize("endpoint, quiet", [("https://web.push.apple.com/made-up", 0), ("https://fcm.googleapis.com/fcm/send/made-up", 1)])
+async def test_the_record_goes_on_saying_that_it_rang(talk, here, monkeypatch, endpoint, quiet):  # noqa: F811
+    """New words follow the ring, and Apple's browser cannot take them silently: that is no failed delivery."""
+    from core import web_push
+    from storage import messages_service, web_push_service
+
+    engine, owner, _ = talk
+    sent = []
+    first, *_ = await _said(talk, here, SimpleNamespace(sent=Mock()), read=False)
+    for name, value in (("WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.2), ("_send_to_enabled_subscriptions", SENDS),
+                        ("may_dispatch", lambda *_: True), ("_metadata_user_keys", lambda _: ["local"]), ("_is_newest", lambda *_: True)):
+        monkeypatch.setattr(push, name, value)
+    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: sent.append(bool(payload.get("quiet"))))
+    with engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key="local", payload={"endpoint": endpoint, "keys": {"p256dh": "key", "auth": "auth"}})
+        card = messages_service.get_inbox_session(conn, here)
+    assert await asyncio.to_thread(push._send_to_enabled_subscriptions, push._inbox_payload(first, card))
+    assert "unread" not in _call(engine, _ref(first, here), "One, corrected")
+    await asyncio.sleep(0.8)
+    assert sent == [False] + [True] * quiet
+    assert {each["disposition"] for each in push.recent_delivery_dispositions("local") if each["message_id"] == first["id"]} == {"sent"}
 
 
 @pytest.mark.parametrize("newest", [True, False])

@@ -2027,6 +2027,8 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                     seen_endpoints.add(endpoint)
                     deliveries.append((subscription, user_key))
         if not deliveries:
+            if quiet:
+                return  # The one that rang stands in the record.
             _mark_owners_without_delivery(attempt, [])
             if workspace and attempt.get("reason"):
                 _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED)
