@@ -14,6 +14,7 @@ from core import closing_slip, speaking_texts
 from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
+from storage.agent_transcript import last_response
 from core.agent_core.messages import ToolCallBlock
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -179,6 +180,28 @@ async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE author_name=?", (closing_slip.NET,)).scalar() == 1
         assert json.loads(message_deliveries.get_turn(conn, _turn(request.context))['terminal_evidence_json'] or '{}').get('speaks_by_send') is True
+
+
+async def test_a_slip_beside_words_counts_also_when_nothing_came_of_the_line(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))], [ProviderError('server', 'refused', False)]], session_id=SID)
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
+
+
+async def test_a_fault_of_ours_beside_the_line_is_no_failure_of_the_turn(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
+    seen = harness.agent._on_event
+
+    async def on_event(run, event):
+        if len(harness.provider.requests) == 2:
+            raise OSError(28, 'No space left on device')
+        await seen(run, event)
+
+    harness.agent._on_event = on_event
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
 
 
 async def test_what_it_has_in_hand_and_what_it_did_are_kept_once(engine, slip, tmp_path):  # noqa: F811
@@ -349,9 +372,11 @@ async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp
     asked = len(harness.provider.requests)
     if stopped and died != 'the final was there':  # He pressed Stop when all was done but the line.
         monkeypatch.setattr('core.restart_resume.stop_requested', lambda *_: True)
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         turn = message_deliveries.get_turn(conn, tid)
         assert turn['state'] == 'active' and restart_resume_plan(conn, turn) == 'rerun'
+        assert message_deliveries.rotate_restart_generation(
+            conn, tid, expected_version=int(turn['version']), streak=1, response_seq=last_response(conn, SID).context_seq)
     harness.new_agent()
     request.context.platform_specific.update({'vibey_resume': True, 'vibey_source_turn_id': tid})
     await asyncio.wait_for(harness.agent.handle_message(request), 20)

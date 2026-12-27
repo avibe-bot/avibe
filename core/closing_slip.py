@@ -28,8 +28,6 @@ _OPENS = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|^\{\s*\}(?=[ \t]*$)', re.MUL
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACES = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[{}]', re.DOTALL)
-#: Line breaks inside a string are allowed: models write them.
-_JSON = json.JSONDecoder(strict=False)
 
 
 @dataclass(frozen=True)
@@ -72,17 +70,15 @@ def read(said: str) -> Slip:
     slips, words, at, broken = [], [], 0, False
     while opening := _OPENS.search(said, at):
         start = opening.start()
-        try:
-            value, end = _JSON.raw_decode(said, start)
-            slips.append(_known(value))
-        except (ValueError, RecursionError):
-            end = _behind(said, start)
-            broken = broken or end is not None
-        before = said[at:start]
+        before, end = said[at:start], _behind(said, start)
         if end is None:
             words.append(_unfenced(before))
             at = len(said)
             break
+        try:
+            slips.append(_known(json.loads(said[start:end], strict=False)))  # Line breaks in a string: models write them.
+        except (ValueError, RecursionError):
+            broken = True
         if (closing := _FENCED_END.match(said, end)) and (inside := _unfenced(before)) != before:
             before, end = inside, closing.end()
         words.append(before)

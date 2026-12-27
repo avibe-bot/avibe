@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from core import session_plans as plans
+from storage import message_deliveries
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 
@@ -63,6 +65,7 @@ def _letter(engine, sender, receiver, *, answers=None, delivery=None):
         run = None
         if delivery:
             run = f'run_{delivery}'
+            conn.exec_driver_sql('PRAGMA foreign_keys=OFF')
             conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, created_at, updated_at, metadata_json) VALUES (?, 'agent_run', 'queued', ?, ?, 'now', 'now', '{}')", (run, receiver, delivery))
         return conn.exec_driver_sql(
             "INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at, answers, run_id) VALUES (?, ?, 1, 1, 'now', ?, ?)",
@@ -166,8 +169,6 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
 @pytest.fixture
 def partner_run(talk):  # noqa: F811
     """A Turn of the main partner that ends, with the stores its own commands would use."""
-    from types import SimpleNamespace
-
     from core.scheduled_tasks import ScheduledTaskStore, TaskExecutionStore
     from core.vibe_agents import VibeAgentStore
     from modules.agents.vibey.agent import VibeyAgent
@@ -244,8 +245,6 @@ def test_the_answer_is_found_from_the_input_on(write):
 
 def test_a_plan_that_comes_is_the_sessions_own_word():
     from core.agent_input import AgentInputMetadata, harness_label
-    from types import SimpleNamespace
-
     plan = {'name': 'quote', 'written_at': '2026-12-27T03:00:00+00:00'}
     config = SimpleNamespace(include_time_info=False, include_user_info=False)
 
@@ -354,3 +353,59 @@ def test_a_plan_is_put_off_where_it_would_be_queued(partner_run, turns, early):
     # Held it can be changed and dropped as any other.
     assert keep(quote={'message': 'Send it'}) == [] and _standing(engine)['quote']['held'] == left['quote']['held']
     assert keep(quote=None) == [] and _standing(engine) == {}
+
+
+@pytest.mark.parametrize('on', [True, False])
+def test_with_the_key_off_no_input_changes_for_a_plan_that_stands(write, talk, on):  # noqa: F811
+    """The road every input takes to a Turn. Off, a plan waits for its time."""
+    from core.session_turns import SessionTurnManager
+    from modules.im import MessageContext
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import start
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, SID, True)
+        turn_speech.set_slip(conn, on)
+    here = create(owner, 'main')
+    with engine.begin() as conn:
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, 'now')", (SID, here)).lastrowid
+    assert write(ask={'after': f'{here}/{said}', 'message': 'Then order it'}) == []
+    send(owner, here, 'Yes, the blue one')
+    start(engine, wakes)
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+
+    def lines():
+        context = MessageContext(user_id='u', channel_id=SID, platform='avibe', platform_specific={'agent_session_id': SID})
+        with engine.connect() as conn:
+            row = message_deliveries.get_delivery(conn, wakes[0]['id'])
+        manager._hydrate_delivery_batch_context(context, [row])
+        return context.platform_specific.get('plan_lines')
+
+    if on:
+        [line] = lines()
+        assert line.startswith('[Next, written by you 12-27 ') and line.endswith(']\nThen order it\n') and write.standing() == {}
+        assert lines() == (line,)
+    else:
+        assert lines() is None and list(write.standing()) == ['ask']
+
+
+async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):
+    """Another one-time Task is given up after five minutes. This one its Session counts on."""
+    from core.scheduled_tasks import ScheduledTaskService
+
+    engine, controller, keep = partner_run
+    service = controller.scheduled_task_service
+    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec='minutes')
+    assert keep(quote={'at': tomorrow, 'message': 'x'}) == []
+    [plan] = service.store.list_tasks()
+    other = service.store.add_task(session_id=SID, session_key='', prompt='x', schedule_type='at', run_at=tomorrow, timezone_name='UTC')
+    real = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}), store=service.store, request_store=service.request_store)
+    real.scheduler.start(paused=True)
+    try:
+        real.reconcile_jobs()
+        grace = {task: real.scheduler.get_job(real._job_ids[task]).misfire_grace_time for task in (plan.id, other.id)}
+    finally:
+        real.scheduler.shutdown(wait=False)
+    assert grace == {plan.id: None, other.id: 300}
