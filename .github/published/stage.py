@@ -90,6 +90,11 @@ def check():
     bins = root / ('env/Scripts' if os.name == 'nt' else 'env/bin')
     python = bins / ('python.exe' if os.name == 'nt' else 'python')
     run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', old, 'psutil')
+    if os.name == 'nt':
+        # Do not replace files loaded by a running Windows process. Swap wheel launchers, not homes.
+        run(sys.executable, '-m', 'venv', root / 'next')
+        target, = root.glob('avibe_os-3.2.15rc30*-py3-none-any.whl')
+        run(root / 'next/Scripts/python.exe', '-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', target, 'psutil')
     script = root / 'drive.py'
     shutil.copyfile(REPO / '.github/published/drive.py', script)
     run(python, '-X', 'utf8', script, 'prepare', REPO, TARGET, cwd=root)

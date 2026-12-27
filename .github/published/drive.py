@@ -99,6 +99,8 @@ def ready(n, old):
                 return record['pid']
         except (OSError, ValueError):
             continue
+    print('ready timeout', 'current version', record.get('avibe_version') == WHEELS[n].name.split('-')[1],
+          'running', record.get('phase') == 'running', 'changed', record.get('pid') != old)
     raise TimeoutError('readiness')
 
 
@@ -109,8 +111,14 @@ def install(n, old):
         if not (dest / bundle.name).exists():
             shutil.copyfile(bundle, dest / bundle.name)
     if old:
-        run(sys.executable, '-m', 'pip', 'install', '--no-index', '--no-compile', '--no-deps', WHEELS[n])
-        run(CLI, 'restart')
+        launcher = CLI
+        if os.name == 'nt':
+            if n == 30:
+                launcher = ROOT / 'next/Scripts/vibe.exe'
+            os.environ['PATH'] = os.pathsep.join([str(launcher.parent), *os.environ['PATH'].split(os.pathsep)[1:]])
+        else:
+            run(sys.executable, '-m', 'pip', 'install', '--no-index', '--no-compile', '--no-deps', WHEELS[n])
+        run(launcher, 'restart')
     else:
         run(CLI, 'start', '--no-open-browser')
     return ready(n, old)
