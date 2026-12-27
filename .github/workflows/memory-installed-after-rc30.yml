@@ -15,7 +15,7 @@ env:
   # Construct the merge on the hosted runner from these exact parents.
   # The generated PR merge ref can lag the current master tip.
   PR_NUMBER: '6624'
-  MASTER_BASE_SHA: '890aa717db4b8d9b0b38c42a6c2c4756d60e41b3'
+  MASTER_BASE_SHA: '098492fd96989a1611e6d672520d4a32397097d0'
   PR_HEAD_SHA: 'c6f7617cf84d46ab064b6cc0e333f7c2abff4c22'
   # Identical pretend version for both candidate merge and clean master control wheels.
   PRETEND_VERSION: '3.2.15rc32'

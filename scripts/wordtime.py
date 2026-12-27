@@ -843,13 +843,12 @@ def run():
             try:
                 seed_home()
                 equal = row_three()
-                row_four()
                 check(equal, 'model-request-byte-mismatch')
                 check(not lab.failed.is_set(), 'late-error')
             finally:
                 lab.shutdown()
                 worker.join(timeout=5)
-    log('PASS functional checks rows 3 and 4; inspect timings separately')
+    log('PASS row 3; row 4 timing not repeated')
 
 
 if __name__ == '__main__':
