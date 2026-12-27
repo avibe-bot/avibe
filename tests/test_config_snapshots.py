@@ -422,3 +422,154 @@ def test_cooperating_runtime_pid_and_json_readers_use_open_snapshot(tmp_path, mo
                 start_info=None,
             ) == _OLD_RUNTIME_PID
         assert pid_path in opened
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows sharing-violation retry behavior")
+@pytest.mark.parametrize("held_target", ["destination", "source"])
+def test_hot_config_revision_windows_replace_retries_transient_lock(tmp_path: Path, held_target: str) -> None:
+    """Off an event loop, windows_files.replace waits out a brief scanner-like handle without share-delete."""
+    import threading
+    import time
+
+    from core.agent_core.tools import windows_files
+
+    dst = tmp_path / "config.json"
+    src = tmp_path / "config.json.tmp"
+    dst.write_text('{"version": "old"}\n', encoding="utf-8")
+    src.write_text('{"version": "new"}\n', encoding="utf-8")
+
+    held_path = dst if held_target == "destination" else src
+    opened = threading.Event()
+
+    def hold_briefly() -> None:
+        with open(held_path, "rb"):
+            opened.set()
+            time.sleep(0.2)
+
+    holder = threading.Thread(target=hold_briefly, daemon=True)
+    holder.start()
+    assert opened.wait(timeout=5)
+    windows_files.replace(str(src), str(dst))
+    holder.join(timeout=5)
+    assert dst.read_text(encoding="utf-8") == '{"version": "new"}\n'
+    assert not src.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows sharing-violation retry behavior")
+def test_hot_config_revision_windows_replace_exhaustion_and_on_loop_no_pause(tmp_path: Path) -> None:
+    """Never-released handle fails after ~1s off-loop, and immediately with zero pause on an event loop."""
+    import asyncio
+    import time
+
+    from core.agent_core.tools import windows_files
+
+    dst = tmp_path / "config.json"
+    src = tmp_path / "config.json.tmp"
+    old_payload = '{"version": "old-whole"}\n'
+    new_payload = '{"version": "new-whole"}\n'
+    dst.write_text(old_payload, encoding="utf-8")
+    src.write_text(new_payload, encoding="utf-8")
+
+    # Off an event loop: retries up to ~1s then raises PermissionError, keeping old content intact.
+    with open(dst, "rb"):
+        t0 = time.monotonic()
+        with pytest.raises(PermissionError):
+            windows_files.replace(str(src), str(dst))
+        elapsed_off_loop = time.monotonic() - t0
+    assert elapsed_off_loop >= 0.85
+    assert dst.read_text(encoding="utf-8") == old_payload
+
+    # On a running asyncio event loop: one try, zero pause, raises PermissionError immediately.
+    async def on_loop_call() -> float:
+        with open(dst, "rb"):
+            t1 = time.monotonic()
+            with pytest.raises(PermissionError):
+                windows_files.replace(str(src), str(dst))
+            return time.monotonic() - t1
+
+    elapsed_on_loop = asyncio.run(on_loop_call())
+    assert elapsed_on_loop < 0.2
+    assert dst.read_text(encoding="utf-8") == old_payload
+
+
+def test_hot_config_revision_windows_replace_retry_policy_unit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Cross-platform unit check: retries 32/5 on open, rename, and 87/50 fallback; skips retry on other codes and on-loop."""
+    import asyncio
+    import ctypes
+    import types
+
+    from core.agent_core.tools import windows_files
+
+    if not hasattr(ctypes, "wintypes"):
+        pytest.skip("ctypes.wintypes unavailable on this platform")
+
+    src = str(tmp_path / "src.tmp")
+    dst = str(tmp_path / "dst.json")
+    sleeps: list[float] = []
+    monkeypatch.setattr(windows_files.time, "sleep", lambda s: sleeps.append(s))
+
+    # 1. Fallback (87 -> os.replace) retries sharing violation (32) and succeeds.
+    last_err = [0]
+    monkeypatch.setattr(windows_files.ctypes, "get_last_error", lambda: last_err[0])
+    monkeypatch.setattr(windows_files, "_error", lambda p: PermissionError(13, f"winerr {last_err[0]}", p))
+    closed: list[int] = []
+
+    class FakeKernel:
+        def CreateFileW(self, *_a):
+            return 42
+
+        def SetFileInformationByHandle(self, *_a):
+            last_err[0] = windows_files._ERROR_INVALID_PARAMETER
+            return 0
+
+        def CloseHandle(self, h):
+            closed.append(h)
+
+    monkeypatch.setattr(windows_files, "_kernel32", lambda: FakeKernel())
+    replace_calls = [0]
+
+    def fake_os_replace(_s, _d):
+        replace_calls[0] += 1
+        if replace_calls[0] < 3:
+            err = PermissionError("busy")
+            err.winerror = windows_files._ERROR_SHARING_VIOLATION
+            raise err
+
+    monkeypatch.setattr(windows_files.os, "replace", fake_os_replace)
+    windows_files.replace(src, dst)
+    assert replace_calls[0] == 3
+    assert sleeps == list(windows_files._REPLACE_RETRY_PAUSES[:2])
+    assert len(closed) == 3
+
+    # 2. Non-transient error (e.g. code 2) fails immediately with zero sleeps.
+    sleeps.clear()
+
+    class FailFastKernel:
+        def CreateFileW(self, *_a):
+            last_err[0] = 2
+            return -1
+
+    monkeypatch.setattr(windows_files, "_kernel32", lambda: FailFastKernel())
+    with pytest.raises(PermissionError):
+        windows_files.replace(src, dst)
+    assert sleeps == []
+
+    # 3. On a running event loop, transient code 32 still does one try with zero sleeps.
+    sleeps.clear()
+    attempts = [0]
+
+    class TransientKernel:
+        def CreateFileW(self, *_a):
+            attempts[0] += 1
+            last_err[0] = windows_files._ERROR_SHARING_VIOLATION
+            return -1
+
+    monkeypatch.setattr(windows_files, "_kernel32", lambda: TransientKernel())
+
+    async def run_on_loop() -> None:
+        with pytest.raises(PermissionError):
+            windows_files.replace(src, dst)
+
+    asyncio.run(run_on_loop())
+    assert attempts[0] == 1
+    assert sleeps == []
