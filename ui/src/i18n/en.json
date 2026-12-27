@@ -7019,8 +7019,8 @@
   },
   "waits": {
     "title": "Timers & waits",
-    "subtitle": "What partners and sessions scheduled for themselves: wake on time, or wait for something to happen.",
-    "emptyAll": "Nothing scheduled yet. Tell a partner what you want to schedule or wait for.",
+    "subtitle": "What Bots and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "emptyAll": "Nothing scheduled yet. Tell a Bot what you want to schedule or wait for.",
     "kind": {
       "task": "Timer",
       "watch": "Wait"
