@@ -80,7 +80,7 @@ def send_room(controller, request) -> dict | None:
     from core.caller_context import caller_context_from_env
     from core.send_address import AddressError, room_address
     from storage import rooms
-    from storage.agent_session_rows import is_partner_topic
+    from storage.agent_session_rows import is_bot_session, is_partner_topic
     from storage.db import get_cached_sqlite_engine
 
     args = request.arguments
@@ -94,6 +94,12 @@ def send_room(controller, request) -> dict | None:
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
     engine = get_cached_sqlite_engine()
+    if name == sid != handle:
+        # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
+        # its full id names itself as somebody else would: a letter.
+        with engine.connect() as conn:
+            if not is_bot_session(conn, sid):
+                name, raw = handle, handle + raw.strip()[len(sid):]
     if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
     if not rooms.spoken_in(sid, name):
