@@ -3982,7 +3982,8 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     ], 41):
         from storage.models import agent_messages
         with engine.begin() as conn:
-            conn.execute(agent_messages.delete().where(agent_messages.c.room_message_id == mid))  # Numbered when it was said.
+            if mid:  # Numbered when it was said.
+                conn.execute(agent_messages.delete().where(agent_messages.c.room_message_id == mid))
             conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
                 room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
     assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']
