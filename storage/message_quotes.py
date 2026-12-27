@@ -144,6 +144,32 @@ def places(text):
     return standing
 
 
+#: How much is told at most of what stands before some words, to say which of several places is meant.
+_BEFORE = 15
+
+
+def which(text, start, end, nth, of):
+    """Which of several places where the same words stand in a shown text, for the partner: `` (2nd of 2, after "…")``. The
+    figure decides; what stands before the words in their own line or cell lets him check it."""
+    if of < 2:
+        return ''
+    words, at, before = _fold(text)[start:end], 0, ''
+    for line in filter(None, map(_fold, text.split('\n'))):
+        if start <= at + len(line):
+            # Without the same words before it: just these must not be taken for one another.
+            before = line[:start - at].rpartition('|')[2].rpartition(words)[2].strip()
+            break
+        at += len(line) + 1
+    if len(before) > _BEFORE:
+        cut = before[-_BEFORE:]
+        _, space, rest = cut.partition(' ')
+        whole = not (before[-_BEFORE - 1].isalnum() and cut[0].isascii() and cut[0].isalnum()) or not space
+        before = '…' + (cut if whole else rest).strip()
+    n = nth + 1
+    told = f"{n}{'th' if n % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} of {of}"
+    return f" ({told}, after \"{before.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, before)) else f' ({told})'
+
+
 def capture(conn, sid, value, *, previous=None):
     """False persists the negative outcome for idempotent retries."""
     if value is None:

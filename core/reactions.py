@@ -22,8 +22,6 @@ from storage.rooms import Place, heard_id, place
 HOLD_SECONDS = 5.0
 #: How long the first of several may wait for the last of them.
 TOGETHER_SECONDS = 30.0
-#: How much is told of what stands before some words, where they stand more than once.
-BEFORE = 40
 #: Marks the input, so that no list of waiting messages shows it as one of his.
 INPUT = "reaction"
 
@@ -96,31 +94,18 @@ def put_on_words(conn: Connection, where: Place, chat: str, row: dict, who: str,
     return put(conn, where, chat, row["id"], mine, emoji, speaker=speaker, words={"text": exact, "nth": nth, "of": len(found)}) or changed
 
 
-def _which(shown: str, mark: dict) -> str:
-    """Of several places where the words stand, which: ✅ on the second "yes" is no yes to the first."""
-    there = reactions.place(message_quotes.places(shown), mark) if mark["of"] > 1 else None
-    if not there:
-        return ""
-    before = " ".join(shown.split())[:there[0]].rstrip()
-    if len(before) > BEFORE:
-        before = before[-BEFORE:]
-        _, space, rest = before.partition(" ")  # Not from the middle of a word.
-        before = "…" + (rest if space and len(rest) > BEFORE // 2 else before)
-    return f" (place {mark['nth'] + 1} of {mark['of']}" + (f', after "{_plain(before)}"' if before else "") + ")"
-
-
-def _plain(words: str) -> str:
-    return words.replace('"', "'")
-
-
 def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str | None, mark: dict | None = None) -> str:
     """``before`` is what the partner believes to stand there: with two lines "put" it would believe in both. ``mark``: the
-    entry of an emoji on some of the words. They are named whole, for he may mean each one."""
+    entry of an emoji on some of the words. They are named whole, for he may mean each one, and where they stand there more
+    than once also which, for ✅ on the second "yes" is no yes to the first."""
     number = number_for(conn, chat, row["id"])
     message = ("your" if row["author"] == "agent" else "the user's") + " message" + (f" {number}" if number else "")
     done = f"took {before} back from" if not emoji else f"changed {before} to {emoji} on" if before else f"put {emoji} on"
     if mark:
-        return f'The user {done} "{_plain(mark["text"])}"{_which(message_quotes.shown(row), mark)} in {message}.'
+        shown = message_quotes.shown(row)
+        there = reactions.place(message_quotes.places(shown), mark)
+        which = message_quotes.which(shown, *there, mark["nth"], mark["of"]) if there else ""
+        return f"The user {done} \"{mark['text'].replace(chr(34), chr(39))}\"{which} in {message}."
     words = first_line_quote(message_quotes.shown(row))
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 

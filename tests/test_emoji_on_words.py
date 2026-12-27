@@ -137,18 +137,33 @@ async def test_the_same_words_twice_are_two_places(talk, here, said):  # noqa: F
 async def test_the_partner_is_told_which_of_several_places_he_means(talk, here, clock, teller):  # noqa: F811
     """✅ on the second "yes" is no yes to the first."""
     engine, owner, wakes = talk
-    said = await _spoken(engine, owner, wakes, here, 'Yes?\n\n- delete the backup of "last" week: yes\n- delete the log: yes\n\n看完了吗？看完了请说一声，我再把后面的部分也一起整理好发给你，看完了')
+    said = await _spoken(engine, owner, wakes, here, 'Yes?\n\n- 删备份：可以\n- 删日志：可以\n\n| delete the "last" log | yes |\n| --- | --- |\n| keep the others | yes |\n\nyes, and once more yes')
     since, on = len(wakes), f"in your message {said['number']}."
-    for words, nth in (("yes", 0), ("yes", 1), ("Yes", 0), ("看完了", 0), ("看完了", 2)):
+    for words, nth in (("可以", 1), ("yes", 1), ("yes", 3), ("Yes", 0)):
         assert _mark(owner, here, said, "✅", words, nth).status_code == 200
     clock(6)
     await teller()
     assert await _heard(engine, wakes, since) == [[
-        f"""The user put ✅ on "yes" (place 1 of 2, after "Yes? delete the backup of 'last' week:") {on}""",
-        f"""The user put ✅ on "yes" (place 2 of 2, after "…of 'last' week: yes delete the log:") {on}""",
-        f'The user put ✅ on "Yes" {on}',
-        f"""The user put ✅ on "看完了" (place 1 of 3, after "…of 'last' week: yes delete the log: yes") {on}""",
-        f'The user put ✅ on "看完了" (place 3 of 3, after "…yes 看完了吗？看完了请说一声，我再把后面的部分也一起整理好发给你，") {on}']]
+        f'The user put ✅ on "可以" (2nd of 2, after "删日志：") {on}', f'The user put ✅ on "yes" (2nd of 4) {on}',
+        f'The user put ✅ on "yes" (4th of 4, after ", and once more") {on}', f'The user put ✅ on "Yes" {on}']]
+
+
+@pytest.mark.parametrize("text, words, nth, told", [
+    ("- 删备份：可以\n- 删日志：可以", "可以", 0, '1st of 2, after "删备份："'),
+    ("- 麻烦请把上个星期的全部备份都删掉：可以\n- 可以", "可以", 0, '1st of 2, after "…请把上个星期的全部备份都删掉："'),
+    ("- 麻烦请把上个星期的全部备份都删掉：可以\n- 可以", "可以", 1, "2nd of 2"),  # It opens the line.
+    ("Shall I delete the backups of last week: yes\nand the logs: yes", "yes", 0, '1st of 2, after "…of last week:"'),
+    ("可以，可以，可以", "可以", 2, "3rd of 3"),  # Never the words themselves, and no comma alone.
+    ("a " * 12 + "a", "a", 11, "12th of 13"), ("a " * 22 + "a", "a", 20, "21st of 23"),
+    ('Say "no" or no', "no", 1, '2nd of 2, after "\' or"'),
+])
+def test_how_it_is_told(text, words, nth, told):
+    from storage.message_quotes import places, shown, which
+
+    said = shown({"content_text": text, "content_json": "{}", "author": "agent"})
+    found = places(said)(words)
+    assert which(said, *found[nth], nth, len(found)) == f" ({told})"
+    assert which(said, *found[nth], nth, 1) == ""
 
 
 async def _said_now(talk, here):  # noqa: F811
@@ -210,7 +225,7 @@ async def test_the_same_emoji_on_words_that_have_become_others_is_a_new_one(talk
     clock(6)
     await teller()
     assert [line for lines in await _heard(engine, wakes, since) for line in lines] == [
-        f'The user put ✅ on "only two words" (place 1 of 2, after "…three minutes: Look at the title,") in your message {said["number"]}.']
+        f'The user put ✅ on "only two words" (1st of 2, after "…at the title,") in your message {said["number"]}.']
 
 
 async def test_what_waits_with_others_is_told_without_the_one_he_takes_back(talk, here, said, clock, teller):  # noqa: F811
