@@ -6495,9 +6495,6 @@ extension NavigationPolicyTests {
 
     @MainActor
     func testErrorResponseInPopupShowsFailureViewRetriesAndDoesNotDownload() async throws {
-        let restoreAutomation = try enableAccessibilityAutomation()
-        defer { restoreAutomation() }
-
         let attempts = LockedCounter()
         let server = try LocalHTTPServer { request in
             if request.path == "/show/123/point" {
@@ -6593,46 +6590,19 @@ extension NavigationPolicyTests {
         )
 
         let expectedHost = try XCTUnwrap(baseURL.host)
-        let expectedTitle = String(
-            format: String(
-                localized: LocalizedStringResource("runtime.open.phase.failed.named")
-            ),
-            expectedHost
-        )
-        let expectedRetry = String(localized: "browser.error.retry")
-        let forbiddenBody = String(localized: "browser.error.body")
-
-        var retryElement: NSObject?
-        var titleElement: NSObject?
-        var lastSeenLabels: [String] = []
-        do {
-            try await waitUntil("Popup shows failure view with title and Retry button") {
-                popupController.view.layoutIfNeeded()
-                let elements = self.accessibilityItems(in: popupController.view)
-                lastSeenLabels = elements.map(\.label)
-                titleElement = elements.first { $0.label == expectedTitle }?.object
-                retryElement = elements.first { $0.label == expectedRetry }?.object
-                return titleElement != nil && retryElement != nil
+        var failureHosting: UIHostingController<PopupLoadFailureView>?
+        try await waitUntil("Popup shows failure view for failed host") {
+            guard let hosting = popupController.children
+                .compactMap({ $0 as? UIHostingController<PopupLoadFailureView> })
+                .first,
+                !hosting.view.isHidden
+            else {
+                return false
             }
-        } catch {
-            XCTFail("Expected title=\(expectedTitle) retry=\(expectedRetry); saw labels=\(lastSeenLabels)")
-            throw error
+            failureHosting = hosting
+            return hosting.rootView.targetName == expectedHost && hosting.rootView.canRetry
         }
-        let titleControl = try XCTUnwrap(titleElement)
-        let retryButtonForSpacing = try XCTUnwrap(retryElement)
-        let titleToRetryGap = retryButtonForSpacing.accessibilityFrame.minY
-            - titleControl.accessibilityFrame.maxY
-        print(String(format: "[SPACING] popup_title_to_retry_pt=%.1f", titleToRetryGap))
-        XCTAssertGreaterThanOrEqual(
-            titleToRetryGap,
-            15.0,
-            "Expected ~16 pt between title and Try Again (got \(titleToRetryGap) pt)."
-        )
-        XCTAssertLessThanOrEqual(
-            titleToRetryGap,
-            26.0,
-            "Unexpectedly large gap between title and Try Again (got \(titleToRetryGap) pt)."
-        )
+        let hosting = try XCTUnwrap(failureHosting)
 
         // Wait briefly to confirm no share sheet or external browser opens.
         try await Task.sleep(for: .milliseconds(400))
@@ -6658,12 +6628,6 @@ extension NavigationPolicyTests {
         )
         XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
 
-        let shownLabels = accessibilityItems(in: popupController.view).map(\.label)
-        XCTAssertFalse(
-            shownLabels.contains(forbiddenBody),
-            "Popup failure view must not show connection error copy: \(shownLabels)"
-        )
-
         // Capture light and dark appearances of the presented popup sheet.
         for (style, name) in [
             (UIUserInterfaceStyle.light, "popup-load-failure-light"),
@@ -6680,33 +6644,84 @@ extension NavigationPolicyTests {
         window.overrideUserInterfaceStyle = .unspecified
 
         // First "Try Again" hits another 404: the failure view returns.
-        let retryButton = try XCTUnwrap(retryElement)
-        XCTAssertTrue(
-            retryButton.accessibilityTraits.contains(.button),
-            "Retry control must expose the .button VoiceOver trait."
-        )
-        XCTAssertTrue(retryButton.accessibilityActivate())
+        hosting.rootView.retry()
 
         try await waitUntil("Failed retry hits server again and keeps failure view visible") {
-            guard attempts.count >= 2 else { return false }
-            popupController.view.layoutIfNeeded()
-            let elements = self.accessibilityItems(in: popupController.view)
-            let hasTitle = elements.contains { $0.label == expectedTitle }
-            retryElement = elements.first { $0.label == expectedRetry }?.object
-            return hasTitle && retryElement != nil && childWebView.accessibilityElementsHidden
+            attempts.count >= 2
+                && !hosting.view.isHidden
+                && hosting.rootView.targetName == expectedHost
+                && hosting.rootView.canRetry
+                && childWebView.accessibilityElementsHidden
         }
 
         // Second "Try Again" succeeds and clears the failure overlay.
-        let secondRetryButton = try XCTUnwrap(retryElement)
-        XCTAssertTrue(secondRetryButton.accessibilityActivate())
+        hosting.rootView.retry()
 
         try await waitForTitle("Recovered", in: childWebView)
         XCTAssertEqual(attempts.count, 3)
         XCTAssertFalse(childWebView.accessibilityElementsHidden)
-        XCTAssertFalse(
-            accessibilityItems(in: popupController.view).contains { $0.label == expectedTitle },
+        XCTAssertTrue(
+            hosting.view.isHidden,
             "Failure overlay should clear after retry commits."
         )
+    }
+
+    @MainActor
+    func testPopupLoadFailureViewAccessibilitySpacingAndLargeText() async throws {
+        // Pure SwiftUI view check with no WKWebView alive while accessibility
+        // automation is toggled on and off.
+        let restoreAutomation = try enableAccessibilityAutomation()
+        defer { restoreAutomation() }
+
+        let forbiddenBody = String(localized: "browser.error.body")
+        let defaultHost = UIHostingController(
+            rootView: PopupLoadFailureView(
+                targetName: "alice-app.avibe.bot",
+                canRetry: true,
+                retry: {}
+            )
+            .environment(\.locale, Locale(identifier: "en"))
+        )
+        let defaultWindow = try await makeHomeIndicatorWindow(rootViewController: defaultHost)
+        defer {
+            defaultWindow.rootViewController = nil
+            defaultWindow.isHidden = true
+        }
+        var titleElement: NSObject?
+        var retryElement: NSObject?
+        try await waitUntil("PopupLoadFailureView renders default title and Retry") {
+            defaultHost.view.layoutIfNeeded()
+            let items = self.accessibilityItems(in: defaultHost.view)
+            titleElement = items.first { $0.label == "Couldn't open alice-app.avibe.bot" }?.object
+            retryElement = items.first { $0.label == "Try Again" }?.object
+            return titleElement != nil && retryElement != nil
+        }
+        let shownLabels = accessibilityItems(in: defaultHost.view).map(\.label)
+        XCTAssertFalse(
+            shownLabels.contains(forbiddenBody),
+            "Popup failure view must not show connection error copy: \(shownLabels)"
+        )
+        let titleControl = try XCTUnwrap(titleElement)
+        let retryButtonForSpacing = try XCTUnwrap(retryElement)
+        XCTAssertTrue(
+            retryButtonForSpacing.accessibilityTraits.contains(.button),
+            "Retry control must expose the .button VoiceOver trait."
+        )
+        let titleToRetryGap = retryButtonForSpacing.accessibilityFrame.minY
+            - titleControl.accessibilityFrame.maxY
+        print(String(format: "[SPACING] popup_title_to_retry_pt=%.1f", titleToRetryGap))
+        XCTAssertGreaterThanOrEqual(
+            titleToRetryGap,
+            15.0,
+            "Expected ~16 pt between title and Try Again (got \(titleToRetryGap) pt)."
+        )
+        XCTAssertLessThanOrEqual(
+            titleToRetryGap,
+            26.0,
+            "Unexpectedly large gap between title and Try Again (got \(titleToRetryGap) pt)."
+        )
+        defaultWindow.rootViewController = nil
+        defaultWindow.isHidden = true
 
         // Verify both languages and Large Text (Dynamic Type) layout & reachability.
         for (language, wantTitle, wantRetry) in [
@@ -6845,6 +6860,7 @@ extension NavigationPolicyTests {
             popupController.view.subviews.compactMap { $0 as? WKWebView }.first
         )
         try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup presentation settled") { !nav.isBeingPresented }
 
         // Type into a field on the committed page.
         _ = try await childWebView.evaluateJavaScript(
@@ -7179,6 +7195,7 @@ extension NavigationPolicyTests {
         }
         let lowerWV = try XCTUnwrap(lowerWebView)
         try await waitForTitle("Lower Popup", in: lowerWV)
+        try await waitUntil("Lower popup presentation settled") { !nav1.isBeingPresented }
         _ = try await lowerWV.evaluateJavaScript(
             "document.querySelector('#lower-input').value = 'still alive'"
         )
@@ -7205,7 +7222,7 @@ extension NavigationPolicyTests {
             return true
         }
         try await waitForTitle("Upper Popup", in: try XCTUnwrap(upperWebView))
-        try await Task.sleep(for: .milliseconds(500))
+        try await waitUntil("Upper popup presentation settled") { !nav2.isBeingPresented }
 
         // Tap Done on the upper popup: upper goes away, lower stays standing and usable.
         let upperDone = try XCTUnwrap(upperController.navigationItem.leftBarButtonItem)
@@ -7230,9 +7247,6 @@ extension NavigationPolicyTests {
 
     @MainActor
     func testClosingPopupDuringRetryIgnoresLateResponse() async throws {
-        let restoreAutomation = try enableAccessibilityAutomation()
-        defer { restoreAutomation() }
-
         let attempts = LockedCounter()
         let retryRequestArrived = FixtureEvent(description: "retry request reached server before headers")
         let releaseRetry = DispatchSemaphore(value: 0)
@@ -7296,17 +7310,22 @@ extension NavigationPolicyTests {
         }
         let nav = try XCTUnwrap(popupNavigation)
         let popupController = try XCTUnwrap(nav.topViewController)
-        let expectedRetry = String(localized: "browser.error.retry")
-        var retryElement: NSObject?
-        try await waitUntil("Popup shows Retry") {
-            popupController.view.layoutIfNeeded()
-            retryElement = self.accessibilityItems(in: popupController.view)
-                .first { $0.label == expectedRetry }?.object
-            return retryElement != nil
+        var failureHosting: UIHostingController<PopupLoadFailureView>?
+        try await waitUntil("Popup shows failure view with Retry") {
+            guard let hosting = popupController.children
+                .compactMap({ $0 as? UIHostingController<PopupLoadFailureView> })
+                .first,
+                !hosting.view.isHidden,
+                hosting.rootView.canRetry
+            else {
+                return false
+            }
+            failureHosting = hosting
+            return true
         }
 
         // Start retry; server holds before headers while we close the popup.
-        XCTAssertTrue(try XCTUnwrap(retryElement).accessibilityActivate())
+        try XCTUnwrap(failureHosting).rootView.retry()
         await fulfillment(of: [retryRequestArrived.expectation], timeout: 15)
 
         try await waitUntil("Popup presentation settled before dismiss") { !nav.isBeingPresented }
