@@ -1031,21 +1031,24 @@ def test_a_late_failure_of_one_letter_leaves_the_next_one_owed(harness):
     assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 2 has no answer."
 
 
-def test_one_notice_settles_the_whole_batch_also_before_the_second_run_is_looked_at(harness):
+@pytest.mark.parametrize(("outcome", "second", "state"), [("canceled", "canceled", "answered"), ("failed", "running", "open")])
+def test_one_notice_settles_what_ended_with_its_turn_also_before_the_second_run_is_looked_at(harness, outcome, second, state):
+    """A stopped Turn ends both letters. Of a failed one the second goes on in a new Turn, so its answer is still owed."""
     h = harness
     runs = [_send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"}) for _ in range(2)]
     turn = _accept(h, *runs, finish=False)
-    evidence = {"settles_run": True, "result_text": "", "terminal_error": "It broke"}
+    evidence = {"settles_run": True, "result_text": "", "terminal_error": "It broke" if outcome == "failed" else None}
     with h.engine.begin() as conn:
-        deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
+        deliveries.terminalize_turn(conn, turn, outcome=outcome, settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
     h.service.settle_agent_runs_from_terminal_turn(
-        [run.id for run in runs], turn_id=turn, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
+        [run.id for run in runs], turn_id=turn, outcome=outcome, settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
     [first] = [run for run in h.requests.list_pending_callbacks() if run["id"] == runs[0].id]
     assert asyncio.run(h.service._process_run_callback(first))
     from core.scheduled_tasks import TaskExecutionRequest
     _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(h.requests.get_run(runs[0].id)["callback_run_id"])))
-    assert not h.requests.get_run(runs[1].id)["callback_run_id"]
-    assert (_pair(h)["run_id"], _pair(h)["state"]) == (runs[1].id, "answered")
+    waiting = h.requests.get_run(runs[1].id)
+    assert (waiting["status"], waiting["callback_run_id"]) == (second, None)
+    assert (_pair(h)["run_id"], _pair(h)["state"]) == (runs[1].id, state)
 
 
 def test_the_notice_reads_in_the_language_of_the_page(harness):
