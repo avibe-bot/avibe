@@ -117,6 +117,7 @@ const designFrames = frames([
     status: 'shipped',
     route: '/',
     fixtures: homeFixtures,
+    wait: 150,
     render: () => <DesktopScreen page={<Workbench />} />,
   },
   {
