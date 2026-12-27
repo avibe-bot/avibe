@@ -159,6 +159,13 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     assert 'Nobody reads' not in repr(published)
 
 
+def test_the_look_for_an_answer_on_a_page_goes_by_the_page(engine):  # noqa: F811
+    with engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + closing_slip.PAGE_ANSWER, dict(pages='["a", "b"]', begun='2026'))]
+    assert any('ix_show_session_events_session_created (session_id=? AND created_at>?)' in step for step in plan), plan
+    assert not any('SCAN e' in step or 'TEMP' in step for step in plan), plan
+
+
 async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_path, monkeypatch):  # noqa: F811
     """A prompt still cached from before asks for no slip, and every silent Turn would end in prose."""
     monkeypatch.setattr(speaking_texts, 'asks_for_a_slip', lambda system: False)
