@@ -117,7 +117,29 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert not told and end(engine, tid)
 
 
-def test_a_fork_is_told_what_its_source_was_not(chat):
+@pytest.mark.parametrize('how', ['refused', 'stopped'])
+@pytest.mark.asyncio
+async def test_a_turn_that_never_began_does_not_take_the_news_along(chat, how):
+    from storage import messages_service
+
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
+    send(owner, sid, 'One', key='one')
+    lost = start(engine, [wakes[-1]], 'turn_lost')
+    with engine.begin() as conn:
+        assert turn_speech.marked(conn, lost)
+        store.terminalize_turn(conn, lost, outcome='not_written' if how == 'refused' else 'canceled', settled_by='test', evidence_kind='test', evidence={})
+    for key, told in (('two', True), ('three', False)):
+        send(owner, sid, key, key=key)
+        tid = await begin(engine, wakes[-1], f'turn_{key}')
+        with engine.connect() as conn:
+            assert turn_speech.first_input(conn, store.get_delivery(conn, wakes[-1]['id'])['message_id']) is told
+        assert end(engine, tid)
+
+
+@pytest.mark.asyncio
+async def test_a_fork_is_told_what_its_source_was_not(chat):
     import json
 
     from storage import messages_service
@@ -143,7 +165,7 @@ def test_a_fork_is_told_what_its_source_was_not(chat):
     early = fork('sesfork1', sid, '2000-01-01T00:00:00Z')
     assert pending(early) and pending(fork('sesfork2', early, '2026-12-27T00:00:00Z'))
     send(owner, sid, 'Now by send')
-    start(engine, wakes)
+    await begin(engine, wakes[-1])
     # What the source heard before the fork left it, the fork has heard too.
     assert pending(early) and pending(fork('sesfork3', sid, '2099-01-01T00:00:00Z')) is None
 

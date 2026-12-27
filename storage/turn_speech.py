@@ -88,13 +88,13 @@ def in_web_chat(conn, session_id) -> bool:
 
 def _learnt_the_old_way(conn, session_id) -> bool:
     """Whether its memory holds final messages that were shown and no word yet that this has changed. Told once for good:
-    the first marked Turn says it, and a fork remembers what its source was told before it left."""
+    the first marked Turn that began says it, and a fork remembers what its source was told before it left."""
     from storage.agent_transcript import fork_link
 
     t, s = session_turns.c, agent_sessions.c
     shown, until = False, None
     for _ in range(20):  # A fork of a fork of a fork.
-        turns = select(t.id).where(t.session_id == session_id, func.json_extract(t.terminal_evidence_json, '$.speaks_by_send') == 1)
+        turns = select(t.id).where(t.session_id == session_id, t.start_receipt_outcome == 'accepted', func.json_extract(t.terminal_evidence_json, '$.speaks_by_send') == 1)
         if conn.scalar((turns if until is None else turns.where(t.created_at < until)).order_by(t.created_at.desc()).limit(1)):
             return False
         shown = shown or _showed_finals(conn, session_id)
