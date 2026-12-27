@@ -161,6 +161,11 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
     send(owner, elsewhere, 'About something else', key='one')
     send(owner, here, 'Yes', key='two')
     assert answered(wakes[0]['id']) == [] and answered(wakes[1]['id']) == ['room']
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-26T23:59:00Z' WHERE id = ?", (wakes[1]['id'],))
+    assert answered(wakes[1]['id']) == []  # He had said that before he was asked.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:01:00Z' WHERE id = ?", (wakes[1]['id'],))
     for number, found in ((other, []), (mine, ['letter'])):
         delivery = wakes[0]['id'] if number == other else wakes[1]['id']
         _letter(engine, 'sesk8m4q2p7x', SID, answers=number, delivery=delivery)
@@ -274,6 +279,7 @@ def test_the_answer_is_found_from_the_input_on(write):
     with write.engine.connect() as conn:
         steps = [row[3] for statement, parameters in seen if statement.startswith(('SELECT', 'UPDATE')) for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
     assert steps and not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d ', 'SCAN w ', 'SCAN json_each'))], steps
+    assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
 
 
 @pytest.mark.parametrize('state', ['queued', 'claimed', 'accepted'])

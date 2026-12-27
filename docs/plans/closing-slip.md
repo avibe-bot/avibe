@@ -16,9 +16,9 @@ for the slip: a prompt still in the cache can be older than the setting, and the
 ## Reading
 
 `core/closing_slip.py` parts every text of such a Turn into its slip and its words, before anybody is shown it: also
-the text beside a tool call and one that broke off. A slip opens with one of its own keys, wherever it stands; an object
-that opens with another key is an answer. A fence is allowed. A slip that was cut off is neither shown nor taken. One
-that is no valid JSON is not shown, eats no words behind it, and the next input says so. The time to read a text grows
+the text beside a tool call and one that broke off. A slip opens with one of its own keys. An object that
+opens with another key, or a list, is an answer with all that stands in it. A fence is allowed. A slip that was cut off or is no valid JSON is neither
+shown nor taken, and the next input says so. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
 are taken when the Turn ends: the plans first, then the rest with the mark that it was done, in one transaction. A
 process that dies in between sets the same plans again by name, and nothing twice.
@@ -32,7 +32,7 @@ was accepted, not what was tried. A silent Turn, and one that ends with a slip a
 the person of this Turn spoke last.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
-wait for a quota. Each request that has only the line to answer is asked once (`Agent.closed`). The answer in which the
+wait for a quota. The loop asks each request once that has only the line to answer (`Agent.closed`). The answer in which the
 words stood is then the Turn's final (`committed_final`), so a restart ends the Turn there without a request, also when
 somebody had pressed Stop.
 
@@ -47,10 +47,12 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 
 - Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
   `after` takes that one away.
-- `after` names a message this Session sent. The input that brings its answer takes the plan over, in one statement that
-  the clock can win or lose but never share: the plan's words stand before the answer, and stay with that input when a
-  restart reads it again. Without a time of its own a plan comes back after seven days, and its header says `no answer
-  came`.
+- `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
+  says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
+  in which a Turn accepts it ends the Task and binds the words to that input, which still has them when a restart reads
+  it again. A steer that is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way
+  the clock waits. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
+- A plan carries the Turn that wrote it: one that ends again after a restart sets nothing twice.
 - A plan from the Turn of somebody with less rights than the owner is not told in another person's Turn. When its answer
   comes, it comes too, as its own Task with its own rights (`the answer came`).
 - A machine that slept through the time of a plan runs it late, unlike other one-time Tasks.
