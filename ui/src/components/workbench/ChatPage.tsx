@@ -404,7 +404,7 @@ export const ChatPage: React.FC = () => {
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
   const mainChat = isBotSessionId(sessionId);
-  useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
+  const pendingStoreVersion = useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
   const isPendingCreate = isPendingTopicId(sessionId);
   const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
   const pendingPartner = pendingTopic?.partner ? botForHandle(pendingTopic.partner) ?? null : null;
@@ -535,7 +535,10 @@ export const ChatPage: React.FC = () => {
     pendingPartner,
     pendingPartnerRoute.agent,
     pendingPartnerRoute.session,
+    pendingStoreVersion,
     pendingTopic,
+    pendingTopic?.pendingMeta,
+    pendingTopic?.pendingRoute,
     sessionId,
   ]);
   const session = isPendingCreate ? optimisticPendingSession : (loadedSession ?? adoptedOnRender);
@@ -3083,7 +3086,18 @@ export const ChatPage: React.FC = () => {
     if (sessionIdRef.current === sessionId) {
       navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
     }
-  }, [api, isPendingCreate, navigate, pendingTopic, sessionId]);
+  }, [
+    api,
+    isPendingCreate,
+    navigate,
+    pendingStoreVersion,
+    pendingTopic,
+    pendingTopic?.adopted,
+    pendingTopic?.sending,
+    pendingTopic?.session,
+    pendingTopic?.status,
+    sessionId,
+  ]);
 
   // Hand off a phone keyboard raised inside the `+` tap directly to the chat Composer.
   useEffect(() => {

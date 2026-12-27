@@ -16,8 +16,34 @@
 import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, WorkbenchSessionUpdate } from '@/context/ApiContext';
 import { ApiError } from '@/lib/apiClient/errors';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
+import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 
 export const PENDING_TOPIC_PREFIX = '__new_';
+const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
+const LEGACY_ADDRESSEE_MARK = '::with:';
+
+/**
+ * One-time migration for unsent drafts left in sessionStorage by the retired NewTopicPage
+ * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`). Reads and clears the matching
+ * legacy entry so a tab reload or `+` tap carries the user's words into the new topic.
+ */
+export function takeLegacyNewTopicDraft(partner: string | null, projectId: string | null): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
+    const principal = getLocalSnapshotPrincipal() ?? '__anon__';
+    const scope = who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
+    const key = `${LEGACY_DRAFT_KEY_PREFIX}${scope}`;
+    const saved = window.sessionStorage.getItem(key);
+    if (typeof saved === 'string' && saved.length > 0) {
+      window.sessionStorage.removeItem(key);
+      return saved;
+    }
+  } catch {
+    // Restricted storage environments carry no legacy draft to migrate.
+  }
+  return null;
+}
 
 export type PendingTopicStatus = 'creating' | 'resolved' | 'failed';
 
@@ -267,7 +293,8 @@ export function startPendingTopicCreate({
   partnerGoneError = null,
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
-  const seededDraft = initialDraft && initialDraft.length > 0 ? initialDraft : null;
+  const migratedDraft = initialDraft && initialDraft.length > 0 ? initialDraft : takeLegacyNewTopicDraft(partner, projectId);
+  const seededDraft = migratedDraft && migratedDraft.length > 0 ? migratedDraft : null;
   const entry: PendingTopicEntry = {
     id,
     partner,

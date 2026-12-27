@@ -232,6 +232,21 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     expect(composerKeyForSession('ses_retried')).toBe(entry.id);
   });
 
+  it('migrates legacy NewTopicPage sessionStorage drafts into the new topic and clears the old key', async () => {
+    setLocalSnapshotPrincipal('local');
+    const legacyKey = 'avibe:new-topic-draft:v1:local::with:main@proj_legacy';
+    window.sessionStorage.setItem(legacyKey, 'unsent words before upgrade');
+    const createSession = vi.fn(async () => makeSession('top_migrated', { project_id: 'proj_legacy' }));
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const entry = startPendingTopicCreate({ api, partner: 'main', projectId: 'proj_legacy' });
+    expect(entry.initialDraft).toBe('unsent words before upgrade');
+    expect(entry.draftText).toBe('unsent words before upgrade');
+    expect(window.sessionStorage.getItem(legacyKey)).toBeNull();
+    await entry.promise;
+  });
+
   it('redirects legacy /topics/new links into immediate /chat/<pending> creation, or / when disabled', async () => {
     const createSession = vi.fn(async () => makeSession('top_from_link'));
     const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
