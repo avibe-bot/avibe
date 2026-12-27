@@ -102,7 +102,8 @@ def plain(text):
     def named(found):
         return names.setdefault(found[0], f"<id{len(names)}>")
     text = re.sub(r'("client_message_id\\?": ?\\?")[0-9a-f]{16}', r"\1RANDOM", text)
-    text = re.sub(r'(_at\\?": ?)\d{10}(?:\.\d+)?', r"\1CLOCK", text)
+    # What was measured by a clock, by the names of these fields: nothing else is taken out.
+    text = re.sub(r'(_(?:at|ms|us|s)\\?": ?)-?\d+(?:\.\d+)?(?:e-?\d+)?', r"\1CLOCK", text)
     text = text.replace(str(WORK), "WORK").replace(str(NEW), "VENV")
     text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\b[a-z]{2,8}_[0-9a-f]{10,40}\b|\bsha256:[0-9a-f]{64}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z| ?UTC[+-]\d\d:\d\d|[+-]\d\d:\d\d)?", "TIME", text)
