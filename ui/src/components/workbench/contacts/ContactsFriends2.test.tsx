@@ -736,7 +736,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     });
     wireServers(friendsServer, createFakePartnerMailboxServer(MAILBOX));
     renderContacts({ isDesktop: false });
-    fireEvent.click(await screen.findByRole('button', { name: /邮件\s*3/ }));
+    fireEvent.click(await screen.findByRole('button', { name: '邮件' }));
     await waitFor(() => expect(document.querySelectorAll('[data-letter]')).toHaveLength(3));
     fireEvent.click(document.querySelector('[data-letters-tab="strangers"]')!);
     await waitFor(() => expect(document.querySelectorAll('[data-letter]')).toHaveLength(3));

@@ -18,6 +18,7 @@ import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
@@ -27,6 +28,7 @@ import { PartnerMailbox } from '../letters/PartnerMailbox';
 import { useFriends } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
 import { useHasOpenMailbox, useQuietMail } from '../letters/useQuietMail';
+import { newTopicPath } from '../topics/newTopicPath';
 import { AddFriendDialog } from './AddFriendDialog';
 import { BlockedCardView } from './BlockedCardView';
 import {
@@ -153,6 +155,7 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
+  const topicsEnabled = useTopicListEnabled();
   const canManage = capabilities.can_manage_instance === true;
   const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
   const canReadBots = capabilities.can_read_instance === true || canManage;
@@ -733,15 +736,10 @@ export function ContactsPage({
   // Null until it has: nothing is claimed about who may write before that.
   const strangersWrite = strangersState.loaded ? lettersEnabled && strangersState.available : null;
   // 「邮件」 is there once any partner has an open mailbox, or a letter lies in one of the two boxes.
-  const mailRow =
+  const mailShown =
     lettersEnabled &&
-    ((openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen) || quietState.count > 0 || strangersState.count > 0)
-      ? {
-          // Whom he does not know yet is the one number that waits for him here. Junk never does.
-          value: strangersState.count > 0 ? String(strangersState.count) : undefined,
-          onOpen: () => openMail({}, '[data-contacts-door="mail"]'),
-        }
-      : null;
+    ((openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen) || quietState.count > 0 || strangersState.count > 0);
+  const mailRow = mailShown ? { onOpen: () => openMail({}, '[data-contacts-door="mail"]') } : null;
 
   const requestsRow =
     lettersEnabled && waitingRequestsCount !== null && waitingRequestsCount > 0
@@ -913,6 +911,12 @@ export function ContactsPage({
         emailSlot={emailSlot}
         renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
+        onOpenAllLetters={
+          mailShown && (partnerDealings.length > 0 || activeCardEntry?.card.addresses?.length)
+            ? () => openMail({ bot: effectiveHandle }, undefined, { fromPartner: true })
+            : undefined
+        }
+        newTopicHref={topicsEnabled && capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
         onSelectDealingFriend={(friendId) =>
           openMail({ card: friendId, bot: effectiveHandle }, undefined, { fromPartner: true })
         }
@@ -974,6 +978,7 @@ export function ContactsPage({
           resolveBotName={resolveBotName}
           botForHandle={botForHandle}
           onOpenLetters={(bot) => openMail({ card: targetId, bot })}
+          onOpenAllLetters={() => openMail({ card: targetId })}
           onEditFriend={friendsState.editFriend}
           onRemoveFriend={handleRemoveFriend}
           onBlockFriend={friendsState.blockFriend}
