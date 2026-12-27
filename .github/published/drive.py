@@ -22,9 +22,31 @@ ORIGIN = 'http://127.0.0.1:5123'
 WHEELS = {n: next(ROOT.glob(f'avibe_os-3.2.15rc{n}*-py3-none-any.whl')) for n in (29, 30)}
 
 
-def runtime_ref(n):
+TRIAL = '+trial' in WHEELS[30].name
+RUNTIME = ROOT / 'state/runtime/show-runtime'
+
+
+def manifest(n):
     with zipfile.ZipFile(WHEELS[n]) as z:
-        return json.loads(z.read('vibe/show_runtime_manifest.json'))['runtime_version']
+        return json.loads(z.read('vibe/show_runtime_manifest.json'))
+
+
+def runtime_ref(n):
+    return manifest(n)['runtime_version']
+
+
+def verify_package(n, args):
+    entry = manifest(n)['archives'][TARGET]
+    file = RUNTIME / 'downloads' / (entry['sha256'] + '.tgz')
+    assert file.stat().st_size == entry['size']
+    actual = hashlib.sha256(file.read_bytes()).hexdigest()
+    assert actual == entry['sha256']
+    base = RUNTIME / 'versions' / runtime_ref(n) / TARGET
+    records = [p for p in base.glob('*/.vibe-show-runtime.json')
+               if any(p.parent in Path(arg).parents for arg in args)]
+    record, = records
+    assert json.loads(record.read_text(encoding='utf-8'))['archive_sha256'] == actual
+    print('verified running package', TARGET, 'rc', n, 'sha256', actual)
 
 
 def processes(n, previous):
@@ -44,6 +66,7 @@ def processes(n, previous):
         assert gone
     server, = current
     assert any(runtime_ref(n) in arg for arg in server.cmdline())
+    verify_package(n, server.cmdline())
     return server
 
 
@@ -53,6 +76,10 @@ def prepare():
             data = json.loads(z.read('vibe/show_runtime_manifest.json'))
         entry = data['archives'][TARGET]
         assert entry['url'].startswith('https://github.com/avibe-bot/avibe/releases/download/')
+        if not TRIAL:
+            assert entry['url'] == (f'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc{n}/'
+                                    f'vibe-show-runtime-node-{TARGET}.tgz')
+            continue
         file = ROOT / 'bundles' / (entry['sha256'] + '.tgz')
         if not file.exists():
             subprocess.run(['curl', '-fsSL', '--retry', '2', '-o', str(file), entry['url']], check=True)
@@ -105,11 +132,12 @@ def ready(n, old):
 
 
 def install(n, old):
-    dest = ROOT / 'state/runtime/show-runtime/downloads'
-    dest.mkdir(parents=True, exist_ok=True)
-    for bundle in (ROOT / 'bundles').glob('*.tgz'):
-        if not (dest / bundle.name).exists():
-            shutil.copyfile(bundle, dest / bundle.name)
+    if TRIAL:
+        dest = RUNTIME / 'downloads'
+        dest.mkdir(parents=True, exist_ok=True)
+        for bundle in (ROOT / 'bundles').glob('*.tgz'):
+            if not (dest / bundle.name).exists():
+                shutil.copyfile(bundle, dest / bundle.name)
     if old:
         launcher = CLI
         if os.name == 'nt':
@@ -127,8 +155,12 @@ def install(n, old):
 def check():
     assert ROOT == Path(__file__).parent and Path(sys.prefix).resolve() == ROOT / 'env' and Path.home() == ROOT / 'home'
     assert (ROOT / 'isolated').is_file() and not os.getenv('GH_TOKEN') and not os.getenv('GITHUB_TOKEN')
+    if not TRIAL:
+        assert not RUNTIME.exists() and not os.getenv('VIBE_SHOW_RUNTIME_OFFLINE')
+        assert not any((ROOT / 'bundles').iterdir())
+        print('empty native cache; service downloads enabled')
     if sys.platform == 'linux':
-        assert os.getuid() and socket.if_nameindex() == [(1, 'lo')]
+        assert os.getuid() and (not TRIAL or socket.if_nameindex() == [(1, 'lo')])
     assert runtime_ref(29) != runtime_ref(30)
     from config import paths
     from config.v2_config import V2Config

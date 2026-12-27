@@ -7,7 +7,7 @@ permissions:
   actions: read
 env:
   SOURCE_REVISION: e8406fdde1b97a74ce5a4061f15e6b8389b0d217
-  TARGET_DIGEST: trial
+  TARGET_DIGEST: a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a
 jobs:
   pages:
     strategy:

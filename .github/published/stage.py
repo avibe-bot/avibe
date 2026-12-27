@@ -116,9 +116,12 @@ def check():
                VIBE_MODEL_HUB_ENABLED='1', PLAYWRIGHT_BROWSERS_PATH=str(TMP / 'browsers'))
     for dep in ('SHOW_RUNTIME', 'TMUX', 'GIT', 'RIPGREP', 'VOICE_CODEC', 'CLOUDFLARED', 'MODEL_HUB_ENGINE'):
         env['VIBE_' + dep + '_OFFLINE'] = '1'
+    if DIGEST != 'trial':
+        # Let the installed service retrieve its own native archive from the wheel's release URL.
+        del env['VIBE_SHOW_RUNTIME_OFFLINE']
     args = [python, '-X', 'utf8', '-uB', script, 'check', REPO, TARGET]
     with (root / 'probe.log').open('wb') as errors:
-        if sys.platform == 'linux':
+        if sys.platform == 'linux' and DIGEST == 'trial':
             run('bash', REPO / 'scripts/ci_loopback_only.sh', '/usr/bin/env', '-i',
                 *(f'{k}={v}' for k, v in env.items()), *args, cwd=root, stderr=errors)
         else:
