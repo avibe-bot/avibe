@@ -504,11 +504,11 @@ def test_resolve_room_inputs_live_and_after_acceptance_recovery_and_consume_stam
         monkeypatch.setattr(room_numbers, "number_for", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("locked")))
         first_try = asyncio.run(store.consume_input(bot.session_id, "mmsg_retry", pre_msg))
         first_text = [b.text for b in first_try.message.content if isinstance(b, TextBlock)][1]
-        assert first_text.splitlines()[0] == "[Topic product]"
+        assert first_text.startswith("[Topic product, 20")
         monkeypatch.setattr(room_numbers, "number_for", real_number_for)
         second_try = asyncio.run(store.consume_input(bot.session_id, "mmsg_retry", pre_msg))
         assert second_try.context_seq == first_try.context_seq
-        assert [b.text for b in second_try.message.content if isinstance(b, TextBlock)][1].splitlines()[0] == "[Topic product]"
+        assert [b.text for b in second_try.message.content if isinstance(b, TextBlock)][1].startswith("[Topic product, 20")
 
         # SW first_input hook: prepends SPEAKING_TRANSITION_LINE as line 1 on ALL input kinds (incl. harness) + idempotent replay!
         _patch_first_input(monkeypatch, lambda _conn, mid: mid == "hmsg_first")
@@ -726,7 +726,7 @@ def test_ordinary_input_lines_word_for_word(include_time, include_user):
     time = ["2026-12-23 02:00 UTC+08:00"] if include_time else []
 
     def line(*facts):
-        return [f"[{'Now: ' if include_time else ''}{', '.join([*time, *facts])}]"] if time or facts else []
+        return [f"[{'Now' if include_time else 'Input'}: {', '.join([*time, *facts])}]"] if time or facts else []
 
     owner = AgentInputMetadata(user_id="local", user_name="Owner", workbench_owner=True, source="web")
     assert owner.render("hello", config, now=now) == "\n".join([*line("web"), "hello"])

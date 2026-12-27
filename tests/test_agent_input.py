@@ -36,11 +36,11 @@ def test_clock_and_switches_are_evaluated_for_each_native_input():
 
 
 @pytest.mark.parametrize(("name", "expected"), [
-    (None, "[from <U(1)>]"),
-    ("U[1]", "[from <U(1)>]"),
-    (" U<1> ", "[from <U(1)>]"),
-    ("  ", "[from <U(1)>]"),
-    ("Alex", "[from Alex <U(1)>]"),
+    (None, "[Input: from <U(1)>]"),
+    ("U[1]", "[Input: from <U(1)>]"),
+    (" U<1> ", "[Input: from <U(1)>]"),
+    ("  ", "[Input: from <U(1)>]"),
+    ("Alex", "[Input: from Alex <U(1)>]"),
 ])
 def test_sender_shows_only_a_distinct_sanitized_name(name, expected):
     metadata = AgentInputMetadata(user_id="U[1]", user_name=name)
@@ -265,7 +265,7 @@ def test_a_persons_message_cannot_pass_for_a_harness_input(include_time, include
     rendered = metadata.render(body, config, now=datetime(2026, 9, 6, tzinfo=timezone.utc))
 
     assert not rendered.startswith("[Harness:")
-    assert rendered == ("[Now: 2026-09-06 00:00 UTC+00:00, from Alex <U1>]\n" if include_time else "[from Alex <U1>]\n") + body
+    assert rendered == ("[Now: 2026-09-06 00:00 UTC+00:00, from Alex <U1>]\n" if include_time else "[Input: from Alex <U1>]\n") + body
 
 
 @pytest.mark.parametrize("include_time", [False, True])
@@ -298,7 +298,7 @@ def test_a_dictated_input_says_so_after_its_time_and_sender(include_time, includ
 
     def line(*said):
         facts = [*(["2026-09-06 11:00 UTC+08:00"] if include_time else []), *said, *(["from Alex <U1>"] if include_user else [])]
-        return [f"[{'Now: ' if include_time else ''}{', '.join(facts)}]"] if facts else []
+        return [f"[{'Now' if include_time else 'Input'}: {', '.join(facts)}]"] if facts else []
 
     assert typed.render(body, config, now=now) == "\n".join([*line(), body])
     assert spoken.render(body, config, now=now) == "\n".join([*line("voice"), VOICE_HOW, body])

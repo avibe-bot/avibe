@@ -542,7 +542,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Next, written by you"
     r"|Topic "
     r"|Quotes "
-    r"|Now: "
+    r"|Now: |Input: "
     r"|Source: "
     r"|No reply needed\."
     r"|(?:voice|unread|late|no reply needed): "
@@ -786,7 +786,7 @@ class AgentInputMetadata:
             if self.im_origin:
                 lines.append(f"[{', '.join((_im_label(self.im_origin, show_sender=show_sender), *facts))}]")
             elif facts:
-                lines.append(f"[Now: {', '.join(facts)}]" if with_time else f"[{', '.join(facts)}]")
+                lines.append(f"[{'Now' if with_time else 'Input'}: {', '.join(facts)}]")
         if unread:
             how.append(UNREAD_HOW)
         lines.extend(own)

@@ -930,9 +930,9 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
         "spoken one\nspoken two", "typed three\ntyped four", "spoken five",
     ]
     assert rendered_inputs == [
-        f"[Alice<remote:alice>]\n{VOICE_HOW}\n[Source: unknown]\nspoken one\nspoken two",
-        "[Alice<remote:alice>]\n[Source: unknown]\ntyped three\ntyped four",
-        f"[Alice<remote:alice>]\n{VOICE_HOW}\n[Source: unknown]\nspoken five",
+        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
+        "[Input: from Alice <remote:alice>]\ntyped three\ntyped four",
+        f"[Input: voice, from Alice <remote:alice>]\n{VOICE_HOW}\nspoken five",
     ]
 
     with engine.connect() as conn:
@@ -11919,7 +11919,7 @@ def test_queue_preserves_each_inputs_terminal_at_the_consumer(managers):
         manager.on_native_start(context, backend="codex", runtime_key=f"runtime-key-{previous}",
                                 runtime_turn_id=f"runtime-{previous}")
     assert seen == [
-        "[Source: mac_app; surface=main]\nfrom main",
-        "[Source: mac_app; surface=mini]\nfrom mini",
-        "[Source: iphone_app; surface=main]\nfrom phone",
+        "[Input: mac_app]\nfrom main",
+        "[Input: mac_app, surface=mini]\nfrom mini",
+        "[Input: iphone_app]\nfrom phone",
     ]
