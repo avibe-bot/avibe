@@ -11,6 +11,7 @@ import secrets
 import shutil
 import stat
 import struct
+import sys
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -79,6 +80,14 @@ class EngineStateError(RuntimeError):
 
 class EngineCredentialHelperUnavailableError(EngineStateError):
     """The local credential custody helper (avault) is temporarily unavailable."""
+
+
+class EngineCredentialStorageError(EngineCredentialHelperUnavailableError):
+    """A Model Hub API key could not be sealed into local credential custody."""
+
+    def __init__(self, reason: str, message: str = "unable to seal API key credential") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class EngineStateContentError(EngineStateError):
@@ -394,12 +403,35 @@ class EngineStateStore:
         return self._envelope_dir() / f"{ref}.api_key.{generation}.envelope.json"
 
     @staticmethod
+    def _seal_failure_reason(exc: Exception) -> str:
+        reason = system_secrets._error_code(exc)
+        if reason == "keychain_authorization_required":
+            return "avault_authorization_required"
+        if reason in ("outside_gui_session", "stale_login_session"):
+            return reason
+        from vibe import api
+
+        if (
+            sys.platform == "darwin"
+            and isinstance(exc, api.AvaultError)
+            and not isinstance(exc, api.AvaultPreHandoffError)
+        ):
+            return "keychain_storage_unavailable"
+        return "credential_storage_unavailable"
+
+    @staticmethod
     def _prepare_api_key(ref: str, value: str) -> dict:
         key = _source_key(ref)
         try:
             return system_secrets._verify(key, value.encode("utf-8"))
-        except Exception:
-            raise EngineStateError("unable to seal API key credential") from None
+        except Exception as exc:
+            reason = EngineStateStore._seal_failure_reason(exc)
+            detail = str(exc).replace(value, "[redacted]") if value else str(exc)
+            logger.warning(
+                "Model Hub API key credential could not be sealed reason=%s error=%s: %s",
+                reason, type(exc).__name__, detail[:300],
+            )
+            raise EngineCredentialStorageError(reason) from None
 
     def _commit_api_key(self, ref: str, record: dict, envelope: dict | None, commit: Callable[[dict], None]) -> None:
         if envelope is None:

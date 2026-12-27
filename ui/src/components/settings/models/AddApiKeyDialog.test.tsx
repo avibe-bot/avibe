@@ -284,6 +284,26 @@ describe('AddApiKeyDialog · save reconciliation', () => {
     expect(screen.queryByText('This address refused the key. Check or replace it.')).toBeNull();
   });
 
+  it('shows the Keychain storage sentence for an unstorable key at 503 and keeps the form editable', async () => {
+    vi.spyOn(modelsApi, 'createApiKeySource').mockRejectedValue(
+      new ApiCallError(
+        'credential_storage_unavailable',
+        'modelHub.errors.credential_storage_keychain',
+        true, [], [], [], 503,
+      ),
+    );
+    renderDialog();
+    const user = await fillCredentials();
+    await clickConfirm(user);
+    expect(await screen.findByText(
+      "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. "
+      + 'On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.',
+    )).toBeTruthy();
+    expect(screen.queryByText('The provider is not confirmed saved')).toBeNull();
+    expect(screen.queryByText(/Model Hub is not responding/)).toBeNull();
+    expect((screen.getByLabelText(/^API key$/i) as HTMLInputElement).disabled).toBe(false);
+  });
+
   it('keeps the format choice reachable after a refused detection, and saves a picked format', async () => {
     vi.spyOn(modelsApi, 'observeApiKeySource').mockResolvedValue(unrecognisedObservation('rejected'));
     const create = vi.spyOn(modelsApi, 'createApiKeySource').mockResolvedValue({ source, added_to: [], adopted_by: [] });

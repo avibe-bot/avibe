@@ -1314,6 +1314,35 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     detail="modelHub.errors.native_login_in_progress",
                 )
 
+    @staticmethod
+    def _credential_storage_failure(error: Exception) -> ModelHubError:
+        """Name a key that could not be sealed without blaming the engine."""
+        reason = getattr(error, "reason", None)
+        if reason == "avault_authorization_required":
+            return ModelHubError(
+                "avault_authorization_required", status=503,
+                detail="modelHub.errors.avault_authorization_required",
+            )
+        if reason == "outside_gui_session":
+            return ModelHubError(
+                "outside_gui_session", status=503,
+                detail="modelHub.errors.outside_gui_session",
+            )
+        if reason == "stale_login_session":
+            return ModelHubError(
+                "stale_login_session", status=503,
+                detail="modelHub.errors.stale_login_session",
+            )
+        if reason == "keychain_storage_unavailable":
+            return ModelHubError(
+                "credential_storage_unavailable", status=503,
+                detail="modelHub.errors.credential_storage_keychain",
+            )
+        return ModelHubError(
+            "credential_storage_unavailable", status=503,
+            detail="modelHub.errors.credential_storage_unavailable",
+        )
+
     async def _engine_call(self, awaitable):
         try:
             return await awaitable
@@ -1339,6 +1368,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as exc:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(exc, EngineCredentialStorageError):
+                raise self._credential_storage_failure(exc) from None
             # Engine failures may carry upstream context. Never expose or log it.
             raise ModelHubError("engine_down", status=503, local_error_detail=local_error_detail(exc)) from None
 
@@ -1373,6 +1406,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as error:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(error, EngineCredentialStorageError):
+                raise self._credential_storage_failure(error) from None
             from core.backend_restart import NativeMigrationBlockedError
 
             # A native writer refusal is an answered state, not an engine

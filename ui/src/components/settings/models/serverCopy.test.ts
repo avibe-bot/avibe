@@ -12,8 +12,10 @@ import { describe, expect, it } from 'vitest';
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
 import {
+  avaultAuthorizationFailure,
   callbackValueCarriesResult,
   catalogSaveFailureKey,
+  credentialStorageFailureKey,
   modelsDevFillFailureKey,
   NATIVE_LOGIN_IN_PROGRESS_FAILURE,
   NATIVE_SUBSCRIPTION_EXISTS_FAILURE,
@@ -22,6 +24,7 @@ import {
   pasteRejectedKey,
   oauthStartFailureKey,
   serverText,
+  settledCredentialStorageFailure,
   TIER_EDIT_MANAGED_FAILURE,
   tierEditRefusedAsManaged,
 } from './serverCopy';
@@ -352,5 +355,44 @@ describe('pasted OAuth callback value', () => {
         expect(t(lng)(key)).not.toBe(key);
       }
     }
+  });
+});
+
+describe('credential storage failures', () => {
+  it.each(['en', 'zh'] as const)('has both new credential storage sentences in %s', (lng) => {
+    for (const key of ['modelHub.errors.credential_storage_keychain', 'modelHub.errors.credential_storage_unavailable']) {
+      expect(t(lng)(key)).not.toBe(key);
+      expect(t(lng)(key)).not.toBe('');
+    }
+  });
+
+  it('maps server detail keys onto the new sentences and existing session copy', () => {
+    expect(credentialStorageFailureKey('modelHub.errors.credential_storage_keychain'))
+      .toBe('modelHub.errors.credential_storage_keychain');
+    expect(credentialStorageFailureKey('modelHub.errors.credential_storage_unavailable'))
+      .toBe('modelHub.errors.credential_storage_unavailable');
+    expect(credentialStorageFailureKey('modelHub.errors.outside_gui_session')).toBe('errors.outside_gui_session');
+    expect(credentialStorageFailureKey('modelHub.errors.stale_login_session')).toBe('errors.stale_login_session');
+    expect(credentialStorageFailureKey('modelHub.errors.engine_down')).toBeNull();
+  });
+
+  it('routes one-time Keychain approval to the existing authorization sentence and action', () => {
+    expect(avaultAuthorizationFailure('modelHub.errors.avault_authorization_required')).toBe(true);
+    expect(avaultAuthorizationFailure('modelHub.errors.credential_storage_keychain')).toBe(false);
+  });
+
+  it('treats a named credential storage refusal as settled even at 503', () => {
+    expect(settledCredentialStorageFailure({
+      serverNamed: true,
+      code: 'credential_storage_unavailable',
+      detail: 'modelHub.errors.credential_storage_keychain',
+    })).toBe(true);
+    expect(settledCredentialStorageFailure({
+      serverNamed: true,
+      code: 'avault_authorization_required',
+      detail: 'modelHub.errors.avault_authorization_required',
+    })).toBe(true);
+    expect(settledCredentialStorageFailure({ serverNamed: false, code: 'credential_storage_unavailable' })).toBe(false);
+    expect(settledCredentialStorageFailure({ serverNamed: true, code: 'engine_down', detail: 'modelHub.errors.engine_down' })).toBe(false);
   });
 });
