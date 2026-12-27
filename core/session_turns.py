@@ -4180,6 +4180,8 @@ class SessionTurnManager:
                 room_input = resolve_room_input(conn, target_sid, leader, first)
                 if slip:
                     plan_lines = self._plan_lines(conn, target_sid, deliveries)
+                if news := turn_speech.news_above(conn, leader_turn_id, leader["id"]):
+                    plan_lines = (news, *plan_lines)
             context.platform_specific["topic_place"] = self._topic_place(conn, leader)
             if first.get("source") == "user" and first.get("platform") == "avibe":
                 context.platform_specific["input_mentions"] = self._input_mentions(conn, deliveries, payloads, target_sid)

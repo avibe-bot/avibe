@@ -17362,7 +17362,7 @@ def build_parser(*, account_browser: bool = False):
     bot_remove_parser.add_argument("handle", help="Bot handle")
     _add_json_noop(bot_remove_parser)
     bot_speaking_parser = bot_subparsers.add_parser("speaking", add_help=False)
-    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every"))
+    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every", "+claude", "+codex", "+opencode", "+antigravity"))
     bot_speaking_parser.add_argument("value", nargs="?", choices=("on", "off"), default=None)
     _hide_subcommands(bot_subparsers, "speaking")
 
@@ -19674,9 +19674,13 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
     # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
-    # partners do.
-    read, write = ((turn_speech.slip_enabled, turn_speech.set_slip) if args.handle == '+slip'
-                   else (turn_speech.every_session, turn_speech.set_every_session))
+    # partners do. Any other handle is a backend.
+    backend = args.handle[1:]
+    read, write = {
+        '+slip': (turn_speech.slip_enabled, turn_speech.set_slip),
+        '+every': (turn_speech.every_session, turn_speech.set_every_session),
+    }.get(args.handle, (lambda conn: turn_speech.backend_speaks(conn, backend),
+                        lambda conn, on: turn_speech.set_backend(conn, backend, on)))
     with invocation.stores.session_engine.begin() as conn:
         old = enabled = read(conn)
         if args.value is not None:
