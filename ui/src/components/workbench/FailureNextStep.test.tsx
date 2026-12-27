@@ -95,4 +95,19 @@ describe('FailureNextStep', () => {
     mount({ ...agentOff, content: { failure_retry: { state: 'accepted' } } } as WorkbenchMessage, true, { onRetry: vi.fn() });
     expect(screen.getByRole('button', { name: 'Switched to Vibey' })).toHaveProperty('disabled', true);
   });
+
+  it('opens the named source or Models page for model_auth_expired notices without requiring failure_id', () => {
+    const authExpired = {
+      id: 'auth-1', session_id: 'ses-workspace-notices', type: 'notify', author: 'agent', source: 'agent',
+      text: 'The sign-in for Claude has expired. Sign in again to use it.', content: {},
+      metadata: { event: 'model_auth_expired', failure_next_step: 'models', failure_source_id: 'src-sub' },
+    } as WorkbenchMessage;
+    mount(authExpired, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Models' }));
+    expect(screen.getByTestId('models-search').textContent).toBe('?source=src-sub');
+    cleanup();
+    mount({ ...authExpired, metadata: { event: 'model_auth_expired', failure_next_step: 'models' } }, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Models' }));
+    expect(screen.getByTestId('models-search').textContent).toBe('');
+  });
 });
