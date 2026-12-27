@@ -453,7 +453,7 @@ class SQLiteTranscriptStore:
                 from storage import turn_speech
 
                 first_fn = getattr(turn_speech, "first_input", None)
-                is_first = bool(callable(first_fn) and first_fn(conn, message_id))
+                is_first = first_fn(conn, message_id) if callable(first_fn) else None
             except ImportError:
                 is_first = False
             except Exception:
@@ -463,18 +463,19 @@ class SQLiteTranscriptStore:
                     "Could not read first_input for %s", message_id, exc_info=True
                 )
             if is_first:
-                from core.agent_input import SPEAKING_TRANSITION_LINE, stamp_speaking_transition
+                from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE, stamp_speaking_transition
 
+                news = SPEAKING_AGAIN_LINE if is_first == "again" else SPEAKING_TRANSITION_LINE
                 if (
                     render
                     and isinstance(render.get("header"), str)
-                    and SPEAKING_TRANSITION_LINE not in render["header"].splitlines()
+                    and news not in render["header"].splitlines()
                 ):
-                    render["header"] = SPEAKING_TRANSITION_LINE + "\n" + render["header"]
+                    render["header"] = news + "\n" + render["header"]
                 if render.get("handoff_chars"):
-                    render["handoff_chars"] = int(render["handoff_chars"]) + len(SPEAKING_TRANSITION_LINE) + 1
-                base_with_transition = stamp_speaking_transition(message)
-                active_message = stamp_speaking_transition(active_message)
+                    render["handoff_chars"] = int(render["handoff_chars"]) + len(news) + 1
+                base_with_transition = stamp_speaking_transition(message, news)
+                active_message = stamp_speaking_transition(active_message, news)
                 active_model = _canonical(
                     {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
                 )
