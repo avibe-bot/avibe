@@ -1,4 +1,5 @@
 import type { MentionReference } from '../../mentions';
+import type { QuotedPassage } from '../../passages';
 import type { InboxCategory } from '../../notificationPreferences';
 import type { RowSummary } from '../../conversationRowSummary';
 import type { TopicSentence } from '../../topicList/types';
@@ -331,9 +332,13 @@ export type MessageQuote = {
 export type QuotedSentence = { line: number; lines: number; text: string; shown?: string; message_id: string };
 
 // One row from the platform-agnostic ``messages`` table.
+/** Where in his text words of a message stand, with their marks, and what else is known of them (`lib/passages`). */
+export type PlacedPassage = { start: number; end: number; message_id: string; source?: string; nth?: number; revision?: number };
+
 export type WorkbenchMessage = {
   id: string;
   quote?: MessageQuote;
+  passages?: PlacedPassage[];
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
@@ -538,7 +543,7 @@ export type WorkbenchSessionBootstrap = {
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];
-  draft: { text: string; updated_at: string | null; quote?: MessageQuote };
+  draft: { text: string; updated_at: string | null; quote?: MessageQuote; passages?: QuotedPassage[] };
   turn_state: SessionRuntimeState;
   unread_count?: number;
   first_unread_message_id?: string | null;

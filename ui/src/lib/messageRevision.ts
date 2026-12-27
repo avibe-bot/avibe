@@ -201,6 +201,10 @@ const seenChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(seenAfter(held, read)) !== JSON.stringify(seenAfter(held, held))
 );
 
+/** What of his own words came from a message the instance has looked up; a row without them says nothing of it. */
+const passagesChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  Boolean(read.passages) && JSON.stringify(read.passages) !== JSON.stringify(held.passages)
+);
 const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
 );
@@ -263,6 +267,7 @@ export function patchReadProvenance(
     (existing.author_id == null && incoming.author_id != null) ||
     seenChanged(existing, incoming) ||
     quoteChanged(existing, incoming) ||
+    passagesChanged(existing, incoming) ||
     reactionsChanged(existing, incoming) ||
     movedDown(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
@@ -288,6 +293,7 @@ export function patchReadProvenance(
       ...(seenChanged(existing, incoming) ? seenAfter(existing, incoming) : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
+      ...(passagesChanged(existing, incoming) ? { passages: incoming.passages } : {}),
       ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming, existing) : {}),
       ...(movedDown(existing, incoming) ? { delivered_at: incoming.delivered_at } : {}),
     };

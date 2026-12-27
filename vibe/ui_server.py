@@ -15682,9 +15682,9 @@ async def sessions_messages_create(session_id: str):
     text = payload.get("text")
     content = payload.get("content")
     if isinstance(content, dict):
-        content.pop(message_quotes.KEY, None)
-        content.pop('quote', None)
-    quote = payload.get('quote') if not retry_for else None
+        for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
+            content.pop(private, None)
+    quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
     # A quick-reply click tags the row with the agent message it answers.
@@ -15872,9 +15872,12 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
+        authorization, certain = getattr(g, "authorization_context", None), []
+        if passages and isinstance(text, str):  # Many long messages may have to be read for it.
+            with engine.connect() as conn:
+                certain = message_quotes.passages(conn, session_id, text, passages, authorization)
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            authorization = getattr(g, "authorization_context", None)
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
@@ -15924,7 +15927,7 @@ async def sessions_messages_create(session_id: str):
             def composer_key(actor):
                 return message_deliveries.composer_delivery_key(
                     session_id, actor, client_id,
-                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote,
+                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote, passages=passages,
                     answer_to=answer.request_id if answer else None,
                     message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
                 )
@@ -15972,6 +15975,8 @@ async def sessions_messages_create(session_id: str):
             stored = content if isinstance(content, dict) else None
             if quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
+            if certain:
+                stored = {**(stored or {}), message_quotes.PASSAGES: certain}
             envelope = InputEnvelope(
                 session_id=where.person,
                 room_id=where.topic,
@@ -16803,7 +16808,7 @@ def _session_draft_payload(draft: dict | None) -> dict:
     return {
         "text": (draft or {}).get("text") or "",
         "updated_at": (draft or {}).get("updated_at"),
-        **({'quote': draft['quote']} if draft and 'quote' in draft else {}),
+        **{key: draft[key] for key in ('quote', 'passages') if draft and key in draft},
     }
 
 
@@ -16872,7 +16877,8 @@ def sessions_draft_set(session_id: str):
                 conn,
                 session_id,
                 text if isinstance(text, str) else None,
-                quote=payload.get('quote', ...), previous=current_updated_at,
+                quote=payload.get('quote', None if 'passages' in payload else ...), previous=current_updated_at,
+                passages=payload.get('passages'),
             )
             saved = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     except LookupError as err:
