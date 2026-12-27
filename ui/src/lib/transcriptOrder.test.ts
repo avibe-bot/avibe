@@ -374,6 +374,12 @@ describe('the place of a changed message', () => {
     }
     expect(applyMessageUpdate([], after, false)).toEqual([]);
   });
+  it('leaves a message taken back above what is loaded its way into the quotes of it', () => {
+    const quotes = said('quotes', 4, { quote: { message_id: 'one', number: 1, author: 'agent', author_name: null, at: before.created_at, state: 'ok', text: 'one' } } as Partial<WorkbenchMessage>);
+    const [, shown] = applyMessageUpdate([two, quotes], { ...after, text: null, withdrawn: true } as WorkbenchMessage, false);
+    expect(shown.quote).toMatchObject({ state: 'withdrawn' });
+    expect(shown.quote?.text).toBeUndefined();
+  });
   it('is no matter of a message of the person', () => {
     const his = said('his', 1, { author: 'user', type: 'user', revision: undefined, delivered_at: '2026-12-27T01:09:00.000000Z' } as Partial<WorkbenchMessage>);
     expect(ids(mergeById([two, his], [{ ...his, delivered_at: null }]))).toEqual(['two', 'his']);

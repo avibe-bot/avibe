@@ -71,7 +71,8 @@ export const applyMessageUpdate = (current: WorkbenchMessage[], incoming: Workbe
   if (!current.some((row) => row.id === incoming.id)) {
     const comes = !endHidden && incoming.author === 'agent' && Boolean(incoming.delivered_at) && !incoming.removed && !incoming.withdrawn
       && isTranscriptMessage(incoming) && current.length > 0 && byCreatedThenId(incoming, current[0]) > 0;
-    return comes ? insertMessageOrdered(current, incoming) : current;
+    // One taken back above what is loaded still takes its words out of what quotes it here.
+    return comes ? insertMessageOrdered(current, incoming) : applyMessageUpdateById(current, incoming);
   }
   const next = applyMessageUpdateById(current, incoming);
   if (next === current) return current;
