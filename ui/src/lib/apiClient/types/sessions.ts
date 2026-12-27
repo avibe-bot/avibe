@@ -236,6 +236,8 @@ export type WorkbenchEventHandlers = {
     project_id?: string | null;
     previous_project_id?: string | null;
     sorted_at?: string;
+    /** The words ``sorted_at`` is the time of, null for none. Absent: they are what they were. */
+    sentence?: TopicSentence | null;
   }) => void;
   onInboxUnreadChanged?: (data: {
     session_id?: string;

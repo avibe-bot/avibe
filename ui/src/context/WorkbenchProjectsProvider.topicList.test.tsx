@@ -156,6 +156,18 @@ describe('what the stream says', () => {
     expect(server.asked()).toEqual([]);
   });
 
+  it('says the words the reader just sent, and keeps them while the Agent works', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    const said = { text: 'do it', message_id: 'mine', at: at(60), speaker: { kind: 'you' as const } };
+    act(() => server.activity('a001', 'user_message', { project_id: 'a', sorted_at: at(60), sentence: said }));
+    expect(ids(page, 'a')).toEqual(['a001', 'a002']);
+    expect(page.list.group('a').rows![0]).toMatchObject({ sentence: said, sorted_at: at(60) });
+    act(() => server.activity('a001', 'agent_activity', { project_id: 'a', sorted_at: at(60) }));
+    expect(page.list.group('a').rows![0].sentence).toEqual(said);
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
   it('is not undone by an answer from before it', async () => {
     const { server, page } = await openedPage((put) => { many(put, 3, 'a'); });
     server.server.holding = true;
