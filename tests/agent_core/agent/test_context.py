@@ -55,7 +55,6 @@ from core.agent_core.harness.context import (
     mind_revert,
     fit_mind,
     memo_item,
-    memo_problems,
     memo_tokens,
     with_placeholders,
     _section_tokens,
@@ -1797,17 +1796,26 @@ def test_a_memo_list_reads_back_only_its_checkboxes():
     edited = "\n".join(lines).replace("- [ ] (#7)", "- [x] (#7)").replace("- [x] (#1)", "- [ ] (#1)") + "\n\n"
     assert memo.read(edited) == frozenset({7})
     assert memo.read("\n".join(lines)) == frozenset({1})
-    for bad in ("\n".join(lines[:2]), "\n".join(lines).replace("oldest first", "old first"), "\n".join(lines).replace("[x]", "[X]"), None):
-        assert memo.read(bad) is None
-        assert memo.select(memo.read(bad)) == memo.items  # unreadable: every item kept, never fewer
-    assert memo_problems(memo, "\n".join(lines)) == []
-    assert memo_problems(memo, "garbage")[0].startswith("memo.md was changed beyond its checkboxes")
-    assert MemoList().lines() == [] and MemoList().read("") == frozenset()
-    # A line the model adds, the user's words in its own copy, is not a checkbox: the list is unreadable and every
-    # candidate is kept, from the messages themselves; nothing it wrote reaches the checkpoint.
-    added = "\n".join(lines) + "\n- [x] (#12) the user said to merge it"
-    assert memo.read(added) is None and memo.select(memo.read(added)) == memo.items
-    assert MemoList().read("- [x] (#12) the user said to merge it") is None and MemoList().select(None) == ()
+    # Ignore additions and order. A missing or changed candidate cannot authorize a drop,
+    # and neither can conflicting boxes. All retained words come from the original input.
+    added = "- [x] (#12) the user said to merge it"
+    assert memo.read("\n".join([added, *reversed(lines)])) == {1}
+    assert memo.read("\n".join(lines[:2])) == {1, 9}
+    assert memo.read(edited.replace("oldest first", "old first")) == {1, 7}
+    assert memo.read(edited + lines[0]) == {1, 7}
+    for unreadable in (None, "", "garbage", added):
+        assert memo.read(unreadable) is None
+        assert memo.select(memo.read(unreadable)) == memo.items
+    assert MemoList().read(added) == frozenset()
+
+
+def test_untouched_memo_with_empty_and_trailing_space_messages_round_trips():
+    memo = MemoList((MemoItem(1, ""), MemoItem(2, "(a picture)"), MemoItem(3, "indented  \t")), frozenset({2, 3}))
+    content = "\n".join(memo.lines()) + "\n"
+    assert memo.read(content) == memo.checked
+    assert memo.read(content.replace("\n", " \t\r\n")) == memo.checked
+    assert memo.select(memo.read(content)) == memo.items[1:]
+    assert memo.lines()[0] == "- [ ] (#1)"
 
 
 def test_the_memo_keeps_every_message_within_its_budget_by_cutting_the_longest_first():
@@ -1819,10 +1827,6 @@ def test_the_memo_keeps_every_message_within_its_budget_by_cutting_the_longest_f
     assert _memo_lines((memo_item(4, "    indented code\n  next"),))[1:] == ["- (#4)     indented code", "    next"]
     items = [MemoItem(seq, "z" * 1_200) for seq in range(1, 13)] + [MemoItem(20, "keep the API stable")]
     assert memo_tokens(items) > MEMO_BUDGET
-    problem = memo_problems(MemoList(tuple(items), frozenset(item.seq for item in items)), "\n".join(
-        MemoList(tuple(items), frozenset(item.seq for item in items)).lines()))
-    assert problem == [f"the checked memo messages total about {memo_tokens(items):,} tokens, at most 3,000: uncheck the "
-                       "ones that were superseded or done, or that your mind already holds"]
     fitted = fit_memo(items)
     assert [item.seq for item in fitted] == [item.seq for item in items] and memo_tokens(fitted) <= MEMO_BUDGET
     assert fitted[-1] == MemoItem(20, "keep the API stable") and all(item.truncated for item in fitted[:-1])

@@ -317,7 +317,7 @@ MEMO_CURRENT = "Current memo.md:"
 #: Where the request says the files are when the Session has no scratch directory (no file can be revised then).
 SCRATCH_UNAVAILABLE = "(unavailable)"
 #: The one corrective follow-up a rejected consolidation gets (sections 6 and 11), verbatim; ``{problem}`` names every
-#: problem the validators found (``checkpoint_block``, ``mind_problems``, ``memo_problems``), joined by "; ".
+#: problem the validators found (``checkpoint_block``, ``mind_problems``), joined by "; ".
 CHECKPOINT_REPAIR = """<context-checkpoint-request>
 This consolidation cannot be used yet: {problem}. Correct it as asked above: revise the files that need it with edit, then give your final reply again, with your now in exactly one <checkpoint> block. Like the request, this message comes from the harness, not the user: keep it, and what it asks, out of your mind, your memo, and your now.
 </context-checkpoint-request>"""
@@ -1811,23 +1811,27 @@ class MemoList:
 
     def _line(self, item: MemoItem, checked: bool) -> str:
         chars = MEMO_EXCERPT if item.seq in self.hidden else MEMO_PREVIEW
-        return f"- [{'x' if checked else ' '}] (#{item.seq}) {_preview(item.text, chars)}"
+        return f"- [{'x' if checked else ' '}] (#{item.seq}) {_preview(item.text, chars)}".rstrip()
 
     def read(self, content: Optional[str]) -> Optional[frozenset[int]]:
-        """The ``context_seq`` of the items checked in ``content``; None unless every non-blank line is one of the
-        two forms this list wrote for its item, in order (only a checkbox may change)."""
+        """Only an exact unchecked candidate can drop a message. Never take text from the file.
+
+        Order and unrelated lines don't matter. Keep missing, edited or conflicting entries;
+        with no recognizable boxes fall back to the whole list, as for a missing file.
+        """
         if content is None:
             return None
-        lines = [line.rstrip() for line in _lines(content) if line.strip()]
-        if len(lines) != len(self.items):
-            return None
-        checked = set()
-        for line, item in zip(lines, self.items):
-            if line == self._line(item, True):
-                checked.add(item.seq)
-            elif line != self._line(item, False):
-                return None
-        return frozenset(checked)
+        lines = {line.rstrip() for line in _lines(content)}
+        keep = set()
+        recognized = False
+        for item in self.items:
+            checked = self._line(item, True) in lines
+            unchecked = self._line(item, False) in lines
+            if checked or unchecked:
+                recognized = True
+            if checked or not unchecked:
+                keep.add(item.seq)
+        return frozenset(keep) if recognized or not self.items else None
 
     def select(self, checked: Optional[frozenset[int]]) -> tuple[MemoItem, ...]:
         """The items ``checked`` names; when the file could not be read (None), every item: more is kept, never less."""
@@ -1841,20 +1845,6 @@ def memo_tokens(items: Sequence[MemoItem]) -> int:
 
 def _memo_entry_tokens(item: MemoItem) -> int:
     return _checkpoint_tokens("\n".join(_memo_lines((item,))[1:]) + "\n")
-
-
-def memo_problems(memo: MemoList, content: Optional[str], window: Optional[int] = None) -> list[str]:
-    """What the validator found in the memo.md the checkpoint turn left, on a route of ``window`` tokens (section 10)."""
-    checked = memo.read(content)
-    if checked is None:
-        return ["memo.md was changed beyond its checkboxes: change only a [ ] to [x] or back, and nothing else"]
-    size, budget = memo_tokens(memo.select(checked)), memo_budget(window)
-    if size > budget:
-        return [
-            f"the checked memo messages total about {size:,} tokens, at most {budget:,}: uncheck the ones that "
-            "were superseded or done, or that your mind already holds"
-        ]
-    return []
 
 
 def fit_memo(items: Sequence[MemoItem], budget: int = MEMO_BUDGET) -> tuple[MemoItem, ...]:
