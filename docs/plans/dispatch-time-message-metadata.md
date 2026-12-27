@@ -8,21 +8,43 @@ Delivery retains undecorated dispatch content for durable admission and recovery
 Backend adapters render one shared metadata format immediately before writing a
 native input, after waiting for runtime readiness.
 
-`[Now: ...]` is the local wall-clock time at that native dispatch, including the
-UTC offset. It is not the sender's timestamp or the admission timestamp. The
+Everything Avibe says of an input stands in ONE LINE of facts above it (owner,
+2026-12-27; `core/agent_input.py`), in this order:
+
+```
+[Topic top8w9dtxqmbt/6201 "Topic list", 2026-12-27 10:16 UTC+08:00, iphone_app, voice, 3 unread]
+[Harness: message from main/10555, answers your 10498 "Next, when it suits you…", 2026-12-27 10:16 UTC+08:00, no reply needed]
+[Now: 2026-12-27 10:16 UTC+08:00, browser, from Max <u_123>]
+```
+
+A partner's room begins with `Topic`, an input no person typed with `Harness`,
+any other with `Now` (`Input` where the time is switched off). `quotes …` is
+always the last fact. A message named by its number brings its first words.
+
+A sentence that explains a fact (voice, unread, late, no reply needed, how to
+write back, how to name a topic) stands on a line of its own below it, and a
+topic's title in the line, only while the model does not see it any more: once in
+its last 100 steps, and again when its memory was condensed (`storage/in_sight.py`
+reads that from the memory; there is no counter). Only Vibey knows what its model
+sees; every other backend gets them each time.
+
+The time is the local wall-clock time at that native dispatch, including the UTC
+offset. It is not the sender's timestamp or the admission timestamp. The
 global time and identity switches apply when rendering. No formatted prefix is
 written back into canonical content. Native transcripts and reconciliation
-receipts may contain the actual rendered input.
+receipts may contain the actual rendered input. Inputs stored with the older,
+separate lines (`[Now: ...]`, `[Source: ...]`, `[Input: ...]`, `[<name><id>]`)
+keep them.
 
-Every input no person typed starts with one `[Harness: <source>]` line, before
-the clock line and independent of both switches, so a model can never read a
+The line of an input no person typed begins with `[Harness: <source>`,
+independent of both switches, so a model can never read a
 Watch prompt, a Task, another Agent's message, or a callback as the user's own
 words. The source comes from the dispatch provenance the scheduler records
 (`task_trigger_kind` and the run's `source_kind`), never from the text; every id
 and name in it is one sanitized line (every line break and control character
 becomes a space), and a definition name is quoted. A person's input never carries
-it, and one whose text begins with `[Harness:` always carries the person's
-identity line, even with the identity switch off, so the marker cannot be forged. A merged batch of queued Harness inputs is labelled once when every Delivery
+it, and one whose text begins with `[Harness:` always names the person in its
+line, even with the identity switch off, so the marker cannot be forged. A merged batch of queued Harness inputs is labelled once when every Delivery
 has the same source, else source by source in the batch's FIFO order, which is
 the order of its `---`-separated bodies, so no body is attributed to another
 Delivery's sender. Acceptance drops each Delivery's own snapshot, so the merged
@@ -37,9 +59,9 @@ and a restart that recovers the batch renders the same line. The sources are:
 | Webhook | `[Harness: webhook <definition id> "<name>"]` |
 | Numbered message from a Bot (`vibe send` / `vibe agent run`) | `[Harness: message from <handle>/<number>]` |
 | Numbered message from a Session (`vibe send` / `vibe agent run`) | `[Harness: message from <session id>/<number>]` |
-| Numbered answer to a prior message | `[Harness: message from <sender>/<number>, answers your <answered>]` |
+| Numbered answer to a prior message | `[Harness: message from <sender>/<number>, answers your <answered> "<first words>"]` |
 | Numbered message outside an Agent shell | `[Harness: message <number> from the CLI]` |
-| Failure notice for a numbered message | `[Harness: your message <number> to <target> did not complete]` |
+| Failure notice for a numbered message | `[Harness: your message <number> "<first words>" to <target> did not complete]` |
 | Unnumbered `vibe agent run` from an Agent shell | `[Harness: agent run <run id> from #<caller session>]` |
 | Unnumbered `vibe agent run` outside an Agent shell | `[Harness: agent run <run id> from the CLI]` |
 | Callback of a finished run | `[Harness: callback of run <run id> from #<run's session>]` |
@@ -51,21 +73,20 @@ This line replaces the released `From: #<session>` line, which named only the
 source Session of agent runs and callbacks. The Harness routing block of the
 injected system prompt says what the line means.
 
-A person's dictated input (its Message metadata says `input: "voice"`, which
-the hold-to-talk surfaces set) carries one more line after the clock and
-identity lines, independent of both switches:
-`[Input: voice dictation; may contain speech-recognition errors]`. It is a fact
-of that input, so it is rendered with the input, never in the system prompt.
+A person's dictated input (its Message metadata says `input: "voice"`, which the
+hold-to-talk surfaces set) says `voice` in its line, independent of both switches.
+It is a fact of that input, so it is rendered with the input, never in the system
+prompt.
 Dictated and typed inputs never share a batch (the input mode is part of
 `message_merge_identity`): a merged Message keeps its first Delivery's metadata,
 and each input carries one mode, so a queue that alternates them starts one Turn
 per run of the same mode.
 
-Every human input also carries `[Source: <terminal>]`, after the voice line when
-present and independent of display switches. The terminal is `iphone_app`,
-`mac_app`, `browser`, `im:<platform>`, or `unknown`. Known Web terminals append a
-bounded `surface` (`main`, `mini`, `notification_reply`, or `ask_vibey`); a type
-available only from the client's hint adds `evidence=hint`. The service prefers
+A person's line also names the terminal, independent of display switches:
+`iphone_app`, `mac_app`, `browser` or `im:<platform>`; an unknown one is not
+named. A Web terminal other than the main window adds its `surface` (`mini`,
+`notification_reply`, or `ask_vibey`); a type available only from the client's
+hint adds `evidence=hint`. The service prefers
 the current authenticated session's device registry kind. These are presentation
 facts, never authorization or hardware attestation. Unknown older clients keep
 working. No device name, identifier, version, address, or credential is included.

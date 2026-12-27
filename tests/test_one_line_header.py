@@ -64,6 +64,7 @@ def lines(text="…", *, config=BOTH, **facts):
     pytest.param(dict(harness_source='Task ab12 "daily"', harness_hints=(
                      "Scheduled for 2026-12-27T09:00:00+08:00; delivered 76 minutes late: check that it still applies before acting.",)),
                  [f'[Harness: Task ab12 "daily", due 09:00, 76 minutes late, {TIME}]', LATE_HOW], id="task-late"),
+    pytest.param(dict(harness_source="retry"), ["[Harness: retry]"], id="retry-has-both-its-times"),
     pytest.param(dict(harness_source='Watch 3f82 "PR 6595 review"'), [f'[Harness: Watch 3f82 "PR 6595 review", {TIME}]'], id="watch"),
     pytest.param(dict(harness_source="Next, written by you 12-27 09:30, no answer came"),
                  [f"[Next, written by you 12-27 09:30, no answer came, {TIME}]"], id="own-plan"),
