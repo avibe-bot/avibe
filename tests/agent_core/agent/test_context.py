@@ -1803,6 +1803,9 @@ def test_a_memo_list_reads_back_only_its_checkboxes():
     assert memo.read("\n".join(lines[:2])) == {1, 9}
     assert memo.read(edited.replace("oldest first", "old first")) == {1, 7}
     assert memo.read(edited + lines[0]) == {1, 7}
+    for conflict in ("- [x] (#7) changed preview", "- [X] (#7) different"):
+        selected = memo.select(memo.read("\n".join([*lines, conflict])))
+        assert selected == memo.items[:2]
     for unreadable in (None, "", "garbage", added):
         assert memo.read(unreadable) is None
         assert memo.select(memo.read(unreadable)) == memo.items

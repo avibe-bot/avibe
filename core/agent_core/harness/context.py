@@ -1822,14 +1822,16 @@ class MemoList:
         if content is None:
             return None
         lines = {line.rstrip() for line in _lines(content)}
+        # A second, even partially edited checkbox makes an uncheck ambiguous.
+        # Count by the written id, without parsing unbounded input as an integer.
+        boxes = Counter(match[1] for line in lines if (match := re.match(r"\s*-\s*\[[^\]]*\]\s*\(#([0-9]+)\)", line)))
         keep = set()
         recognized = False
         for item in self.items:
-            checked = self._line(item, True) in lines
             unchecked = self._line(item, False) in lines
-            if checked or unchecked:
+            if unchecked or self._line(item, True) in lines:
                 recognized = True
-            if checked or not unchecked:
+            if not unchecked or boxes[str(item.seq)] != 1:
                 keep.add(item.seq)
         return frozenset(keep) if recognized or not self.items else None
 
