@@ -127,6 +127,16 @@ def test_a_row_says_who_which_way_and_the_first_words(homes, post):  # noqa: F81
     assert (junk["box"], junk["reason"], junk["who"]["address"]) == ("junk", "junk", "junk@else.example")
 
 
+def test_whoever_only_uses_the_address_of_somebody_known_does_not_get_his_name(homes, post):  # noqa: F811
+    _start(homes)
+    _contact(homes, "li@acme.example")
+    for proof, name in (("failed", None), ("no_rule", "Lee")):
+        post(**{"from": "li@acme.example", "from_name": "Lee", "proof": proof})
+        homes.relay.advance(1)
+        row = _all(homes)[0]
+        assert (row["who"]["name"], row["who"]["address"], row["reason"]) == (name, "li@acme.example", None if name else "outside_posing")
+
+
 def test_narrowed_to_a_card_a_partner_or_both(homes, post):  # noqa: F811
     _mixed(homes, post)
     person = next(row["who"]["id"] for row in _all(homes) if row["who"]["kind"] == "person")

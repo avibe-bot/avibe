@@ -15,7 +15,7 @@ from core.mail_outside import NOBODY, domain_address, person
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_peer_refs as refs
 
 KIND = "outside"
-_SOUND = ("domain", "no_rule")  # What a letter of a known address must be to count as his.
+SOUND = ("domain", "no_rule")  # What a letter of a known address must be to count as his.
 
 
 def ordinary(address: object) -> str | None:
@@ -28,7 +28,7 @@ def _sound(scope, address: str):
     c = letters.c
     return select(c.id).join(refs, refs.c.row_id == c.id).where(
         *(refs.c[k] == v for k, v in scope.items()), c.route == "incoming", refs.c.peer_instance_id == person(address),
-        func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(_SOUND))
+        func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(SOUND))
 
 
 def entry(row, dealings=(), proof=None) -> dict:
@@ -118,7 +118,7 @@ def everybody(scope, *columns):
     c, shut = letters.c, work.alias("shut")
     return select(*columns).select_from(letters).join(refs, refs.c.row_id == c.id).join(work, work.c.slot == func.lower(c.from_addr)).where(
         *(table.c[k] == v for table in (refs, work) for k, v in scope.items()), work.c.kind == KIND, c.route == "incoming", c.to_bot != "",
-        func.json_extract(c.outside, "$.proof").in_(_SOUND), c.quiet.is_(None), c.stranger.is_(None),
+        func.json_extract(c.outside, "$.proof").in_(SOUND), c.quiet.is_(None), c.stranger.is_(None),
         ~select(shut.c.id).where(*(shut.c[k] == v for k, v in scope.items()), shut.c.kind == "blocked", shut.c.slot == c.peer_instance_id).exists())
 
 
