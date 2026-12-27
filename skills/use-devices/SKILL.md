@@ -57,4 +57,5 @@ vibe device list
     open the Avibe App on the iPhone once; do not retry in a loop.
 
 A callback carries only id, operation, state and reason: run
-`vibe device request show ID` for the rest.
+`vibe device request show ID` for the rest. For a browser tab handover in a
+specific topic, pass `--topic top...` to `tab request`.
