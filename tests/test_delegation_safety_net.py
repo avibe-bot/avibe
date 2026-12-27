@@ -146,6 +146,15 @@ def _notices(h):
         return list(conn.execute(select(agent_runs).where(agent_runs.c.source_actor.like("delegation-idle:%"))).mappings())
 
 
+WORDS = "It is idle now and has not answered the message from here."
+
+
+def _says(notice):
+    """The words for a person, and the facts in the line for the Agent: who it is, and which message."""
+    facts = json.loads(notice["metadata_json"])
+    return notice["prompt"], facts["failed_message_target"], facts["failed_message_number"]
+
+
 def _turn_reply(h, turn_id, reply):
     """The reply the dispatcher delivered for a live Turn (``record_turn_reply``)."""
     with h.engine.begin() as conn:
@@ -210,7 +219,7 @@ async def test_dispatcher_alone_gets_the_outcome(harness, outcome):
         h.lane._notify(pair)
     [report] = h.requests.list_pending()
     assert report.session_id == "sesA"
-    assert ("sample diagnostic" if outcome != "success" else "sesB is idle, your 1 has no answer.") in report.prompt
+    assert ("sample diagnostic" if outcome != "success" else WORDS) in report.prompt
     assert "finished work" not in report.prompt
     claimed = h.requests.claim(report.id)
     if outcome == "terminal":
@@ -595,7 +604,7 @@ def test_idle_notice_once_restart_and_new_message_rearms(harness, recipient):
     notice = _notices(h)[0]
     assert notice["session_id"] == "sesA"
     # Its author writes a result. No Bot record here: the exact Session, never a handle read off its id.
-    assert notice["prompt"] == f"{recipient} is idle, your 1 has no answer."
+    assert _says(notice) == (WORDS, recipient, 1)
     assert json.loads(notice["metadata_json"])["failed_message_words"] == "Please work on this"
     assert not DelegationSafetyNet(h.service)._notify(pair)
     assert len(_notices(h)) == 1
@@ -629,7 +638,7 @@ def test_receipt_names_a_bot_by_its_handle_only_where_the_handle_reaches_it(harn
     _finish(h, turn, [run])
     assert h.lane._notify(_pair(h, recipient="ses_product"))
     address = "ses_product" if shadowed else "product"
-    assert _notices(h)[0]["prompt"] == f"{address} is idle, your 1 has no answer."
+    assert _says(_notices(h)[0]) == (WORDS, address, 1)
 
 
 @pytest.mark.parametrize("state", [None, "open", "notified", "answered"])
@@ -719,7 +728,7 @@ def test_the_line_holds_nothing_of_the_other_one(harness, scenario, reply):
     assert not h.lane._notify(pair)
     [notice] = _notices(h)
     assert notice["session_id"] == "sesA"
-    assert notice["prompt"] == f"sesB is idle, your {len(runs)} has no answer." and reply not in str(dict(notice))
+    assert _says(notice) == (WORDS, "sesB", len(runs)) and reply not in str(dict(notice))
 
 
 def test_who_speaks_by_send_and_ends_without_a_word_is_told_of_like_anybody(harness):
@@ -739,7 +748,7 @@ def test_who_speaks_by_send_and_ends_without_a_word_is_told_of_like_anybody(harn
     assert h.requests.get_run(run.id)['status'] == 'succeeded'
     assert not [r for r in h.requests.list_runs() if r['source_kind'] == 'callback']
     # Its final message is shown to nobody, and the line holds nothing of it.
-    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 1 has no answer."
+    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "It is idle now and has not answered the message from here."
 
 
 def test_no_reply_is_ignored_only_for_itself_in_a_merged_batch(harness):
@@ -1028,7 +1037,7 @@ def test_a_late_failure_of_one_letter_leaves_the_next_one_owed(harness):
     _accept(h, second)
     _accept(h, failure)
     assert (_pair(h)["run_id"], _pair(h)["state"]) == (second.id, "open")
-    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 2 has no answer."
+    assert h.lane._notify(_pair(h)) and _says(_notices(h)[0]) == (WORDS, "sesB", 2)
 
 
 @pytest.mark.parametrize(("outcome", "second", "state"), [("canceled", "canceled", "answered"), ("failed", "running", "open")])
@@ -1072,7 +1081,7 @@ def test_the_notice_reads_in_the_language_of_the_page(harness):
     h = harness
     h.service.controller.config.language = "zh"
     _accept(h, _send(h))
-    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB 闲着，你发给它的 1 还没有回答。"
+    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "它现在闲着，这边发给它的消息还没有回信。"
 
 
 def test_after_an_update_the_failure_of_a_run_a_command_waited_for_is_told(harness):
@@ -1911,7 +1920,7 @@ def test_two_dispatches_that_end_before_the_notice_get_one_for_the_later(harness
     assert h.lane._notify(_pair(h))
     assert not h.lane._notify(_pair(h))
     [notice] = _notices(h)
-    assert notice["prompt"] == "sesB is idle, your 2 has no answer."
+    assert _says(notice) == (WORDS, "sesB", 2)
 
 
 # ----- 3.2.8rc2 upgrade backfill (11-20 08:27: 24 receipts for old dispatches) -----
