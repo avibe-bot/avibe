@@ -194,9 +194,9 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
         tid = await begin(engine, wake)
         with engine.connect() as conn:
             assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
-        lines = await asyncio.to_thread(_read, engine, [wake], tid)
-        assert lines[0].startswith('[Input: in Project "Work" (') and sid not in lines[0], lines[0]
-        [command] = [line.split(' --message-file')[0].split()[1:] for line in lines if ' show reply ' in line]
+        header = (await asyncio.to_thread(_read, engine, [wake], tid))[0]
+        assert header.startswith('[Input: in Project "Work" (') and sid not in header, header
+        [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
         monkeypatch.setenv('AVIBE_SESSION_ID', sid)
         monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
         assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
@@ -205,8 +205,8 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
     finally:
         pages.close()
     said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert [(row['author'], row['text']) for row in said] == [
-        ('user', 'Why this part?'), ('agent', 'Because'), ('agent', 'I changed two parts.')]
+    assert [(row['type'], row['text']) for row in said] == [
+        ('annotation', 'Why this part?'), ('annotation', 'Because'), ('result', 'I changed two parts.')]
 
 
 @pytest.mark.asyncio
