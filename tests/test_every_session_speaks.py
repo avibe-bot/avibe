@@ -160,20 +160,25 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
             return json.loads(turn_speech.snapshot(conn, session, 'vibey')).get('pending')
 
     assert pending(sid) is None  # A new chat has nothing to unlearn, nor has its fork.
-    assert pending(fork('sesfork0', sid, 0)) is None
+    new = fork('sesfork0', sid, 0)
+    assert pending(new) is None
     with engine.begin() as conn:
-        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
-    early = fork('sesfork1', sid, 0)
-    assert pending(early) and pending(fork('sesfork2', early, 0))
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent', context_seq=1)
+    assert pending(new) is None  # It left before that.
+    early = fork('sesfork1', sid, 1)
+    assert pending(early) and pending(fork('sesfork2', early, 1))
     send(owner, sid, 'Now by send')
-    await begin(engine, wakes[-1])
+    tid = await begin(engine, wakes[-1])
     with engine.connect() as conn:
         heard = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text='Now by send'", (sid,)).scalar()
     # What the source heard counts for a fork only where the fork took it along: one that left while that Turn still ran
     # did not, whenever it was made.
     assert pending(early) and pending(fork('sesfork3', sid, heard - 1))
     late = fork('sesfork4', sid, heard)
-    assert pending(late) is None and pending(fork('sesfork5', late, 0)) is None
+    assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
+    # A word that was sent is no final message that was shown.
+    await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
+    assert pending(new) is None
 
 
 @pytest.mark.asyncio

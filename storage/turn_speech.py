@@ -99,7 +99,7 @@ def _learnt_the_old_way(conn, session_id) -> bool:
             turns = turns.where(select(m.id).where(d.id == t.initial_delivery_id, m.id == d.message_id, m.context_seq <= until).exists())
         if conn.scalar(turns.order_by(t.created_at.desc()).limit(1)):
             return False
-        shown = shown or _showed_finals(conn, session_id)
+        shown = shown or _showed_finals(conn, session_id, until)
         if not (link := fork_link(conn, session_id)):
             break
         session_id, until = link
@@ -195,9 +195,12 @@ def take_transition(conn: Connection, turn: dict) -> dict:
     return {'speaking_transition': True} if _showed_finals(conn, sid) else {}
 
 
-def _showed_finals(conn, session_id) -> bool:
+def _showed_finals(conn, session_id, until=None) -> bool:
+    """``until``: only those a fork took along. A word that was sent has no place in the memory of its Session."""
     m = messages.c
     prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')))
+    if until is not None:
+        prior = prior.where(m.context_seq <= until)
     return conn.scalar(prior.limit(1)) is not None
 
 
