@@ -454,22 +454,12 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
         {/* Actions area — appears first on mobile, right on desktop */}
         <div className="-order-1 flex flex-col items-stretch gap-3 md:order-none md:shrink-0 md:items-end">
           {primary ? (
-            <>
-              <ActiveCodeBox
-                code={primary}
-                onCopy={() => handleCopy(primary.code)}
-                copied={copiedCode === primary.code}
-                t={t}
-              />
-              {codesFailed && (
-                <div role="alert" className="flex items-center gap-2 text-[11px] text-destructive-ink">
-                  <span>{t('waits.loadError')}</span>
-                  <Button type="button" variant="outline" size="xs" onClick={() => void loadCodes()} disabled={codesLoading}>
-                    {t('common.retry')}
-                  </Button>
-                </div>
-              )}
-            </>
+            <ActiveCodeBox
+              code={primary}
+              onCopy={() => handleCopy(primary.code)}
+              copied={copiedCode === primary.code}
+              t={t}
+            />
           ) : !codesLoaded && codesLoading ? (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-muted" aria-label={t('common.loading')}>
               <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
@@ -486,6 +476,14 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
               <span className="size-1.5 rounded-full bg-muted" />
               {t('bindCode.noActiveCode')}
             </span>
+          )}
+          {codesLoaded && codesFailed && (
+            <div role="alert" className="flex items-center gap-2 text-[11px] text-destructive-ink">
+              <span>{t('waits.loadError')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={() => void loadCodes()} disabled={codesLoading}>
+                {t('common.retry')}
+              </Button>
+            </div>
           )}
           <div className="flex flex-wrap items-center gap-2">
             {moreCount > 0 || otherCodes.length > 0 ? (

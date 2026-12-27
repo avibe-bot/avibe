@@ -140,7 +140,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const [configRetryNonce, setConfigRetryNonce] = useState(0);
   const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
   const [singlePlatformLoaded, setSinglePlatformLoaded] = useState(false);
-  const [channelsLoadFailed, setChannelsLoadFailed] = useState(false);
+  const [allPlatformsLoadFailed, setAllPlatformsLoadFailed] = useState(false);
+  const [singlePlatformLoadFailed, setSinglePlatformLoadFailed] = useState(false);
   const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
   const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
 
@@ -161,9 +162,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   };
 
   useEffect(() => {
-    if (!isPage || !botFilter || (!allPlatformsLoaded && !channelsLoadFailed)) return;
+    if (!isPage || !botFilter || (!allPlatformsLoaded && !allPlatformsLoadFailed)) return;
     void refreshBots?.();
-  }, [allPlatformsLoaded, botFilter, channelsLoadFailed, isPage, lastPageLoadOrder, refreshBots]);
+  }, [allPlatformsLoadFailed, allPlatformsLoaded, botFilter, isPage, lastPageLoadOrder, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
   const [channels, setChannels] = useState<any[]>([]);
@@ -367,7 +368,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         }
         setConfigFailed(true);
         setConfigLoaded(true);
-        setChannelsLoadFailed(true);
+        setAllPlatformsLoadFailed(true);
+        setSinglePlatformLoadFailed(true);
         setAllPlatformsLoaded(false);
         setSinglePlatformLoaded(false);
         setLastPageLoadOrder(nextBotActivityReadOrder());
@@ -611,7 +613,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     }
     const isAll = all ?? browseAll;
     const loadingKey = beginChannelLoading(isAll);
-    setChannelsLoadFailed(false);
+    setSinglePlatformLoadFailed(false);
     try {
       if (platform === 'lark') {
         const result = await api.larkChats(larkAppId, larkAppSecret, larkDomain, force, showUnavailable, { quiet: true });
@@ -620,7 +622,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         if (result.ok) {
           setChannels(result.channels || []);
           setSinglePlatformLoaded(true);
-          setChannelsLoadFailed(false);
+          setSinglePlatformLoadFailed(false);
           // Feishu's bot token can only ever list chats the bot already belongs
           // to — there is no member-vs-all-workspace distinction like Slack, so
           // "Browse All Groups" is simply a full re-discovery of the bot's
@@ -628,7 +630,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           // workspace groups" badge would be misleading for Lark.
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setChannelsLoadFailed(true);
+          setSinglePlatformLoadFailed(true);
         }
       } else if (platform === 'telegram') {
         const result = await api.telegramChats(false, showUnavailable);
@@ -638,9 +640,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           setChannels(result.channels || []);
           setTelegramSummary(result.summary || null);
           setSinglePlatformLoaded(true);
-          setChannelsLoadFailed(false);
+          setSinglePlatformLoadFailed(false);
         } else {
-          setChannelsLoadFailed(true);
+          setSinglePlatformLoadFailed(true);
         }
       } else if (platform === 'discord') {
         if (!selectedGuild) {
@@ -653,10 +655,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           const filtered = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
           setChannels(filtered);
           setSinglePlatformLoaded(true);
-          setChannelsLoadFailed(false);
+          setSinglePlatformLoadFailed(false);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setChannelsLoadFailed(true);
+          setSinglePlatformLoadFailed(true);
         }
       } else {
         const result = await api.slackChannels(botToken, isAll, force, showUnavailable);
@@ -666,10 +668,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           setChannels(result.channels || []);
           if (isAll) setBrowseAll(true);
           setSinglePlatformLoaded(true);
-          setChannelsLoadFailed(false);
+          setSinglePlatformLoadFailed(false);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setChannelsLoadFailed(true);
+          setSinglePlatformLoadFailed(true);
         }
       }
     } catch (e) {
@@ -678,7 +680,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         setChannels([]);
         setSinglePlatformLoaded(false);
       }
-      setChannelsLoadFailed(true);
+      setSinglePlatformLoadFailed(true);
       console.error('Failed to load channels:', e);
     } finally {
       endChannelLoading(loadingKey);
@@ -720,7 +722,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     if (configFailed) {
       setConfigFailed(false);
       setConfigLoaded(false);
-      setChannelsLoadFailed(false);
+      setAllPlatformsLoadFailed(false);
+      setSinglePlatformLoadFailed(false);
       setConfigRetryNonce((n) => n + 1);
       return;
     }
@@ -1080,14 +1083,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     if (platforms.length === 0) {
       setAllChannelsByPlatform({});
       setAllConfigsByPlatform({});
-      setChannelsLoadFailed(false);
+      setAllPlatformsLoadFailed(false);
       setAllPlatformsLoaded(true);
       setLastPageLoadOrder(nextBotActivityReadOrder());
       return;
     }
     const requestVersion = nextAllPlatformsRequestVersion();
     beginAllPlatformsLoading();
-    setChannelsLoadFailed(false);
+    setAllPlatformsLoadFailed(false);
     try {
       const results = await Promise.all(
         platforms.map(async (p) => {
@@ -1200,7 +1203,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       const anyFailed = results.some((r) => r.failed);
       const anySucceeded = results.some((r) => !r.failed);
       const allRefused = results.length > 0 && results.every((r) => r.refused);
-      setChannelsLoadFailed(anyFailed);
+      setAllPlatformsLoadFailed(anyFailed);
       if (allRefused) {
         setAllPlatformsLoaded(false);
       } else if (anySucceeded) {
@@ -1603,10 +1606,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       : 0;
     const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
     const activeTabLoaded = pageTab === 'all' ? allPlatformsLoaded : singlePlatformLoaded;
+    const activeTabLoadFailed = configFailed || (pageTab === 'all' ? allPlatformsLoadFailed : singlePlatformLoadFailed);
     const pageReadsPending =
       !configLoaded ||
       isRescanLoading ||
-      (pageTab === 'all' && !allPlatformsLoaded && !channelsLoadFailed);
+      (pageTab === 'all' && !allPlatformsLoaded && !allPlatformsLoadFailed);
     const rosterFreshForFilter = rosterReadOrder > Math.max(lastPageLoadOrder, lastBindingSaveOrder);
     const countedBoundGroups = filteredBot?.rooms?.groups ?? 0;
     const unreadableGroupsCount =
@@ -1897,7 +1901,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             </div>
           </div>
 
-          {channelsLoadFailed && visibleRows.length > 0 && !botFilter && (
+          {activeTabLoadFailed && visibleRows.length > 0 && !botFilter && (
             <div
               role="alert"
               className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
@@ -1916,7 +1920,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
                   {t('common.loading')}
                 </div>
-              ) : channelsLoadFailed && !botFilter ? (
+              ) : activeTabLoadFailed && !botFilter ? (
                 <div
                   role="alert"
                   className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted"
@@ -1933,7 +1937,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               ) : botFilter ? (
                 unreadableGroupsCount > 0 ? null : (
                   <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
-                    {channelsLoadFailed || (countedBoundGroups > 0 && !rosterFreshForFilter)
+                    {activeTabLoadFailed || (countedBoundGroups > 0 && !rosterFreshForFilter)
                       ? t('bots.settings.readFailed')
                       : t('channelList.noChannelsForBot', { name: botFilterName })}
                   </div>
@@ -2320,7 +2324,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               )}
               content={t(inviteHintKey(platform))}
             />
-            {singlePlatformLoaded && channels.length === 0 && !loading && !channelsLoadFailed && (
+            {singlePlatformLoaded && channels.length === 0 && !loading && !singlePlatformLoadFailed && (
               <span className="text-sm text-gold-ink">{t('channelList.noChannelsFound')}</span>
             )}
           </div>
@@ -2405,7 +2409,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       </div>
 
       <div className="flex-1 overflow-y-auto rounded-2xl border border-edge bg-surface-2/40 p-3 shadow-elevation-0 space-y-3">
-        {channelsLoadFailed && channels.length > 0 && (
+        {singlePlatformLoadFailed && channels.length > 0 && (
           <div
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
@@ -2421,7 +2425,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             {t('common.loading')}
           </div>
         )}
-        {!loading && channels.length === 0 && channelsLoadFailed && (
+        {!loading && channels.length === 0 && singlePlatformLoadFailed && (
           <div
             role="alert"
             className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted"
@@ -2432,12 +2436,12 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             </Button>
           </div>
         )}
-        {!loading && channels.length === 0 && !channelsLoadFailed && !botToken && platform !== 'lark' && (
+        {!loading && channels.length === 0 && !singlePlatformLoadFailed && !botToken && platform !== 'lark' && (
           <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
             {t('channelList.addTokenFirst')}
           </div>
         )}
-        {!loading && singlePlatformLoaded && channels.length === 0 && !channelsLoadFailed && platform === 'telegram' && !!botToken && (
+        {!loading && singlePlatformLoaded && channels.length === 0 && !singlePlatformLoadFailed && platform === 'telegram' && !!botToken && (
           <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center">
             <div className="text-sm font-medium text-foreground">{t('channelList.telegramDiscoveryEmptyTitle')}</div>
             <div className="mt-2 text-sm text-muted">{t('channelList.telegramDiscoveryEmptyDesc')}</div>
@@ -2552,7 +2556,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             </div>
           );
         })}
-        {singlePlatformLoaded && channels.length === 0 && !loading && !channelsLoadFailed && (
+        {singlePlatformLoaded && channels.length === 0 && !loading && !singlePlatformLoadFailed && (
           <div className="p-8 text-center text-muted">
             {t('channelList.noChannelsLoaded')}
           </div>
