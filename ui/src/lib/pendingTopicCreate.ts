@@ -525,10 +525,14 @@ export function retryPendingTopicCreate(
   return runCreate(entry, api, fallbackError);
 }
 
-export function markPendingTopicAdopted(pendingId: string): void {
+export function markPendingTopicAdopted(pendingId: string, updatedSession?: WorkbenchSession | null): void {
   const entry = entries.get(pendingId);
   if (!entry) return;
   entry.adopted = true;
+  if (updatedSession) {
+    entry.session = updatedSession;
+    adoptedSessionBySessionId.set(updatedSession.id, updatedSession);
+  }
   clearPendingDraftRecovery(entry.partner, entry.projectId);
 }
 

@@ -52,6 +52,7 @@ import {
   startPendingTopicCreate,
   updatePendingTopicDraft,
   updatePendingTopicMeta,
+  updatePendingTopicRoute,
   updatePendingTopicStagedFiles,
 } from '@/lib/pendingTopicCreate';
 import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
@@ -819,5 +820,97 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     await waitFor(() => expect(createCalls).toBe(1));
     await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_after_dismiss'));
     expect(window.sessionStorage.getItem('avibe:new-topic-uncertain:v1:local')).toBeNull();
+  });
+
+  it('awaits pending route PATCH before sending first message and retains words if the route PATCH fails', async () => {
+    let resolveCreate!: (res: Response) => void;
+    let resolvePatch!: (res: Response) => void;
+    const events: string[] = [];
+    const createdRow = makeSession('ses_route_first', {
+      visibility: 'foreground',
+      partner: undefined,
+      agent_name: 'vibey',
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_rf_1' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_route_first') && method === 'PATCH') {
+        events.push('patch:start');
+        return new Promise<Response>((resolve) => {
+          resolvePatch = (res) => {
+            events.push(`patch:end:${res.status}`);
+            resolve(res);
+          };
+        });
+      }
+      if (url.includes('/api/sessions/ses_route_first/messages') && method === 'POST') {
+        events.push('send:post');
+        return new Response(JSON.stringify({ ok: true, id: 'msg_rf' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/ses_route_first/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+    const pendingId = router.state.location.pathname.replace(/^\/chat\//, '');
+
+    // Simulate user changing Agent/model while creation is still pending, then clicking Send.
+    updatePendingTopicRoute(pendingId, { agent_name: 'claude', agent_backend: 'claude', model: 'claude-opus-5-6' });
+    act(() => {
+      expect(getCompose()!.appendLine('run on claude only')).toBe(true);
+    });
+    await waitFor(() => expect(box.textContent ?? '').toContain('run on claude only'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+
+    // PATCH starts BEFORE any POST /messages is sent.
+    await waitFor(() => expect(events).toEqual(['patch:start']));
+
+    // Reject the route PATCH -> POST /messages MUST NOT fire and words remain in Composer.
+    await act(async () => {
+      resolvePatch(
+        new Response(JSON.stringify({ error: 'backend_unavailable' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    });
+    await act(async () => {});
+    expect(events).toEqual(['patch:start', 'patch:end:409']);
+    expect(screen.getByRole('textbox').textContent ?? '').toContain('run on claude only');
   });
 });

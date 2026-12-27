@@ -552,6 +552,10 @@ export const ChatPage: React.FC = () => {
     sessionId: string;
     changes: Partial<WorkbenchSession>;
   } | null>(null);
+  const inFlightAdoptedPatchRef = useRef<{
+    sessionId: string;
+    promise: Promise<boolean>;
+  } | null>(null);
   const pendingImmediateSendRef = useRef<{
     sessionId: string;
     text: string;
@@ -5317,11 +5321,19 @@ export const ChatPage: React.FC = () => {
         }
         const entry = readPendingTopic(pendingId);
         const pendingPatch = entry ? buildPendingUpdatePayload(entry) : {};
+        let adoptedRow: WorkbenchSession = created;
         if (Object.keys(pendingPatch).length > 0) {
-          pendingAdoptedPatchRef.current = { sessionId: created.id, changes: pendingPatch };
+          try {
+            const patched = await api.updateSession(created.id, pendingPatch);
+            if (patched) adoptedRow = patched;
+          } catch (err) {
+            setError(errorMessage(err) ?? String(err));
+            setPendingTopicSending(pendingId, false);
+            return false;
+          }
         }
         editedSessionIdRef.current = created.id;
-        markPendingTopicAdopted(pendingId);
+        markPendingTopicAdopted(pendingId, adoptedRow);
         setPendingTopicSending(pendingId, false);
         if (sessionIdRef.current !== pendingId) {
           // User already left for another chat while creation/upload ran: never pull them back.
@@ -5343,6 +5355,11 @@ export const ChatPage: React.FC = () => {
         });
         navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
         return await sendOutcome;
+      }
+      const inFlightPatch = inFlightAdoptedPatchRef.current;
+      if (inFlightPatch && inFlightPatch.sessionId === sessionId) {
+        const patchOk = await inFlightPatch.promise;
+        if (!patchOk) return false;
       }
       let sendAttachments = attachments;
       if (sessionId && attachments?.some((item) => item.status === 'staged' && item.file)) {
@@ -5387,13 +5404,36 @@ export const ChatPage: React.FC = () => {
     [api, navigate, sendMessage, sessionId, setDraftQuote, showToast, t, uploadStagedAttachments],
   );
 
-  // Flush any title/pinned/route edits made while pending through the regular row-refresh-gated patch() writer.
+  // Flush any title/pinned/route edits made while pending through the regular row-refresh-gated writer,
+  // tracking the in-flight promise so a first Send immediately after adoption waits for route updates first.
   useEffect(() => {
     const pendingPatch = pendingAdoptedPatchRef.current;
     if (!pendingPatch || !session || session.id !== pendingPatch.sessionId) return;
     pendingAdoptedPatchRef.current = null;
-    patch(pendingPatch.changes);
-  }, [patch, session]);
+    const patchedId = session.id;
+    const gate = sessionRowRefreshGateRef.current;
+    editedSessionIdRef.current = patchedId;
+    gate.invalidate();
+    applyLocalSession((prev) => (prev && prev.id === patchedId ? { ...prev, ...pendingPatch.changes } : prev));
+    const writes: Array<Promise<boolean>> = [];
+    for (const [group, groupChanges] of bySessionWriteGroup(pendingPatch.changes)) {
+      recordSessionRowWrite(session, groupChanges, true, group);
+      writes.push(
+        sendSessionPatch({ changes: groupChanges, gate, group }, patchedId).then((ok) => {
+          void settleSessionPatch(patchedId, ok, group);
+          return ok;
+        }),
+      );
+    }
+    const promise = Promise.all(writes).then((results) => results.every(Boolean));
+    const tracked = { sessionId: patchedId, promise };
+    inFlightAdoptedPatchRef.current = tracked;
+    void promise.finally(() => {
+      if (inFlightAdoptedPatchRef.current === tracked) {
+        inFlightAdoptedPatchRef.current = null;
+      }
+    });
+  }, [applyLocalSession, sendSessionPatch, session, settleSessionPatch]);
 
   // Flush a message submitted while the new topic was still being created once its real route mounts,
   // resolving back to handleComposerSend so Composer restores text & attachments if the send fails.
