@@ -6503,7 +6503,7 @@ extension NavigationPolicyTests {
             if request.path == "/show/123/point" {
                 let n = attempts.next()
                 if n == 1 {
-                    // Cacheable 404 so Try Again proves it bypasses local cache.
+                    // First 404; Try Again should reach the server again.
                     return LocalHTTPResponse(
                         status: 404,
                         headers: [
@@ -6722,7 +6722,7 @@ extension NavigationPolicyTests {
                 .environment(\.locale, Locale(identifier: language))
                 .environment(\.dynamicTypeSize, .accessibility3)
             )
-            let previewWindow = host(hosting)
+            let previewWindow = try await makeHomeIndicatorWindow(rootViewController: hosting)
             defer {
                 previewWindow.rootViewController = nil
                 previewWindow.isHidden = true
@@ -6745,10 +6745,10 @@ extension NavigationPolicyTests {
             let screenFrame = retryControl.accessibilityFrame
             XCTAssertGreaterThan(screenFrame.width, 0)
             XCTAssertGreaterThan(screenFrame.height, 0)
-            let frameInScroll = scrollView.convert(
-                screenFrame,
-                from: previewWindow.screen.coordinateSpace
-            )
+            let frameInWindow = previewWindow.convert(screenFrame, from: nil)
+            let frameInScroll = scrollView.convert(frameInWindow, from: previewWindow)
+            XCTAssertGreaterThan(frameInScroll.width, 0)
+            XCTAssertGreaterThan(frameInScroll.height, 0)
             XCTAssertGreaterThanOrEqual(
                 frameInScroll.minY,
                 -1,
@@ -6877,15 +6877,16 @@ extension NavigationPolicyTests {
             popupController.children.isEmpty,
             "Popup with a committed page must not add a full-screen failure overlay."
         )
-        XCTAssertEqual(childWebView.url?.path, "/page")
+        // Wait for WebKit's provisional navigation cancellation to roll the URL back to /page.
+        try await waitUntil("Child WebView URL returns to /page after cancelled 404") {
+            childWebView.url?.path == "/page"
+        }
         XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
 
-        // Dismiss the alert: committed page and typed field stay untouched.
+        // Dismiss the alert once its presentation animation has settled: committed page and typed field stay untouched.
+        try await waitUntil("First alert presentation settled") { !firstAlert.isBeingPresented }
         let dismissAction = try XCTUnwrap(firstAlert.actions.first { $0.title == expectedDismiss })
-        await invokeAlertAction(dismissAction, on: firstAlert)
-        try await waitUntil("First alert dismissed") {
-            popupController.presentedViewController == nil
-        }
+        try await invokeAlertAction(dismissAction, on: firstAlert, presenter: popupController)
         let noteAfterDismiss = try await childWebView.evaluateJavaScript(
             "document.querySelector('#note').value"
         ) as? String
@@ -6909,10 +6910,9 @@ extension NavigationPolicyTests {
                 locale: Locale(identifier: language),
                 onDismiss: {}
             )
-            await withCheckedContinuation { continuation in
-                popupController.present(longAlert, animated: false) {
-                    continuation.resume()
-                }
+            popupController.present(longAlert, animated: false)
+            try await waitUntil("[\(name)] long-host alert presented") {
+                popupController.presentedViewController === longAlert && !longAlert.isBeingPresented
             }
             longAlert.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(200))
@@ -6938,10 +6938,9 @@ extension NavigationPolicyTests {
             attachment.lifetime = .keepAlways
             add(attachment)
 
-            await withCheckedContinuation { continuation in
-                longAlert.dismiss(animated: false) {
-                    continuation.resume()
-                }
+            longAlert.dismiss(animated: false)
+            try await waitUntil("[\(name)] long-host alert dismissed") {
+                popupController.presentedViewController == nil
             }
         }
         window.overrideUserInterfaceStyle = .unspecified
@@ -7063,6 +7062,152 @@ extension NavigationPolicyTests {
         try await waitUntil("Nothing presented after primary termination with JS alert") {
             controller.presentedViewController == nil
         }
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // 3. Two dialogs stacked (HTTP error alert + page confirm() on top of it) ->
+        //    primary process terminates -> presenter dismisses popup and both dialogs together.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        popupNavigation = nil
+        try await waitUntil("Popup 3 presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        nav = try XCTUnwrap(popupNavigation)
+        popupController = try XCTUnwrap(nav.topViewController)
+        childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup 3 presentation settled") { !nav.isBeingPresented }
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        try await waitUntil("HTTP error alert presented on popup 3") {
+            popupController.presentedViewController is UIAlertController
+        }
+        let lowerAlert = try XCTUnwrap(popupController.presentedViewController as? UIAlertController)
+        try await waitUntil("Lower alert presentation settled") {
+            !lowerAlert.isBeingPresented
+        }
+        _ = try await childWebView.evaluateJavaScript(
+            "setTimeout(() => confirm('stacked'), 0)"
+        )
+        try await waitUntil("Stacked confirm() alert presented above HTTP error alert") {
+            lowerAlert.presentedViewController is UIAlertController
+        }
+        try await waitUntil("Upper confirm() alert presentation settled") {
+            lowerAlert.presentedViewController?.isBeingPresented == false
+        }
+        controller.webViewWebContentProcessDidTerminate(primaryWebView)
+        try await waitUntil("Nothing presented after primary termination with stacked alerts") {
+            controller.presentedViewController == nil
+        }
+    }
+
+    @MainActor
+    func testClosingUpperNestedPopupLeavesLowerPopupUsableAndClosable() async throws {
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/lower":
+                return .html("""
+                    <!doctype html>
+                    <html>
+                    <head><title>Lower Popup</title></head>
+                    <body>
+                      <input id="lower-input" type="text" value="" />
+                      <a id="open-upper" href="/upper" target="_blank" rel="noopener noreferrer nofollow">Upper</a>
+                    </body>
+                    </html>
+                    """, headers: [("Cache-Control", "no-store")])
+            case "/upper":
+                return .html(
+                    "<!doctype html><html><head><title>Upper Popup</title></head><body>Upper</body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            default:
+                return .html("""
+                    <!doctype html><html><head><title>Workbench</title></head><body>
+                      <a id="open-lower" href="/lower" target="_blank" rel="noopener noreferrer nofollow">Lower</a>
+                    </body></html>
+                    """)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // Open lower popup from Workbench.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-lower').click()"
+        )
+        var lowerNav: UINavigationController?
+        try await waitUntil("Lower popup presented") {
+            lowerNav = controller.presentedViewController as? UINavigationController
+            return lowerNav != nil
+        }
+        let nav1 = try XCTUnwrap(lowerNav)
+        let lowerController = try XCTUnwrap(nav1.topViewController)
+        let lowerWebView = try XCTUnwrap(
+            lowerController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Lower Popup", in: lowerWebView)
+        try await waitUntil("Lower popup settled") { !nav1.isBeingPresented }
+        _ = try await lowerWebView.evaluateJavaScript(
+            "document.querySelector('#lower-input').value = 'still alive'"
+        )
+
+        // Open upper popup from lower popup.
+        _ = try await lowerWebView.evaluateJavaScript(
+            "document.querySelector('#open-upper').click()"
+        )
+        var upperNav: UINavigationController?
+        try await waitUntil("Upper nested popup presented") {
+            upperNav = nav1.presentedViewController as? UINavigationController
+            return upperNav != nil
+        }
+        let nav2 = try XCTUnwrap(upperNav)
+        let upperController = try XCTUnwrap(nav2.topViewController)
+        let upperWebView = try XCTUnwrap(
+            upperController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Upper Popup", in: upperWebView)
+        try await waitUntil("Upper popup settled") { !nav2.isBeingPresented }
+
+        // Tap Done on the upper popup: upper goes away, lower stays standing and usable.
+        let upperDone = try XCTUnwrap(upperController.navigationItem.leftBarButtonItem)
+        let upperAction = try XCTUnwrap(upperDone.action)
+        _ = (upperDone.target as AnyObject?)?.perform(upperAction, with: upperDone)
+        try await waitUntil("Upper popup closed while lower remains") {
+            nav1.presentedViewController == nil && controller.presentedViewController === nav1
+        }
+        let survived = try await lowerWebView.evaluateJavaScript(
+            "document.querySelector('#lower-input').value"
+        ) as? String
+        XCTAssertEqual(survived, "still alive")
+
+        // Tap Done on the lower popup: closes cleanly.
+        let lowerDone = try XCTUnwrap(lowerController.navigationItem.leftBarButtonItem)
+        let lowerAction = try XCTUnwrap(lowerDone.action)
+        _ = (lowerDone.target as AnyObject?)?.perform(lowerAction, with: lowerDone)
+        try await waitUntil("Lower popup closed cleanly") {
+            controller.presentedViewController == nil
+        }
     }
 
     @MainActor
@@ -7163,11 +7308,11 @@ extension NavigationPolicyTests {
         let cached = "<!doctype html><title>cached</title>"
         let rootLoads = LockedCounter()
         let releaseReplacement = DispatchSemaphore(value: 0)
-        // LocalHTTPServer sends up to 65,536 body bytes with the headers, so
-        // exceed 65,536 bytes to truly hold stale replacement A in flight.
-        let heldReplacementBody = Data(
-            ("<!doctype html><title>replaced</title>" + String(repeating: " ", count: 80_000)).utf8
-        )
+        // LocalHTTPServer sends up to 65,536 body bytes with the headers, so A
+        // is not held before commit; user navigation B starts in the turn after
+        // A starts and normally wins the race, verified by cacheRemoved == 1
+        // and no non-cache .committed before B fails.
+        let replacementBody = Data("<!doctype html><title>replaced</title>".utf8)
         let server = try LocalHTTPServer { request in
             switch request.path {
             case "/api/session":
@@ -7183,7 +7328,7 @@ extension NavigationPolicyTests {
                         ("Content-Type", "text/html; charset=utf-8"),
                         ("Cache-Control", "no-store"),
                     ],
-                    body: heldReplacementBody,
+                    body: replacementBody,
                     bodyRelease: releaseReplacement
                 )
             case "/user-missing":
@@ -7378,12 +7523,15 @@ extension NavigationPolicyTests {
     @MainActor
     private func invokeAlertAction(
         _ action: UIAlertAction,
-        on alert: UIAlertController
-    ) async {
-        await withCheckedContinuation { continuation in
-            alert.dismiss(animated: false) {
-                continuation.resume()
-            }
+        on alert: UIAlertController,
+        presenter: UIViewController
+    ) async throws {
+        try await waitUntil("Alert presentation settled before dismiss") {
+            !alert.isBeingPresented
+        }
+        alert.dismiss(animated: false)
+        try await waitUntil("Alert dismissed before invoking action") {
+            presenter.presentedViewController == nil
         }
         typealias HandlerBlock = @convention(block) (UIAlertAction) -> Void
         if let block = action.value(forKey: "handler") {

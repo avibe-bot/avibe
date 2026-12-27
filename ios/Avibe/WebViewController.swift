@@ -2585,7 +2585,7 @@ final class WebViewController: UIViewController {
             cancelPendingDialogs(for: descendantIdentifier)
             record.controller.invalidateForAccountTransition()
         }
-        rootRecord.navigationController.dismiss(animated: true)
+        rootRecord.navigationController.presentingViewController?.dismiss(animated: true)
     }
 
     private func discardAllPopups(animated: Bool) {
@@ -2599,17 +2599,15 @@ final class WebViewController: UIViewController {
         } else {
             rootControllers = []
         }
-        // Cancel dialogs first so UIKit dismisses each popup's alert before
-        // dismissing the navigation controller itself (otherwise dismissing a
-        // controller with an active alert only dismisses the alert and leaves
-        // a dead popup window behind).
+        // Cancel dialogs first and ask each popup's presenter to dismiss so
+        // the popup and anything stacked above it go away together.
         for (identifier, record) in popupRecords {
             cancelPendingDialogs(for: identifier)
             record.controller.invalidateForAccountTransition()
         }
         popupRecords.removeAll()
         for controller in rootControllers {
-            controller.dismiss(animated: animated)
+            controller.presentingViewController?.dismiss(animated: animated)
         }
     }
 
