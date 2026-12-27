@@ -1,0 +1,132 @@
+name: RC32 Row 3 fact line (stand-in hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Target avibe commit SHA to build and verify
+        required: false
+        default: '9feea908b4cae045e07a4844ecdd6903a5aba5a0'
+        type: string
+      wheel_url:
+        description: Optional published wheel URL with #sha256=<64-hex> (overrides editable install)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc32-row3-fact-line-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  row3:
+    name: rc32-row3-standin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout driver branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+
+      - name: Resolve target commit SHA
+        id: target
+        run: |
+          SHA="${{ inputs.commit_sha }}"
+          if [ -z "$SHA" ]; then
+            SHA="9feea908b4cae045e07a4844ecdd6903a5aba5a0"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "TARGET_SHA=$SHA"
+
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Prepare hermetic UI asset placeholder
+        run: |
+          mkdir -p target/ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > target/ui/dist/index.html
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install target commit into isolated venv
+        env:
+          WHEEL_URL: ${{ inputs.wheel_url }}
+        run: |
+          cd target
+          uv venv "$RUNNER_TEMP/venv" --python 3.12
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          if [ -n "$WHEEL_URL" ]; then
+            URL="${WHEEL_URL%%#*}"
+            EXPECTED="${WHEEL_URL#*#sha256=}"
+            WHL="$RUNNER_TEMP/$(basename "$URL")"
+            curl -fsSL --retry 3 -o "$WHL" "$URL"
+            ACTUAL="$(sha256sum "$WHL" | awk '{print $1}')"
+            echo "WHEEL_SHA256=$ACTUAL"
+            if [ "$WHEEL_URL" != "$URL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "Wheel sha256 mismatch: $ACTUAL != $EXPECTED" >&2
+              exit 1
+            fi
+            uv pip install --python "$RUNNER_TEMP/venv/bin/python" -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" "$WHL" requests
+          else
+            uv pip install --python "$RUNNER_TEMP/venv/bin/python" -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . requests
+          fi
+
+      - name: Prepare pinned Model Hub engine offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd target
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import hashlib, json, os, pathlib
+          from scripts.release_asset_download import download_to_path
+
+          manifest = json.loads(pathlib.Path("vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text())
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "model-hub-engine"
+          root.mkdir(parents=True, exist_ok=True)
+          (asset,) = [item for item in manifest["assets"] if item["platform"] == "linux-amd64"]
+          archive = root / asset["url"].rsplit("/", 1)[1]
+          download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if digest != asset["sha256"] or archive.stat().st_size != asset["size_bytes"]:
+              raise SystemExit(f"engine archive digest mismatch: {digest}")
+          asset["url"] = archive.as_uri()
+          (root / "offline-manifest.json").write_text(json.dumps(manifest))
+          print(f"{manifest['asset_release_tag']} {asset['platform']} verified")
+          PY
+          echo "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH=$RUNNER_TEMP/model-hub-engine/offline-manifest.json" >> "$GITHUB_ENV"
+
+      - name: Run Row 3 stand-in verification (loopback only)
+        env:
+          ROW3_TARGET_REPO: ${{ github.workspace }}/target
+          ROW3_COMMIT_SHA: ${{ steps.target.outputs.sha }}
+          ROW3_OUTPUT_PATH: ${{ runner.temp }}/row3-raw-requests.json
+        run: |
+          bash target/scripts/ci_loopback_only.sh \
+            "$RUNNER_TEMP/venv/bin/python" -uB driver/.github/row3/drive_row3.py
+
+      - name: Upload raw requests and verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rc32-row3-raw-requests-${{ github.run_id }}
+          path: ${{ runner.temp }}/row3-raw-requests.json
+          if-no-files-found: warn
+          retention-days: 7
