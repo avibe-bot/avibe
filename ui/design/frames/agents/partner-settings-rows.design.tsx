@@ -11,7 +11,7 @@ import type { VibeAgentBrief, VibeAgentFull } from '@/context/ApiContext';
 import type { Bot, BotRooms } from '@/lib/bots';
 
 import { frames } from '../../frame';
-import { botLimitOf, demoBots, demoProjects, type WorkbenchFixtures } from '../../shell/fixtures';
+import { demoBots, demoProjects, type WorkbenchFixtures } from '../../shell/fixtures';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 import { consoleContentClass, consolePageClass } from '../skills/fixtures';
 import { agentBrief, demoAgents } from './fixtures';
@@ -213,12 +213,7 @@ const page = (selectedName: string, bots: Bot[], props: Partial<AgentsPageViewPr
       onSearchChange={noop}
       backendFilter="all"
       onBackendFilterChange={noop}
-      bots={bots}
-      botCount={bots.length}
       agentCount={listed.length}
-      botLimit={botLimitOf(bots)}
-      mainBot={bots.find((bot) => bot.builtin) ?? null}
-      onAddBot={noop}
       agents={listed}
       defaultAgentName="vibey"
       withoutModel={new Set()}

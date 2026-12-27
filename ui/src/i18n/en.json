@@ -5315,33 +5315,6 @@
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
       "navQuiet": "Inbox, unread with notifications off"
     },
-    "modules": {
-      "inbox": {
-        "eyebrow": "Inbox",
-        "title": "Inbox",
-        "description": "Cross-project notifications from every Avibe session."
-      },
-      "agents": {
-        "eyebrow": "Agents",
-        "title": "Agents",
-        "description": "Global registry of every Avibe Agent — Claude / OpenCode / Codex variants you can pick when starting a session."
-      },
-      "skills": {
-        "eyebrow": "Skills",
-        "title": "Skills",
-        "description": "Manage Agent Skills (global + project-scoped) on top of the askill CLI."
-      },
-      "harness": {
-        "eyebrow": "Harness",
-        "title": "Harness",
-        "description": "Background tasks, watches, webhooks, and the run history of all three. Created by chatting with an Agent."
-      },
-      "vaults": {
-        "eyebrow": "Vaults",
-        "title": "Vaults",
-        "description": "Secrets and API keys that the Agent can pull into ENV / .env without you copy-pasting."
-      }
-    },
     "notifications": {
       "title": "Notifications",
       "description": "Pushed to devices with notifications on, and counted in app badges.",
@@ -6248,7 +6221,6 @@
   "agents": {
     "title": "Agents",
     "subtitle": "{{count}} Agents",
-    "subtitleWithBots": "{{bots}} Bots · {{agents}} Agents",
     "remoteReadOnly": "Read-only",
     "remoteReadOnlyHint": "This resource is read-only in remote mode.",
     "tabs": {
@@ -6279,17 +6251,9 @@
       }
     },
     "running": {
-      "empty": "No agents are currently running.",
-      "unreachableTitle": "Runtime unreachable",
-      "unreachableBody": "The Avibe controller is not responding. Start the service and try again.",
       "stateActive": "active",
       "stateIdle": "idle",
       "stateOrphan": "orphan",
-      "orphan": "orphan process",
-      "busy": "busy {{elapsed}}",
-      "idleElapsed": "idle {{elapsed}}",
-      "openChat": "Open chat",
-      "agentInitiated": "agent",
       "endActive": "Stop",
       "endIdle": "Disconnect",
       "endOrphan": "Kill process",
@@ -6404,14 +6368,12 @@
         "openChat": "Open chat · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
-        "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
         "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },
-    "showDisabled": "Show disabled",
     "statusDisabled": "disabled",
     "newAgent": "New agent",
     "import": "Import",
@@ -6421,15 +6383,11 @@
     "importNoneFound": "No {{backend}} agents found on disk to import.",
     "renameSuccess": "Agent renamed",
     "searchPlaceholder": "Search agents…",
-    "searchPlaceholderWithBots": "Search Bots and Agents…",
     "backendFilterLabel": "Backend:",
     "backendAll": "All",
     "noSearchMatch": "No matching agents.",
-    "noSearchMatchWithBots": "No Bots or Agents match.",
     "noConfig": "No model or system prompt configured",
     "empty": "No agents yet. Create one to start a conversation.",
-    "selectPrompt": "Select an agent to view its configuration.",
-    "makeDefault": "Make default",
     "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
@@ -6468,12 +6426,10 @@
       "description": "Description",
       "descriptionPlaceholder": "What this agent is for…",
       "model": "Model",
-      "modelPlaceholder": "e.g. claude-sonnet-4-6",
       "effort": "Reasoning effort",
       "effortRefused": "No provider accepts {{effort}} now, so the agent was not created. Check the effort and create it again.",
       "effortUnconfirmed": "Model Hub could not confirm the effort just now, so the agent was not created. Try again.",
       "systemPrompt": "System prompt",
-      "systemPromptHint": "Optional",
       "systemPromptPlaceholder": "Optional. Prepended to every conversation that uses this agent.",
       "submit": "Create agent"
     }
@@ -6794,7 +6750,6 @@
     "sectionHint": "· {{hint}}"
   },
   "harness": {
-    "title": "Harness",
     "subtitle": "Timers, waits, and the record of every run.",
     "create": "Create",
     "searchPlaceholder": "Search…",
@@ -6803,7 +6758,6 @@
       "all": "All",
       "active": "Live",
       "waiting": "Waiting",
-      "running": "Running",
       "paused": "Paused",
       "finished": "Finished"
     },
@@ -6837,16 +6791,8 @@
       "description": "Show in-progress background tasks at the bottom of chats.",
       "readOnlyHint": "This banner is a shared instance setting; your role cannot change it."
     },
-    "sessionFilter": {
-      "chip": "Only: this session {{id}}",
-      "clear": "Clear session filter"
-    },
-    "selectPrompt": "Select a row to view its full configuration.",
-    "emptyTasks": "No scheduled tasks. Ask an agent to create one.",
-    "emptyWatches": "No watches running. Ask an agent to start one.",
     "emptyRuns": "No runs yet. They appear here once a task or watch fires.",
     "noTaskMatches": "No tasks match this view. Clear the filters or search.",
-    "noWatchMatches": "No watches match this view. Clear the filters or search.",
     "noRunMatches": "No runs match this view. Clear the filters or search.",
     "unknownSchedule": "unknown schedule",
     "pageLabel": "page {{page}}",
@@ -6867,7 +6813,6 @@
       "followUp": "Follow-up message",
       "runtime": "Runtime",
       "eventProcessing": "Event processing",
-      "lastError": "Last error",
       "pauseReason": "Pause reason",
       "type": "Type",
       "triggeredBy": "Triggered by",
