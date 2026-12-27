@@ -1323,6 +1323,110 @@ def test_replaced_bot_start_replays_opening_message_after_successor(installed_st
     asyncio.run(exercise())
 
 
+def _stop_in_bot_start_window(config, monkeypatch, *, queued, button=False, lifecycle=False):
+    from core.runtime_recovery import SessionDeliveryRecoveryHandler
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import message_deliveries as store
+
+    sid = "ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    owner = signed_client(config, "owner")
+    assert call(owner, "POST", f"/api/sessions/{sid}/messages", json={"text": "first"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    turn_id = store.new_turn_id()
+    with engine.begin() as conn:
+        first = store.get_delivery(conn, key)
+        store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[first],
+                                dispatch_text=first["dispatch_text"])
+        if queued:
+            following = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+
+    manager = SessionTurnManager(build_context=_bot_context)
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+    off_loop = manager._run_off_loop
+    after_stop = None
+
+    def read_turn():
+        with engine.connect() as conn:
+            return store.get_turn(conn, turn_id)
+
+    async def stop_after_validation(operation):
+        nonlocal after_stop
+        checked = await off_loop(operation)
+        if getattr(operation, "__name__", None) != "validate_start" or checked[0]["id"] != turn_id:
+            return checked
+        # Validation has released the writer, but the launch has not reread the Turn.
+        monkeypatch.setattr(manager, "_run_off_loop", off_loop)
+        assert checked[0]["control_state"] is None
+        if button:
+            writes = Mock(wraps=store.cas_turn)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "cas_turn", writes)
+                result = await manager.cancel(sid, person_stop=True)
+            assert result["ok"]
+            assert not any(c.kwargs["values"].get("control_state") == "pending" for c in writes.call_args_list)
+            after_stop = read_turn()
+            assert after_stop["state"] == "terminal" and after_stop["terminal_evidence_kind"] == "runtime_gone"
+            assert [c.args[2] for c in starts.await_args_list] == ["next"]
+        else:
+            # Exercise an admitted control, not the Stop button's direct cancellation.
+            await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", person_stop=True))
+            if lifecycle:
+                await manager.run_session_lifecycle(sid, AsyncMock())
+            after_stop = read_turn()
+            assert (after_stop["state"], after_stop["control_state"]) == ("starting", "pending")
+        return checked
+
+    monkeypatch.setattr(manager, "_run_off_loop", stop_after_validation)
+
+    async def exercise():
+        assert not await manager._start_persisted_turn(turn_id)
+        assert read_turn() == after_stop
+        lane = SessionDeliveryRecoveryHandler(manager)
+        if not button:
+            starts.assert_not_awaited()
+            # A replacement of a starting Turn would stall: the scan keeps one row per
+            # Session and prefers the waiting successor. No producer requests replacement
+            # today; fix the scan before adding one.
+            [item], _ = lane.scan(limit=10, occupied=frozenset())
+            assert not item.cursor_only and item.observation.turn_id == turn_id
+            assert item.observation.start_attempt_id == after_stop["start_attempt_id"]
+            await lane.process(item)
+            settled = read_turn()
+            assert settled["control_state"] == "settled"
+            assert not await lane.process(item)
+        else:
+            settled = after_stop
+        assert settled["state"] == "terminal" and settled["terminal_outcome"] == "not_written"
+        assert settled["settled_by"] == "stopped"
+        if queued:
+            starts.assert_awaited_once()
+            assert starts.await_args.args[2] == "next"
+            assert _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]) == [following["id"]]
+        else:
+            starts.assert_not_awaited()
+        assert not lane.scan(limit=10, occupied=frozenset())[0]
+        assert read_turn() == settled
+
+    asyncio.run(exercise())
+    with engine.connect() as conn:
+        saved = store.get_delivery(conn, key)
+        assert saved["state"] == "retired" and saved["snapshot_json"] == first["snapshot_json"]
+        assert store.last_history_event(saved)["web_unsent"]
+
+
+@pytest.mark.parametrize("case", ["stop", "queued", "lifecycle"])
+def test_delivery_lane_keeps_stopped_opening_unsent_without_restart(installed_state, monkeypatch, case):
+    _stop_in_bot_start_window(installed_state, monkeypatch, queued=case == "queued", lifecycle=case == "lifecycle")
+
+
+def test_stop_button_keeps_opening_unsent_and_starts_next_message_once(installed_state, monkeypatch):
+    _stop_in_bot_start_window(installed_state, monkeypatch, queued=True, button=True)
+
+
 @pytest.mark.parametrize("restart", [False, True])
 def test_bot_authorization_does_not_block_another_session_delivery(installed_state, monkeypatch, restart):
     from core.session_turns import DeliveryRequest, SessionTurnManager
