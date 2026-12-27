@@ -60,7 +60,7 @@ export function AgentsRoute() {
 
   // Explicit `?tab=running` always opens 运行中 (with optional `&from=<handle>`).
   if (tabParam === 'running') {
-    return <AgentsPage hidePartners />;
+    return <AgentsPage />;
   }
 
   const matchedBot = agentParam ? bots.find((bot) => bot.agent_name === agentParam) ?? null : null;
@@ -104,7 +104,7 @@ export function AgentsRoute() {
 
   // Agent 模板, without the partners; `?agent=<name>` alone names one of them.
   if (tabParam === 'definitions' || agentParam) {
-    return <AgentsPage hidePartners />;
+    return <AgentsPage />;
   }
 
   // Bare `/agents` always opens 智能.

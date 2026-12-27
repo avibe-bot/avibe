@@ -84,14 +84,6 @@
       "moreUnreadBeyond": "More unread conversations may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread conversations aren't in this preview — open the full inbox."
     },
-    "modules": {
-      "agents": {
-        "description": "Global registry of every Avibe Agent — Claude / OpenCode / Codex variants you can pick when starting a topic."
-      },
-      "inbox": {
-        "description": "Cross-project notifications from every Avibe conversation."
-      }
-    },
     "notifications": {
       "sessions": "Topic messages",
       "sessionsHint": "Replies and failure notices from topics",
@@ -106,9 +98,6 @@
     }
   },
   "agents": {
-    "running": {
-      "openChat": "Open topic"
-    },
     "runDialog": {
       "title": "Start a topic with this agent",
       "description": "Pick a project. A new topic starts under it and opens right away.",
@@ -259,10 +248,6 @@
   "harness": {
     "bannerToggle": {
       "description": "Show in-progress background tasks at the bottom of conversations."
-    },
-    "sessionFilter": {
-      "chip": "Only: this conversation {{id}}",
-      "clear": "Clear conversation filter"
     },
     "detail": {
       "session": "Conversation",
