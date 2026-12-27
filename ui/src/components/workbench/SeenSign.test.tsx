@@ -10,6 +10,7 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
+import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
 import { mergeById } from '../../lib/transcriptOrder';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 
@@ -217,9 +218,13 @@ describe('the sign on the last message that went out to the model', () => {
     expect(mergeById([his('one', 1)], [his('one', 1, 2)])[0].seen_at).toBe(at(2));
   });
 
-  it('keeps of two copies the later one: over stays over, until it goes out anew', () => {
+  it.each<[string, (held: WorkbenchMessage[], next: WorkbenchMessage) => WorkbenchMessage[]]>([
+    ['a read', (held, next) => mergeById(held, [next])],
+    ['an event', (held, next) => applyMessageUpdateById(held, next)],
+    ['a window swapped in', (held, next) => fenceWindowAgainstHeld(held, [next])],
+  ])('keeps of two copies the later one, whatever brings the other (%s): over stays over, until it goes out anew', (_, land) => {
     const over = { ...his('one', 1, 2), seen_over: true };
-    const state = (...copies: WorkbenchMessage[]) => copies.reduce((held, next) => mergeById(held, [next]), [] as WorkbenchMessage[])[0];
+    const state = (first: WorkbenchMessage, ...copies: WorkbenchMessage[]) => copies.reduce(land, [first])[0];
     expect(state(his('one', 1, 2), over)).toMatchObject({ seen_at: at(2), seen_over: true });
     expect(state(over, his('one', 1, 2))).toMatchObject({ seen_at: at(2), seen_over: true });
     expect(state(over, his('one', 1))).toMatchObject({ seen_at: at(2), seen_over: true });

@@ -208,6 +208,20 @@ async def test_a_turn_that_ended_leaves_alone_what_the_next_one_has_sent_again(c
     assert _over(engine, topic) == ["topic one"]
 
 
+@pytest.mark.parametrize("kind, answers", [("result", True), ("output", True), ("interim", True), ("notify", False), ("error", False)])
+async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, answers):
+    """It is written as the Agent's, and the page draws it as a small line and not as its words (``chatRowKind``)."""
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "topic one")
+    await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words")
+    ends()
+    assert _over(engine, topic) == ([] if answers else ["topic one"])
+
+
 async def test_after_a_crash_nothing_is_known_and_the_eyes_stay(chats, ends):
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:

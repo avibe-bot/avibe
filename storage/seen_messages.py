@@ -59,13 +59,15 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
 
 def unanswered(conn: Connection, chat: str, message_id: str) -> dict | None:
     """The pointer, where it stands on this message and the partner has said nothing in the chat since."""
-    from storage.messages_service import TRANSCRIPT_TYPES
+    from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 
+    # A notice about the Turn is written as the Agent's too. It is no answer, and the page does not take it for one.
+    words = [each for each in TRANSCRIPT_TYPES if spec_for(each)["render"] in ("agent", "muted")]
     pointer = _held(conn, chat)
     if not pointer or pointer["message_id"] != message_id or pointer.get("over"):
         return None
     m = messages.c
-    said = select(m.id).where(m.session_id == chat, m.created_at >= pointer["at"], m.author == "agent", m.type.in_(TRANSCRIPT_TYPES))
+    said = select(m.id).where(m.session_id == chat, m.created_at >= pointer["at"], m.author == "agent", m.type.in_(words))
     return pointer if conn.scalar(said.limit(1)) is None else None
 
 
