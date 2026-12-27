@@ -237,7 +237,8 @@ async def test_nothing_is_said_in_a_turn_that_may_never_have_begun(chat, monkeyp
 
     tid = begin(chat, taken=False)
     monkeypatch.setattr(speech_route, '_START_CONFIRMED_WITHIN', 0)
-    assert (await submit(asks(chat.sid)))['code'] == 'room_no_live_turn'
+    refused = await submit(asks(chat.sid))
+    assert not refused['ok'] and said(chat) == []
     token = speech_call.set(TURN)
     try:
         with chat.engine.begin() as conn:
