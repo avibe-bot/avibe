@@ -941,7 +941,7 @@ def test_a_word_back_without_a_number_asks_for_no_more_than_one_with_it(harness)
     _accept(h, _send(h))
     report, more = (_send(h, sender="sesB", recipient="sesA") for _ in range(2))
     batch = _accept(h, report, more, queue_only=True)
-    context = _context("avibe", "sesA", delivery_id=batch[0]["id"])
+    context = _context("avibe", "sesA", turn_id=None, delivery_id=batch[0]["id"])
     SessionTurnManager()._hydrate_delivery_batch_context(context, batch)
     facts = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
     assert facts.render("Both done", SimpleNamespace(include_time_info=False, include_user_info=False)).splitlines()[0] == (
