@@ -273,6 +273,38 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
         assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
 
 
+@pytest.mark.parametrize('agent', [None, 'agt_first'])
+@pytest.mark.asyncio
+async def test_what_it_said_is_its_own_to_change_whatever_agent_it_has(chat, agent):
+    """Product, 2026-12-27: a message belongs to the Session that sent it. A partner's words go the same road."""
+    from tests.test_room_revisions import _call
+
+    engine, owner, wakes, sid = chat
+
+    def shown():
+        return [(row['text'], row.get('withdrawn')) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'] if row['author'] == 'agent']
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET agent_id=?, agent_name=NULL WHERE id=?', (agent, sid))
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    _, one = await step(engine, tid, 'a', address=sid, words='Two things', person=sid)
+    _, two = await step(engine, tid, 'b', address=sid, words='And a third', person=sid)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_second' WHERE id=?", (sid,))
+    # Both words since his last one, by their numbers. The chat keeps both of what each said.
+    assert _call(engine, one.ref, 'Three things', session=sid)['changed'] and _call(engine, two.ref, session=sid)['withdrawn']
+    assert shown() == [('Three things', False), ('', True)]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_revisions WHERE author_session_id=?", (sid,)).scalar() == 4
+    # Not another Session's, and not any more once he has written below it.
+    assert _call(engine, one.ref, 'Mine', session='sesk8m4q2p7x')['code'] == 'not_partner'
+    send(owner, sid, 'Three?', key='two')
+    await hear(engine, tid, wakes[-1])
+    assert _call(engine, one.ref, 'Four things', session=sid)['code'] in ('frozen', 'superseded')
+    assert shown()[0] == ('Three things', False)
+
+
 def test_the_internal_door(chat):
     from types import SimpleNamespace
 

@@ -41,8 +41,6 @@ class Projection:
         values = {key: content.pop(key, None) for key in FIELDS}
         for key in PRIVATE:
             content.pop(key, None)
-        if not (is_bot_session_id(sid) or is_partner_topic(sid)):
-            return {}
         if kind == 'output':
             # Row identity survives switch and role changes; only the display
             # coordinates belong in FIELDS, which streams may strip at delivery.
@@ -59,7 +57,7 @@ class Projection:
 
 
 def seen_candidates(context, sid, items):
-    if not isinstance(items, list) or not 0 < len(items) <= 20 or not (is_bot_session_id(sid) or is_partner_topic(sid)):
+    if not isinstance(items, list) or not 0 < len(items) <= 20:
         return []
     if not manages(context):
         return []
@@ -73,7 +71,7 @@ def mark_seen(conn, sid, items):
     from storage import context_visibility
 
     with message_revisions.optional(conn):
-        if not message_revisions.enabled(conn) or not message_revisions.revision_author(conn, sid):
+        if not message_revisions.enabled(conn) or not message_revisions.author_session(conn, sid):
             return
         with context_visibility.scope(conn, sid) as mask:
             visible = ' AND visible_message(session_id,id,context_seq)' if mask else ''
