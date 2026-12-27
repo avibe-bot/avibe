@@ -1,23 +1,27 @@
-name: Published wheel page continuity
+name: Linux wheel with source record
 on:
   push:
     branches: [ci/published-pages]
 permissions:
   contents: read
+  actions: read
 env:
-  SOURCE_REVISION: d890c3fad96ad90d478e42beb3bdf886eca32bdf
-  TARGET_DIGEST: f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae
+  SOURCE_REVISION: 75709cb591404ad9462555b03c642e419c1bf756
+  TARGET_DIGEST: trial
 jobs:
-  pages:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: avibe-bot/avibe
+          ref: ${{ env.SOURCE_REVISION }}
+          fetch-depth: 2
+          path: product
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -25,12 +29,25 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '26.13.1'
-      - name: Prepare the pinned browser instruments
-        working-directory: ui
+      - name: Bind checkout and job and prepare verified native bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/published/package_wheel.py inputs
+      - name: Build packaged UI
+        working-directory: product/ui
         run: |
           npm ci --silent
-          npx --no-install playwright install --only-shell chromium
+          npm run build
+          python -m pip install --quiet build
         env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
-      - name: Measure both surfaces in one home
-        run: python .github/published/stage.py check
+          CI: 'true'
+      - name: Build wheel and record contents
+        run: python .github/published/package_wheel.py wheel
+      - name: Upload wheel, native archive and provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x64-wheel-${{ env.SOURCE_REVISION }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

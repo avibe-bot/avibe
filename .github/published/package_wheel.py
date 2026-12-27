@@ -22,8 +22,8 @@ def source():
     commit = git('rev-parse', 'HEAD')
     tree = git('rev-parse', 'HEAD^{tree}')
     parents = git('show', '-s', '--format=%P', 'HEAD').split()
-    assert commit == stage.HEAD and tree == 'dccdc7d03a38d1e17a7d0cbf07a4dbfcbe43726d'
-    assert parents == ['ef961df5c4a8e8a15bee20fc0fb4dc019ed16228']
+    assert commit == stage.HEAD and tree == '7a2bfc8e3eef12142c159812913a384fa98120e1'
+    assert parents == ['22a17149440038c2b3e0082dc6544ee675820bac']
     assert git('status', '--porcelain', '--untracked-files=no') == ''
     return dict(commit=commit, tree=tree, parents=parents, tracked_clean_before_build=True)
 
