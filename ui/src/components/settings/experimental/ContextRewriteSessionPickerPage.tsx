@@ -116,7 +116,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
   }, [debouncedQuery, featureState, requestKey]);
 
   const handleLoadMore = async () => {
-    if (!nextPage || loadingMore) return;
+    if (!nextPage || loadingMore || loading) return;
     setLoadingMore(true);
     try {
       const res = await sourceFilterApi.listSessions({
@@ -136,7 +136,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
         };
       });
     } catch {
-      setListState((prev) => (prev ? { ...prev, error: true } : prev));
+      setListState((prev) => (prev && prev.key === requestKey ? { ...prev, error: true } : prev));
     } finally {
       setLoadingMore(false);
     }
@@ -335,7 +335,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={loadingMore}
+                  disabled={loadingMore || loading}
                   onClick={() => void handleLoadMore()}
                 >
                   {loadingMore && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
