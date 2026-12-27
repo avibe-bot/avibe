@@ -333,6 +333,8 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
   seen_at?: string;
+  /** The Turn that took it in has ended, and the partner said nothing in this chat after it. */
+  seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
   /** How often they have changed. The higher one is the later one, whichever comes in last. */

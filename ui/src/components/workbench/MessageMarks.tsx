@@ -1,6 +1,7 @@
 // What stands on a bubble's inner top corner, straddling its edge (ui/design: chat/seen, chat/reactions): the emojis put
 // on the message, and the eyes on the last one of the reader's side that went out to the model. The eyes tell only
-// that; when a face appears below they slide there (useSeenSign), and an emoji of the partner takes their place.
+// that; when a face appears below they slide there (useSeenSign), an emoji of the partner takes their place, and when
+// the Turn ends with neither they blink and are gone.
 import { useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 

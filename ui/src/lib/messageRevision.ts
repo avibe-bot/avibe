@@ -205,6 +205,11 @@ function mergeReconcileMetadata(
   return changed ? { ...existing, metadata } : existing;
 }
 
+/** The sign as the later of the two copies has it: what a Stop put back goes out anew, and that a Turn is over stays so. */
+const seenChanged = (existing: WorkbenchMessage, incoming: WorkbenchMessage) => Boolean(incoming.seen_at) && (
+  !existing.seen_at || existing.seen_at < incoming.seen_at! || (existing.seen_at === incoming.seen_at && Boolean(incoming.seen_over) && !existing.seen_over)
+);
+
 /** Fill late-arriving read-side provenance fields onto an existing row without altering other fields. */
 export function patchReadProvenance(
   existing: WorkbenchMessage,
@@ -214,7 +219,7 @@ export function patchReadProvenance(
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
-    (existing.seen_at == null && incoming.seen_at != null) ||
+    seenChanged(existing, incoming) ||
     quoteChanged(existing, incoming) ||
     reactionsChanged(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
@@ -237,7 +242,7 @@ export function patchReadProvenance(
       ...(existing.author_id == null && incoming.author_id != null
         ? { author_id: incoming.author_id }
         : {}),
-      ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
+      ...(seenChanged(existing, incoming) ? { seen_at: incoming.seen_at, seen_over: incoming.seen_over } : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
       ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming) : {}),
