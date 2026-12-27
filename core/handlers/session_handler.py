@@ -1942,7 +1942,7 @@ class SessionHandler(BaseHandler):
         claude_config: Any = None,
         agent_allowed_tools: list[str] | None = None,
         model: Optional[str],
-    ) -> str | Dict[str, str]:
+    ) -> str | Dict[str, Any]:
         if claude_config is None:
             claude_config = self.config.claude
         base_prompt = agent_system_prompt or claude_config.system_prompt
@@ -1972,6 +1972,9 @@ class SessionHandler(BaseHandler):
             "type": "preset",
             "preset": "claude_code",
             "append": system_prompt_injection,
+            # Else Claude Code sends the prompt it recorded at the first request of a chat for ever, also after a resume, and
+            # changed instructions, Bots or Skills never reach a chat that exists (its default since 2.1.265).
+            "snapshot": False,
         }
 
     async def _prepare_backend_for_resume(
