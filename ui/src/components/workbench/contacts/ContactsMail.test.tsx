@@ -158,6 +158,11 @@ describe('「邮件」 in 通讯录', () => {
     fireEvent.click(await letterRow('b'));
     expect(await screen.findByText('whole text of b')).toBeTruthy();
     expect(screen.queryByText('whole text of a')).toBeNull();
+    // Also after another tab: one step for whatever is open, one for the list.
+    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam' })], next: null };
+    fireEvent.click(document.querySelector('[data-letters-tab="junk"]')!);
+    fireEvent.click(await letterRow('j'));
+    expect(await screen.findByText('whole text of j')).toBeTruthy();
     systemBack();
     expect(where()).toBe('/contacts?view=mail');
     systemBack();
@@ -188,6 +193,46 @@ describe('「邮件」 in 通讯录', () => {
     expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
   });
 
+  it('never begins again while a page is on its way, and says that it is', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
+    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
+    state.pages[second] = { letters: [row('b')], next: '2026|b' };
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path.endsWith(second)) await held;
+      return serve(path);
+    });
+    open('/contacts?view=mail');
+    await letterRow('a');
+    const button = () => document.querySelector<HTMLButtonElement>('[data-letters-more]')!;
+    fireEvent.click(button());
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(button().disabled).toBe(true);
+    expect(state.asked).toEqual(['box=all', 'box=all']);
+    release();
+    await letterRow('b');
+    expect(button().disabled).toBe(false);
+  });
+
+  it('offers the next page again when it could not be read', async () => {
+    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
+    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
+    state.pages[second] = { letters: [row('b')], next: null };
+    let broken = true;
+    apiFetchMock.mockImplementation(async (path) => (path.endsWith(second) && broken ? new Response('', { status: 502 }) : serve(path)));
+    open('/contacts?view=mail');
+    await letterRow('a');
+    fireEvent.click(document.querySelector('[data-letters-more]')!);
+    await screen.findByText('暂时读不到列表，先显示上次读到的内容。');
+    expect(document.querySelector<HTMLButtonElement>('[data-letters-more]')!.disabled).toBe(false);
+    broken = false;
+    fireEvent.click(document.querySelector('[data-letters-more]')!);
+    await letterRow('b');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
+  });
+
   it('asks again by itself while it is open, because a letter of a friend has no event', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     open('/contacts?view=mail');
@@ -199,7 +244,7 @@ describe('「邮件」 in 通讯录', () => {
 
   it('never shows an empty list for a card that is gone, nor a box this Avibe does not have', async () => {
     apiFetchMock.mockImplementation(async (path) => (path.includes('card=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
-    const first = open('/contacts?view=mail&friend=gone');
+    const first = open('/contacts?friend=gone&with=release&at=a');
     await waitFor(() => expect(where()).toBe('/contacts?view=mail'));
     first.unmount();
     state.strangers = false;

@@ -619,7 +619,8 @@ export function ContactsPage({
   const goInMail = useCallback(
     (mail: MailSelection, { replace = false, from }: { replace?: boolean; from?: string } = {}) => {
       if (from) letterTriggerSelectorRef.current = from;
-      if (replace) {
+      // Beside the list there is one step for the open letter, whichever it is: Back never walks through all he read.
+      if (replace || (isDesktop && mailDepth > 0)) {
         navigate(mailPath(mail), { replace: true, state: location.state });
         return;
       }
@@ -636,9 +637,9 @@ export function ContactsPage({
   );
   const closeLetter = useCallback(() => {
     if (!activeMail) return;
-    if (mailDepth > 0) navigate(-1);
+    if (!isDesktop && mailDepth > 0) navigate(-1);
     else goInMail({ ...activeMail, open: null }, { replace: true });
-  }, [activeMail, goInMail, mailDepth, navigate]);
+  }, [activeMail, goInMail, isDesktop, mailDepth, navigate]);
   // Where 「邮件」 was opened: the card it is narrowed to, of the two the one he came from; else the contacts.
   const cameFromPartner = (location.state as { fromPartner?: boolean } | null)?.fromPartner === true;
   const mailHome = !activeMail || (!activeMail.card && !activeMail.bot) ? null : activeMail.bot && (cameFromPartner || !activeMail.card) ? 'partner' : 'card';

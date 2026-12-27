@@ -27,7 +27,7 @@ export interface ContactsMailProps {
   friends: UseFriendsState;
   junk: UseQuietMailState;
   strangers: UseQuietMailState;
-  /** `replace`: the same place in the list, so that Back does not walk through every letter read. */
+  /** `replace`: the same step for Back. */
   onGo: (selection: MailSelection, options?: { replace?: boolean; from?: string }) => void;
   /** Leaves the open letter, back to the list. */
   onCloseLetter: () => void;
@@ -83,12 +83,16 @@ export function ContactsMail({
   const narrowedName = [otherName, partnerName].filter(Boolean).join(' · ');
 
   // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
-  const elsewhere = list.cardGone ? { ...selection, card: null } : tab === 'strangers' && list.reason === 'not_offered' ? { ...selection, tab: 'all' as const } : null;
+  const elsewhere = list.cardGone
+    ? { ...selection, card: null, bot: home === 'partner' ? bot : null, open: null }
+    : tab === 'strangers' && list.reason === 'not_offered'
+      ? { ...selection, tab: 'all' as const }
+      : null;
   useEffect(() => {
     if (elsewhere) onGo(elsewhere, { replace: true });
   });
 
-  const openLetter = (next: OpenLetter, replace: boolean, from?: string) => onGo({ ...selection, open: next }, { replace, from });
+  const openOlder = (next: OpenLetter) => onGo({ ...selection, open: next }, { replace: true });
   const back = isDesktop ? undefined : onCloseLetter;
   const boxState = open?.box === 'junk' ? junk : strangers;
 
@@ -104,7 +108,7 @@ export function ContactsMail({
       onOpenPartner={botForHandle(open.bot) ? () => onOpenPartner(open.bot) : undefined}
       resolveBotAvatar={(handle) => botForHandle(handle)?.avatar ?? null}
       backLabel={t('contacts.mail.title')}
-      onOpenOlder={(older) => openLetter({ ...open, id: older }, true)}
+      onOpenOlder={(older) => openOlder({ ...open, id: older })}
       onBack={back}
     />
   ) : (
@@ -125,7 +129,7 @@ export function ContactsMail({
       onBlockStranger={friends.blockFriend}
       onOpenOlderLetter={(older) => {
         setViaOlder(older);
-        openLetter({ ...open, id: older }, true);
+        openOlder({ ...open, id: older });
       }}
       onOpenSender={(address) => {
         const match = friends.blocked.find((item) => item.address === address) ?? friends.friends.find((item) => item.address === address);
@@ -151,7 +155,7 @@ export function ContactsMail({
       rows={rows}
       hasMore={list.hasMore}
       loadingMore={list.loadingMore}
-      onMore={() => void list.more()}
+      onMore={list.more}
       loading={list.loading}
       error={list.loadError ? t('waits.loadErrorInitial') : list.reason ? t(UNAVAILABLE[list.reason]) : null}
       refreshError={list.refreshError ? t('waits.loadError') : null}
@@ -159,8 +163,7 @@ export function ContactsMail({
       now={now}
       onOpen={(row) => {
         const next = opened(list.rows.find((item) => item.id === row.id)!);
-        // From one letter to the next beside the list: in place. The first one is a step that Back takes back.
-        if (next && row.id !== open?.id) openLetter(next, open !== null, `[data-letter="${row.id}"]`);
+        if (next && row.id !== open?.id) onGo({ ...selection, open: next }, { from: `[data-letter="${row.id}"]` });
       }}
       selectedId={open?.id ?? null}
       detail={detail}

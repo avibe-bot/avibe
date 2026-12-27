@@ -10,59 +10,66 @@ const NONE: ListedLetter[] = [];
 /** A friend's letter, and how far one of ours got, have no event of their own: the open page asks its own computer. */
 const AGAIN_MS = 15_000;
 
+/** What was read: `pages` of them, unless the list ended before. */
+type Shown = LettersPage & { pages: number; cardGone?: boolean };
+
 /** Mount one per `query` (`key`): what one card or tab shows is never drawn under another. */
 export function useLettersList({ tab, card, bot }: LettersQuery) {
-  const pages = useRef(1);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [wanted, setWanted] = useState(1);
+  const wantedRef = useRef(wanted);
+  const reading = useRef(0);
   const read = useCallback(
-    async (signal?: AbortSignal): Promise<LettersPage & { cardGone?: boolean }> => {
+    async (signal?: AbortSignal): Promise<Shown> => {
       const letters: ListedLetter[] = [];
       let next: string | null = null;
-      for (let page = 0; page < pages.current; page += 1) {
-        let answer: LettersPage;
-        try {
-          answer = await getLetters({ tab, card, bot }, next, signal);
-        } catch (err) {
-          if (card && err instanceof FriendsApiError && err.refusal.error === 'changed') {
-            return { available: true, letters: [], next: null, cardGone: true };
-          }
-          throw err;
+      let pages = 0;
+      reading.current += 1;
+      try {
+        do {
+          const answer: LettersPage = await getLetters({ tab, card, bot }, next, signal);
+          if (!answer.available) return { ...answer, pages };
+          letters.push(...answer.letters);
+          next = answer.next;
+          pages += 1;
+        } while (next && pages < wantedRef.current);
+        return { available: true, letters, next, pages };
+      } catch (err) {
+        if (card && err instanceof FriendsApiError && err.refusal.error === 'changed') {
+          return { available: true, letters: [], next: null, pages, cardGone: true };
         }
-        if (!answer.available) return answer;
-        letters.push(...answer.letters);
-        next = answer.next;
-        if (!next) break;
+        throw err;
+      } finally {
+        reading.current -= 1;
       }
-      return { available: true, letters, next };
     },
     [bot, card, tab],
   );
-  const resource = useLettersResource<LettersPage & { cardGone?: boolean }, FriendsRefusal>({ read, event: 'friends' });
-  const { refresh, snapshot } = resource;
+  const resource = useLettersResource<Shown, FriendsRefusal>({ read, event: 'friends' });
+  const { refresh, refreshError, snapshot } = resource;
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh();
+      // Never into a read that is under way: a long list on a slow line would begin again and again.
+      if (document.visibilityState === 'visible' && reading.current === 0) void refresh();
     }, AGAIN_MS);
     return () => window.clearInterval(timer);
   }, [refresh]);
-  const more = useCallback(async () => {
-    pages.current += 1;
-    setLoadingMore(true);
-    try {
-      await refresh();
-    } finally {
-      setLoadingMore(false);
-    }
-  }, [refresh]);
+  const shown = snapshot?.pages ?? 0;
+  const more = useCallback(() => {
+    // One page beyond what is there, however often it is tapped, and also after one that failed.
+    wantedRef.current = shown + 1;
+    setWanted(shown + 1);
+    void refresh();
+  }, [refresh, shown]);
+  const hasMore = Boolean(snapshot?.next);
 
   return {
     rows: snapshot?.letters ?? NONE,
-    hasMore: Boolean(snapshot?.next),
-    loadingMore,
+    hasMore,
+    loadingMore: hasMore && wanted > shown && !refreshError,
     more,
     loading: resource.loading,
     loadError: resource.loadError,
-    refreshError: resource.refreshError,
+    refreshError,
     refresh,
     /** The card this list was narrowed to is no more. */
     cardGone: snapshot?.cardGone === true,
