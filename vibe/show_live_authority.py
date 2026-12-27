@@ -265,8 +265,8 @@ class ShowFence:
 
     @staticmethod
     def _context(result):
-        # Refresh timing is not a different principal or capability projection.
-        return replace(context_from_session_payload(result.payload), claims_issued_at=None)
+        # A new instance-wide revision requires a recheck, not a reconnect for an unchanged grant.
+        return replace(context_from_session_payload(result.payload), claims_issued_at=None, authorization_revision=None)
 
     def _deadline(self, inputs):
         return self.resolution.live_deadline(self.config, self.identity, inputs.record, now=self.decided_at)

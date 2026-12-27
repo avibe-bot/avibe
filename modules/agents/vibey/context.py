@@ -28,10 +28,10 @@ import re
 from dataclasses import replace
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Engine
 
-from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query
+from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query, record_place
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
 from modules.agents.vibey.prompt import EnvironmentValue, instructions_notice_for, render_environment
@@ -82,23 +82,38 @@ class VibeyContextHost:
     def earlier_record(self, session_id: str, through_seq: int) -> Optional[str]:
         """Where the earlier messages are stored, with one runnable example (``example_query``).
 
-        ``messages`` holds them and every caller may read it; tool outputs are not there, so the model runs a tool
+        ``record_place`` holds them and every caller may read it; tool outputs are not there, so the model runs a tool
         again for its output.
         """
+        from storage.agent_session_rows import is_bot_session
         from storage.agent_transcript import fork_link
 
+        kept = None
         with self._engine.connect() as conn:
             link = fork_link(conn, session_id)
-        hint = (
-            "The earlier messages of this conversation (your inputs and replies, through context_seq"
-            f" {int(through_seq)}) are stored in Avibe's messages table, session_id = '{display(session_id)}'."
-            " Tool outputs are not stored there; re-run a tool if you need its output again. When you are unsure of"
-            " the mission, of what the user said, or of the next step, read the user's own messages first, in order;"
-            " a memo entry's #number is its context_seq."
+            if partner := is_bot_session(conn, session_id):  # What it said has no place in its context, so the example ends with the first kept message.
+                kept = conn.execute(
+                    select(func.coalesce(messages.c.delivered_at, messages.c.created_at))
+                    .where(messages.c.session_id == session_id, messages.c.context_seq > int(through_seq))
+                    .order_by(messages.c.context_seq).limit(1)
+                ).scalar()
+        what, topic, look, which = (
+            ("what you heard and said, in every topic", "; `topic` says where",
+             "of what the user said or you answered, or of the next step, read there first;",
+             ", the latest (for one topic add AND topic='top...')")
+            if partner else
+            ("your inputs and replies", "",
+             "of what the user said, or of the next step, read the user's own messages first, in order;", "")
         )
-        example = example_query(session_id, through_seq)
+        hint = (
+            f"The earlier messages of this conversation ({what}, through context_seq"
+            f" {int(through_seq)}) are stored in {record_place(session_id, partner=partner)}{topic}."
+            " Tool outputs are not stored there; re-run a tool if you need its output again. When you are unsure of"
+            f" the mission, {look} a memo entry's #number is its context_seq."
+        )
+        example = example_query(session_id, through_seq, partner=partner, until=kept)
         if example is not None:
-            hint += f" For example:\n{example}"
+            hint += f" For example{which}:\n{example}"
         if link is not None:
             hint += f"\nThis Session was forked from {display(link[0])} at context_seq {int(link[1])}."
         return hint

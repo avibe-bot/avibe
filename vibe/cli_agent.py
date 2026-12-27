@@ -486,12 +486,10 @@ def _archive_deleted_bot_session(agent) -> dict:
     No Bot can reconnect to it any more. The Agent is already deleted, so nothing here fails the command: the
     returned payload fields say whether the Session is archived as stored, and how to finish when it is not.
     """
-    from storage.resource_access_service import resolve_resource_access_context
     from vibe import api, cli, internal_client
 
     session_id = api.deleted_bot_session_id(agent)
-    # A Bot's Session is its owner's (``docs/plans/bots.md`` D1): only the owner's deletion archives it.
-    if not session_id or not resolve_resource_access_context(None).is_instance_owner:
+    if not session_id:
         return {}
     try:
         result = cli.asyncio.run(internal_client.archive_session(session_id))

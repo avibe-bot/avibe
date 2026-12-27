@@ -227,6 +227,11 @@ def normalize_model_hub_vendor_id(value: object) -> str:
     return vendor
 
 
+# These engine-held Hub subscriptions shipped as Chat. Only the runtime wire changes;
+# ordinary saves and new grants must still open as Chat on a downgraded build.
+HUB_SUBSCRIPTION_CHAT_UPGRADES = {"gemini": "google", "xai": "openai_responses"}
+
+
 def validate_model_hub_protocol_vendor(vendor: str, protocol: str) -> None:
     """Validate protocol/vendor combinations that are intrinsic to persisted shapes."""
     if protocol == "google" and vendor not in {"custom", "gemini"}:
@@ -2619,8 +2624,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
-        if vendor == "gemini" and kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
-            protocol = "google"
+        if kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = HUB_SUBSCRIPTION_CHAT_UPGRADES.get(vendor, protocol)
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -4089,10 +4094,8 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
-            # Older builds mix Google Search with functions on a native subscription. Keep their
-            # Chat spelling on disk and in exports; from_payload selects the runtime wire.
-            if (item.vendor == "gemini" and item.kind == "subscription" and item.supply_channel == "hub"
-                    and item.protocol == "google"):
+            if (item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == HUB_SUBSCRIPTION_CHAT_UPGRADES.get(item.vendor)):
                 source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
             if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":

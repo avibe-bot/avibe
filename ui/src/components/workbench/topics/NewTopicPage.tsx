@@ -21,7 +21,10 @@ import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
+import { PartnerRoutePicker } from '../bots/PartnerRoutePicker';
+import { usePartnerRoute } from '../bots/usePartnerRoute';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
+import { COMPOSER_COLUMN } from '../composerColumn';
 import { NeutralAgentFace } from './NeutralAgentFace';
 import {
   beginNewTopicSend,
@@ -122,6 +125,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
   // to. While the partners are not read yet he can write and send: the server knows them.
   const partner = canTalkInTopics ? botForHandle(who) ?? null : null;
   const partnerName = who === null ? null : partner ? displayName(partner) : who;
+  const partnerRoute = usePartnerRoute(partner?.session_id ?? null);
   const partnerGone = who !== null && partner === null && (!canTalkInTopics || botsListed);
 
   const ns = useNewSession({
@@ -387,7 +391,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
         className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4"
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
       >
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+        <div className={COMPOSER_COLUMN}>
           {!visibleError && sendInFlight && !ns.sending ? (
             <div
               role="status"
@@ -437,8 +441,13 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
             ref={composerRef}
             stageMedia
             layout="stacked"
-            // A partner answers as itself.
-            actions={who !== null ? null : (
+            actions={partnerGone ? null : who !== null ? (
+              <PartnerRoutePicker
+                route={partnerRoute}
+                shortcutEnabled={surfaceActive && !busySending}
+                onReturnFocus={() => composerRef.current?.focusInput()}
+              />
+            ) : (
               <AgentRoutePicker
                 presentation="compact"
                 agentLocked

@@ -326,12 +326,15 @@ async def run_supervised_command(
     spawn_env.pop(watch_worker.HIDE_CONSOLE_ENV, None)
     if hide_console:
         spawn_env[watch_worker.HIDE_CONSOLE_ENV] = "1"
+    # chdir before exec would block even asyncio's spawn in the parent.
+    spawn_env['AVIBE_SUPERVISOR_CWD'] = os.path.abspath(cwd)
+    supervisor = supervisor_path()
     process = await asyncio.create_subprocess_exec(
         os.path.abspath(sys.executable),
         "-S",
         "-B",
-        supervisor_path(),
-        cwd=cwd,
+        supervisor,
+        cwd=os.path.dirname(supervisor),
         env=spawn_env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,

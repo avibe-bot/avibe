@@ -106,7 +106,6 @@ const inboxValue: InboxState = {
   unreadLoaded: true,
   totalUnread: 0,
   unreadSessions: 0,
-  unreadByCategory: { bots: 0, sessions: 0 },
   badgeTotal: 0,
   nextCursor: null,
   feedStatus: 'loaded',
@@ -115,6 +114,8 @@ const inboxValue: InboxState = {
   refresh: async () => {},
   loadMore: async () => {},
   markRead: async () => true,
+  markAllRead: () => {},
+  commitMarkAllRead: () => {},
   activateFeed: () => () => {},
 };
 

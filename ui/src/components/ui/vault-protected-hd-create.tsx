@@ -62,6 +62,19 @@ export function ProtectedHdLaunchNotice({ phase, name }: { phase: ProtectedHdPha
   );
 }
 
+const LAUNCH_FAILURE_KEYS = {
+  blocked: 'vaults.hd.protected.notice.blocked',
+  cancelled: 'vaults.hd.protected.notice.cancelled',
+  closed: 'vaults.hd.protected.notice.closed',
+  timeout: 'vaults.hd.protected.notice.timeout',
+  reset: 'vaults.hd.protected.notice.reset',
+  unavailable: 'vaults.hd.protected.notice.unavailable',
+  passkey_wrong_credential: 'errors.passkey_wrong_credential',
+  passkey_uv_missing: 'errors.passkey_uv_missing',
+  passkey_prf_mismatch: 'errors.passkey_prf_mismatch',
+  failed: 'vaults.hd.protected.notice.failed',
+} as const;
+
 function LaunchNoticeBody({ phase, name }: { phase: ProtectedHdPhase; name: string }) {
   const { t } = useTranslation();
   switch (phase.kind) {
@@ -70,7 +83,7 @@ function LaunchNoticeBody({ phase, name }: { phase: ProtectedHdPhase; name: stri
     case 'failed':
       return (
         <HdNotice tone={phase.reason === 'blocked' ? 'warning' : 'neutral'} icon={phase.reason === 'blocked' ? TriangleAlert : AlertTriangle}>
-          {t(`vaults.hd.protected.notice.${phase.reason}`)}
+          {t(LAUNCH_FAILURE_KEYS[phase.reason])}
         </HdNotice>
       );
     case 'saving':

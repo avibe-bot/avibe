@@ -116,14 +116,23 @@ reachable upstream keep proving their protocol by response.
 | --- | --- | --- |
 | `gemini` | `internal/translator/antigravity/gemini/init.go` registers `/v1beta`. Runtime only; saved Sources keep Chat for rollback. | `google` |
 | `kimi` | `internal/runtime/executor/kimi_executor.go:54` returns `FormatOpenAI` from `RequestToFormat`, `:119` translates to `openai`, `:150` calls the upstream's `/v1/chat/completions` | `openai_chat` |
-| `xai` | `internal/runtime/executor/xai_executor_request.go:517` accepts `FormatOpenAI` and folds its output controls into the Responses body the executor sends to `/responses` (`xai_executor_execute.go:45`) | `openai_chat` |
+| `xai` | `internal/runtime/executor/xai_executor_execute.go` posts to `/responses`. Keep encrypted reasoning between tool calls by speaking Responses to the engine too. Saved Sources keep Chat for rollback. | `openai_responses` |
 
-This table is independent of `api_key_vendors.json`, and since 2026-09-08 the
-two disagree for `xai`: the catalog pins the protocol Avibe speaks to a
-vendor's *public* API with a key it holds, while this one names the surface the
-engine serves a credential it holds itself. Nothing reconciles them when a
-Source is projected. `_validate_source_target` reads no protocol pin at all
-now, from either table — it asks only whether the Source's upstream can be
+A Hub subscription's runtime pin is independent of `api_key_vendors.json`:
+keys use the vendor's public API, while the engine holds the subscription grant.
+For both Gemini and xAI, read released Chat subscriptions on the native wire,
+but keep writing Chat through normal saves, sign-in, refresh and export. Engine
+sync updates the serving record, not the OAuth grant, prefix, route or menu.
+A downgrade syncs the same grant back to Chat; it does not restore a config backup.
+On xAI, tool calls and results survive both directions. Each protocol change
+excludes the other wire's private reasoning because the serving identity
+includes the protocol. Do not rewrite that identity or the transcript.
+Keep web and X search as functions on this subscription, not native tools or
+new executor slots: the xAI subscription executor hides X search events.
+With no selected effort, leave the vendor default unset on Responses rather
+than copying the Chat translator's injected `medium`.
+
+`_validate_source_target` reads no protocol pin from either table — it asks only whether the Source's upstream can be
 resolved, which is the one question the renderer downstream of it asks — so
 each pin is admitted on its own terms.
 

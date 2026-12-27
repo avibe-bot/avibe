@@ -33,6 +33,7 @@ IDLE_NOTICE_ACTOR_PREFIX = "delegation-idle:"
 RECEIPT_ELIGIBLE_EVIDENCE_KEY = "delegation_receipt_eligible"
 _PENDING_DELIVERIES = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal")
 _LIVE_RUN_STATUSES = ("queued", "pending", "running", "processing")
+_CANCELED_RUN_STATUSES = ("canceled", "cancelled")
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -42,6 +43,25 @@ def _object(value: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _canceled_delivery_query(run_id: str):
+    return select(message_deliveries.c.delivery_history_json).select_from(
+        agent_runs.join(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)
+    ).where(
+        agent_runs.c.id == run_id, agent_runs.c.status.in_(_CANCELED_RUN_STATUSES),
+        message_deliveries.c.session_id == agent_runs.c.session_id,
+        message_deliveries.c.state == "retired", message_deliveries.c.turn_id.is_(None),
+    )
+
+
+def _canceled_carry(conn: Connection, run_id: str) -> bool:
+    """A retired carry never reached a successor Turn. Quota Stop owns its own returns."""
+    from storage.message_deliveries import turn_carry
+
+    delivery = conn.execute(_canceled_delivery_query(run_id)).mappings().first()
+    carry = turn_carry(dict(delivery)) if delivery else None
+    return bool(carry and carry.get("source_turn_id") and not carry.get("quota_wait"))
 
 
 def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dict[str, Any], at: str) -> None:
@@ -67,7 +87,7 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             continue
         run = conn.execute(select(
             agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.session_id,
-            agent_runs.c.source_kind, agent_runs.c.source_actor, agent_runs.c.metadata_json,
+            agent_runs.c.source_kind, agent_runs.c.source_actor, agent_runs.c.metadata_json, agent_runs.c.parent_run_id,
         ).where(agent_runs.c.id == source.get("task_execution_id"))).mappings().first()
         if run is None or run["run_type"] != "agent_run" or run["session_id"] != recipient:
             continue
@@ -90,6 +110,12 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         if run["source_kind"] == "callback" and actor.startswith(IDLE_NOTICE_ACTOR_PREFIX):
             # A receipt answers only the dispatch it was sent for, not a newer one (#4014 review).
             reverse = reverse.where(session_delegations.c.run_id == actor[len(IDLE_NOTICE_ACTOR_PREFIX):])
+        elif run["source_kind"] == "callback" and (parent := run["parent_run_id"]):
+            from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER
+
+            # A delayed cancellation notice is about this Run, not the next dispatch.
+            if actor == f"{parent}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled" and _canceled_carry(conn, parent):
+                reverse = reverse.where(session_delegations.c.run_id == parent)
         answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
         if _object(run["metadata_json"]).get("no_reply") is True:
             # The run is still delivered and traceable, but it is informational:
@@ -126,6 +152,7 @@ def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozense
     """Page only pending pairs, never the Run/Message history."""
     query = (
         select(session_delegations, agent_runs.c.metadata_json.label("dispatch_metadata"),
+               agent_runs.c.status.label("dispatch_status"), message_deliveries.c.state.label("delivery_state"),
                session_turns.c.state.label("dispatch_state"))
         .select_from(session_delegations.outerjoin(agent_runs, agent_runs.c.id == session_delegations.c.run_id)
                      .outerjoin(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)
@@ -140,6 +167,9 @@ def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozense
 
 
 def dispatch_still_busy(row) -> bool:
+    # Let the writer verify a canceled carry even without a Turn to end.
+    if row["dispatch_status"] in _CANCELED_RUN_STATUSES and row["delivery_state"] == "retired":
+        return False
     # The rollback-only no_reply pair is retired even before the Turn ends.
     return row["dispatch_state"] != "terminal" and _object(row["dispatch_metadata"]).get("no_reply") is not True
 
@@ -239,6 +269,8 @@ def eligible_pair(
         # An older same-epoch binary can open this pair during rollback.
         # Retire it even when pending work would otherwise defer the receipt.
         return {**dict(pair), "unavailable": True}
+    if run["status"] in _CANCELED_RUN_STATUSES and _canceled_carry(conn, pair["run_id"]):
+        return {**dict(pair), "unavailable": True}
     # History is never answered: a receipt is owed only for a dispatched Turn this
     # version ended, marked in the end it wrote. No clock is compared. Anything
     # unresolvable fails closed: no receipt, the pair stays as it is.
@@ -267,7 +299,7 @@ def eligible_pair(
         pair["sender_session_id"], recipient, str(pair["run_id"]),
     )):
         return None
-    if run["cancel_requested"] or str(run["status"] or "") in {"canceled", "cancelled"}:
+    if run["cancel_requested"] or run["status"] in _CANCELED_RUN_STATUSES:
         # The dispatcher called it off; its failure notice, not a receipt, answers it.
         return {**dict(pair), "unavailable": True}
     return {**dict(pair), "metadata": metadata, "turn_id": turn["id"]}

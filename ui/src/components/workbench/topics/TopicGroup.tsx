@@ -31,7 +31,8 @@ import type { ProjectDragHandle } from '../SortableProjectList';
 import { SkeletonHandoverRows } from '../listSkeletons';
 import { TopicCount } from './TopicCount';
 import { TopicMoreRow } from './TopicMoreRow';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import type { TopicMenuHandler } from './topicMenuTypes';
 
 const MenuItem: React.FC<{ icon: LucideIcon; onClick: () => void; danger?: boolean; children: ReactNode }> = ({

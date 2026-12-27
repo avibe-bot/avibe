@@ -387,27 +387,35 @@ def test_invalid_observations_do_not_write(engine, mutate):
     assert counts(engine) == (0, None)
 
 
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer", None])
-def test_manager_sql_access_including_cte(engine, role):
-    """PERMISSIONS-019: Instance operational diagnostics admit Member and preserve query safety."""
+@pytest.mark.parametrize("role,source", [("owner", "owner"), ("owner", "organization_group"), ("member", "email"),
+                                         ("editor", "email"), ("viewer", "email"), (None, None)])
+def test_manager_sql_access_including_cte(engine, role, source):
+    """PERMISSIONS-019: who manages the instance reads by SQL what its Owner reads; nobody else asks at all."""
 
-    from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
-    from vibe.authorization import AuthorizationContext
+    from storage.read_only_query import RECALL_VIEWS, ReadOnlyQueryError, run_read_only_query
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
+
+    def ask(query, who=None):
+        try:
+            return run_read_only_query(query, page_request=None, user_context=who).rows
+        except ReadOnlyQueryError as exc:
+            return str(exc)
 
     write(engine, load())
-    remote = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
-    for table, roles in {"skill_usage_daily": {"member", "owner"}, "agent_events": {"owner"}}.items():
-        # The raw events hold the steps of every chat. A Member has their figures, and the steps of the chats he may read.
-        query = f"WITH stats AS (SELECT * FROM {table}) SELECT count(*) AS n FROM stats"
-        if role in roles:
-            assert run_read_only_query(query, page_request=None, user_context=remote).rows == [{"n": 1}]
-        else:
-            with pytest.raises(ReadOnlyQueryError):
-                run_read_only_query(query, page_request=None, user_context=remote)
+    remote = AuthorizationContext(is_remote=True, instance_role=role, instance_access_source=source, subject="somebody", instance_id="i")
+    if role not in {"member", "owner"}:
+        for query in ("SELECT 1", "SELECT * FROM messages"):
+            with pytest.raises(InstanceAuthorizationError):
+                ask(query, remote)
+        return
+    for table in ("skill_usage_daily", "agent_events"):
+        assert ask(f"WITH stats AS (SELECT * FROM {table}) SELECT count(*) AS n FROM stats", remote) == [{"n": 1}]
+    tables = [row["name"] for row in ask("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    assert len(tables) > 100
+    for name in (*tables, *RECALL_VIEWS):
+        assert ask(f'SELECT * FROM "{name}"', remote) == ask(f'SELECT * FROM "{name}"'), name
     for query in ("DELETE FROM skill_usage_daily", "SELECT * FROM vault_secrets"):
-        with pytest.raises(ReadOnlyQueryError):
-            run_read_only_query(query, page_request=None, user_context=remote)
-    assert run_read_only_query("SELECT count(*) AS n FROM skill_usage_daily", page_request=None).rows == [{"n": 1}]
+        assert isinstance(ask(query, remote), str)
 
 
 def test_cli_transport_failure_preserves_output_and_exit(monkeypatch, capsys):

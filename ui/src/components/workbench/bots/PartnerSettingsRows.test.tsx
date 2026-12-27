@@ -208,7 +208,7 @@ describe('PartnerSettingsRows (记忆文件夹 and 聊天应用)', () => {
     renderRows({
       handle: 'cso',
       bots: [makeBot('cso', { groups: 0, direct: 1 })],
-      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_use_files: false },
+      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false, can_use_files: false }, // A Member.
     });
 
     const folderRow = await waitFor(() => {
@@ -224,7 +224,7 @@ describe('PartnerSettingsRows (记忆文件夹 and 聊天应用)', () => {
     expect(within(chatRow).getByRole('link').getAttribute('href')).toBe('/settings/platforms/users?bot=cso');
   });
 
-  it('hides 记忆文件夹 at once for non-owners (no shimmer or error even if card read fails)', () => {
+  it('hides 记忆文件夹 at once for who only reads (no shimmer or error even if card read fails)', () => {
     mocks.api.getBotCard.mockRejectedValue(new Error('offline'));
     mocks.api.getConfig.mockResolvedValue(SLACK_RUNNABLE_CONFIG);
 

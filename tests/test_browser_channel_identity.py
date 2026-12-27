@@ -3550,7 +3550,7 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
         }
 
 
-@pytest.mark.parametrize("role,named", [("owner", True), ("owner", False), ("member", False)])
+@pytest.mark.parametrize("role,named", [("owner", True), ("owner", False), ("member", True), ("member", False)])
 def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(account_socket, monkeypatch, role, named):
     from core.bots import BotService
     from core.vibe_agents import VibeAgentStore
@@ -3605,34 +3605,26 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(
         _link(client, state, credential)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
-        # A topic that is not there, one of another partner, and for who may not see it also this one: one answer.
-        for wrong in ("top0000000000", foreign, *([topic] if role == "member" else [])):
+        for wrong in ("top0000000000", foreign):  # Not there, or of another partner: one answer.
             with pytest.raises(MobileError, match="room_not_found"):
                 ask(wrong)
         if not named:  # The partner says no topic. The Turn took its words from one.
             with settings_writer() as db:
-                spoken = wait_here(db, topic, "Log in for me")
+                spoken = wait_here(db, topic, "Log in for me", metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: snapshot})
                 deliveries.claim_start_batch(db, turn_id="turn_said", session_id="ses_main", backend="vibey",
                                              deliveries=[spoken], dispatch_text="Log in for me")
                 assert accept(db, "turn_said")
         asked = ask(topic if named else None)
-        assert asked.get("stands_in") == (topic if role == "owner" else None)
+        assert asked.get("stands_in") == topic
         offer = client.receive()
-        assert (offer.get("chat_title") == "Private matter") == (role == "owner")
+        assert offer.get("chat_title") == "Private matter"
         hold_id = _click_offer(client, offer)["hold_id"]
     _production_decision_for_ipc(monkeypatch, state)
-    if role == "owner":
-        assert (shown(topic), shown("ses_main"), shown(foreign)) == ([hold_id], [], [])
-        # Put away, the topic leaves the card to the main chat. Whose tab it is never changed.
-        with settings_writer() as db:
-            db.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(status="archived"))
-        assert (shown(topic), shown("ses_main")) == ([], [hold_id])
-    else:
-        assert (shown("ses_main"), shown(topic)) == ([hold_id], 404)
-        # Also a tab lent while he was the Owner stays where he finds it.
-        with settings_writer() as db:
-            db.execute(browser_channel.grants.grants.update().values(topic_id=topic))
-        assert shown("ses_main") == [hold_id]
+    assert (shown(topic), shown("ses_main"), shown(foreign)) == ([hold_id], [], [])
+    # Put away, the topic leaves the card to the main chat. Whose tab it is never changed.
+    with settings_writer() as db:
+        db.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(status="archived"))
+    assert (shown(topic), shown("ses_main")) == ([], [hold_id])
     headers = {"X-Vibe-CSRF-Token": state.client.get("/api/csrf-token").json()["csrf_token"], "Origin": "https://127.0.0.1"}
     taken = state.client.post(f"/api/sessions/ses_main/browser-handovers/{hold_id}/take-back", headers=headers)
     assert taken.status_code == 200 and shown("ses_main") == []

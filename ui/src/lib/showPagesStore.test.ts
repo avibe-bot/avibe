@@ -383,6 +383,19 @@ describe('ShowPagesInventoryStore', () => {
     release();
   });
 
+  it('keeps the page of a topic that was only ended', async () => {
+    let handlers: EventHandlers | undefined;
+    const store = new ShowPagesInventoryStore({
+      getShowPages: vi.fn().mockResolvedValue({ pages: [page({ session_id: 'topk7m2x9qf4c' })] }),
+      connectWorkbenchEvents: vi.fn((next) => { handlers = next; return vi.fn(); }),
+    } as ShowPagesInventoryApi);
+    const release = store.activate();
+    await store.reload();
+    handlers?.onSessionActivity?.({ session_id: 'topk7m2x9qf4c', scope_id: null, event: 'archived' });
+    expect(store.getSnapshot().pages).toHaveLength(1);
+    release();
+  });
+
   it('queues a show-event reconcile behind an older in-flight read', async () => {
     let handlers: EventHandlers | undefined;
     const stale = deferred<{ pages: ShowPage[] }>();

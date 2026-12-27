@@ -2272,6 +2272,587 @@ def test_http_routes_return_contract_and_headers(tmp_path):
     assert (tmp_path / "uploaded.bin").read_bytes() == b"upload"
 
 
+def _await_disk(root):
+    from core.folder_health import folder_silence
+
+    until = time.monotonic() + 3
+    while folder_silence(root):
+        assert time.monotonic() < until
+        time.sleep(0.01)
+
+
+def test_file_timeout_before_a_write_cannot_publish_on_recovery(tmp_path, monkeypatch):
+    """Neither a late validation nor a second request refused admission can create its target."""
+    from core import file_browser_work as work
+    from vibe import ui_files_routes
+    from types import SimpleNamespace
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    monkeypatch.setattr(ui_files_routes, 'sys', SimpleNamespace(platform='linux'))
+    release = threading.Event()
+    original = fs.make_directory
+    started = []
+
+    def blocked(path):
+        started.append(path)
+        release.wait(5)
+        return original(path)
+
+    monkeypatch.setattr(fs, 'make_directory', blocked)
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    expected = {'ok': False, 'error': {
+        'code': 'folder_silent_unchanged', 'message': "Nothing was changed: this folder isn't answering right now.",
+    }}
+    try:
+        for route, path in [('files/mkdir', first), ('browse/mkdir', second)]:
+            response = client.post('/api/' + route, json={'path': str(path)}, headers=headers)
+            assert response.status_code == 423 and 'Retry-After' not in response.headers
+            assert response.get_json() == expected
+        monkeypatch.setattr(ui_files_routes, 'sys', SimpleNamespace(platform='darwin'))
+        response = client.post('/api/browse', json={'path': str(tmp_path)}, headers=headers)
+        assert response.status_code == 423
+        assert response.get_json() == {'ok': False, 'error': {
+            'code': 'folder_silent', 'message': "Avibe can't read this folder right now.", 'on_macos': True,
+        }}
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert started == [str(first)] and not first.exists() and not second.exists()
+    assert client.post('/api/browse/mkdir', json={'path': str(second)}, headers=headers).status_code == 201
+    assert second.is_dir()
+
+
+def test_replace_timeout_preserves_known_items_without_replaying_or_continuing(tmp_path, monkeypatch):
+    """A rename already in the kernel can land once; don't say it failed, or start the next one."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    files = [tmp_path / name for name in ('first.txt', 'pending.txt', 'last.txt')]
+    for path in files:
+        path.write_text('before')
+    release = threading.Event()
+    calls = []
+    rename = os.replace
+
+    def blocked(src, dst, *args, **kwargs):
+        if Path(dst) in files:
+            calls.append(Path(dst))
+            if Path(dst) == files[1]:
+                release.wait(5)
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'replace', blocked)
+    try:
+        response = client.post('/api/files/search/replace', json={
+            'root': str(tmp_path), 'paths': list(map(str, files)), 'query': 'before', 'replacement': 'after',
+        }, headers=headers)
+        assert response.status_code == 423 and 'Retry-After' not in response.headers
+        body = response.get_json()
+        assert body['ok'] is False and body['error']['code'] == 'outcome_unknown'
+        assert body['error']['message'] == (
+            "It isn't certain whether this went through: the folder stopped answering. "
+            "Reload and check before you do it again."
+        )
+        assert body['changed'] == [{'path': str(files[0]), 'rel': 'first.txt', 'replacements': 1}]
+        assert body['skipped'] == []
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert calls == files[:2]
+    assert [p.read_text() for p in files] == ['after', 'after', 'before']
+
+
+def _await_undo_worker(token):
+    from core import folder_health
+
+    until = time.monotonic() + 3
+    while (fs.undo_replace, token) in folder_health._reading:
+        assert time.monotonic() < until
+        time.sleep(.01)
+
+
+@pytest.mark.parametrize('size, stalled', [(1, 0), (3, 1)])
+def test_undo_stalled_read_keeps_current_original_through_another_attempt(tmp_path, monkeypatch, size, stalled):
+    """A read, unlike an in-flight rename, cannot publish after timeout. Keep its original too."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    files = [tmp_path / str(i) for i in range(size)]
+    for i, path in enumerate(files):
+        path.write_text('before ' * (i + 1))
+    paths = list(map(str, files))
+    token = fs.replace(str(tmp_path), 'before', 'after', paths=paths)['undo_token']
+    release = threading.Event()
+    check = fs.require_non_database_file
+
+    def parked(path, **kwargs):
+        if path == files[stalled]:
+            release.wait(10)
+        return check(path, **kwargs)
+
+    def undo(key):
+        return client.post('/api/files/search/undo', json={'token': key}, headers=headers)
+
+    monkeypatch.setattr(fs, 'require_non_database_file', parked)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .3)
+    consumed = []
+    try:
+        for attempt in range(2):
+            consumed.append(token)
+            response = undo(token)
+            assert response.status_code == 423
+            body = response.get_json()
+            assert body['error']['code'] == 'outcome_unknown'
+            assert body['restored'] == (paths[:stalled] if not attempt else [])
+            assert body['skipped'] == []
+            assert body['files_changed'] == size - stalled
+            assert body['total_replacements'] == sum(range(stalled + 1, size + 1))
+            token = body['undo_token']
+            assert token and token not in consumed
+    finally:
+        release.set()
+        for key in consumed:
+            _await_undo_worker(key)
+    assert all(undo(key).status_code == 404 for key in consumed)
+    assert undo(token).get_json() == {'restored': paths[stalled:], 'skipped': []}
+    assert [p.read_text() for p in files] == ['before ' * (i + 1) for i in range(size)]
+
+
+@pytest.mark.parametrize('undo, stalled', [(False, 0), (False, 1), (True, 1)])
+def test_interrupted_batch_token_covers_only_the_certain_part(tmp_path, monkeypatch, undo, stalled):
+    """One late rename must never enter the returned token, even once it has landed."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    files = [tmp_path / name for name in ('first', 'second', 'third')]
+    for i, path in enumerate(files):
+        path.write_text('before ' * (i + 1))
+    payload = dict(root=str(tmp_path), paths=list(map(str, files)), query='before', replacement='after')
+    if undo:
+        original = fs.replace(str(tmp_path), 'before', 'after', paths=payload['paths'])['undo_token']
+        payload = {'token': original}
+        healthy = tmp_path / 'healthy' / 'note'
+        healthy.parent.mkdir()
+        healthy.write_text('saved')
+        deleted = fs.delete_path(str(healthy))['undo_token']
+    route = '/api/files/search/undo' if undo else '/api/files/search/replace'
+    release, landed = threading.Event(), threading.Event()
+    rename = os.replace
+
+    def park(src, dst, *args, **kwargs):
+        if Path(dst) != files[stalled]:
+            return rename(src, dst, *args, **kwargs)
+        release.wait(5)
+        rename(src, dst, *args, **kwargs)
+        landed.set()
+
+    monkeypatch.setattr(os, 'replace', park)
+    try:
+        response = client.post(route, json=payload, headers=headers)
+        assert response.status_code == 423
+        body = response.get_json()
+        assert body['error']['code'] == 'outcome_unknown' and body['skipped'] == []
+        assert body['files_changed'] == int(stalled != 0)
+        assert body['total_replacements'] == (3 if undo else stalled)
+        if undo:
+            assert body['restored'] == [str(files[0])]
+            # Only a repeat of the same token inherits the pending write. A
+            # different Undo must still work while the second rename is parked.
+            repeat = client.post(route, json=payload, headers=headers)
+            assert repeat.status_code == 423 and repeat.get_json()['error']['code'] == 'outcome_unknown'
+            restored = client.post(route, json={'token': body['undo_token']}, headers=headers)
+            assert restored.get_json() == {'restored': [str(files[2])], 'skipped': []}
+            recovered = client.post('/api/files/delete/undo', json={'token': deleted}, headers=headers)
+            assert recovered.status_code == 200 and healthy.read_text() == 'saved'
+            assert not landed.is_set()
+        else:
+            assert [item['path'] for item in body['changed']] == list(map(str, files[:stalled]))
+    finally:
+        release.set()
+        assert landed.wait(3)
+        if undo:
+            _await_undo_worker(original)
+        else:
+            _await_disk(tmp_path)
+    if not stalled:
+        assert not body.get('undo_token')
+        return
+    token = body['undo_token']
+    if undo:
+        assert token != original
+        with pytest.raises(FileBrowserError, match='Nothing to undo'):
+            fs.undo_replace(original)
+    else:
+        restored = client.post('/api/files/search/undo', json={'token': token}, headers=headers)
+        assert restored.get_json() == {'restored': [str(files[0])], 'skipped': []}
+    assert client.post('/api/files/search/undo', json={'token': token}, headers=headers).status_code == 404
+    assert files[1].read_text() == ('before ' if undo else 'after ') * 2
+    assert files[0].read_text() == 'before ' and files[2].read_text() == 'before ' * 3
+
+
+def test_delete_undo_late_parent_error_does_not_purge_the_token(tmp_path, monkeypatch):
+    """A delayed parent lookup can return an error after we answered; the staged bytes must remain."""
+    from core import file_browser_work as work
+
+    path = tmp_path / 'saved'
+    path.write_text('original')
+    token = fs.delete_path(str(path))['undo_token']
+    client = app.test_client()
+    headers = csrf_headers(client)
+    release = threading.Event()
+    verify = fs._open_verified_delete_undo_parent
+
+    def delayed(entry):
+        release.wait(5)
+        raise FileBrowserError('expired', 'late missing parent', 410)
+
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    monkeypatch.setattr(fs, '_open_verified_delete_undo_parent', delayed)
+    try:
+        response = client.post('/api/files/delete/undo', json={'token': token}, headers=headers)
+        assert response.status_code == 423
+        assert response.get_json()['error']['code'] == 'folder_silent_unchanged'
+    finally:
+        release.set()
+        with fs._DELETE_UNDO_LOCK:
+            monkeypatch.setattr(fs, '_open_verified_delete_undo_parent', verify)
+    assert fs.undo_delete_path(token)['restored_path'] == str(path)
+    assert path.read_text() == 'original'
+
+
+def test_copy_lends_its_slot_between_chunks_to_turn_start_and_metadata(tmp_path, monkeypatch):
+    """Ten seconds of healthy progress must not look like three seconds of silence."""
+    import asyncio
+    from types import SimpleNamespace
+    from core import folder_health
+    from core.file_browser_work import file_work
+
+    source, target = tmp_path / 'src', tmp_path / 'dst'
+    source.write_bytes(b'0123456789')
+    instructions = tmp_path / 'AGENTS.md'
+    instructions.write_text('instructions')
+    monkeypatch.setattr(fs, '_COPY_CHUNK_BYTES', 1)
+    clock = [100.0]
+    monkeypatch.setattr(folder_health, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    read = os.read
+    entered, resume = threading.Event(), threading.Event()
+    seen = []
+
+    def slow(fd, size):
+        if size == 1 and os.fstat(fd).st_ino == source.stat().st_ino:
+            if not entered.is_set():
+                entered.set()
+                assert resume.wait(3)
+            clock[0] += 1
+        return read(fd, size)
+
+    monkeypatch.setattr(os, 'read', slow)
+
+    async def run():
+        copy = asyncio.create_task(file_work(fs.copy_path, str(source), str(target), write=True))
+        def prompt():
+            seen.append((instructions.read_text(), clock[0]))
+
+        def metadata(path):
+            seen.append(('meta', clock[0]))
+            return fs.metadata(path)
+
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            turn = asyncio.create_task(folder_health.read_folder(tmp_path, prompt))
+            meta = asyncio.create_task(file_work(metadata, str(source), quick=True))
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        await asyncio.wait_for(asyncio.gather(turn, meta, copy), 5)
+        assert meta.result()['size'] == 10
+        assert seen == [('instructions', 101), ('meta', 102)]
+
+    asyncio.run(run())
+    assert clock[0] >= 110 and target.read_bytes() == source.read_bytes()
+
+
+def test_stalled_stage_cannot_publish_to_a_recovered_destination(tmp_path, monkeypatch):
+    """Keep both folder reservations and remove the abandoned staging tree, even after a timeout."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    source, other = tmp_path / 'source', tmp_path / 'other'
+    source.mkdir()
+    other.mkdir()
+    (source / 'file').write_text('data')
+    target = other / 'result'
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    release = threading.Event()
+    publish = fs._publish_staged_copy
+
+    def blocked(*args, **kwargs):
+        release.wait(5)
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(fs, '_publish_staged_copy', blocked)
+    try:
+        response = client.post('/api/files/copy', json={'src': str(source), 'dst': str(target)}, headers=headers)
+        assert response.status_code == 423 and response.get_json()['error']['code'] == 'outcome_unknown'
+        assert client.get(f'/api/files/list?path={other}').status_code == 423
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert list(other.iterdir()) == []
+
+
+def test_first_stream_read_times_out_before_headers_and_closes_when_released(tmp_path, monkeypatch):
+    """An answered stat/open isn't proof the first read can answer."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    target = tmp_path / 'file.txt'
+    target.write_text('hello')
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    release = threading.Event()
+    streams = []
+    read = fs.FileContentStream.read_chunk
+
+    def blocked(stream, size):
+        streams.append(stream)
+        release.wait(5)
+        return read(stream, size)
+
+    monkeypatch.setattr(fs.FileContentStream, 'read_chunk', blocked)
+    try:
+        response = client.get(f'/api/files/content?path={target}')
+        assert response.status_code == 423 and response.get_json()['error']['code'] == 'folder_silent'
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert streams[0].closed
+
+
+def test_edit_during_a_borrowed_read_before_save_is_a_conflict(tmp_path, monkeypatch):
+    """The last flush can lend to a slow reader. Compare only after it returns."""
+    import asyncio
+    from core.file_browser_work import file_work
+
+    target = tmp_path / 'file'
+    target.write_text('before')
+    expected = fs.metadata(str(target))['mtime']
+    sync = os.fsync
+    flushing, resume = threading.Event(), threading.Event()
+    count = 0
+
+    def park(fd):
+        nonlocal count
+        count += 1
+        if count == 2:
+            flushing.set()
+            assert resume.wait(4)
+        return sync(fd)
+
+    def edit(path):
+        target.write_text('external edit')
+        os.utime(target, (expected + 2, expected + 2))
+        return fs.metadata(path)
+
+    async def run():
+        save = asyncio.create_task(file_work(fs.write_file, str(target), 'person', write=True, expected_mtime=expected))
+        try:
+            assert await asyncio.to_thread(flushing.wait, 3)
+            read = asyncio.create_task(file_work(edit, str(target), quick=True))
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        await read
+        with pytest.raises(ConflictError):
+            await save
+
+    monkeypatch.setattr(os, 'fsync', park)
+    asyncio.run(run())
+    assert target.read_text() == 'external edit'
+
+
+def test_files_capacity_waits_until_every_worker_is_actually_silent(tmp_path, monkeypatch):
+    """One free worker must keep serving the other folders. No overflow or queued late write."""
+    import asyncio
+    from core import file_browser_work as work
+    from core.folder_health import FolderPool
+
+    pool = FolderPool(2, thread_name_prefix='files-test')
+    monkeypatch.setattr(work, '_JOBS', pool)
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    release = threading.Event()
+    roots = [tmp_path / str(i) for i in range(40)]
+    for root in roots:
+        root.mkdir()
+
+    async def run():
+        with pytest.raises(work.BrowserTimeout):
+            await work.file_work(release.wait, 6, root=tmp_path / 'blocked')
+        healthy = await asyncio.gather(*(work.file_work(root.is_dir, root=root, quick=True) for root in roots * 5))
+        assert healthy == [True] * 200
+        other = asyncio.create_task(work.file_work(release.wait, 6, root=tmp_path / 'other'))
+        await asyncio.sleep(0)
+        target = tmp_path / 'not-created'
+        with pytest.raises(work.BrowserTimeout) as exc:
+            await work.file_work(fs.make_directory, str(target), write=True)
+        assert exc.value.code == 'folder_silent_unchanged'
+        with pytest.raises(work.BrowserTimeout):
+            await other
+        release.set()
+        _await_disk(tmp_path / 'blocked')
+        _await_disk(tmp_path / 'other')
+        assert not target.exists()
+        assert await work.file_work(tmp_path.is_dir, root=tmp_path)
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        pool.shutdown()
+
+
+def test_flush_can_outlast_one_step_without_losing_the_save(tmp_path, monkeypatch):
+    """A healthy writeback queue is not evidence that the next rename will stall."""
+    from core import file_browser_work as work
+
+    target = tmp_path / 'saved.txt'
+    target.write_text('old')
+    client = app.test_client()
+    headers = csrf_headers(client)
+    sync = os.fsync
+
+    def slow(fd):
+        if os.fstat(fd).st_size == 5:
+            time.sleep(.35)
+        return sync(fd)
+
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+    monkeypatch.setattr(os, 'fsync', slow)
+    response = client.put('/api/files/write', json={'path': str(target), 'content': 'saved'}, headers=headers)
+    assert response.status_code == 200 and target.read_text() == 'saved'
+
+
+def test_delete_waiting_for_undo_lock_keeps_its_folder_readable(tmp_path, monkeypatch):
+    """A global undo lock is not the folder's silence clock."""
+    import asyncio
+    from core import file_browser_work as work
+
+    target = tmp_path / 'saved.txt'
+    target.write_text('old')
+    monkeypatch.setattr(work, '_STEP_SECONDS', .2)
+
+    async def run():
+        with fs._DELETE_UNDO_LOCK:
+            task = asyncio.create_task(work.file_work(fs.delete_path, str(target), write=True))
+            await asyncio.sleep(.4)
+            listing = await asyncio.wait_for(work.file_work(fs.list_directory, str(tmp_path), directory=True,
+                                                             quick=True), 2)
+            assert any(item['name'] == target.name for item in listing['entries'])
+        assert (await task)['undo_token']
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('writing', [True, False])
+def test_refused_writes_remember_only_the_still_running_writer(tmp_path, monkeypatch, writing):
+    """A second save must not reassure someone whose first save may still land."""
+    from core import file_browser_work as work
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    monkeypatch.setattr(work, '_STEP_SECONDS', 0.2)
+    first = tmp_path / 'first.txt'
+    first.write_text('old')
+    other = tmp_path / 'other.txt'
+    release = threading.Event()
+    calls = []
+    original = os.replace if writing else fs.metadata
+
+    def blocked(*args, **kwargs):
+        calls.append(args)
+        release.wait(5)
+        return original(*args, **kwargs)
+
+    if writing:
+        monkeypatch.setattr(os, 'replace', blocked)
+    else:
+        monkeypatch.setattr(fs, 'metadata', blocked)
+
+    def save(path, content):
+        return client.put('/api/files/write', json={'path': str(path), 'content': content}, headers=headers)
+
+    try:
+        response = save(first, 'first') if writing else client.get(f'/api/files/meta?path={first}')
+        assert response.status_code == 423
+        assert response.get_json()['error']['code'] == ('outcome_unknown' if writing else 'folder_silent')
+        for path in (first, other):
+            refused = save(path, 'second')
+            assert refused.status_code == 423
+            assert refused.get_json()['error']['code'] == ('outcome_unknown' if writing else 'folder_silent_unchanged')
+        assert client.get(f'/api/files/list?path={tmp_path}').get_json()['error']['code'] == 'folder_silent'
+    finally:
+        release.set()
+        _await_disk(tmp_path)
+    assert len(calls) == 1 and not other.exists()
+    assert first.read_text() == ('first' if writing else 'old')
+    assert save(first, 'third').status_code == 200
+    assert first.read_text() == 'third'
+
+
+def test_disconnect_keeps_the_upload_form_alive_until_the_worker_returns(tmp_path, monkeypatch):
+    """Cancellation cannot close a request-owned spool under a started publication."""
+    import asyncio
+    import httpx
+
+    release = threading.Event()
+    original = fs.upload_file
+    borrowed = []
+
+    async def run():
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def park(directory, source, **kwargs):
+            borrowed.append(source)
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(8)
+            return original(directory, source, **kwargs)
+
+        monkeypatch.setattr(fs, 'upload_file', park)
+        base = 'http://127.0.0.1'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            token = (await client.get('/api/csrf-token')).json()['csrf_token']
+            client.cookies.set('vibe_csrf_token', token)
+            task = asyncio.create_task(client.post(
+                '/api/files/upload', data={'dir': str(tmp_path)}, files={'file': ('example.bin', b'contents')},
+                headers={'Origin': base, 'X-Vibe-CSRF-Token': token},
+            ))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                await asyncio.wait([task], timeout=0.1)
+                assert not borrowed[0].closed
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+            until = time.monotonic() + 3
+            while not borrowed[0].closed:
+                assert time.monotonic() < until
+                await asyncio.sleep(0.01)
+            assert (tmp_path / 'example.bin').read_bytes() == b'contents'
+
+    asyncio.run(run())
+
+
 def test_http_copy_returns_contract_and_maps_name_clash(tmp_path):
     source = tmp_path / "source.txt"
     source.write_text("source", encoding="utf-8")

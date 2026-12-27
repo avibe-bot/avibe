@@ -189,11 +189,12 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
-  const canManageOwner = capabilities.is_instance_owner === true;
-  const canReadBots = capabilities.can_read_instance === true || canManageOwner;
+  const canManage = capabilities.can_manage_instance === true;
+  const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
+  const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
-  const lettersEnabled = letters === true && canManageOwner;
+  const lettersEnabled = letters === true && isOwner;
 
   // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or non-owner.
   const friendsCountState = useFriendsCount();
@@ -689,11 +690,11 @@ export function ContactsPage({
   const partnerRows = useMemo(
     () =>
       buildPartnerListRows(bots, t, now, {
-        includeRole: canManageOwner,
+        includeRole: canManage,
         rosterReadOrder,
         cardsByHandle,
       }),
-    [bots, t, now, canManageOwner, rosterReadOrder, cardsByHandle],
+    [bots, t, now, canManage, rosterReadOrder, cardsByHandle],
   );
 
   const outsideFriends = useMemo(
@@ -784,10 +785,10 @@ export function ContactsPage({
   });
   const quietRow = showQuietRow ? boxRow('quiet', quietState) : null;
   // Where this Avibe takes no strangers' letters, its server says so and the row is not there.
+  // Null until it has: nothing is claimed about who may write before that.
+  const strangersWrite = strangersState.loaded ? lettersEnabled && strangersState.available : null;
   const strangersRow =
-    lettersEnabled &&
-    strangersState.loaded &&
-    strangersState.available &&
+    strangersWrite &&
     (strangersState.count > 0 ||
       (openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen))
       ? boxRow('strangers', strangersState)
@@ -843,8 +844,8 @@ export function ContactsPage({
       partner: activePartner,
       cardEntry: activeCardEntry,
       rosterReadOrder,
-      canEditSettings: canManageOwner,
-      canReadRole: canManageOwner,
+      canEditSettings: canManage,
+      canReadRole: canManage,
       canReadWaits,
       canReadRunning,
       t,
@@ -854,7 +855,7 @@ export function ContactsPage({
     activePartner,
     activeCardEntry,
     rosterReadOrder,
-    canManageOwner,
+    canManage,
     canReadWaits,
     canReadRunning,
     t,
@@ -947,7 +948,7 @@ export function ContactsPage({
             onNavigate={handleNavigate}
           />
         );
-      } else if (!canManageOwner && activeCardEntry?.card.addresses?.length) {
+      } else if (!isOwner && activeCardEntry?.card.addresses?.length) {
         // Managers and viewers see and copy open addresses from `card.addresses`, nothing else.
         emailSlot = <PartnerAddressesReadOnly addresses={activeCardEntry.card.addresses} />;
       }
@@ -973,6 +974,7 @@ export function ContactsPage({
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
+        strangersWrite={strangersWrite}
         loaded={friendsState.loaded}
         loading={friendsFirstLoadPending}
         error={friendsState.loadError ? t('contacts.mailFriends.requests.loadFailed') : null}
@@ -1152,6 +1154,7 @@ export function ContactsPage({
           pending={friendsState.isPending(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
+          strangersWrite={strangersWrite}
           now={now}
           resolveBotName={resolveBotName}
           onWithdraw={handleWithdrawSent}

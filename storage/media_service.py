@@ -102,11 +102,13 @@ def _fingerprint(local_path):
     return None, None
 
 
-def prepare_reply_file(local_path, kind):
+def prepare_reply_file(local_path, kind, *, keep_unread=False):
     """Filesystem half of registration. The proxy revalidates at open."""
     safe = str(Path(local_path).resolve())
     size, mtime = _fingerprint(safe)
     if size is None:
+        if keep_unread:
+            return [safe, None, None, None, None]
         raise ValueError('Not a regular file')
     mime = mimetypes.guess_type(safe)[0]
     return [safe, size, mtime, *_probe_image_dimensions(kind, mime, safe)]

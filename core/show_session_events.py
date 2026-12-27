@@ -245,9 +245,11 @@ class ShowSessionEventStore:
                     raise ShowSessionEventError("Agent session not found.", code="session_not_found")
                 # Archive is terminal: a still-open Show Page must not keep writing
                 # events (which dispatch as new agent work) into an archived session.
-                if session["status"] == "archived":
-                    raise ShowSessionEventError("Agent session is archived.", code="session_archived")
-                place = rooms.place(conn, session_id)
+                # A topic is only ended: his words bring it back, below. A partner has `vibe send --reopen` for its own.
+                place, ended = rooms.place(conn, session_id), session["status"] == "archived"
+                if ended and not (place.topic and records_author):
+                    raise ShowSessionEventError(
+                        "This topic was ended." if place.topic else "Agent session is archived.", code="session_archived")
                 # Every event on the page of a topic stands in that topic, also one that wakes nobody.
                 if place.topic and not project_access_service.can_chat_session(conn, access_context, place.topic):
                     raise ShowSessionEventError("Agent session not found.", code="session_not_found")
@@ -270,6 +272,11 @@ class ShowSessionEventStore:
 
                 if show_event_request_requests_dispatch(payload):
                     _require_show_dispatch_authority(conn, place, access_context)
+                restored = None
+                if ended and event_type in SHOW_TRIGGER_KIND:
+                    restored = workbench_sessions_service.reopen_topic(conn, session_id, access_context)
+                    if restored is None:
+                        raise ShowSessionEventError("The Project of this topic is archived.", code="session_archived")
 
                 stored_payload = payload
                 if event_type == "assistant.mark.resolved":
@@ -471,6 +478,7 @@ class ShowSessionEventStore:
             "delivery_id": delivery_id and rooms.shown_id(delivery_id),
             "delivery": delivery,
             "created_at": created_at,
+            **({"restored": restored} if restored else {}),
         }
         return event
 

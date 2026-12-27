@@ -58,6 +58,7 @@ from core.handlers.model_hub.identifiers import model_id_without_credential_addr
 from core.handlers.model_hub import reset_cards
 from core.handlers.model_hub.balance import (
     BALANCE_FETCH_TIMEOUT_SECONDS,
+    BALANCE_PROBE_TIMEOUT_SECONDS,
     RELAY_SITES,
     BalanceError,
     balance_target,
@@ -149,11 +150,11 @@ _OAUTH_ENDPOINTS = {
 
 # CLI grants stay in the engine. Pin its serving surface instead of probing the vendor's public API:
 # Gemini uses the native /v1beta translator (internal/translator/antigravity/gemini/init.go), including
-# non-Gemini models on the same grant. Kimi's executor speaks Chat. xAI accepts Chat and sends Responses.
+# non-Gemini models on the same grant. xAI's executor posts to /responses; a Chat hop loses encrypted
+# reasoning between tools. Kimi keeps its existing surface.
 _HUB_SUBSCRIPTION_PROTOCOLS = {
-    "gemini": "google",
+    **model_hub_config.HUB_SUBSCRIPTION_CHAT_UPGRADES,
     "kimi": "openai_chat",
-    "xai": "openai_chat",
 }
 _SEARCH_BODY_MAX_BYTES = 8 * 1024 * 1024
 _BALANCE_BODY_MAX_BYTES = 256 * 1024
@@ -1556,7 +1557,10 @@ async def _balance_get(url: str, authorization: str | None) -> tuple[int, dict[s
     headers = {"Accept": "application/json", "User-Agent": f"Avibe/{AVIBE_VERSION}"}
     if authorization is not None:
         headers["Authorization"] = authorization
-    timeout = aiohttp.ClientTimeout(total=BALANCE_FETCH_TIMEOUT_SECONDS)
+    timeout = aiohttp.ClientTimeout(
+        total=BALANCE_FETCH_TIMEOUT_SECONDS if authorization is not None else BALANCE_PROBE_TIMEOUT_SECONDS,
+        sock_connect=BALANCE_PROBE_TIMEOUT_SECONDS,
+    )
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
@@ -1566,7 +1570,13 @@ async def _balance_get(url: str, authorization: str | None) -> tuple[int, dict[s
                     if len(body) > _BALANCE_BODY_MAX_BYTES:
                         raise BalanceError("malformed")
                 return response.status, dict(response.headers), bytes(body)
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+    except aiohttp.ClientError:
+        # Not reached; a connect timeout is one of these.
+        raise BalanceError("unavailable", host_wide=True) from None
+    except asyncio.TimeoutError:
+        # Reached, but slow with this key. The host's other keys may well answer.
+        raise BalanceError("unavailable") from None
+    except (OSError, ValueError):
         raise BalanceError("unavailable", host_wide=True) from None
 
 

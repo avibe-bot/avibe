@@ -373,6 +373,17 @@ def test_search_never_uses_non_chat_or_incompatible_models(monkeypatch, vendor, 
     assert hosted_tools_module.listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) is None
 
 
+def test_xai_subscription_keeps_search_functions_and_is_not_an_executor(tmp_path):
+    """MH-HOSTED-001: the subscription engine hides X search events; changing wires must not move search."""
+    plan = replace(XAI, id="src_xaisub01", kind="subscription", billing="monthly")
+    evidence = _evidence(tmp_path)
+    turn = freeze_turn_tools(_config(sources=[plan, XAI]), evidence=evidence, spec_for=_spec_for)
+    for tool in ("web_search", "x_search"):
+        facts = hosted_tool_facts(plan, plan.models[0].id, tool, evidence=evidence, spec_for=_spec_for)
+        assert facts.native == "unsupported" and facts.declaration is None
+        assert [slot.source_id for slot in turn.executors[tool]] == [XAI.id]
+
+
 def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
     """MH-HOSTED-001: Hub subscriptions and keys follow the same order, skipping refused pairs."""
     evidence = _evidence(tmp_path)
@@ -398,7 +409,8 @@ def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
 
 @pytest.mark.parametrize(("vendor", "protocol", "models", "available"), [
     ("openai", "openai_responses", ("gpt-image-1.5", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst"), 3),
-    ("xai", "openai_chat", ("grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0"), 3),
+    ("xai", "openai_responses", ("grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0"), 3),
+    ("xai", "openai_chat", ("grok-imagine-image",), 0),
     ("gemini", "google", ("gemini-3.1-flash-image", "imagen-next", "gpt-image-2"), 1),
     ("anthropic", "anthropic", ("claude-opus-5-5", "gpt-image-2"), 0),
     ("gemini", "openai_chat", ("gemini-3.1-flash-image",), 0),

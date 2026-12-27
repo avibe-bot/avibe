@@ -53,7 +53,10 @@ BALANCE_FORCED_REFRESH_INTERVAL: Final = timedelta(seconds=30)
 BALANCE_SAMPLE_INTERVAL: Final = timedelta(hours=1)
 BALANCE_READ_DEADLINE_SECONDS: Final = 12.0
 BALANCE_STALE_WAIT_SECONDS: Final = 0.15
-BALANCE_FETCH_TIMEOUT_SECONDS: Final = 10.0
+# Without a key a host only says what it is. With one, sub2api first adds up everything
+# the key ever did, which takes a much-used key far longer.
+BALANCE_PROBE_TIMEOUT_SECONDS: Final = 10.0
+BALANCE_FETCH_TIMEOUT_SECONDS: Final = 60.0
 BALANCE_MAX_CONCURRENT_ACCOUNTS: Final = 4
 
 _PACE_WINDOW: Final = timedelta(days=7)

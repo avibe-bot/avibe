@@ -35,6 +35,10 @@ export const isAgentRenderedNotice = (message: {
 // becomes transcript-visible exactly once: when the flush mints it ``annotation``.
 export const isTranscriptMessage = (message: { type: string }): boolean => specFor(message.type).transcript;
 
+/** What woke an Agent, drawn as its trigger. A partner's main chat leaves it out with "Hide details" on; the server
+ *  counts its pages by the same line of the catalog (``storage/messages_service.py``: ``shown_types``). */
+export const isDetailMessage = (message: { type: string }): boolean => specFor(message.type).render === 'harness';
+
 type TerminalMessageCandidate = {
   type: string;
   metadata?: Record<string, unknown> | null;

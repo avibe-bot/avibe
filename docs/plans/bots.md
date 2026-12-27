@@ -57,9 +57,10 @@ own. A Session has none of these; a Bot has all three.
 - Visible, active Bots, including the main Bot, have the same conversation access as
   a Session in a Project the caller can access at their instance role: instance read
   grants roster and conversation reads, and chat grants sending to its fixed Agent.
-  Non-owners get only Bot identity and conversation state, not management or Agent
-  details through the roster. Removed and background system Bots stay hidden. Bot
-  management and main Session initialization remain owner-only; there is no per-Bot sharing.
+  A viewer gets only Bot identity and conversation state, not management or Agent
+  details through the roster. Removed and background system Bots stay hidden. Whoever
+  manages the instance manages its Bots (`vibe/authorization.py::OWNER_ONLY` lists what is
+  the Owner's alone); there is no per-Bot sharing.
 
 ### D2. Identity: display name, handle, Session id
 
@@ -275,8 +276,8 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   the cancel hint.
 - **Inbox.** The Inbox stays the one total of everything unread, Bot
   conversations included; the icon's count is that total. A Bot row shows the
-  Bot's avatar and name with a small Bot tag; other Sessions keep their
-  "project · title" rows.
+  Bot's avatar and name; other Sessions keep their "project · title" rows, led by
+  the face of who answers there.
 - **Adding a Bot.** "Add" opens a dialog with two tabs:
   - *New*: name (any language), avatar, and role. The handle is generated in
     the background after the name is entered (D2) and shown as a muted
@@ -337,6 +338,9 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   on. The Bot's own replies always
   show, including its answers to hidden Harness input: a Bot reporting a Watch
   result to the user reads as the Bot speaking first.
+  A page of history is counted in what its reader sees (`details_hidden`,
+  `shown_types` in `storage/messages_service.py`), or a busy Bot's chat opens
+  with next to nothing in it.
 - **Desktop pet.** It keeps the Vibey mascot art; its bubble uses the main
   Bot's display name.
 
@@ -481,7 +485,7 @@ dispatched into it. Avibe creates and enforces no specific subfolder layout.
   earlier shape (the `vibey` Agent, the old workdir) is rewritten in place to
   the new Agent and workdir instead of being refused; the old directory is
   abandoned.
-- Initializing or repairing this Session stays owner-only; instance readers use
+- Initializing or repairing this Session is for who manages the instance; its readers use
   the existing `ses_main` conversation under D1.
 
 ### D10. The memory Bot: the main Bot's subconscious
@@ -677,7 +681,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model`). Load `use-avibe-harness` for forks and read receipts.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks and read receipts.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.
@@ -736,7 +740,7 @@ with judgment based on context crowding, reply latency, and parallelism, state
 Avibe's 24/7 asynchronous model (so Bots do not hold ready work or questions for
 "office hours"), and preserve firsthand honesty, user reply priority, restraint
 on unprompted messages, and self-contained Session briefs. Detailed Harness CLI
-semantics live in `use-avibe-harness` and `choose-model`.
+semantics live in `use-avibe-harness` and `delegate-work`.
 
 ```markdown
 ## How you work
@@ -744,7 +748,7 @@ You are the user's standing partner here: think and decide with them, keep your 
 
 Be honest about what you checked firsthand versus what another Session reported. When the user writes while you are working, prioritize answering them. Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control interruption. Move work forward and deliver updates or questions as soon as they are ready, day or night—never hold them back for "office hours" or guess when the user is awake. When reaching out unprompted, share only what genuinely merits their attention—not routine progress.
 
-When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`choose-model` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
+When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`delegate-work` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
 ```
 
 ### The memory Bot
@@ -762,7 +766,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 ## Web API
 
 The roster and avatar reads require instance read access. Bot writes and
-initialization remain owner-only. Only the owner roster adds role, Agent name,
+initialization are for who manages the instance, and only their roster adds role, Agent name,
 `hide_details`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
 All Bot mutations publish one `bots.changed` invalidation after commit,

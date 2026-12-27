@@ -142,6 +142,55 @@ def _run_session(handler: SessionHandler, context: MessageContext):
 
 
 @pytest.mark.asyncio
+async def test_native_prompt_stalled_skill_leaves_the_only_shared_worker_free(tmp_path, monkeypatch):
+    """A native prompt used to read the Skill itself on the executor needed for admission."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from core import managed_skills
+    from core.folder_health import FolderTimeout
+
+    root = tmp_path / "project"
+    skill = root / ".agents" / "skills" / "example" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: example\ndescription: Local example\n---\nBody\n")
+    handler = SessionHandler(_Controller(root))
+    context = MessageContext(user_id="U123", channel_id="C123")
+
+    async def prompt():
+        return await handler._build_claude_system_prompt(
+            context, session_key="test::C123", agent_name="claude", session_anchor="slack_C123",
+            agent_system_prompt=None, working_path=str(root), model=None,
+        )
+
+    healthy = await prompt()
+    assert "- example: Local example" in healthy["append"]
+    entered, release = threading.Event(), threading.Event()
+    original = managed_skills._open_regular_file
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(managed_skills, "_open_regular_file", blocked)
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        run = loop.run_in_executor
+        monkeypatch.setattr(loop, "run_in_executor", lambda pool, fn, *args: run(pool or worker, fn, *args))
+        task = asyncio.create_task(prompt())
+        try:
+            async with asyncio.timeout(2):
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "admitted"), 1) == "admitted"
+            with pytest.raises(FolderTimeout):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_claude_prompt_guidance_respects_the_effective_tool_allowlist(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -1977,9 +1977,6 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
   const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
   const partnerMeta = usePartnerSettingsMeta(botHandle);
-  // A partner's model, effort and speed are Owner-only on the server (#6232),
-  // even for members who may manage ordinary Agents.
-  const canEditRoute = canEdit && (!isBot || bots.canManage);
   const [removingBot, setRemovingBot] = useState(false);
   // While an Agent is a Bot it stays enabled and keeps its name and row; a
   // configured assistant's routing name is its stable internal id, so inline
@@ -1991,7 +1988,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // that cannot turn, no default for a Bot or a disabled Agent, no Bot for the default.
   const canToggle = canEdit && !alwaysEnabled && !isBot;
   const canSetDefault = canEdit && !isBot && !isDefault && agent.enabled;
-  const canSetBot = canEdit && bots.canManage && !isDefault && eligibleForBot(agent);
+  const canSetBot = canEdit && !isDefault && eligibleForBot(agent);
   // Every place for a custom Bot is taken: "Set as Bot" stays, disabled, with the reason (D12).
   const botLimit = canSetBot && bots.atLimit ? bots.limit : null;
   const botLimitNoteId = useId();
@@ -2339,7 +2336,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     settleEffortChoiceRef.current = (result) => {
       const choice = pendingEffortChoiceRef.current;
       pendingEffortChoiceRef.current = null;
-      if (!choice || !surfaceActive || !canEditRoute || choice.model !== model) return;
+      if (!choice || !surfaceActive || !canEdit || choice.model !== model) return;
       // An unread Hub must not replace its last accepted menu with the native
       // ladder. A failed read retains the same last-answer policy as the picker.
       const options = resolveEffortOptions(agent.backend, model, result ? result.reasoningOptions ?? {} : reasoningOptions);
@@ -2431,7 +2428,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   };
   // Added in place, the new model is the one chosen when routeable.
   // The list the add left decides the new model's efforts, and is the catalog now.
-  const addModel = useAddModelDialog(agent.backend, canEditRoute, (modelId, catalog) => {
+  const addModel = useAddModelDialog(agent.backend, canEdit, (modelId, catalog) => {
     if (catalog) {
       applyModelCatalog(agent.backend, catalog);
       if (!catalog.hubUnread) rememberFastModels(agent.backend, { offered: catalog.fastModels ?? [], unconfirmed: catalog.fastUnconfirmed ?? [] });
@@ -2467,7 +2464,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                   {t('bots.agents.openConversation')}
                 </Button>
               )}
-              {canEdit && bots.canManage && (
+              {canEdit && (
                 <Button type="button" variant="outline" size="xs" onClick={() => bots.openProfile({ kind: 'edit', handle: bot.handle })}>
                   <Pencil className="size-3" />
                   {t('bots.agents.editProfile')}
@@ -2578,7 +2575,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           outside the current runtime policy get the Backend field's locked
           treatment. */}
       <Field label={t('agents.detail.model')}>
-        {!canEditRoute ? (
+        {!canEdit ? (
           <div className="flex items-center gap-2 rounded-lg border border-edge bg-surface-3 px-3 py-2 shadow-elevation-0">
             <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground">
               {model || t('agents.noConfig')}
@@ -2607,7 +2604,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       {(effortOptions.length > 0 || refusedEffort) && (
       <Field
         label={t('agents.detail.effort')}
-        labelRight={!canEditRoute ? <Lock className="size-3 text-muted" /> : effortRefreshOut ? <Loader2 aria-label={t('common.loading')} className="size-3 animate-spin text-muted" /> : undefined}
+        labelRight={!canEdit ? <Lock className="size-3 text-muted" /> : effortRefreshOut ? <Loader2 aria-label={t('common.loading')} className="size-3 animate-spin text-muted" /> : undefined}
       >
         <div
           className="grid gap-0.5 rounded-lg border border-edge bg-surface-2 p-0.5 shadow-elevation-0"
@@ -2640,8 +2637,8 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               <button
                 key={opt}
                 type="button"
-                disabled={!canEditRoute || !effortsAnswered}
-                title={canEditRoute ? undefined : t('agents.remoteReadOnlyHint')}
+                disabled={!canEdit || !effortsAnswered}
+                title={canEdit ? undefined : t('agents.remoteReadOnlyHint')}
                 onClick={() => {
                   if (effortRefreshOutRef.current) {
                     pendingEffortChoiceRef.current = { model, value: opt };
@@ -2652,7 +2649,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                 className={clsx(
                   'truncate rounded-md px-1 py-1.5 text-[11px] capitalize transition disabled:cursor-not-allowed',
                   active ? 'bg-mint-soft font-bold text-mint-ink' : 'font-medium text-muted hover:text-foreground',
-                  !canEditRoute && !active && 'opacity-70 hover:text-muted',
+                  !canEdit && !active && 'opacity-70 hover:text-muted',
                 )}
               >
                 {effortLabel(t, opt)}
@@ -2666,7 +2663,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
 
       {isBot && (
         <Field label={t('chat.picker.speed')}>
-          <div data-speed-field className={clsx('flex items-center justify-between gap-3 rounded-lg border border-edge px-3 py-2 shadow-elevation-0', canEditRoute ? 'bg-surface-2' : 'bg-surface-3')}>
+          <div data-speed-field className={clsx('flex items-center justify-between gap-3 rounded-lg border border-edge px-3 py-2 shadow-elevation-0', canEdit ? 'bg-surface-2' : 'bg-surface-3')}>
             <span className="min-w-0 flex-1 text-xs leading-snug text-muted">{t('chat.picker.fastDescription')}</span>
             <FastToggle
               on={fastOn}
@@ -2674,11 +2671,11 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               unconfirmed={fastState === 'unconfirmed'}
               active={fastActive || fastUnconfirmed || (fastUnknown && fastOn)}
               unknown={fastUnknown}
-              disabled={!canEditRoute || !effortsAnswered}
+              disabled={!canEdit || !effortsAnswered}
               className="shrink-0"
               onToggle={() => submitSpeedChoice(fastOn ? null : 'fast')}
             />
-            {!canEditRoute && <Lock className="size-3 shrink-0 text-muted" />}
+            {!canEdit && <Lock className="size-3 shrink-0 text-muted" />}
           </div>
           {effortsAnswered && fastKnown && !fastOffered && fastState !== 'unconfirmed' && (
             <span className="text-[11px] text-muted">{t('chat.picker.fastUnavailable')}</span>
@@ -2792,7 +2789,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               {t('bots.handle', { handle: bot?.handle ?? agent.bot?.handle ?? agent.name })}
             </span>
             <div className="flex-1" />
-            {canEdit && bots.canManage && bot && (
+            {canEdit && bot && (
               <Button type="button" variant="destructive-soft" size="xs" onClick={() => setRemovingBot(true)}>
                 <UserMinus className="size-3" />
                 {t('bots.menu.remove')}
@@ -2848,7 +2845,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         )
       )}
 
-      {bot && bots.canManage && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
+      {bot && canEdit && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
 
       {/* Derived, not latched: losing `canRun` mid-dialog unmounts it in the same
           render, so a revoked capability cannot leave an open launcher behind. */}

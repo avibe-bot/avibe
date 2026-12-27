@@ -12,7 +12,6 @@ _BOOL_PROPERTIES = {
     "searchable",
     "inboxActivity",
     "inboxPreview",
-    "inboxSettlesReply",
     "detachedCompletion",
     "unread",
     "webPush",

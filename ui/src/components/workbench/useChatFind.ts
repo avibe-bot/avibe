@@ -19,8 +19,9 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
 import { inForegroundSurface, isFindInChatKeydown } from './chatShortcuts';
+import type { Counted } from './useConversationBot';
 
-interface WindowSliceSnapshot {
+export interface WindowSliceSnapshot extends Counted {
   messages: WorkbenchMessage[];
   nextBeforeId: string | null;
   historicalWindow: boolean;
@@ -52,6 +53,8 @@ interface SessionMessagesPageFetcher {
     params?: { aroundId?: string; limit?: number; tail?: boolean; cache?: boolean },
   ) => Promise<{
     messages: WorkbenchMessage[];
+    details_hidden?: boolean;
+    last_detail_at?: string | null;
     next_after_id: string | null;
     next_before_id?: string | null;
   }>;
@@ -69,7 +72,8 @@ export async function loadRestoredLatestWindow(
 ): Promise<WindowSliceSnapshot | null> {
   const res = await fetcher.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
   const tailMessages = res.messages.filter(isTranscriptMessage);
-  if (tailMessages.length === 0) return null;
+  // Nothing but what this chat leaves out is a window too: an empty one.
+  if (tailMessages.length === 0 && !res.details_hidden) return null;
 
   let nextMessages = tailMessages;
   let nextBeforeId = res.next_before_id ?? null;
@@ -111,6 +115,8 @@ export async function loadRestoredLatestWindow(
     messages: nextMessages,
     nextBeforeId,
     historicalWindow: nextHistorical,
+    details_hidden: res.details_hidden,
+    last_detail_at: res.last_detail_at,
   };
 }
 
@@ -783,6 +789,8 @@ export function useChatFind({
             messages: windowMessages,
             nextBeforeId: res.next_before_id ?? null,
             historicalWindow: Boolean(res.next_after_id),
+            details_hidden: res.details_hidden,
+            last_detail_at: res.last_detail_at,
           });
           setScrollNonce((n) => n + 1);
         }

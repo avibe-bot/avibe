@@ -1,4 +1,5 @@
 import type { ApiContextType } from '../context/ApiContext';
+import { isPartnerTopicId } from './partnerTopicId';
 
 export type Visibility = 'private' | 'limited' | 'public' | 'offline';
 
@@ -287,6 +288,7 @@ export class ShowPagesInventoryStore {
           (page) => page.session_id === data.session_id,
         );
         if (data.event === 'archived') {
+          if (isPartnerTopicId(data.session_id)) return; // Only ended: its page stays.
           if (hasPage) this.removePage(data.session_id);
           else if (!this.snapshot.loaded) void this.reload();
           return;

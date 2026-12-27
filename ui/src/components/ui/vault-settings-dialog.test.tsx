@@ -383,7 +383,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     // Returned to Settings with Changed badge & note
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('旧通行密钥已停用，可以从密码管理器里删掉。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
     expect(applyPasskeyChangedState).toHaveBeenCalledExactlyOnceWith(STAGED_PAYLOAD.stagedNewWrapMeta);
   });
 
@@ -490,7 +490,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新确认' }));
 
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('旧通行密钥已停用，可以从密码管理器里删掉。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
     expect(reconcilePasskeyChangeCommit).toHaveBeenCalledExactlyOnceWith({
       api,
       rotationId: STAGED_PAYLOAD.rotationId,

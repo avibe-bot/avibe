@@ -23,6 +23,7 @@ class AgentInput:
 
     message_id: str
     message: UserMessage
+    person_at: float | None = field(default=None, compare=False)  # Monotonic admission, not the message's creation.
 
     def __post_init__(self) -> None:
         if not self.message_id:

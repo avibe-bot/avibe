@@ -11,7 +11,7 @@ from sqlalchemy import bindparam, case, func, literal_column, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import messages_service, project_access_service as access, projects_service, topic_list_setting, topic_summary
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
@@ -35,10 +35,10 @@ def require_enabled(conn: Connection) -> None:
 
 
 def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
-    """An empty topic with a partner. The owner's first words name it."""
+    """An empty topic with a partner. The first words said in it name it."""
     from core.bots import bot_session_id, is_valid_handle
 
-    if not access.partner_topic_owner(context):
+    if not access.manages(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
     require_enabled(conn)
@@ -73,14 +73,15 @@ def put_away(conn: Connection, topics: list[str]) -> list[dict]:
     facts = {sid: (sessions._load_metadata(raw), sessions._load_metadata(raw).get("archived") or {}) for sid, raw in rows}
     handles = sessions.partner_handles(conn, {meta.get("partner_agent_id") for meta, _ in facts.values()})
     projects = {sid: access.get_session_project_id(conn, sid) for sid in facts}
+    shut = {sid: bool(pid) and not access.is_active_project(conn, pid) for sid, pid in projects.items()}
     return [{"address": sid, "at": fact.get("at"),
              "by": handles.get(meta.get("partner_agent_id")) if fact.get("by") == "partner" else fact.get("by"),
-             "restorable": not projects[sid] or access.is_active_project(conn, projects[sid])}
+             "restorable": not shut[sid], "project_archived": shut[sid]}
             for sid, (meta, fact) in sorted(facts.items(), key=lambda item: topics.index(item[0]))]
 
 
 def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
-    """The same, told only to a Turn of the owner, and only while topics are on: nobody else can bring one back."""
+    """The same, only while topics are on, and to a Turn of somebody who can bring one back."""
     return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
 
 
@@ -162,46 +163,25 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _says(line: str) -> bool:
-    return any(ch.isalnum() for ch in line)
-
-
-def _first_lines(row) -> list[str]:
-    """The words of the last answer up to the first line that says something beside a name."""
-    from core.mention_resolution import omit_mention_markers
-
-    if row["answer_id"] is None:
-        return []
-    body = messages_service._parse_json_dict(row["content_json"])
-    text = row["content_text"] or body.get("text")
-    lines = []
-    if isinstance(text, str):
-        for line in messages_service.normalize_transcript_text(text, {**body, "references": []}).splitlines():
-            lines.append(line)
-            if _says(omit_mention_markers(line)):
-                break
-    return lines
-
-
 def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
-    """Partners, Agents, Sessions and topics by their present name, looked up once for all rows and as this reader may
-    know them. Persisted labels may since have become private: a name he may not know is left out, never a raw mark."""
-    from core.mention_resolution import (
-        extract_mention_candidates, omit_mention_markers, render_mentions_as_text, resolve_mentions_in_conn)
-    from storage.revision_display import may_answer
-
-    lines = {row["id"]: _first_lines(row) for row in rows}
-    found = [extract_mention_candidates(line, include_bare_sessions=True) for of_row in lines.values() for line in of_row]
-    sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
-    known = resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names, authorization_context=context)
+    answers = {}
+    for row in rows:
+        if row["answer_id"] is None:
+            continue
+        body = messages_service._parse_json_dict(row["content_json"])
+        text = row["content_text"] or body.get("text")
+        if isinstance(text, str):
+            answers[row["id"]] = topic_summary.first_lines(messages_service._strip_find_result_footer(text, body))
+    known = topic_summary.resolve_names(conn, answers.values(), context)
     sentences = {}
     for row in rows:
-        line = next(filter(_says, (omit_mention_markers(render_mentions_as_text(one, known)) for one in lines[row["id"]])), None)
-        if line is None:
+        value = topic_summary.for_reader(answers.get(row["id"], []), known)
+        if value is None:
             continue
-        sentences[row["id"]] = value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
+        value.update(message_id=row["answer_id"], at=row["answer_at"])
+        sentences[row["id"]] = value
         revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
-        if may_answer(context, row["id"]) and type(revision) is int and revision > 0:
+        if access.manages(context) and type(revision) is int and revision > 0:
             value["revision"] = revision
     return sentences
 
@@ -223,7 +203,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
     sentences = _sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
-        editable = access.partner_topic_owner(context) if is_partner_topic(row["id"]) else context.has_role("member")
+        editable = context.has_role("member")
         payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
@@ -268,7 +248,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.partner_topic_owner(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.manages(context))
     unread_projects = {}
     totals = defaultdict(int)
     for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
@@ -301,7 +281,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
     # Project read access to a live topic does not grant access to its archive.
-    topics = access.partner_topic_owner(context) and access.can_read_partner_topic(conn, context)
+    topics = access.can_read_partner_topic(conn, context)
     visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
     filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
                sessions._not_bot_session(conn)]
@@ -393,7 +373,7 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     require_enabled(conn)
     if not placement(conn, context, sid):
         raise ListError(404, "not_found")
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.partner_topic_owner(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.manages(context))
     return {"row": _rows(conn, [sid], counts, context)[sid]}
 
 
@@ -436,8 +416,6 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
     pid = payload["project_id"]
     if pid is not None and (not isinstance(pid, str) or not pid.strip()):
         raise ListError(400, "invalid_payload")
-    if is_partner_topic(sid) and not access.partner_topic_owner(context):
-        raise ListError(404, "not_found")
     old = placement(conn, context, sid)
     if not old:
         status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == sid))

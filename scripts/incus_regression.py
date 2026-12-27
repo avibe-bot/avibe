@@ -1465,6 +1465,7 @@ def regression_service_unit() -> str:
         Restart=on-failure
         RestartSec=2
         TimeoutStopSec=60
+        KillMode=process
 
         [Install]
         WantedBy=multi-user.target

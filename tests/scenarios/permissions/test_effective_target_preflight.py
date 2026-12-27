@@ -554,19 +554,17 @@ def test_permissions_028_every_producer_refuses_an_unreachable_target(targets, r
             "watch_add": _watch_argv("--session-id", session_id),
         }[command]
 
-    # A Bot session is Owner-only on either instance kind, so both Member and
-    # verified legacy wire editor are refused before writing any row.
-    for role in ("member", "editor"):
-        code, payload = run_cli(_argv(bot), role=role, kind=state.kind)
-        assert code == 1
-        assert payload["code"] == "session_not_found"
+    # Even with an editor Project binding, a Viewer is refused before any write; a partner is no exception.
+    for target in (open_session, bot):
+        viewer_code, viewer_payload = run_cli(_argv(target), role="viewer", kind=state.kind)
+        assert viewer_code == 1
+        assert viewer_payload["code"] == "instance_access_forbidden"
         assert state.counts() == before
 
-    # Even with an editor Project binding, a Viewer is refused before any write.
-    viewer_code, viewer_payload = run_cli(_argv(open_session), role="viewer", kind=state.kind)
-    assert viewer_code == 1
-    assert viewer_payload["code"] == "instance_access_forbidden"
-    assert state.counts() == before
+    # A Member gives a partner work, as the Owner does.
+    code, payload = run_cli(_argv(bot), role="member", kind=state.kind)
+    assert code == 0, payload
+    assert state.counts() != before
 
 
 def test_permissions_028_the_callers_own_session_is_an_effective_target(targets, run_cli):
@@ -578,24 +576,16 @@ def test_permissions_028_the_callers_own_session_is_an_effective_target(targets,
     # ``task add`` with no target means "here", so the Session comes from the
     # caller environment rather than the argument -- and is just as much an
     # effective target as one that was typed.
-    code, payload = run_cli(
-        ["task", "add", "--name", "t", "--cron", "0 9 * * *", "--message", "hello"],
-        kind=state.kind,
-        caller_session=state.sessions["bot"],
-    )
-    assert code == 1
-    assert payload["code"] == "session_not_found"
-    assert state.counts() == before
-
-    viewer_code, viewer_payload = run_cli(
-        ["task", "add", "--name", "t", "--cron", "0 9 * * *", "--message", "hello"],
-        role="viewer",
-        kind=state.kind,
-        caller_session=state.sessions["open"],
-    )
-    assert viewer_code == 1
-    assert viewer_payload["code"] == "instance_access_forbidden"
-    assert state.counts() == before
+    for here in ("open", "bot"):
+        viewer_code, viewer_payload = run_cli(
+            ["task", "add", "--name", "t", "--cron", "0 9 * * *", "--message", "hello"],
+            role="viewer",
+            kind=state.kind,
+            caller_session=state.sessions[here],
+        )
+        assert viewer_code == 1
+        assert viewer_payload["code"] == "instance_access_forbidden"
+        assert state.counts() == before
 
 
 @pytest.mark.parametrize("target", ["open", "bot"])
@@ -609,11 +599,12 @@ def test_permissions_028_deprecated_callback_flags_never_add_a_destination(targe
             "agent", "run", "--session-id", state.sessions[target], "--message", "hi",
             "--callback-session-id", state.sessions["bot"],
         ],
+        role="viewer" if target == "bot" else "member",
         kind=state.kind,
     )
     if target == "bot":
         assert code == 1
-        assert payload["code"] == "session_not_found"
+        assert payload["code"] == "instance_access_forbidden"
         assert state.counts() == before
     else:
         assert code == 0, payload
@@ -692,14 +683,13 @@ def test_permissions_028_runtime_management_and_local_callers_are_unchanged(targ
     assert code == 0, payload
     assert state.counts()["runs"] == before["runs"] + 1
 
-    if role in {"owner", None}:
-        bot_code, bot_payload = run_cli(
-            ["agent", "run", "--session-id", state.sessions["bot"], "--message", "hi", "--no-callback"],
-            role=role,
-            kind=state.kind,
-        )
-        assert bot_code == 0, bot_payload
-        assert state.counts()["runs"] == before["runs"] + 2
+    bot_code, bot_payload = run_cli(
+        ["agent", "run", "--session-id", state.sessions["bot"], "--message", "hi", "--no-callback"],
+        role=role,
+        kind=state.kind,
+    )
+    assert bot_code == 0, bot_payload
+    assert state.counts()["runs"] == before["runs"] + 2
 
 
 def test_permissions_028_an_update_reauthorizes_its_effective_target(targets, run_cli):
@@ -713,10 +703,11 @@ def test_permissions_028_an_update_reauthorizes_its_effective_target(targets, ru
 
     code, payload = run_cli(
         ["task", "update", task_id, "--session-id", state.sessions["bot"]],
+        role="viewer",
         kind=state.kind,
     )
     assert code == 1
-    assert payload["code"] == "session_not_found"
+    assert payload["code"] == "instance_access_forbidden"
     # The whole stored definition, not just its target: a refused edit writes nothing.
     assert state.task_rows() == rows
     assert state.counts() == before
@@ -741,10 +732,13 @@ def test_permissions_028_an_inherited_update_target_is_checked_too(targets, run_
     rows = state.watch_rows()
     watch_id = next(iter(rows))
 
-    code, payload = run_cli(["watch", "update", watch_id, "--name", "renamed"], kind=state.kind)
+    code, payload = run_cli(["watch", "update", watch_id, "--name", "renamed"], role="viewer", kind=state.kind)
     assert code == 1
-    assert payload["code"] == "session_not_found"
+    assert payload["code"] == "instance_access_forbidden"
     assert state.watch_rows() == rows
+
+    code, payload = run_cli(["watch", "update", watch_id, "--name", "renamed"], kind=state.kind)
+    assert code == 0, payload
 
 
 @pytest.mark.parametrize("kind_of_work", ["task", "watch"])

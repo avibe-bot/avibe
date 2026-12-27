@@ -69,6 +69,9 @@ def _consume_local_event(event_id: str) -> bool:
         return True
 
 
+silent_folders: list[dict] = []
+
+
 def is_bridge_connected() -> bool:
     return _bridge_connected
 
@@ -130,6 +133,10 @@ async def run_inbox_bridge() -> None:
                     # is established", carrying a sub_id and a heartbeat
                     # cadence this frame has never had. One fact, one owner,
                     # and the leg's owner is the side that tracks the leg.
+                    snapshot = data.get('silent_folders', []) if isinstance(data, dict) else []
+                    if silent_folders != snapshot:
+                        silent_folders[:] = snapshot
+                        broker.publish('folders.changed', {'silent_folders': snapshot})
                     _set_bridge_connected(True)
                     continue
                 event_id = (
@@ -143,6 +150,8 @@ async def run_inbox_bridge() -> None:
                         and data == {"definition_type": "device-channel"}):
                     from core import device_poll_wake
                     device_poll_wake.changed()
+                if event_type == 'folders.changed':
+                    silent_folders[:] = data['silent_folders']
                 if event_type == "bots.changed":
                     await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
                     continue

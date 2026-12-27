@@ -836,6 +836,7 @@ def cmd_skill(args) -> int:
 
     from core.managed_skills import (
         catalog_page,
+        find_skill,
         load_skill,
         render_skill_content,
         resolve_skills,
@@ -893,7 +894,7 @@ def cmd_skill(args) -> int:
             skill = None
             observation_error = "internal_error"
             try:
-                skill = next((entry for entry in allowed if entry.name == name), None)
+                skill = find_skill(name, allowed)
                 if skill is None:
                     observation_error = "not_found"
                     missing.append(name)
@@ -1258,11 +1259,11 @@ MODEL_HUB_TOOL_NAMES = ("web_search", "x_search", "web_fetch", "image_generate")
 
 
 def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
-    parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
+    parser.add_argument("--page", type=int, help="Page number (default 1).")
     parser.add_argument(
         "--limit",
         type=int,
-        help=f"Rows per page. Defaults to {limit_default}; values above {MAX_PAGE_LIMIT} read {MAX_PAGE_LIMIT}.",
+        help=f"Rows per page (default {limit_default}, at most {MAX_PAGE_LIMIT}).",
     )
     parser.error_help_command = help_command
 
@@ -1511,7 +1512,7 @@ def _control_command(operation: str, args) -> int:
 
 
 _BOT_SPEAKING_REFUSALS = {
-    "owner_only": "Refused: only the instance owner can see or change this setting.",
+    "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
     "not_found": 'Refused: there is no partner "{handle}".',
     "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
@@ -18402,19 +18403,19 @@ def build_parser(*, account_browser: bool = False):
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one guarded read-only SQL query against local SQLite state.",
+        description="Run one read-only SQL query on local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    Latest checkpoint (text = mind+memo+now), else first input and latest reply\n"
+            "    Latest Vibey checkpoint (text: mind, memo, now), else first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, role, kind, text, turn_id, message_id, number)   role: user, agent, harness; number: 50431 in product/50431\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq)\n"
+            "    role: user/agent/harness; number: 50431 in product/50431 or top.../50431; Bot session_id covers all topics (topic: top... or handle)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
-            "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued/running;\n"
-            "    started_at = created_at until the call ends.\n"
-            "  tool_results: full results in content_json (Owner); search here, not agent_events.\n"
-            "excerpt(text, 'term'[, width]): text around a match. REGEXP: Python pattern.\n"
+            "  tool_calls: Vibey calls + legacy traces (Member); open turn: pending = queued/running, started_at = created_at until end.\n"
+            "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
+            "excerpt(text, 'term'[, width]): text around match. REGEXP: Python pattern.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
@@ -18427,8 +18428,8 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe data query --help",
     )
     sql_group = data_query_parser.add_mutually_exclusive_group(required=True)
-    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA to run.")
-    sql_group.add_argument("--sql-file", help="Read SQL from a UTF-8 file, or '-' for stdin.")
+    sql_group.add_argument("--sql", help="SQL SELECT/WITH statement or schema PRAGMA.")
+    sql_group.add_argument("--sql-file", help="UTF-8 file with SQL, or '-' for stdin.")
     data_query_parser.add_argument(
         "--format",
         choices=("json", "text"),
@@ -19431,12 +19432,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
-    ("bot", "list"): "owner",
-    ("bot", "show"): "owner",
-    ("bot", "create"): "owner",
-    ("bot", "set"): "owner",
-    ("bot", "update"): "owner",
-    ("bot", "remove"): "owner",
+    ("bot", "list"): "member",
+    ("bot", "show"): "member",
+    ("bot", "create"): "member",
+    ("bot", "set"): "member",
+    ("bot", "update"): "member",
+    ("bot", "remove"): "member",
     ("bot", "speaking"): None,
     # Harness: one instance-wide Member floor for reads and ordinary control.
     ("runs", "list"): "member",
@@ -19470,7 +19471,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "models"): "member",
     ("session", "update"): "member",
     ("session", "send-now"): "member",
-    ("session", "reset"): "owner",
+    ("session", "reset"): "member",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -19669,11 +19670,11 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     from core.bots import bot_session_id
     from storage import agent_session_rows as sessions, message_deliveries, turn_speech
     from storage.models import agent_sessions, agents
-    from storage.project_access_service import partner_topic_owner
+    from storage.project_access_service import manages
     from vibe.authorization import current_invocation_authority, instance_owner_context
 
     authority = current_invocation_authority() or instance_owner_context()
-    if not partner_topic_owner(authority):
+    if not manages(authority):
         return dict(ok=False, code='owner_only')
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):

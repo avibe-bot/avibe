@@ -41,6 +41,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage import vault_crypto, vault_webauthn
 from storage import (
+    messages_service,
     rooms,
     vault_bitcoin,
     vault_hd,
@@ -2167,14 +2168,19 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
     return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or rooms.queue_of(conn, session_id)
 
 
-def _began_elsewhere(conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None) -> bool:
-    """The Turn that asked began in another room, so no message in this one is there to hang the card on.
+def _began_elsewhere(
+    conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None, user_context: Any
+) -> bool:
+    """The Turn that asked began in another room, or with a report this reader's chat leaves out: so no message there is to
+    hang the card on.
 
     Of every request, with a topic named or not: so it says where the page has to look, and nothing of topics.
     """
     begun, turn_id = (value if isinstance(value := requester.get(key), str) else "" for key in ("message_id", "turn_id"))
-    if begun and (stands := conn.scalar(select(messages.c.session_id).where(messages.c.id == begun))):
-        return stands != room
+    if begun and (first := conn.execute(select(messages.c.session_id, messages.c.type).where(messages.c.id == begun)).first()):
+        return first.session_id != room or messages_service.left_out(
+            conn, room, first.type, resolve_resource_access_context(user_context)
+        )
     topics = rooms.topics_of_turn(conn, turn_id) if turn_id and not begun else []
     return room not in (topics or [session_id])
 
@@ -2185,6 +2191,7 @@ def _request_row_payload(
     conn: Connection | None = None,
     audience: str | None = REQUEST_AUDIENCE_UI,
     room: str | None = None,
+    user_context: Any = None,
 ) -> dict[str, Any]:
     requester = _loads(row.get("requester"))
     delivery = _loads(row.get("delivery"))
@@ -2237,7 +2244,9 @@ def _request_row_payload(
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
         room = room or _request_session_id(row)
         payload["session"] = _request_session_summary(conn, room)
-        if isinstance(requester, dict) and _began_elsewhere(conn, payload["requester"], room, _request_session_id(row)):
+        if isinstance(requester, dict) and _began_elsewhere(
+            conn, payload["requester"], room, _request_session_id(row), user_context
+        ):
             payload["from_elsewhere"] = True
     if new_bitcoin:
         try:
@@ -7585,9 +7594,10 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
         conn, operation=rotation.REGISTER, webauthn_user_handle=handle, rp_id=state["rp_id"], origin=state["origin"],
         expires_at=state["expires_at"], requires_existing_factor=False,
     )
-    options["webauthn"]["excludeCredentials"] = [
-        {"type": "public-key", "id": credential_id} for credential_id in state["old_credentials"]
-    ]
+    # Omit excludeCredentials on replacement: the user typically changes keys on a device
+    # whose keychain still holds the old passkey (which WebAuthn rejects with InvalidStateError
+    # when excluded). The fresh 32-byte user.id keeps the old passkey intact, and _stage_rotation
+    # still rejects any reused old credential_id.
     state.update(state="authorized", server_nonce=secrets.token_urlsafe(32),
                  new_user_handle=options["webauthn"]["user"]["id"], registration_challenge_id=options["challenge_id"])
     _save_rotation_meta(conn, rotation.META_KEY, state)
@@ -10760,7 +10770,7 @@ def get_request(
         requester, _ = _request_json_payloads(row_dict)
         topic = requester.get("topic") if isinstance(requester, dict) else None
         room = _request_room(conn, _request_session_id(row_dict), topic, user_context)
-    return _request_row_payload(row_dict, conn=conn, audience=audience, room=room)
+    return _request_row_payload(row_dict, conn=conn, audience=audience, room=room, user_context=user_context)
 
 
 def set_request_operation_context(
@@ -11214,7 +11224,7 @@ def _request_list(conn, query, context, session, limit, destination=None):
         if row['_bitcoin_summary']:
             requests.append(_new_bitcoin_request_summary(row))
         else:
-            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"])
+            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI, room=row["_room"], user_context=context)
             if '_raised_by_session_id' in row:
                 payload['raised_by_session_id'] = row['_raised_by_session_id']
             requests.append(payload)
@@ -11244,7 +11254,7 @@ def resolve_pending_provision_request_by_name(
     for row in row_dicts:
         _require_request_secret_access(conn, row, user_context=user_context)
     if len(row_dicts) == 1:
-        return _request_row_payload(row_dicts[0], conn=conn, audience=REQUEST_AUDIENCE_UI), False
+        return _request_row_payload(row_dicts[0], conn=conn, audience=REQUEST_AUDIENCE_UI, user_context=user_context), False
     return None, len(rows) > 1
 
 
@@ -11277,7 +11287,7 @@ def get_pending_provision_request(
         return None
     row_dict = dict(row)
     _require_request_secret_access(conn, row_dict, user_context=user_context)
-    return _request_row_payload(row_dict, conn=conn, audience=REQUEST_AUDIENCE_UI)
+    return _request_row_payload(row_dict, conn=conn, audience=REQUEST_AUDIENCE_UI, user_context=user_context)
 
 
 def _expire_grant_rows(
@@ -12591,7 +12601,11 @@ def list_audit(
     if requested_limit == 0:
         return []
     if _audit_fast_path_allowed(context):
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         rows = [dict(row) for row in conn.execute(query.limit(requested_limit)).mappings()]
@@ -12608,7 +12622,11 @@ def list_audit(
     access_by_name: dict[str, bool] = {}
     tombstone_policies: dict[str, tuple[bool, Any]] = {}
     while len(accessible_rows) < requested_limit:
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         if cursor is not None:
@@ -12644,3 +12662,103 @@ def list_audit(
         if len(batch) < batch_size:
             break
     return [_audit_public_row(row) for row in accessible_rows]
+
+
+PASSKEY_UNLOCK_FAILED_AUDIT_EVENT = "vault-passkey-unlock-failed"
+_PASSKEY_DIAGNOSTIC_KEYS = frozenset(
+    {"outcome_code", "device_class", "source_surface", "browser_family", "os_version", "browser_version"}
+)
+_PASSKEY_DIAGNOSTIC_OUTCOME_CODES: dict[str, str] = {
+    code: code
+    for code in (
+        "passkey_wrong_credential",
+        "passkey_uv_missing",
+        "passkey_prf_mismatch",
+        "passkey_cancelled",
+        "passkey_prf_unavailable",
+        "unlock_failed",
+    )
+}
+_PASSKEY_DIAGNOSTIC_DEVICE_CLASSES: dict[str, str] = {
+    value: value for value in ("ios", "ipados", "macos", "windows", "linux", "android", "other")
+}
+_PASSKEY_DIAGNOSTIC_SOURCE_SURFACES: dict[str, str] = {
+    value: value for value in ("web", "ios_app", "desktop_app")
+}
+_PASSKEY_DIAGNOSTIC_BROWSER_FAMILIES: dict[str, str] = {
+    value: value for value in ("safari", "chrome", "edge", "firefox", "ios_app", "desktop_app", "other")
+}
+_PASSKEY_DIAGNOSTIC_VERSION_RE = re.compile(r"\A[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}\Z")
+
+
+def _validate_passkey_diagnostic_version(value: Any, *, force_unknown: bool = False) -> str:
+    if type(value) is not str:
+        raise ValueError("invalid passkey diagnostic version")
+    if value == "unknown":
+        return "unknown"
+    if force_unknown:
+        raise ValueError("web passkey diagnostics must report unknown os_version")
+    if not _PASSKEY_DIAGNOSTIC_VERSION_RE.fullmatch(value):
+        raise ValueError("invalid passkey diagnostic version")
+    return value
+
+
+def validate_passkey_unlock_diagnostic(payload: Any) -> dict[str, str]:
+    """Validate and rebuild a closed passkey unlock diagnostic payload.
+
+    Rejects unknown keys, missing keys, non-string values, free text, non-ASCII
+    digits, and web requests carrying an os_version other than ``"unknown"``.
+    """
+    if not isinstance(payload, dict) or payload.keys() != _PASSKEY_DIAGNOSTIC_KEYS:
+        raise ValueError("invalid passkey diagnostic payload")
+    raw_outcome = payload["outcome_code"]
+    raw_device = payload["device_class"]
+    raw_surface = payload["source_surface"]
+    raw_browser = payload["browser_family"]
+    if (
+        type(raw_outcome) is not str
+        or type(raw_device) is not str
+        or type(raw_surface) is not str
+        or type(raw_browser) is not str
+    ):
+        raise ValueError("invalid passkey diagnostic payload")
+    outcome_code = _PASSKEY_DIAGNOSTIC_OUTCOME_CODES.get(raw_outcome)
+    device_class = _PASSKEY_DIAGNOSTIC_DEVICE_CLASSES.get(raw_device)
+    source_surface = _PASSKEY_DIAGNOSTIC_SOURCE_SURFACES.get(raw_surface)
+    browser_family = _PASSKEY_DIAGNOSTIC_BROWSER_FAMILIES.get(raw_browser)
+    if not (outcome_code and device_class and source_surface and browser_family):
+        raise ValueError("invalid passkey diagnostic payload")
+    os_version = _validate_passkey_diagnostic_version(
+        payload["os_version"],
+        force_unknown=(source_surface == "web"),
+    )
+    browser_version = _validate_passkey_diagnostic_version(payload["browser_version"])
+    return {
+        "outcome_code": outcome_code,
+        "device_class": device_class,
+        "source_surface": source_surface,
+        "browser_family": browser_family,
+        "os_version": os_version,
+        "browser_version": browser_version,
+    }
+
+
+def record_passkey_unlock_diagnostic(
+    conn: Connection,
+    payload: Any,
+    *,
+    user_context: Any = None,
+) -> dict[str, str]:
+    """Persist one closed-schema passkey unlock failure record into ``vault_audit``."""
+    require_instance_owner_access(user_context=user_context)
+    record = validate_passkey_unlock_diagnostic(payload)
+    audit(
+        conn,
+        PASSKEY_UNLOCK_FAILED_AUDIT_EVENT,
+        secret_name=None,
+        requester=None,
+        delivery=record,
+        request_id=None,
+        grant_id=None,
+    )
+    return record

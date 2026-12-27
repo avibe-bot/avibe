@@ -5,6 +5,7 @@ import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { NotificationPreferences } from '@/lib/notificationPreferences';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
@@ -53,6 +54,8 @@ export interface WorkbenchFixtures {
   topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
+  /** `/api/session` says a partner may rewrite its latest message (`revise_latest`); off when omitted. */
+  reviseLatest?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
    *  `/api/session` answers. Unnamed unless a frame draws what that store decides: a chat opened on what
    *  its lists already know (`chat/skeleton/*`). */
@@ -86,6 +89,8 @@ export interface WorkbenchFixtures {
   /** Inbox states a frame stacks, by name (a moment drawn as the Inbox before and after a change);
    *  `InboxStateProvider` serves one in place of `inboxSessions` and `unreadBySession`. */
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;
+  /** Notification switches for the frame (merged over `DEFAULT_NOTIFICATION_PREFERENCES`). */
+  notificationPreferences?: Partial<NotificationPreferences>;
   /** The Owner's Bots, served as `GET /api/bots` to the real Bots provider. */
   bots?: Bot[];
   /** The places for custom Bots served beside them; by default the custom Bots in `bots` of eight (`botLimitOf`). */
@@ -128,8 +133,6 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
-  /** Enable the reversible-archive / Bring back UI inside this design frame while held back in shipped builds. */
-  archiveRestoreUi?: boolean;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.
@@ -276,6 +279,7 @@ export const inboxRow = (
   preview: string,
   minutesAgo: number,
   unread = 0,
+  who: Pick<InboxSession, 'partner' | 'agent_backend' | 'summary' | 'preview_message_id'> = {},
 ): InboxSession => ({
   session_id: sessionId,
   scope_id: null,
@@ -284,7 +288,9 @@ export const inboxRow = (
   title,
   last_activity_at: at(minutesAgo),
   last_message_author: 'agent',
-  replied: false,
+  summary: preview ? { text: preview } : null,
+  preview_message_id: `msg_${sessionId}`,
+  ...who,
   preview_text: preview,
   preview_at: at(minutesAgo),
   unread_count: unread,

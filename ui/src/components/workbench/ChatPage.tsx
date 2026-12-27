@@ -25,7 +25,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
-import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isDetailMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -82,13 +82,15 @@ import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
-import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions } from './useChatFind';
+import { loadRestoredLatestWindow, useChatFind, type ReloadLatestWindowOptions, type WindowSliceSnapshot } from './useChatFind';
+import { rowInView, useConversationBot } from './useConversationBot';
 import { bindFrameChord } from '../apps/windowChords';
 import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
-import { isArchiveRestoreUiEnabled, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
+import { isPartnerTopicId } from '../../lib/partnerTopicId';
+import { isEndedTopic, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
@@ -430,14 +432,17 @@ export const ChatPage: React.FC = () => {
   // session archived.
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
-  const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
-  const writable = canChat && !readOnly;
-  // A partner is one person with many rooms: its main chat, and its topics. A conversation with it is the
-  // same in each, by the same code. A topic only differs as a room: it has a title of its own, and can be
-  // moved and archived.
+  const endedTopic = isEndedTopic(session);
+  const closed = readOnly && !endedTopic;
+  const writable = canChat && !closed;
+  // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
+  // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
+  // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
+  const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
+  const { detailsHidden, served: servedHidden, lastDetailAt, noteServed, noteDetail } = answers;
   const metadataWritable = sessionCanChat && !readOnly;
   const sessionStatusRef = useLatestRef(session?.status ?? null);
   // The shared Messaging settings use this same capability boundary: Editors
@@ -498,10 +503,10 @@ export const ChatPage: React.FC = () => {
   // already forced offline. Fall back to the transcript instead.
   //
   // Derived rather than an effect on purpose: the fallback lands in the SAME
-  // render that flips ``readOnly``. An effect would first commit one frame with
+  // render that flips ``closed``. An effect would first commit one frame with
   // the chat surface still hidden and the iframe already gone — a blank chat.
   const showPageAccessDenied = showPageRestoreAccess === 'deny';
-  const showPageActive = isShowPageActive(readOnly, showPageMode, showPageAccessDenied);
+  const showPageActive = isShowPageActive(closed, showPageMode, showPageAccessDenied);
   // The voice chord belongs to the active Chat page, not to whichever child
   // happens to hold focus. Capture lets it win before the rich editor handles a
   // user-configured chord such as Ctrl+Z. Starting remains limited to a writable,
@@ -618,7 +623,7 @@ export const ChatPage: React.FC = () => {
   );
   const topicListEnabled = useTopicListEnabled();
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
-  const askedPartner = topicListEnabled && canManageBots
+  const askedPartner = topicListEnabled
     ? (topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined)?.handle ?? null
     : null;
   const askedProjectId = partnerTopic ? session?.project_id ?? null : null;
@@ -799,6 +804,8 @@ export const ChatPage: React.FC = () => {
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const deepLinkWindowHandledRef = useRef(false);
+  /** Counts the windows a link put on screen, so an older page still on its way does not join another stretch. */
+  const linkWindowRef = useRef(0);
   // The deep link whose window this device's saved rows showed before the
   // server answered.
   const deepLinkWindowShownRef = useRef<string | null>(null);
@@ -1671,7 +1678,7 @@ export const ChatPage: React.FC = () => {
         // rename or a re-route.
         setError(
           isSessionArchivedError(err)
-            ? t(isArchiveRestoreUiEnabled() ? 'chat.archived.editBlockedReversible' : 'chat.archived.editBlocked')
+            ? t(isPartnerTopicId(patchedId) ? 'topics.ended' : 'chat.archived.editBlockedReversible')
             : (errorMessage(err) ?? String(err)),
         );
         return false;
@@ -1793,16 +1800,15 @@ export const ChatPage: React.FC = () => {
           draftTimerRef.current = null;
         }
         draftPendingRef.current = null;
-        if (isArchiveRestoreUiEnabled() && pendingText) {
+        if (pendingText) {
           api.cacheSessionDraft(archivedSessionId, pendingText);
         }
       }
-      if (!isArchiveRestoreUiEnabled()) {
-        setInitialDraft(null);
+      if (!isPartnerTopicId(archivedSessionId)) { // An ended topic keeps its page, also the one he is looking at.
+        showPageRequestRef.current += 1;
+        setShowPageBusy(false);
+        writeChatViewMode(archivedSessionId, 'chat');
       }
-      showPageRequestRef.current += 1;
-      setShowPageBusy(false);
-      writeChatViewMode(archivedSessionId, 'chat');
       sessionRowRefreshGateRef.current.invalidate();
       installServerSession((prev) => markSessionArchived(prev, archivedSessionId));
       void refreshSessionRow();
@@ -1869,6 +1875,8 @@ export const ChatPage: React.FC = () => {
       const held = messagesRef.current;
       const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
       if (!claimTranscriptSnapshot()) return;
+      // Only when the last one left out came: how the window on screen is counted, a read of the tail does not change.
+      if (res.last_detail_at) noteDetail({ session_id: sessionId, created_at: res.last_detail_at });
       const fresh = res.messages.filter(isTranscriptMessage);
       setMessages((prev) => {
         // The tail endpoint includes the one active claimed projection, if any,
@@ -1906,7 +1914,7 @@ export const ChatPage: React.FC = () => {
     // settled groups from storage (a recovered turn gets its chip; a still-running
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
-  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, noteDetail]);
 
   // When `revise_latest` turns on while a Bot chat is already open, re-read its
   // tail in place so rows fetched while the switch was off pick up revision
@@ -2009,14 +2017,18 @@ export const ChatPage: React.FC = () => {
       // (docs/plans/local-sync-store.md section 4.3).
       const head = messagesRef.current[0];
       const generation = committedTranscriptReadGenerationRef.current;
+      const linkWindow = linkWindowRef.current;
+      // The window this page was read for is no longer the one shown.
+      const replaced = () => sessionId !== sessionIdRef.current
+        || committedTranscriptReadGenerationRef.current !== generation
+        || linkWindowRef.current !== linkWindow
+        || isChatSnapshotPainted() !== painted;
       // Rows go in above the reader only while the transcript is at rest (the
       // Transcript's ``whenSettled``); the reads themselves never wait. Whatever
       // landed meanwhile still decides whether they go in at all.
       const settled = async () => {
         if (whenSettled) await whenSettled();
-        return sessionId === sessionIdRef.current
-          && committedTranscriptReadGenerationRef.current === generation
-          && isChatSnapshotPainted() === painted;
+        return !replaced();
       };
       // Start the server page read immediately in parallel with IndexedDB and
       // momentum-settle waits when online (not reading from an offline painted
@@ -2031,10 +2043,8 @@ export const ChatPage: React.FC = () => {
           )
         : null;
       const local = head && head.id === olderCursor ? await readLocalStoreOlder(sessionId, head, OLDER_PAGE_SIZE) : null;
-      if (sessionId !== sessionIdRef.current) return true; // switched chats mid-read
-      // A live window landed while the store answered (the bootstrap after a
-      // reconnect): this page was read for the window it replaced.
-      if (committedTranscriptReadGenerationRef.current !== generation || isChatSnapshotPainted() !== painted) return true;
+      // Switched chats mid-read, or a live window landed while the store answered (the bootstrap after a reconnect).
+      if (replaced()) return true;
       const saved = (local?.messages ?? []).filter(isTranscriptMessage);
       if (saved.length) {
         if (!(await settled())) return true;
@@ -2068,7 +2078,7 @@ export const ChatPage: React.FC = () => {
       const serverResult = await serverRead;
       if (!serverResult.ok) {
         const error = serverResult.error;
-        if (sessionId !== sessionIdRef.current) return true;
+        if (replaced()) return true;
         if (serverUnreachable(error)) return fromDevice();
         // The server answered with a refusal: the saved rows shown ahead of it go,
         // and the rows it was asked about are its call.
@@ -2083,7 +2093,7 @@ export const ChatPage: React.FC = () => {
         return false;
       }
       const res = serverResult.value;
-      if (sessionId !== sessionIdRef.current) return true; // switched chats mid-fetch
+      if (replaced()) return true;
       const older = res.messages.filter(isTranscriptMessage);
       // The server's page speaks for the stretch the saved rows showed: its rows
       // take their place, in their current version, and a saved row it did not
@@ -2129,6 +2139,7 @@ export const ChatPage: React.FC = () => {
         setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
+        noteServed(sessionId, restored);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
         // Returning to the live tail from a historical window: activity ingestion was
         // suppressed while scrolled away, so resync groups from storage — a turn that
@@ -2143,6 +2154,34 @@ export const ChatPage: React.FC = () => {
     },
     [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, cancelPendingUnreadJump],
   );
+
+  // "Hide details" was turned, here or on another device: the window is read again, counted the other way, where the
+  // reader is. Asked before the switch is saved, the server still answers as before; the partners it then sends anew ask
+  // once more.
+  useEffect(() => {
+    if (!sessionId || servedHidden === null || servedHidden === detailsHidden) return;
+    const row = !historicalWindowRef.current && followingTailRef.current
+      ? null : rowInView(transcriptScrollRef.current, messagesRef.current, detailsHidden);
+    // What a form hangs on changes with the rows, so the requests are asked for once those are here.
+    if (!row) {
+      void reloadLatestMessages().then((read) => { if (read) void refreshVaultRequests(); });
+      return;
+    }
+    let cancelled = false;
+    const claimSnapshot = beginTranscriptSnapshotRead(sessionId);
+    void api.listSessionMessages(sessionId, { aroundId: row.id, cache: false }).then((res) => {
+      const rows = res.messages.filter(isTranscriptMessage);
+      if (cancelled || rows.length === 0 || !claimSnapshot()) return;
+      setMessages((prev) => fenceWindowAgainstHeld(prev, rows));
+      setOlderCursor(res.next_before_id ?? null);
+      setHistoricalWindow(Boolean(res.next_after_id));
+      deepLinkWindowHandledRef.current = Boolean(res.next_after_id);
+      noteServed(sessionId, res);
+      void refreshVaultRequests();
+      if (!row.held) setJumpTarget(row.id);
+    }, () => undefined); // What is shown stays.
+    return () => { cancelled = true; };
+  }, [answers.bot, api, beginTranscriptSnapshotRead, detailsHidden, noteServed, refreshVaultRequests, reloadLatestMessages, servedHidden, sessionId]);
 
   const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
     if (draftPendingRef.current?.sessionId !== targetSessionId) return;
@@ -2593,6 +2632,7 @@ export const ChatPage: React.FC = () => {
         ));
         setOlderCursor(bootstrap.next_before_id ?? null);
         setHistoricalWindow(false);
+        noteServed(sessionId, bootstrap);
       }
       if (visitUnreadCapturedSessionRef.current !== sessionId) {
         visitUnreadCapturedSessionRef.current = sessionId;
@@ -2852,6 +2892,7 @@ export const ChatPage: React.FC = () => {
   const hasSessionId = Boolean(sessionId);
   const workbenchEventsCallbacksRef = useLatestRef({
     appendMessage,
+    detailsHidden,
     reconcile,
     refresh,
     refreshQueue,
@@ -2932,8 +2973,9 @@ export const ChatPage: React.FC = () => {
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
         setMessages((current) => applyMessageUpdateById(current, msg));
-        // A read that began before the row was taken away may still land with it.
-        if (msg.removed) void cb.reconcile({ force: true });
+        // A read that began before the row was taken away may still land with it. And a sign on a message this
+        // page does not hold yet (the answer to its send is on the way) is read with it.
+        if (msg.removed || (msg.seen_at && !held && !historicalWindowRef.current)) void cb.reconcile({ force: true });
       },
       // NB: match against sessionIdRef.current (the CURRENT route), NOT a
       // captured ``sessionId`` — this subscription stays alive across direct
@@ -2965,6 +3007,11 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!isTranscriptMessage(msg)) return;
+        // Not drawn here, so not held either: the window is counted in what he sees, like the server's pages.
+        if (cb.detailsHidden && isDetailMessage(msg)) {
+          noteDetail(msg);
+          return;
+        }
         // A send this page gave back as a draft is recognised wherever the reader
         // is in the transcript, so the draft can be taken back.
         const streamedClientId = clientMessageIdOf(msg);
@@ -3051,17 +3098,6 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master: leave the
-            // chat when archived elsewhere so the reader is not stranded in a
-            // read-only chat without Bring back.
-            cb.cancelPendingDraftSave(data.session_id);
-            showPageRequestRef.current += 1;
-            setShowPageBusy(false);
-            writeChatViewMode(data.session_id, 'chat');
-            cb.goBack();
-            return;
-          }
           // Stay on the chat when it is archived so the reader can keep reading
           // or bring it back; preserve any unsent draft locally in this browser
           // and stop the debounced PUT /draft (on an archived chat the server
@@ -3070,9 +3106,11 @@ export const ChatPage: React.FC = () => {
             api.cacheSessionDraft(data.session_id, draftPendingRef.current.text);
           }
           cb.cancelPendingDraftSave(data.session_id);
-          showPageRequestRef.current += 1;
-          setShowPageBusy(false);
-          writeChatViewMode(data.session_id, 'chat');
+          if (!isPartnerTopicId(data.session_id)) {
+            showPageRequestRef.current += 1;
+            setShowPageBusy(false);
+            writeChatViewMode(data.session_id, 'chat');
+          }
           sessionRowRefreshGateRef.current.invalidate();
           cb.installServerSession((prev) => markSessionArchived(prev, data.session_id));
           void cb.refreshSessionRow();
@@ -3433,18 +3471,6 @@ export const ChatPage: React.FC = () => {
         if (isSessionArchivedConflict(response.status, body)) {
           cancelPendingDraftSave(sessionId);
           const isVoice = metadata?.input === 'voice';
-          if (!isArchiveRestoreUiEnabled()) {
-            // While reversible archive UI is held back, match master's terminal
-            // 409 handling (clear draft caches, return undefined so Composer does
-            // not repopulate the disabled box), with the single exception of a
-            // spoken message so the voice take is kept instead of silently lost.
-            api.convergeSessionArchived(sessionId);
-            if (sessionId === sessionIdRef.current) {
-              setWorking(false);
-              setError(t('chat.archived.sendBlocked'));
-            }
-            return isVoice ? false : undefined;
-          }
           // Archive is reversible: keep the user's unsent text in this browser's
           // local draft cache so it stands in the input after Bring back, without
           // overwriting a follow-up draft typed while the send was out (keep A
@@ -3459,7 +3485,8 @@ export const ChatPage: React.FC = () => {
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
-            setError(t('chat.archived.sendBlocked'));
+            // A topic takes his words unless its Project is archived.
+            setError(t(isPartnerTopicId(sessionId) ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.sendBlocked'));
           }
           return false;
         }
@@ -3705,7 +3732,7 @@ export const ChatPage: React.FC = () => {
   // chat's remembered surface.
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
-      if (!canOpenShowPage || readOnly) return 'failed';
+      if (!canOpenShowPage || closed) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -3735,7 +3762,7 @@ export const ChatPage: React.FC = () => {
           // remembered view, the page opens as before and his next open offers
           // it. Never on a read-only (archived) session: the header withdraws
           // the toggle there, so this backstops a raced invocation.
-          const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
+          const offerPrompt = !closed && (res.existed === false || showPagePromptPendingRef.current.has(sid));
           const staged = offerPrompt && fromUser
             && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
           if (staged) showPagePromptPendingRef.current.delete(sid);
@@ -3764,7 +3791,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, t, i18n],
+    [canCreateShowPage, canOpenShowPage, closed, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
@@ -3788,7 +3815,7 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     const sid = sessionId;
     if (!sid || session?.id !== sid || showPageRestoreAttemptRef.current === sid) return;
-    if (readOnly) {
+    if (closed) {
       showPageRestoreAttemptRef.current = sid;
       writeChatViewMode(sid, 'chat');
       setShowPageViewResolved(true);
@@ -3812,7 +3839,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, closed, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -4230,6 +4257,7 @@ export const ChatPage: React.FC = () => {
       deepLinkWindowShownRef.current = targetMsg;
       // While painted, they leave when its bootstrap lands.
       if (painted) for (const row of window) savedRowsRef.current.add(row);
+      linkWindowRef.current += 1;
       setMessages((prev) => fenceWindowAgainstHeld(prev, window));
       deepLinkWindowHandledRef.current = !local.reachesTail;
       setOlderCursor(local.startReached ? null : window[0].id);
@@ -4258,7 +4286,9 @@ export const ChatPage: React.FC = () => {
         // normal pinned/follow behavior. Rows a saved window showed keep their
         // id, so the target stays where the reader sees it.
         if (painted) for (const row of window) savedRowsRef.current.add(row);
+        linkWindowRef.current += 1;
         setMessages((prev) => fenceWindowAgainstHeld(prev, window));
+        noteServed(requestSessionId, res);
         const reachesHistoricalWindow = Boolean(res.next_after_id);
         deepLinkWindowHandledRef.current = reachesHistoricalWindow;
         setOlderCursor(res.next_before_id ?? null);
@@ -4498,6 +4528,7 @@ export const ChatPage: React.FC = () => {
         if (windowRows.length === 0) return;
         if (claimSnapshot()) {
           setMessages((prev) => fenceWindowAgainstHeld(prev, windowRows));
+          noteServed(reqSessionId, res);
           const reachesHistoricalWindow = Boolean(res.next_after_id);
           setOlderCursor(res.next_before_id ?? null);
           setHistoricalWindow(reachesHistoricalWindow);
@@ -4595,10 +4626,17 @@ export const ChatPage: React.FC = () => {
   const handleSessionOpen = useCallback((id: string) => {
     navigateRef.current(`/chat/${encodeURIComponent(id)}`);
   }, [navigateRef]);
-  const handleSessionArchived = useCallback(() => {
-    if (sessionIdRef.current) cancelPendingDraftSave(sessionIdRef.current);
-    navigateRef.current('/inbox');
-  }, [cancelPendingDraftSave, navigateRef]);
+  const onScreenRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    onScreenRef.current = sessionId;
+    return () => { onScreenRef.current = undefined; };
+  }, [sessionId]);
+  const handleSessionArchived = useCallback((archivedId: string) => {
+    if (onScreenRef.current !== archivedId) return; // He has gone on to another chat or page; he stays there.
+    cancelPendingDraftSave(archivedId);
+    if (partnerTopic) goBack(); // To the list it was opened from, where 撤销 brings it back.
+    else navigateRef.current('/inbox');
+  }, [cancelPendingDraftSave, goBack, navigateRef, partnerTopic]);
   const handleSessionPatched = useCallback((changes: Partial<WorkbenchSession>, patchedSessionId: string) => {
     if (patchedSessionId !== sessionIdRef.current) return;
     sessionRowRefreshGateRef.current.invalidate();
@@ -4759,7 +4797,7 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const conversationBot = topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined;
+  const conversationBot = answers.bot;
   // A removed partner leaves its topics to read, under the handle it had.
   const topicPartnerName = topicPartner ? (conversationBot ? botDisplayName(conversationBot) : topicPartner) : null;
   const agentDisplayName = topicPartnerName
@@ -4770,18 +4808,17 @@ export const ChatPage: React.FC = () => {
       && !session?.project_id
       && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
   );
-  // A Bot's conversation reads like talking to a person while its "Hide details"
-  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
-  // before the Bot list has answered. Anything else shows what it always has.
   const details = botConversation
-    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
+    ? conversationDetails(detailsHidden, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
+  const shownWorking = working && !partnerTopic;
   const handleLoadFindAroundWindow = useCallback(
-    (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
+    (windowSlice: WindowSliceSnapshot) => {
       // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
       // cannot overwrite a newly loaded Find window if Find was reopened before it settled.
       if (sessionIdRef.current) {
         beginTranscriptSnapshotRead(sessionIdRef.current)();
+        noteServed(sessionIdRef.current, windowSlice);
       }
       setMessages((prev) => fenceWindowAgainstHeld(prev, windowSlice.messages));
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
@@ -4828,10 +4865,9 @@ export const ChatPage: React.FC = () => {
     session
     && conversationBot
     && writable
-    && canManageBots
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),
   );
-  const resetDialogOpen = Boolean(session && conversationBot && writable && canManageBots && resetDialogSessionId === session.id);
+  const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
   const activeResetError = resetError && session && resetError.sessionId === session.id ? resetError.message : null;
 
   const loadedSessionId = session?.id ?? null;
@@ -4871,6 +4907,13 @@ export const ChatPage: React.FC = () => {
     chatFind.clearSavedReadingPosition();
     cancelPendingUnreadJump();
   }, [chatFind.clearSavedReadingPosition, cancelPendingUnreadJump]);
+  const goToMessage = useCallback((messageId: string) => {
+    const next = new URLSearchParams(window.location.search);
+    next.set('msg', messageId);
+    // He names a message now. The tap on a notification that opened this chat only ever leads to the latest one.
+    next.delete('from');
+    setSearchParams(next, { replace: true });
+  }, [setSearchParams]);
   const handleJumpHandled = useCallback(() => setJumpTarget(null), []);
   const handleUnreadJumpHandled = useCallback(() => setUnreadJumpTarget(null), []);
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
@@ -4971,7 +5014,7 @@ export const ChatPage: React.FC = () => {
       toggleToolCalls,
     ],
   );
-  const canShowTranscriptFooter = Boolean(sessionId && !readOnly && capabilities.can_use_vault_secrets);
+  const canShowTranscriptFooter = Boolean(sessionId && !closed && capabilities.can_use_vault_secrets);
   const transcriptFooter = useMemo(
     () =>
       canShowTranscriptFooter ? (
@@ -4997,15 +5040,16 @@ export const ChatPage: React.FC = () => {
           },
     [heardByName, heardByAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped, and given its model, by who manages it. A topic is known as one before the list of partners is.
-  const canStop = writable && offlineSessionId !== sessionId && working && !((isBotTarget || partnerTopic) && !canManageBots);
-  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot));
+  // Not known yet: which Agent the chat runs on, or the partner of a topic.
+  const partnerUnread = partnerTopic && !conversationBot && !botsListed;
+  const showRoutePickerSkeleton = partnerUnread || Boolean(chatSnapshotView && !session?.agent_name);
+  const canStop = writable && offlineSessionId !== sessionId && working;
+  // A topic is known as one before the list of partners is.
+  const canShowRoutePicker = Boolean(writable && !(partnerTopic && !conversationBot && !partnerUnread));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (
-        // Opened from a list that does not say which Agent the chat runs on:
-        // the picker's place holds a block until the bootstrap names it.
+        // The picker's place holds a block until its route is known.
         <Skeleton data-route-picker-skeleton className="h-6 w-36 rounded-full" />
       ) : (
         <ChatRoutePicker
@@ -5099,7 +5143,7 @@ export const ChatPage: React.FC = () => {
   }, [session, appendMessage, reloadLatestMessages, syncTurnState, t]);
 
   const observationAgentName = conversationBotName ?? agentDisplayName;
-  useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
+  useLiveActivityObservation(routeSurfaceActive && !partnerTopic && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
     sessionId: session.id,
     agentName: observationAgentName,
     sessionTitle: mainChat ? null : session.title || t('chat.untitled'),
@@ -5333,16 +5377,20 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          onGoToMessage={goToMessage}
           isLiveRevision={isLiveRevision}
           getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
+          // A link still to be answered brings its own window, and a painted one is about to be replaced.
+          fillHeld={Boolean(deepLinkMessageId) || Boolean(chatSnapshotView && offlineSessionId !== sessionId)}
+          lastDetailAt={lastDetailAt}
           pendingIds={pendingRowIds}
           sentRowFollow={sentRowFollow}
           session={session}
           agentDisplayName={agentDisplayName}
           agentBackend={agentBackend}
           agents={agents}
-          working={working}
+          working={shownWorking}
           modelRecovery={runtimeState.model_recovery}
           hasOlder={!!olderCursor}
           historyGap={historyGap}
@@ -5383,7 +5431,7 @@ export const ChatPage: React.FC = () => {
         <ActivityStrip
           state={runtimeState}
           sessionId={sessionId ?? ''}
-          enabled={bannerEnabled === true && details.backgroundTasks}
+          enabled={bannerEnabled === true && details.backgroundTasks && !partnerTopic}
           inBotConversation={botConversation}
         />
         {writable && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
@@ -5405,7 +5453,7 @@ export const ChatPage: React.FC = () => {
             botName={conversationBotName}
           />
         )}
-        {sessionId && !readOnly && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
+        {sessionId && !closed && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
           <VaultApprovalFloat offscreen={offscreenApprovals} pending={pendingApprovals} onResolved={refreshVaultRequests} />
         ) : null}
         {/* key by session so the composer remounts per session — its draft-seeding
@@ -5414,31 +5462,33 @@ export const ChatPage: React.FC = () => {
             composer when the bootstrap lands, and the bootstrap's draft reaches it
             only while the reader has not touched it (see Composer ``initialDraft``). */}
         <AttachmentDownloadAnchor>
-        {readOnlyReason === 'archived' && archiveRestoreUiEnabled ? (
+        {readOnlyReason === 'archived' && !endedTopic ? (
           <ArchivedChatBar
-            canRestore={archivedRestore.canRestore}
+            topic={partnerTopic}
+            canRestore={archivedRestore.canRestore && !partnerTopic}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}
-            projectArchived={archivedRestore.projectArchived}
+            projectArchived={archivedRestore.projectArchived || partnerTopic}
             projectName={archivedRestore.projectName}
             refused={archivedRestore.refused}
             notFound={archivedRestore.notFound}
             error={archivedRestore.error}
             onRestore={() => void archivedRestore.restore()}
           />
-        ) : (writable || readOnlyReason !== null) && <Compose
+        ) : (writable || (closed && readOnlyReason !== null)) && <Compose
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
-          busy={working}
+          busy={shownWorking}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}
           onSearchSessions={searchSessions}
-          readOnlyReason={readOnlyReason}
+          readOnlyReason={endedTopic ? null : readOnlyReason}
+          ended={endedTopic}
           botName={heardByName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}

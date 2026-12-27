@@ -148,19 +148,16 @@ def test_inbox_activity_types_match_current_constant() -> None:
     assert messages_service.INBOX_ACTIVITY_TYPES == expected
 
 
-def test_inbox_preview_and_settlement_types_match_current_query() -> None:
+def test_inbox_preview_types_match_current_query() -> None:
     connection = _CaptureConnection()
     messages_service.list_inbox_sessions(connection)
     current_query_sets = _message_type_sequences(connection.statements[-1])
 
     expected_preview = ("output", "result", "notify", "vault", "error")
-    expected_settlement = ("result", "notify", "error")
     assert types_with("inboxPreview") == expected_preview
-    assert types_with("inboxSettlesReply") == expected_settlement
     assert current_query_sets == {
         messages_service.INBOX_ACTIVITY_TYPES,
         expected_preview,
-        expected_settlement,
     }
 
 
@@ -219,7 +216,6 @@ def test_annotation_catalog_contract_is_explicit() -> None:
         "inputAuthors": ("harness",),
         "inboxActivity": True,
         "inboxPreview": False,
-        "inboxSettlesReply": False,
         "activityRole": "none",
         "detachedCompletion": False,
         "terminalWhenEvents": (),

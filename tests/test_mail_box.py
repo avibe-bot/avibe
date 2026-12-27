@@ -486,7 +486,8 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
     on = await snapshot()
     for op in writes:
         assert on[op]["execution"] == "not_executed" and on[op]["payload"]["code"] == "instance_access_forbidden"
-    assert not any(on[op]["payload"]["ok"] for op in lists)
+    # He manages the partner, so he reads its inbox; the letters in it are not offered to him yet.
+    assert "bob@there" not in json.dumps({op: on[op]["payload"] for op in lists}) and on["inbox.list"]["payload"]["unread"] == 0
     assert client.status(key).state == "waiting" and _unread(client.store, "alice") == 1
     with invocation_authority(role), db.connect() as conn:
         hidden = {}

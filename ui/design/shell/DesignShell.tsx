@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -12,11 +12,23 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
-import { setArchiveRestoreUiEnabledForTests } from '@/components/workbench/sessionArchived';
 import { ToastProvider } from '@/context/ToastProvider';
+import { useToast } from '@/context/ToastContext';
+import { NotificationPreferencesContext } from '@/context/NotificationPreferencesContext';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import {
+  projectDisplayedUnread,
+  startOrJoinMarkAllHold,
+  type HeldMarkAll,
+} from '@/lib/inboxMarkAllHold';
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  badgeTotal as loudUnread,
+  unreadByCategory,
+  type NotificationPreferences,
+} from '@/lib/notificationPreferences';
 import { PendingVaultRequestsContext, type PendingVaultRequests } from '@/context/PendingVaultRequestsContext';
 import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/context/PendingDeviceRequestsContext';
 import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
@@ -28,7 +40,6 @@ import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types'
 import { countTopicUnread } from '@/lib/topicList/unread';
 import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
 import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
-import { unreadByCategory } from '@/lib/notificationPreferences';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
@@ -61,28 +72,97 @@ function notificationActions(preference: WorkbenchFixtures['desktopNotifications
   };
 }
 
-/** The Bots' Sessions, which the Inbox files under Bots rather than Sessions. */
-const botSessionIds = (fixtures: WorkbenchFixtures) => new Set((fixtures.bots ?? []).map((bot) => bot.session_id));
-
-function inboxValue(fixtures: WorkbenchFixtures): InboxState {
-  const unreadBySession = fixtures.unreadBySession ?? {};
+function inboxValue(
+  fixtures: WorkbenchFixtures,
+  preferences: NotificationPreferences = DEFAULT_NOTIFICATION_PREFERENCES,
+  held: HeldMarkAll | null = null,
+  markAllRead?: () => void,
+): InboxState {
+  const baseUnread = fixtures.unreadBySession ?? {};
+  const unreadBySession = held ? projectDisplayedUnread(baseUnread, held) : baseUnread;
+  const baseSessions = fixtures.inboxSessions ?? [];
+  const inboxSessions = held
+    ? baseSessions.map((session) => {
+        const count = unreadBySession[session.session_id] ?? 0;
+        return { ...session, unread_count: count, unread: count > 0 };
+      })
+    : baseSessions;
   const counts = Object.values(unreadBySession);
   const totalUnread = counts.reduce((sum, n) => sum + n, 0);
+  const botSessionIds = new Set((fixtures.bots ?? []).map((b) => b.session_id));
+  const badgeTotal = loudUnread(unreadByCategory(unreadBySession, botSessionIds), preferences);
   return inert<InboxState>({
-    inboxSessions: fixtures.inboxSessions ?? [],
+    inboxSessions,
     unreadBySession,
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
-    unreadByCategory: unreadByCategory(unreadBySession, botSessionIds(fixtures)),
-    // Every notification switch on, as a new install has them.
-    badgeTotal: totalUnread,
+    badgeTotal,
     unreadSessions: counts.filter((n) => n > 0).length,
     nextCursor: null,
     feedStatus: fixtures.inboxLoading ? 'pending' : fixtures.inboxFailed ? 'failed' : 'loaded',
     loading: fixtures.inboxLoading ?? false,
     loadingMore: false,
+    ...(markAllRead ? { markAllRead } : {}),
     activateFeed: () => () => {},
   });
+}
+
+/** Provides notification preferences and the Inbox context (including shipped Mark all read + Undo hold
+ *  projection via ToastProvider) inside DesignShell so Inbox frames hold no interactive logic. */
+function DesignInboxShell({
+  fixtures,
+  children,
+}: {
+  fixtures: WorkbenchFixtures;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
+  const [prefs, setPrefs] = useState<NotificationPreferences>(() => ({
+    ...DEFAULT_NOTIFICATION_PREFERENCES,
+    ...fixtures.notificationPreferences,
+  }));
+  const [held, setHeld] = useState<HeldMarkAll | null>(null);
+
+  const updatePrefs = useCallback(async (patch: Partial<NotificationPreferences>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+    return true;
+  }, []);
+
+  const markAllRead = useCallback(() => {
+    const baseSessions = fixtures.inboxSessions ?? [];
+    const baseUnread = fixtures.unreadBySession ?? {};
+    const previewIds = new Map(baseSessions.map((s) => [s.session_id, s.preview_message_id || undefined]));
+    const next = startOrJoinMarkAllHold(held, (held?.token ?? 0) + 1, baseUnread, previewIds);
+    if (!next) return;
+    setHeld(next);
+    showToast(
+      t('workbench.inbox.allMarkedRead'),
+      'success',
+      {
+        label: t('common.undo'),
+        onClick: () => setHeld(null),
+      },
+      { durationMs: 6000 },
+    );
+  }, [fixtures.inboxSessions, fixtures.unreadBySession, held, showToast, t]);
+
+  const inbox = useMemo(
+    () => inboxValue(fixtures, prefs, held, markAllRead),
+    [fixtures, held, markAllRead, prefs],
+  );
+  const notifCtx = useMemo(
+    () => ({ preferences: prefs, loaded: true, update: updatePrefs }),
+    [prefs, updatePrefs],
+  );
+
+  return (
+    <NotificationPreferencesContext.Provider value={notifCtx}>
+      <WorkbenchInboxContext.Provider value={inbox}>
+        {children}
+      </WorkbenchInboxContext.Provider>
+    </NotificationPreferencesContext.Provider>
+  );
 }
 
 /** The Vault requests waiting on the reader, as the frame's `/api/vault/requests` lists them: what the
@@ -300,12 +380,6 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
-  useLayoutEffect(() => {
-    if (fixtures.archiveRestoreUi === undefined) return;
-    setArchiveRestoreUiEnabledForTests(fixtures.archiveRestoreUi);
-    return () => setArchiveRestoreUiEnabledForTests(null);
-  }, [fixtures.archiveRestoreUi]);
-  const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(
     () => fixtures.toasts?.map((each) => ({ message: 'draft' in each ? each.draft[english ? 'en' : 'zh'] : t(each.key, each.values), type: each.type })),
@@ -327,6 +401,7 @@ export function DesignShell({
       readerPrincipal: fixtures.readerPrincipal,
       topicList: Boolean(fixtures.topicList),
       letters: fixtures.letters === true,
+      reviseLatest: fixtures.reviseLatest === true,
     }),
     [fixtures],
   );
@@ -341,7 +416,7 @@ export function DesignShell({
           <AskTurnOffStateOverride.Provider value={fixtures.askTurnOff ?? UNAVAILABLE}>
             <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
               <WindowManagerContext.Provider value={inert<WindowManagerValue>({ windows: [], focusedId: null, gestureActive: false })}>
-                <WorkbenchInboxContext.Provider value={inbox}>
+                <DesignInboxShell fixtures={fixtures}>
                   <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
                   <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
                   <WorkbenchProjectsContext.Provider value={projects}>
@@ -365,7 +440,7 @@ export function DesignShell({
                   </WorkbenchProjectsContext.Provider>
                   </PendingDeviceRequestsContext.Provider>
                   </PendingVaultRequestsContext.Provider>
-                </WorkbenchInboxContext.Provider>
+                </DesignInboxShell>
               </WindowManagerContext.Provider>
             </UnsavedChangesContext.Provider>
           </AskTurnOffStateOverride.Provider>

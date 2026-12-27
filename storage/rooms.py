@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -26,6 +26,23 @@ TOPIC_INPUT = "topic:"
 TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
     WHERE t.status = 'active' AND t.visibility = 'topic' AND json_extract(t.metadata_json, '$.partner_agent_id') = ?
     AND EXISTS (SELECT 1 FROM show_pages p WHERE p.session_id = t.id) ORDER BY t.id"""
+
+_HANDLE = "json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.bot.handle')"
+#: For a read over the rooms of many partners, removed ones too. One room is resolved by ``place`` and ``person_of``.
+MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT 'ses_' || {_HANDLE} FROM agents a WHERE {_HANDLE} IS NOT NULL"
+_PARTNER_OF = "json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')"
+#: The few partners first, so that who is none pays nothing for all the topics there are.
+TOPICS_SQL = f"""SELECT t.id AS topic, CAST('ses_' || {_HANDLE} AS TEXT) AS person FROM agents a CROSS JOIN agent_sessions t
+    ON t.visibility = 'topic' AND {_PARTNER_OF} = a.id WHERE {_HANDLE} IS NOT NULL
+    UNION ALL SELECT t.id, t.id FROM agent_sessions t WHERE t.visibility = 'topic'
+    AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = {_PARTNER_OF} AND {_HANDLE} IS NOT NULL)"""
+#: The partner's own copy ``h`` of the user's words ``m`` in a topic. Older ones are found by the key ``topic_of`` reads.
+REMEMBERED_SQL = f"""h.id IN ('{TOPIC_INPUT}' || m.id, (SELECT d.message_id FROM message_deliveries d WHERE d.dedupe_key =
+    'avibe:avibe:scope:' || length('avibe::channel::' || m.session_id) || ':avibe::channel::' || m.session_id || ':' || m.native_message_id))"""
+#: The same from the other side: ``m`` is such a copy. A partner's own notes and a wake shown nowhere have the mark too.
+IS_COPY_SQL = f"""(m.id GLOB '{TOPIC_INPUT}*' AND (EXISTS (SELECT 1 FROM messages s WHERE s.id = substr(m.id, {len(TOPIC_INPUT) + 1}))
+    OR EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id = m.id
+        AND d.dedupe_key GLOB 'avibe:avibe:scope:*:avibe::channel::{PARTNER_TOPIC_GLOB}:*')))"""
 
 
 @dataclass(frozen=True)
@@ -79,10 +96,11 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
 
 
 def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str | None = None) -> str | None:
-    """The topic for a card whose partner named none: where its Owner spoke last in this Turn, so where he waits.
+    """The topic for a card whose partner named none: where the person it works for spoke last in this Turn, so where he
+    waits.
 
     ``begun`` is the message the Turn of the command began with: a command in the background may outlive that Turn, and
-    another one may be running, which then has nothing to do with it. None is the main chat, also when the Owner did not
+    another one may be running, which then has nothing to do with it. None is the main chat, also when he did not
     speak in the Turn at all, or it began in a chat app, whose message ids are not ours. A mark on a Show Page is
     speaking too; what somebody else says in the main chat meanwhile does not move his card.
     """
@@ -90,6 +108,7 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     from storage import project_access_service
     from storage.message_deliveries import active_turn
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
+    from vibe.authorization import instance_owner_context, same_person
 
     if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
         return None
@@ -109,8 +128,9 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     for row in said:
         said_by = json.loads(row["metadata_json"] or "{}")
         # Without a snapshot it was said at this machine. One that no longer holds is somebody unknown.
-        if (RESOURCE_USER_CONTEXT_METADATA_KEY not in said_by
-                or project_access_service.partner_topic_owner(resource_user_context_from_metadata(said_by))):
+        who = (resource_user_context_from_metadata(said_by) if RESOURCE_USER_CONTEXT_METADATA_KEY in said_by
+               else instance_owner_context())
+        if project_access_service.manages(who) and same_person(who, reader):
             return open_topic(conn, person, topic_of(row))
     return None
 
@@ -149,15 +169,6 @@ def topics_of_turn(conn: Connection, turn_id: str) -> list[str]:
     rows = conn.execute(select(d.id, d.room_id, d.dedupe_key).where(
         d.turn_id == turn_id, d.id.like(TOPIC_INPUT + "%")).order_by(d.turn_position)).mappings()
     return list(dict.fromkeys(topic for row in rows if (topic := topic_of(row))))
-
-
-def turns_of_topic(conn: Connection, topic: str, limit: int = 100) -> list[str]:
-    """The latest Turns that took words from here, found through the shown words and their Deliveries."""
-    return conn.exec_driver_sql(
-        """SELECT d.turn_id FROM (SELECT id FROM messages WHERE session_id = ? AND type IN ('user','annotation','harness')
-                                  ORDER BY created_at DESC, id DESC LIMIT ?) shown
-           CROSS JOIN message_deliveries d ON d.id = ? || shown.id
-           WHERE d.turn_id IS NOT NULL GROUP BY d.turn_id""", (topic, limit, TOPIC_INPUT)).scalars().all()
 
 
 def room_of(delivery) -> str:

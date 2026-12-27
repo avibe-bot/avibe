@@ -4551,6 +4551,9 @@
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
     "passkey_change_in_flight": "有一项更换通行密钥正在进行，完成或取消后再继续。",
+    "passkey_wrong_credential": "这不是这个保险库的通行密钥。再试一次，换一把。",
+    "passkey_uv_missing": "验证没有完成，再试一次。",
+    "passkey_prf_mismatch": "这台设备打不开保险库：验证成功了，但通行密钥算出的结果变了。先用你的其他设备打开。",
     "vault_secret_access_denied": "只有实例所有者可以执行此保险库操作。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
@@ -4898,7 +4901,11 @@
         "invalid_query": "请输入搜索内容。",
         "invalid_move": "不允许这样移动。",
         "invalid_copy": "不允许这样复制。",
-        "invalid_response": "服务器返回了异常响应，请重试。"
+        "invalid_response": "服务器返回了异常响应，请重试。",
+        "folder_silent": "现在读不到这个文件夹。",
+        "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+        "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+        "on_macos_hint": "请到 Mac 屏幕上看看，是不是有系统提问没回答。"
       }
     },
     "terminal": {
@@ -5074,8 +5081,6 @@
       "asks": {
         "addBot": "加一个伙伴",
         "addBotAsk": "帮我加一个负责安全的伙伴",
-        "remember": "记住一件事",
-        "rememberAsk": "记住：周一上午不排会",
         "projectStatus": "项目进展如何",
         "projectStatusAsk": "各个项目进展怎么样？",
         "startInProject": "在项目里开工",
@@ -5235,7 +5240,7 @@
     },
     "search": {
       "roleYou": "你",
-      "includeArchived": "包含已归档",
+      "includeArchived": "包含已归档的会话",
       "roleAutomated": "自动触发",
       "roleAgent": "助手",
       "title": "搜索",
@@ -5257,23 +5262,19 @@
       "title": "收件箱",
       "headerCount": "{{unread}} 条未读 · {{total}} 条全部",
       "markAllRead": "全部已读",
+      "allMarkedRead": "已全部标为已读",
       "markRead": "标记已读",
       "swipeRead": "已读",
       "viewAll": "查看完整收件箱",
-      "refresh": "刷新",
       "filterLabel": "显示",
       "filterUnread": "未读",
       "filterAll": "全部",
       "empty": "收件箱还是空的 — Agent 回复会出现在这里。",
       "emptyTitle": "收件箱是空的",
-      "emptyBody": "当 Agent 从某个会话回过来,就会显示在这里。",
-      "allClearTitle": "全部看完了",
+      "allClearTitle": "都看完了。",
       "loadError": "收件箱加载失败。",
-      "allClearBody": "当前没有未读的 Agent 消息。切到\"全部\"可以浏览历史。",
       "backToCanvas": "回到画布",
-      "agent": "Agent",
       "you": "我",
-      "replied": "已回复",
       "loadMore": "加载更多",
       "moreUnreadBeyond": "还有未读会话在后面的分页里,点击「加载更多」查看。",
       "moreUnreadInFull": "有未读会话不在这个预览里,打开完整收件箱查看。",
@@ -5309,12 +5310,6 @@
       "pendingRequestCount_one": "{{count}} 个待处理请求",
       "pendingRequestCount_other": "{{count}} 个待处理请求",
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
-      "sections": {
-        "bots": "伙伴",
-        "sessions": "会话",
-        "muted": "免打扰",
-        "markRead": "本组全部已读"
-      },
       "navQuiet": "收件箱：有未读，通知已关闭"
     },
     "modules": {
@@ -5356,7 +5351,6 @@
       "moreSettings": "更多通知设置",
       "back": "回到收件箱",
       "open": "通知设置",
-      "button": "通知：{{mode}}",
       "mode": {
         "all": "全部",
         "bots": "仅伙伴",
@@ -6484,7 +6478,6 @@
     "mainDefaultName": "歪比",
     "mainBadge": "主伙伴",
     "mainRole": "你的第一联系人：和你商量，替你分派和跟进",
-    "tag": "伙伴",
     "handle": "@{{handle}}",
     "handlePrefix": "@",
     "handleHint": "代号：命令行用它找到这位伙伴，创建后不变",
@@ -6614,7 +6607,6 @@
       "delivering": "送达中 · {{count}}",
       "notDelivered": "还没送达 · {{count}}",
       "undelivered": "还没送达",
-      "busy": "{{name}}正在忙…",
       "notDeliveredHint": "{{name}}正忙着手上的事，忙完就会看到你发的消息。",
       "sendDeferred": "{{name}}还没忙完手上的事，忙完就会看到你发的消息。",
       "cancelSend": "不发了",
@@ -7106,7 +7098,6 @@
       "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
       "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，无法再修改。",
       "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
@@ -7230,8 +7221,13 @@
     "contextEditedBadge": "上下文已编辑",
     "contextEditedShortBadge": "已编辑",
     "messageEditedTag": "已编辑",
-    "rewrittenStamp": "{{time}} 改写",
-    "rewrittenStampNoTime": "改写",
+    "rewrittenMark": "改过",
+    "versions": {
+      "place": "第 {{at}} 版，共 {{total}} 版",
+      "anew": "重写",
+      "older": "上一版",
+      "newer": "下一版"
+    },
     "withdrawnStamp": "{{time}} 撤回",
     "withdrawnStampNoTime": "撤回",
     "rewrittenSinceLastLooked": "你上次看过之后改写过",
@@ -7337,6 +7333,13 @@
     "forkedEmptyBody": "已从原会话上下文复刻，当前对话记录从空白开始，原会话上下文已保留，继续对话即可",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
+    "seen": "已看到",
+    "quote": {
+      "withdrawn": "已撤回",
+      "picture": "图片",
+      "file": "文件",
+      "back": "回到刚才"
+    },
     "scrollToBottom": "回到最新",
     "unreadDivider": "未读",
     "unreadDividerLabel": "未读消息",
@@ -8057,7 +8060,7 @@
         "noteMember": "只有所有者能更换或重置。",
         "noteConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
         "notePasskeyChangeInFlight": "有一项更换通行密钥正在进行，完成后可以重置。",
-        "noteChanged": "旧通行密钥已停用，可以从密码管理器里删掉。",
+        "noteChanged": "新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。",
         "noteInterrupted": "上次更换没有完成，旧通行密钥照常能用。",
         "noteInterruptedCreated": "那次新建的通行密钥没有用上，可以删掉。",
         "lostLink": "通行密钥丢了？",
@@ -10627,7 +10630,14 @@
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
+    "summary": {
+      "image": "图片",
+      "imageNamed": "图片：{{name}}"
+    },
+    "ended": "话题已结束",
+    "endedPlaceholder": "接着说，话题会回到列表",
     "menu": {
+      "end": "结束话题",
       "move": "移到…",
       "moveTitle": "移到…",
       "noProject": "不放进项目",
@@ -10997,6 +11007,7 @@
         "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
         "summaryPlain": "{{when}}，{{by}}",
         "waitingNote": "对方同意以后，两边才能写信。",
+        "waitingNoteWakes": "对方同意后，两边的来信都会叫醒伙伴。",
         "heldBackNote": "能核对之后会自动发出去。",
         "withdraw": "撤回申请",
         "withdrawing": "正在撤回…",
@@ -11027,6 +11038,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
         "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
+        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
         "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "staleChanged": "这条申请已经不在了。"

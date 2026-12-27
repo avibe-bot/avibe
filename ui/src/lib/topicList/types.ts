@@ -3,9 +3,11 @@ import type { WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 // The one list of topics: every open chat of the reader, in its Project or at
 // the root. An existing Session is a topic; its Project is its only place.
 
-/** The first line with words of a topic's newest answer. */
+/** The short first-sentence summary of a topic's newest answer. */
 export type TopicSentence = {
   text: string;
+  /** ``image`` when the answer's first line is a standalone picture; ``text`` is its alt name (or empty). */
+  kind?: 'image';
   message_id: string;
   /** Rises with every rewrite of the same message, so a late event never brings
    *  back words that were replaced. */

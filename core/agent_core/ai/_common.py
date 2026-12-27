@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, unquote, unquote_to_bytes, urlencode, urlspl
 
 import httpx
 
+from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 from core.agent_core.ai.errors import (
     ProviderStalled,
     _is_sensitive_key,
@@ -269,6 +270,7 @@ class StreamAssembler:
         self._thinking_detail_buffers: dict[tuple[Hashable, int, str], io.StringIO] = {}
         self._reasoning_items: dict[Hashable, dict[str, Any]] = {}
         self.served_responses_reasoning: str | None = None
+        self.undeclared_reasoning = False
         self._plain_reasoning: dict[int, dict[int, io.StringIO]] = {}
         self._reasoning_key_by_id: dict[str, Hashable] = {}
         self._closed_reasoning_keys: set[Hashable] = set()
@@ -398,6 +400,23 @@ class StreamAssembler:
 
         for key in tuple(self._thinking_details):
             self._materialize_thinking_details(key)
+        # A relay can stream a thought and then supply a separate public summary for the same slot.
+        # Keep the actual summary, not the combined display buffer, when no ciphertext arrived.
+        if self.undeclared_reasoning and self._plain_reasoning:
+            for key, item in self._reasoning_items.items():
+                index = self._slots.get(("thinking", key))
+                if index not in self._plain_reasoning or item.get("encrypted_content"):
+                    continue
+                parts = item.get("summary") or item.get("content")
+                if not isinstance(parts, list):
+                    continue
+                summary = "\n\n".join(
+                    part["text"] for part in parts if isinstance(part, Mapping) and part.get("type") == "summary_text"
+                    and isinstance(part.get("text"), str) and part["text"]
+                )
+                if summary:
+                    del self._plain_reasoning[index]
+                    self._thinking_buffers[index] = _string_buffer(summary)
         for index, block in enumerate(self.content):
             if isinstance(block, TextBlock):
                 text = self._text_value(index)
@@ -1962,7 +1981,7 @@ async def drive_sse_stream(
     on_encoded: Callable[[bytes], None] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     stream_requests: list[dict[str, Any]] | None = None,
-    on_http_error: Callable[[int, str], None] | None = None,
+    on_http_error: Callable[[int, str, Mapping[str, str]], None] | None = None,
     bound_pin_handback: bool = False,
     capture_artifact: bool = True,
     private_failure: Callable[[], bool] | None = None,
@@ -2103,12 +2122,13 @@ async def drive_sse_stream(
                         )
                     else:
                         # Only the local engine can attest to a full wait without even a ping.
-                        hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
-                        cut = (hop and not assembler.streamed and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)
+                        hop = hops[-1] if bound_pin_handback and hops and not assembler.streamed else None
+                        portable = PIN_SOURCE_HEADER not in headers and headers.get(THREAD_RECOVERY_HEADER) == 'portable'
+                        cut = (hop and (portable or (len(hops) == 1 and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)))
                                and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
-                            on_http_error(response.status_code, body)
+                            on_http_error(response.status_code, body, response.headers)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
                         elif cut:
@@ -2658,7 +2678,8 @@ def assistant_message(
         sanitized: list[AssistantContent] = []
         for block in content:
             if isinstance(block, ThinkingBlock):
-                if block.redacted:
+                if block.redacted or block.signature == "responses.reasoning_text":
+                    # Losing the typed marker would make a private thought ordinary assistant text.
                     continue
                 sanitized.append(replace(block, signature=None))
             elif isinstance(block, ToolCallBlock):

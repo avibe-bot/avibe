@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { Folder } from 'lucide-react';
 
 import type { MessageSearchMatch, MessageSearchSession } from '../../../context/ApiContext';
+import { isPartnerTopicId } from '../../../lib/partnerTopicId';
 import { useTopicListEnabled } from '../../../lib/topicList/useTopicListEnabled';
 import { Badge } from '../../ui/badge';
 import { SearchResultRow } from './SearchResultRow';
@@ -39,7 +40,7 @@ export const SearchResultGroup: React.FC<SearchResultGroupProps> = ({
         </span>
         {session.archived && (
           <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-bold">
-            {t('common.archived')}
+            {t(isPartnerTopicId(session.session_id) ? 'archived.title' : 'common.archived')}
           </Badge>
         )}
         <span className="shrink-0 font-mono text-[10px] text-muted">{session.matches.length}</span>

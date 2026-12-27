@@ -2357,12 +2357,14 @@ scenarios:
     test:
       - tests/test_model_hub_balance.py::test_keys_on_one_wallet_are_one_balance_even_while_it_falls
   - id: MH-BALANCE-004
-    name: A failed read keeps the last figures with their age
+    name: A failed read keeps the last figures with their age, and one slow key does not hide what the others read
     status: covered
     kind: recovery
     layer: unit
     test:
       - tests/test_model_hub_balance.py::test_a_failed_read_keeps_the_last_figure_and_its_age
+      - tests/test_model_hub_balance.py::test_a_key_that_answers_too_slowly_does_not_hide_the_wallet_the_others_read
+      - tests/test_model_hub_balance.py::test_a_slow_answer_is_waited_for_and_then_blamed_on_the_key_alone
   - id: MH-BALANCE-005
     name: Hourly readings of the last seven days survive a restart and tell how long the balance lasts, top-ups left out
     status: covered

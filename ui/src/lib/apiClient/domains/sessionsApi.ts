@@ -17,12 +17,14 @@ import {
   createSessionDraftsController,
   sessionDraftServerState,
 } from '../sessionDrafts';
+import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
   ArchivePreview,
   ArchivedChatsPage,
   InboxFeedResult,
   MessageSearchResult,
+  MessageVersions,
   SessionRuntimeState,
   WorkbenchEventHandlers,
   WorkbenchMessage,
@@ -187,7 +189,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           payload?.session,
           payload ? chatChromeFromBootstrap(payload) : undefined,
         );
-        if (payload?.session?.status === 'archived') {
+        if (payload?.session?.status === 'archived' && !isPartnerTopicId(sessionId)) {
           drafts.clearSessionDraftCaches(sessionId);
           return payload;
         }
@@ -308,6 +310,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       },
     ): Promise<{
       messages: WorkbenchMessage[];
+      details_hidden?: boolean;
+      last_detail_at?: string | null;
       next_after_id: string | null;
       next_before_id?: string | null;
       anchor_id?: string | null;
@@ -367,6 +371,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (opts?.includeArchived) search.set('include_archived', '1');
       return getJson(`/api/search/messages?${search.toString()}`);
     },
+    getMessageVersions: (sessionId: string, messageId: string): Promise<MessageVersions> =>
+      getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/versions`,
+        { handleError: false },
+      ),
     findSessionMessages: (
       sessionId: string,
       q: string,

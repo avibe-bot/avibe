@@ -3721,15 +3721,4 @@ describe('AgentsPage Bots and Agents', () => {
     fireEvent.click(add);
     expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create' });
   });
-
-  it('hides Bots management and Set as Bot for non-owners even when they can manage Agents', async () => {
-    const bots = botsState([mainBot, cso], { enabled: true, canManage: false, limit: null, atLimit: false });
-    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
-    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
-
-    expect(screen.queryByText('bots.addLabel')).toBeNull();
-    fireEvent.click(agentRow('helper')!);
-    await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
-    expect(within(panel()).queryByText('bots.agents.setAsBot')).toBeNull();
-  });
 });

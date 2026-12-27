@@ -29,7 +29,7 @@ async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
         return await fn()
 
     agent = SimpleNamespace(session_id=call.session_id, cwd='.', env={ENV: 'inherited'},
-                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked,
+                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked, defer_command_path=False,
                             _scope=SimpleNamespace(call=invoke), _cleanup=AsyncMock())
     block = ToolCallBlock(call.tool_call_id, name, {'command': 'true', 'watch': watch})
     outcome = await Agent._execute(agent, SimpleNamespace(execute=execute), block, call, AsyncMock())
@@ -303,7 +303,7 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
         topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
-    visible = not marked or source == 'owner'
+    visible = not marked or role != 'viewer'
     with engine.begin() as conn:
         accept(conn, tid)
         raw = messages.get_message(conn, row['id'])

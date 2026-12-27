@@ -35,7 +35,7 @@ const minute = (n: number) => new Date(Date.UTC(2026, 10, 6, 8, 0) - n * 60_000)
 const key = (row: InboxSession) => `${row.last_activity_at}|${row.session_id}`;
 const row = (n: number): InboxSession => ({
   session_id: `ses_${String(n).padStart(3, '0')}`, scope_id: null, project_id: 'proj', project_name: 'avibe',
-  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent', replied: false,
+  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent',
   preview_text: `Reply ${n}`, preview_at: minute(n), unread_count: 0, unread: false,
 });
 
@@ -154,8 +154,10 @@ describe('Inbox "Load more"', () => {
     const server = fakeServer(45, {});
     await mount();
     server.hold = true;
-    // A refresh the reader started: the page read waits behind it.
-    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.inbox.refresh' })[0]);
+    // A broad reconcile started by reconnect: the page read waits behind it.
+    act(() => {
+      for (const handler of server.handlers) handler.onConnected?.();
+    });
     await settle();
 
     await click();
@@ -216,7 +218,9 @@ describe('Inbox "Load more"', () => {
     );
     await settle();
     server.hold = true;
-    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.inbox.refresh' })[0]);
+    act(() => {
+      for (const handler of server.handlers) handler.onConnected?.();
+    });
     await settle();
     await click();
     expect(indicator).toBe(true);

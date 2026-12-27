@@ -1,6 +1,7 @@
 """A topic is a private transcript; its Bot's one Session owns every Turn."""
 import asyncio
 import gc
+import json
 
 import pytest
 from sqlalchemy import create_engine, select, text
@@ -93,9 +94,9 @@ def accept(conn, tid):
     return store.materialize_start_acceptance(conn, turn_id=tid, evidence={'kind': 'accepted'})
 
 
-def end(engine, tid, outcome='completed', text='final'):
+def end(engine, tid, outcome='completed', text='final', settled_by='done'):
     with run_update_event_transaction(engine) as conn:
-        return store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result',
+        return store.terminalize_turn(conn, tid, outcome=outcome, settled_by=settled_by, evidence_kind='result',
                                       evidence={'result_text': text})['changed']
 
 
@@ -247,7 +248,7 @@ async def test_private_delivery_queued_at_upgrade_never_publishes(talk, manageme
 
 
 @pytest.mark.asyncio
-async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, partner, management_http, tmp_path, published):
+async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, partner, management_http, tmp_path, published):
     from core.backend_failure_retry import admission_denial
     from storage import turn_speech
 
@@ -278,21 +279,21 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
     assert history(engine, sid) == [('user', 'PrivateQuestion')]
     assert status(owner, sid) == status(owner, other) == 'idle'
     url = f'/api/sessions/{bot.session_id}/messages'
-    member = management_http('member')
-    rows = member('GET', url).get_json()['messages']
+    reader = management_http('viewer')
+    rows = reader('GET', url).get_json()['messages']
     [notice] = [row for row in rows if row['type'] == 'notify']
     assert notice['metadata']['retry_owner_only'] is True
     assert 'PrivateQuestion' not in repr(rows) and 'private diagnostic' not in repr(rows)
     press = {'retry_for': notice['id']}
-    assert member('POST', url, payload=press).status_code == 409
+    assert reader('POST', url, payload=press).status_code == 403
     assert len(wakes) == 1
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': False})
     assert owner('POST', url, payload=press).status_code == 409
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
-    assert owner('POST', url, payload=press).status_code in (200, 202)
-    assert member('POST', url, payload=press).status_code == 409
+    assert management_http('member')('POST', url, payload=press).status_code in (200, 202)
+    assert reader('POST', url, payload=press).status_code == 403
     retry = wakes[-1]
     with engine.begin() as conn:
         assert store.failure_retry_binding(retry)['retry_owner_only'] is True
@@ -391,7 +392,8 @@ def test_only_owner_keeps_a_topic_draft_and_replay_does_not_clear_the_next(talk,
     replay = send(owner, sid)
     assert not replay['draft_advanced'] and replay['draft']['text'] == 'next'
     other = management_http('owner', access_source='organization_group')
-    assert other('GET', url).status_code == other('PUT', url, payload={'text': 'no'}).status_code == 404
+    assert not other('GET', url).get_json()['text'] and other('PUT', url, payload={'text': 'no'}).status_code == 200
+    assert management_http('owner')('GET', url).get_json()['text'] == 'next'
 
 
 
@@ -522,7 +524,13 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", ["during the private answer", "during the narration before a tool"])
-async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, management_http, tmp_path, published, when):
+async def test_main_steer_keeps_inflight_topic_response_private(
+    talk, partner, management_http, tmp_path, published, when, monkeypatch,
+):
+    from vibe.authorization import AuthorizationContext
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
     engine, owner, wakes = talk
     bot, _ = partner
     sid = create(owner)
@@ -538,11 +546,16 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
     assert seen.status_code == acts.status_code == 200
     assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
-    # Final messages are shown nowhere. In the topic, the owner sees every step of the Turn.
+    # Final messages are shown nowhere. In the main chat, the owner sees every step of the Turn.
     assert "Public answer" not in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
-    groups = owner("GET", f"/api/sessions/{sid}/activity").get_json()["groups"]
+    groups = owner("GET", f"/api/sessions/{bot.session_id}/activity").get_json()["groups"]
     assert bool(groups) == bool(calls)
-    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]
+    # Live, too: in the main chat, for its owner alone.
+    live = [json.dumps({'type': event, 'data': data}) for event, data in published
+            if event == 'message.new' and data.get('type') in ('assistant', 'tool_call') and 'Zebrafink' in str(data)]
+    told = {role: [json.loads(told)['data']['session_id'] for payload in live if (told := _workbench_payload_for_delivery(
+        AuthorizationContext(instance_role=role), 'message.new', payload))] for role in ('owner', 'viewer')}
+    assert set(told['owner']) == ({bot.session_id} if calls else set()) and told['viewer'] == []
 
 
 async def steer_main_into_topic(engine, partner, tmp_path, wakes, initial, final):

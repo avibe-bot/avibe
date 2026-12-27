@@ -624,9 +624,9 @@ describe('archived conflicts converge whatever the verb', () => {
     // ``errors.session_archived`` (what handleApiError resolves) is Show-Page-worded
     // and wrong for a rename, so the PATCH path says so in its own words. Both keys
     // must exist and differ, or one of the two verbs reports the other's reason.
-    expect(en.chat.archived.editBlocked).toBeTruthy();
+    expect(en.chat.archived.editBlockedReversible).toBeTruthy();
     expect(en.chat.archived.sendBlocked).toBeTruthy();
-    expect(en.chat.archived.editBlocked).not.toBe(en.chat.archived.sendBlocked);
+    expect(en.chat.archived.editBlockedReversible).not.toBe(en.chat.archived.sendBlocked);
   });
 });
 

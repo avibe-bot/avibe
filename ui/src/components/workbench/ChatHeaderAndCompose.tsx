@@ -3,12 +3,13 @@ import { createPortal } from 'react-dom';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search, Square } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { useBots } from '../../context/BotsContext';
-import { isBotSessionId, type BotAvatar as BotAvatarSpec } from '../../lib/bots';
+import { botSessionPath, isBotSessionId, type BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BotConversationTitle } from './bots/BotSwitch';
 import type { VoiceTarget } from '../voice/VoiceCard';
@@ -26,7 +27,7 @@ import { ShowPageShareControl } from './ShowPageShareControl';
 import { ShowPageAnnotateControl } from './ShowPageAnnotateControl';
 import { ShowPageLaunchControl } from './ShowPageLaunchControl';
 import type { AnnotationBridge } from './useShowPageAnnotation';
-import { showPageControlActions, type SessionReadOnlyReason } from './sessionArchived';
+import { isEndedTopic, showPageControlActions, type SessionReadOnlyReason } from './sessionArchived';
 import { InstallHint } from '../InstallHint';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -55,6 +56,8 @@ export interface ComposeProps {
   readOnlyReason: SessionReadOnlyReason | null;
   /** A Bot's conversation, or a topic with it: the Bot's name, for the "working" placeholder. */
   botName?: string | null;
+  /** An ended topic: writing in it brings it back, and the empty box says so. */
+  ended?: boolean;
   /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
    *  conversation, so the composer promises no queue. */
   sendsNow?: boolean;
@@ -62,7 +65,7 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -104,19 +107,21 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
               t('chat.compose.placeholderSystem')
             : readOnlyReason === 'archived'
               ? t('chat.compose.placeholderArchived')
-              : botName
+              : ended
+                ? t('topics.endedPlaceholder')
+                : botName
                 ? t('bots.conversation.placeholder', { name: botName })
                 : undefined
         }
         // A Bot takes the user's message into the Turn it is on (docs/plans/bots.md
         // D4), so its conversation names who is working and promises no queue. Any
         // Session says the same, without a name, while the steer setting is on.
-        busyPlaceholder={botName
+        busyPlaceholder={ended ? t('topics.endedPlaceholder') : botName
           ? t('bots.conversation.working', { name: botName })
           : sendsNow ? t('chat.compose.placeholderBusySteer') : undefined}
         busySendsNow={botName != null || sendsNow === true}
         // Where a hold would record, the Bot's line also names the gesture.
-        holdPlaceholder={botName ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
+        holdPlaceholder={botName && !ended ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
         voiceTarget={voiceTarget}
         autoFocus={!readOnly}
       />
@@ -311,7 +316,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, botForHandle, canManage: canManageBots, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, botForHandle, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -324,7 +329,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
-  const showPageActions = showPageControlActions(sessionReadOnly, showPageMode);
+  const showPageActions = showPageControlActions(sessionReadOnly && !isEndedTopic(session), showPageMode);
   const showLaunchControl = showPageActions.visualize && (showPageMode || canOpenShowPage);
   // Share lives ONLY while the page is framed (owner ruling 2026-08-17): the
   // chat header never carries it, for anyone — access-only managers reach it
@@ -333,9 +338,10 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // ``!readOnly`` twice over: useSessionActions already yields an empty list for a
   // read-only session, and the withdrawal is re-stated here so this header cannot
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
-  // What the partner's main chat offers about the partner, every topic with it offers.
+  // What the partner's main chat offers about the partner, every topic with it offers, but for what decides
+  // how much of its work is shown: that stands in the main chat alone.
   const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
-  const botActions: SessionActionDescriptor[] = partner && writable && canManageBots
+  const botActions: SessionActionDescriptor[] = partner && writable
     ? [
         {
           id: 'profile',
@@ -344,18 +350,22 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
           label: t('bots.conversation.editProfile'),
           onSelect: () => openBotProfile({ kind: 'edit', handle: partner.handle }),
         },
-        {
-          id: 'details',
-          group: 'organize',
-          icon: EyeOff,
-          label: t('bots.conversation.hideDetails'),
-          checked: partner.hide_details,
-          onSelect: () => {
-            void setHideDetails(partner.handle, !partner.hide_details).then((saved) => {
-              if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
-            });
-          },
-        },
+        ...(conversationBot
+          ? [
+              {
+                id: 'details' as const,
+                group: 'organize' as const,
+                icon: EyeOff,
+                label: t('bots.conversation.hideDetails'),
+                checked: conversationBot.hide_details,
+                onSelect: () => {
+                  void setHideDetails(conversationBot.handle, !conversationBot.hide_details).then((saved) => {
+                    if (!saved) showToast(t('bots.conversation.hideDetailsFailed'), 'error');
+                  });
+                },
+              },
+            ]
+          : []),
         ...(onResetConversation
           ? [
               {
@@ -418,7 +428,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         ...stopActions,
       ]
     : [];
-  const headerSessionActions = [...findActions, ...writableHeaderActions];
+  // Ending a topic is what its menu is opened for most, so it stands first.
+  const headerSessionActions = [...findActions, ...writableHeaderActions]
+    .sort((a, b) => Number(b.group === 'end') - Number(a.group === 'end'));
   const hasSessionActions = headerSessionActions.length > 0;
   // Compact also serves narrow desktop windows, which keep their session menu.
   const mobileDevice = isNativeShell() || isIosDevice()
@@ -454,11 +466,21 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         >
           <ArrowLeft className="size-3.5" />
         </Button>
-        {topicPartner && (
+        {topicPartner && (partner ? (
+          // The way to its main chat, where its work stands.
+          <Link
+            to={botSessionPath(partner)}
+            aria-label={topicPartner.name}
+            title={t('bots.openConversation')}
+            className="relative -mr-1 inline-grid shrink-0 rounded-full after:absolute after:-inset-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
+          </Link>
+        ) : (
           <span role="img" aria-label={topicPartner.name} title={topicPartner.name} className="-mr-1 inline-grid shrink-0">
             <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
           </span>
-        )}
+        ))}
         {conversationBot ? (
           <BotConversationTitle bot={conversationBot} />
         ) : (
@@ -468,7 +490,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             title={session.title}
             caption={topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
-            readOnly={readOnly || botConversation}
+            readOnly={readOnly || sessionReadOnly || botConversation}
           />
         )}
         {/* Desktop: the session menu belongs to the session's name, so it sits
@@ -498,7 +520,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             row has no backend at all (``agent_backend`` is empty by design), so the
             agent name — which would fall back to the default agent's, naming a route
             this session will never run — is omitted there rather than invented. */}
-        {!showPageMode && readOnly && (!isBotTarget || readOnlyReason !== null) && (
+        {!showPageMode && (readOnly || sessionReadOnly) && (!isBotTarget || readOnlyReason !== null) && (
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
             {readOnlyReason !== 'system' && !isBotTarget && !topicPartner && (
               <span className="truncate text-[12px] font-medium text-muted">
@@ -507,7 +529,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             )}
             {readOnlyReason && (
               <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-bold">
-                {readOnlyReason === 'system' ? t('common.systemSession') : t('common.archived')}
+                {readOnlyReason === 'system' ? t('common.systemSession') : t(session.visibility === 'topic' ? 'archived.title' : 'common.archived')}
               </Badge>
             )}
           </div>

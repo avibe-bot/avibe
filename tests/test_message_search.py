@@ -343,6 +343,25 @@ def test_search_include_archived_returns_archived_session(isolated_state):
     assert archived["matches"][0]["snippet"]["match"] == "deploy"
 
 
+def test_an_ended_topic_is_always_found(isolated_state):
+    """The switch is about archived Sessions. What was said in a topic he ended is found without it."""
+    from storage import topic_list_setting
+    from vibe.authorization import instance_owner_context
+
+    with create_sqlite_engine().begin() as conn:
+        scope_id = _seed_scope(conn)
+        _seed_session(conn, scope_id, "ses_arch", "Archived", status="archived")
+        _seed_session(conn, scope_id, "topk7m2x9qf4c", "Ended", status="archived")
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='topic' WHERE id='topk7m2x9qf4c'")
+        _insert_msg(conn, scope_id, "ses_arch", "user", "deploy there", "2026-06-01T10:01:00Z")
+        _insert_msg(conn, scope_id, "topk7m2x9qf4c", "user", "deploy it", "2026-06-01T10:02:00Z")
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        for switch, found in ((False, {"topk7m2x9qf4c": True}), (True, {"topk7m2x9qf4c": True, "ses_arch": True})):
+            result = messages_service.search_messages(
+                conn, query="deploy", include_archived=switch, authorization_context=instance_owner_context())
+            assert {row["session_id"]: row["archived"] for row in result["sessions"]} == found
+
+
 def test_search_include_archived_still_excludes_archived_project_scope(isolated_state):
     """``include_archived`` lifts the SESSION filter only.
 

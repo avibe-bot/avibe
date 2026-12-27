@@ -201,9 +201,7 @@ scenarios:
     test: tests/test_skill_observability.py::test_manager_sql_access_including_cte
     given: Test-owned Skill statistics and raw observations exist
     when: All roles query statistics and managers use the diagnostics CLI
-    then: >-
-      Member and Owner can inspect and clear statistics while lower-role denial read-only SQL and raw-secret denial remain.
-      Raw events are the Owner's; a Member reads their figures and the steps of the chats he may read.
+    then: By SQL a Member reads every table as the Owner does and lower roles are refused, while SQL stays read-only and raw secrets denied
 
   - id: PERMISSIONS-020
     name: Running an Agent is independent of managing its definition

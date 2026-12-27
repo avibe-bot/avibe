@@ -92,9 +92,9 @@ def test_removal_message_counts_stopped_commands_only_once(numbers, expected):
     assert _removal_message(counts) == ({'message': expected} if expected else {})
 
 
-def test_bot_commands_are_the_owners():
+def test_bot_commands_are_for_who_manages_the_instance():
     for leaf in ("list", "show", "create", "set", "update", "remove"):
-        assert cli._CLI_COMMAND_FLOORS[("bot", leaf)] == "owner"
+        assert cli._CLI_COMMAND_FLOORS[("bot", leaf)] == "member"
 
 
 def _agent_run(home, capsys, argv):
@@ -293,16 +293,15 @@ def test_send_lost_confirmation_never_refuses_an_admitted_run(home, monkeypatch)
         assert conn.exec_driver_sql('SELECT status FROM agent_runs JOIN agent_messages ON id=run_id').all() == [('queued',)]
 
 
-def test_member_send_masks_unknown_private_and_view_only_destinations(home, monkeypatch):
+def test_a_send_masks_unknown_and_unreachable_destinations(home, monkeypatch):
     from core.bots import BotService
     from core.control_requests import new_request
-    from storage import project_access_service
     from storage.agent_session_rows import create_agent_session_row
     from storage.models import agents
     from vibe.authorization import AuthorizationContext
     from vibe.internal_client import control_request_sync
 
-    ctx = AuthorizationContext(instance_role='member', email='viewer@example.org', is_remote=True)
+    ctx = AuthorizationContext(instance_role='member', subject='m1', email='viewer@example.org', is_remote=True)
     with BotService() as bots:
         bots.ensure_main_bot()
         bots.create_bot(display_name='Disabled', handle='disabled')
@@ -318,15 +317,16 @@ def test_member_send_masks_unknown_private_and_view_only_destinations(home, monk
             address=address, message='hello', queue=False, no_reply=False,
         )).to_payload())['payload']
 
-    for address in ('sescccccccccc', 'prodcut', 'disabled', 'ses_disabled'):
-        assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
-    for address in ('main', 'ses_main'):
-        assert 'owner' in send(address)['error'].lower()
+    for address in ('sescccccccccc', 'prodcut'):
+        assert send(address) == dict(ok=False, code='unknown_address', bots=['main']), address
+    for address in ('disabled', 'ses_disabled'):  # As the Owner is told.
+        assert send(address)['error'] == "agent 'disabled' is disabled", address
 
-    # Members normally manage Projects. Exercise the chat refusal independently of that role grant.
-    monkeypatch.setattr(project_access_service, 'can_chat_session', lambda *_args, **_kwargs: False)
-    for address in ('sesaaaaaaaaaa', 'sesbbbbbbbbbb'):
-        assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
+    # Who may only read is told the same about every address, so none is given away.
+    viewer = AuthorizationContext(instance_role='viewer', subject='v1', email='v@example.org', is_remote=True)
+    monkeypatch.setattr(cli, '_cli_invocation_authority', lambda env: viewer)
+    refusals = [send(address) for address in ('main', 'ses_main', 'sesaaaaaaaaaa', 'sesbbbbbbbbbb', 'sescccccccccc', 'prodcut')]
+    assert not refusals[0]['ok'] and 'main' not in json.dumps(refusals[0]) and all(r == refusals[0] for r in refusals), refusals
 
 
 @pytest.mark.parametrize('suffix', ['', '/17'])

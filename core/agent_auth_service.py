@@ -3662,7 +3662,8 @@ class AgentAuthService:
             and str(getattr(live_config, "auth_mode", "oauth") or "oauth")
             == runtime_config.auth_mode
         )
-        direct_runtime = not callable(can_reuse) or bool(can_reuse(cwd))
+        from core.folder_health import read_folder
+        direct_runtime = not callable(can_reuse) or bool(await read_folder(cwd, lambda: can_reuse(cwd)))
         if callable(probe) and live_matches and direct_runtime:
             try:
                 return await probe(

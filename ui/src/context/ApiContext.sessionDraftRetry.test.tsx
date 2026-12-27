@@ -13,8 +13,10 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
-import { setArchiveRestoreUiEnabledForTests } from '../components/workbench/sessionArchived';
+import { sessionDraftAttachmentsCache } from '../lib/sessionDraftAttachmentsCache';
 import { SessionDraftLocalCache } from '../lib/sessionDraftLocalCache';
+import { rememberSend, UNACKNOWLEDGED_SEND_PREFIX } from '../lib/unacknowledgedSends';
+import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { ApiProvider, useApi } from './ApiContext';
 
 let capturedApi: ReturnType<typeof useApi> | null = null;
@@ -39,7 +41,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setArchiveRestoreUiEnabledForTests(null);
   cleanup();
   vi.useRealTimers();
   window.localStorage.clear();
@@ -294,21 +295,7 @@ describe('ApiProvider session draft reconnect', () => {
     });
   });
 
-  it('clears the cached draft as master does when ARCHIVE_RESTORE_UI_ENABLED is false', () => {
-    render(<ApiProvider><CaptureApi /></ApiProvider>);
-    capturedApi!.cacheSessionDraft('session-a', 'dropped while held back');
-    const archived = vi.fn();
-    capturedApi!.onSessionArchived(archived);
-
-    act(() => capturedApi!.convergeSessionArchived('session-a'));
-
-    expect(archived).toHaveBeenCalledWith('session-a');
-    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toBeNull();
-    expect(capturedApi!.getCachedSessionDraft('session-a')).toBeNull();
-  });
-
-  it('preserves unsent draft text locally (rebased to null) when ARCHIVE_RESTORE_UI_ENABLED is true', () => {
-    setArchiveRestoreUiEnabledForTests(true);
+  it('preserves unsent draft text locally (rebased to null)', () => {
     render(<ApiProvider><CaptureApi /></ApiProvider>);
     capturedApi!.cacheSessionDraft('session-a', 'kept across archive');
     const archived = vi.fn();
@@ -325,8 +312,28 @@ describe('ApiProvider session draft reconnect', () => {
     expect(capturedApi!.getCachedSessionDraft('session-a')).toBe('kept across archive');
   });
 
+  it('keeps all he had in a topic that was only ended: what was on its way, his photo and his words', async () => {
+    setLocalSnapshotPrincipal('local');
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    const photo = [{ token: 't1', name: 'photo.png', mime: 'image/png', size: 42, kind: 'image', url: '/api/media/t1' }] as never;
+    const sends = () => Object.keys(window.localStorage).filter((key) => key.startsWith(UNACKNOWLEDGED_SEND_PREFIX)).length;
+    for (const [id, kept] of [['topk7m2x9qf4c', 1], ['session-a', 0]] as const) {
+      const before = sends();
+      rememberSend({ sessionId: id, clientId: `c-${id}`, text: 'on its way', attachments: [] });
+      sessionDraftAttachmentsCache.write(id, photo);
+      capturedApi!.cacheSessionDraft(id, 'typed here');
+      act(() => capturedApi!.convergeSessionArchived(id));
+      expect([sends() - before, sessionDraftAttachmentsCache.read(id).length]).toEqual([kept, kept]);
+    }
+    apiFetch.mockImplementation(async () => Response.json({
+      session: { id: 'topk7m2x9qf4c', status: 'archived' }, messages: [], draft: { text: '', updated_at: null },
+    }));
+    const opened = await act(async () => capturedApi!.getSessionBootstrap('topk7m2x9qf4c'));
+    expect(opened.draft?.text).toBe('typed here');
+    expect(sends()).toBe(1);
+  });
+
   it('Finding A: keeps unsent local draft dirty when PUT /draft on an archived chat answers 200 with blank draft through retryAll', async () => {
-    setArchiveRestoreUiEnabledForTests(true);
     const cache = new SessionDraftLocalCache(window.localStorage);
     cache.writeDirty('session-arch', 'unsent words across archive', null);
 
@@ -368,7 +375,6 @@ describe('ApiProvider session draft reconnect', () => {
   });
 
   it('Item 5: keeps unsent partner-topic draft dirty when PUT /draft answers 200 with a different non-blank server draft', async () => {
-    setArchiveRestoreUiEnabledForTests(true);
     const cache = new SessionDraftLocalCache(window.localStorage);
     cache.writeDirty('top1234567890', 'first half and second half', null);
 

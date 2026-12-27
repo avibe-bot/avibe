@@ -33,6 +33,7 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import { SeenSign } from './SeenSign';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -47,11 +48,13 @@ import { VaultRequestCard } from '../ui/vault-request-card';
 import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
+import { MessageQuote } from './MessageQuote';
 import { QuickReplies } from './QuickReplies';
-import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
+import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
-  formatRevisionHeadStamp,
+  formatWithdrawnStamp,
+  isRewritten,
   revisionOf,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
@@ -149,9 +152,8 @@ export const ThinkingBubble: React.FC<{
     if (!node || !onDepart) return undefined;
     return () => onDepart(node, 'working');
   }, [onDepart]);
-  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
-  const topicPartner = session.visibility === 'topic' ? botForHandle(session.partner) : undefined;
-  const replyBot = botForSession(session.id) ?? topicPartner;
+  const { botForSession, displayName: botDisplayName } = useBots();
+  const replyBot = botForSession(session.id);
   const dots = (
     <div className="flex items-center gap-1 py-0.5">
       <span className="vr-typing-dot size-1.5 rounded-full bg-mint" />
@@ -170,7 +172,6 @@ export const ThinkingBubble: React.FC<{
           )}
           <span className="text-[11px] font-medium text-muted">
             {statusLabel
-              || (topicPartner ? t('bots.conversation.busy', { name: botDisplayName(topicPartner) }) : null)
               || (replyBot ? botDisplayName(replyBot) : null)
               || agentDisplayName
               || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
@@ -251,6 +252,12 @@ export type MessageRowProps = {
   // A message the reader sent that the server has not answered yet: the bubble
   // is drawn as sending until the server's row takes its place.
   pending?: boolean;
+  /** What it points at stands at the top of its bubble. */
+  quoteShown?: boolean;
+  /** Go from this message to the one it quotes. */
+  onOpenQuote?: (messageId: string, quotedId: string) => void;
+  /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
+  seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -406,6 +413,9 @@ const MessageRowInner = memo(function MessageRowInner({
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
+  quoteShown = false,
+  onOpenQuote,
+  seen,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -421,7 +431,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
-  const { instanceKind, capabilities } = useInstanceAuthorization();
+  const { instanceKind } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const fallbackVisitRevisions = useMemo(() => createVisitRevisionTracker(), []);
   const revisionTracker = visitRevisions ?? fallbackVisitRevisions;
@@ -503,12 +513,8 @@ const MessageRowInner = memo(function MessageRowInner({
       revisionTracker.latchSinceLine(message, true);
     }
   }, [canEvaluateSinceLine, revisionTracker, message]);
-  const headStamp = formatRevisionHeadStamp(message, {
-    enabled: hasRevisionHead,
-    isWithdrawn,
-    t,
-  });
-  const headStampTitle =
+  const headStamp = isWithdrawn ? formatWithdrawnStamp(message, { t }) : null;
+  const changedAt =
     hasRevisionHead && message.revised_at
       ? formatLocalDateTime(message.revised_at)
       : undefined;
@@ -606,6 +612,10 @@ const MessageRowInner = memo(function MessageRowInner({
   // original line breaks stay visible (a harness prompt often mixes authored
   // Markdown with line-oriented waiter output); agent/system replies are
   // authored Markdown and must not get stray hard breaks.
+  const quoted = quoteShown ? message.quote : undefined;
+  const quoteNode = quoted ? (
+    <MessageQuote quote={quoted} onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id) : undefined} />
+  ) : null;
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
@@ -649,7 +659,6 @@ const MessageRowInner = memo(function MessageRowInner({
   // and an opacity transition would keep restyling and painting after each crossing.
   const time = (
     <span
-      data-message-time={isAgentRevisionEligible ? '' : undefined}
       aria-hidden={isWithdrawn || undefined}
       className={clsx(
         'inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted',
@@ -786,10 +795,6 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
-    // Work that took a message from the owner's own topic: running it again says that message again.
-    const retryFailure = message.metadata?.retry_owner_only === true && !capabilities.is_instance_owner
-      ? undefined
-      : onFailureRetry;
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
     const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
     // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
@@ -852,7 +857,7 @@ const MessageRowInner = memo(function MessageRowInner({
               message={message}
               readOnly={readOnly}
               disabled={retryDisabled}
-              onRetry={continuationPending ? undefined : retryFailure}
+              onRetry={continuationPending ? undefined : onFailureRetry}
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
                 while that continuation is pending the notice offers to cancel it instead. */}
@@ -863,12 +868,12 @@ const MessageRowInner = memo(function MessageRowInner({
                 onSettled={onQuotaContinuationSettled}
               />
             )}
-            {retryFailure && !continuationPending && !offersContinueOnVibey(message) && (
+            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}
                 readOnly={readOnly}
                 disabled={retryDisabled}
-                onRetry={retryFailure}
+                onRetry={onFailureRetry}
               />
             )}
             {onResetConversation && (
@@ -904,25 +909,20 @@ const MessageRowInner = memo(function MessageRowInner({
       <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
         {senderHead}
         <div
-          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
+          {seen && <SeenSign live={seen === 'live'} />}
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
             {senderHead ? null : time}
             {isVoiceMessage(message.metadata) && <VoiceMark />}
-            {message.edited === true && (
-              <span
-                data-message-edited=""
-                className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
-              >
-                {t('chat.messageEditedTag')}
-              </span>
-            )}
+            {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
         ) : senderHead ? null : time}
         {message.unsent ? <UnsentMark />
@@ -1086,18 +1086,7 @@ const MessageRowInner = memo(function MessageRowInner({
             {name}
           </span>
         )}
-        {headStamp ? <HeadStamp title={headStampTitle}>{headStamp}</HeadStamp> : null}
-        {message.edited === true && (
-          <span
-            data-message-edited=""
-            className={clsx(
-              'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
-              hasRevisionHead && 'shrink-0',
-            )}
-          >
-            {t('chat.messageEditedTag')}
-          </span>
-        )}
+        {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
       {!isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
@@ -1105,13 +1094,13 @@ const MessageRowInner = memo(function MessageRowInner({
           className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
           {isAgentRevisionEligible && (
             <BubbleRevisionFooter
               messageId={message.id}
               revision={message.revision}
-              showSinceLine={showSinceLine}
               surfaceVisible={surfaceVisible}
               transcriptHydrated={transcriptHydrated}
               transcriptScrollRef={transcriptScrollRef}
@@ -1122,7 +1111,22 @@ const MessageRowInner = memo(function MessageRowInner({
       ) : null}
       {quickRepliesNode}
       {vaultRequestsNode}
-      {time}
+      {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
+      <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
+        {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
+          <RewrittenMark
+            sessionId={message.session_id ?? ''}
+            messageId={message.id}
+            revision={message.revision}
+            news={showSinceLine}
+            title={changedAt}
+            fontSize={messageFontStyle.fontSize}
+            belowButtons={Boolean(quickRepliesNode || vaultRequestsNode)}
+          />
+        )}
+        {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        {time}
+      </div>
     </div>
   );
   if (omitOuterWrapper) return agentInner;

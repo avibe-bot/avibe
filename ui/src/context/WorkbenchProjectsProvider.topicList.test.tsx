@@ -25,7 +25,10 @@ vi.mock('./ApiContext', async () => {
   const actual = await vi.importActual<typeof import('./ApiContext')>('./ApiContext');
   return { ...actual, useApi: () => apiRef.current };
 });
-vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('./ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ToastContext')>()),
+  useToast: () => ({ showToast: vi.fn() }),
+}));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 type Server = ReturnType<typeof topicServer>;
@@ -258,7 +261,7 @@ describe('what the stream says', () => {
     act(server.answer('b001', 60, 'unseen'));
     act(() => server.tell((to) => to.onInboxSessionUpdated?.({
       session_id: 'partner-main', scope_id: null, project_id: null, project_name: null, title: 'Partner', last_activity_at: at(60),
-      last_message_author: 'agent', replied: false, preview_text: 'hello', preview_at: at(60), unread_count: 1, unread: true,
+      last_message_author: 'agent', preview_text: 'hello', preview_at: at(60), unread_count: 1, unread: true,
     })));
     await pass(SETTLED);
     expect(server.asked()).toEqual([]);
