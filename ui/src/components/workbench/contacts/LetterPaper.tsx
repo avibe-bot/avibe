@@ -83,11 +83,11 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
   const writer = called ? (
     <bdi>{called}</bdi>
   ) : (
-    // A long address breaks after its @ or a hyphen before it breaks inside a word.
+    // A long address breaks after its @: what stands behind it, the place the letter came from, is read in one
+    // piece. Only a place longer than the line breaks inside.
     <bdi className="font-mono [overflow-wrap:anywhere]">
       {address.slice(0, atSign + 1)}
-      <wbr />
-      {address.slice(atSign + 1)}
+      <span className="inline-block max-w-full">{address.slice(atSign + 1)}</span>
     </bdi>
   );
   // The sign says only that a fact follows, or that it is a warning: what the fact is, the words say.

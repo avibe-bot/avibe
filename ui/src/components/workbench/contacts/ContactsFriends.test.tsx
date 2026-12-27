@@ -599,9 +599,10 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByText('你另一台 Avibe 上的伙伴 · 我的另一台')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
-    // Stopped own second Avibe: HAS 「不再是好友」 button, removing works, and `find` then returns `found`!
+    // Stopped own second Avibe: HAS 「不再是好友」, with the notice that asks for it (so not behind a ⋯);
+    // removing works, and `find` then returns `found`!
     fireEvent.click(screen.getByRole('button', { name: /旧测试机/ }));
-    openCardMenu();
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
     const removeBtn = screen.getByRole('button', { name: '不再是好友' });
     expect(removeBtn).toBeTruthy();
     await act(async () => {

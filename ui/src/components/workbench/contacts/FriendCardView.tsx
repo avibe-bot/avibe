@@ -175,6 +175,10 @@ export function FriendCardView({
 
   const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
   const canBlockFriend = !isOwnOtherAvibe && Boolean(onBlockFriend);
+  // Where the key changed, the notice asks for 「不再是好友」: there it stands with the notice, at hand, and
+  // not behind ⋯. Everywhere else it is a rare act.
+  const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
+  const removeInMenu = Boolean(onRemoveFriend) && canRemoveFriend && !removeAtNotice;
   const isCopied = copyFeedback.copiedKey === friend.id;
   const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
   const editOpen = editOpenForId === friend.id;
@@ -252,7 +256,7 @@ export function FriendCardView({
           </h2>
           <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
         </div>
-        {(onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+        {removeInMenu || canBlockFriend ? (
           // The rare acts: behind ⋯ at the right end of the head, the menu a chat's head has. Under the head
           // stands only what one does often.
           <Popover
@@ -284,7 +288,7 @@ export function FriendCardView({
               }}
             >
               <div role="group" aria-label={t('contacts.mailFriends.card.moreActions')} className="flex flex-col">
-                {onRemoveFriend && canRemoveFriend ? (
+                {removeInMenu ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -364,7 +368,7 @@ export function FriendCardView({
             </Button>
           </div>
         </div>
-      ) : onOpenAllLetters || onEditFriend ? (
+      ) : onOpenAllLetters || onEditFriend || (isRemoving && removeInMenu) ? (
         <div className="flex flex-wrap items-center gap-2">
           {onOpenAllLetters ? (
             <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
@@ -385,6 +389,12 @@ export function FriendCardView({
               {t('contacts.mailFriends.card.edit')}
             </Button>
           ) : null}
+          {/* The menu has closed behind the tap: what it started says so here, at the row's end. */}
+          {isRemoving && removeInMenu ? (
+            <span role="status" className="px-1 text-xs text-muted">
+              {t('contacts.mailFriends.card.removing')}
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -401,11 +411,23 @@ export function FriendCardView({
       ) : null}
 
       {friend.state === 'stopped' ? (
-        <div
-          role="alert"
-          className="rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-gold-ink shadow-elevation-0"
-        >
-          {t('contacts.mailFriends.card.stoppedNotice')}
+        <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 shadow-elevation-0">
+          <p role="alert" className="text-sm leading-relaxed text-gold-ink">
+            {t('contacts.mailFriends.card.stoppedNotice')}
+          </p>
+          {removeAtNotice ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className={CARD_BUTTON}
+              disabled={busy}
+              onClick={() => void handleRemove()}
+            >
+              <UserMinus aria-hidden="true" />
+              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
