@@ -88,14 +88,6 @@ def _agent_of(conn, sid, name):
     return conn.exec_driver_sql('SELECT id FROM agents WHERE name=? LIMIT 1', (name,)).scalar(), name
 
 
-def runs(conn, call) -> bool:
-    """Whether the Turn is still running that a command of another backend than Vibey speaks in (``speech_route.TURN``)."""
-    from storage import turn_speech
-
-    turn = deliveries.active_turn(conn, call.session_id)
-    return call.response_seq is None and turn is not None and turn['id'] == call.response_id and turn_speech.marked(conn, turn['id'])
-
-
 def _live(conn, turn_id, call):
     from storage import turn_speech
 

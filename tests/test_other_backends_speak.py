@@ -187,3 +187,16 @@ def test_it_is_asked_for_no_slip(chat):
     tid = begin(chat)
     with chat.engine.connect() as conn:
         assert turn_speech.marked(conn, tid) and not turn_speech.facts(conn, tid).get('slip')
+
+
+def test_the_number_given_ahead_is_the_one_its_message_has(chat):
+    from storage import room_numbers
+    from storage.agent_session_rows import reserve_write_lock
+
+    row = {'id': 'msg_ahead', 'session_id': chat.sid, 'platform': 'avibe', 'scope_id': None, 'author': 'user', 'type': 'user', 'created_at': '2026-12-28T00:00:00Z'}
+    with chat.engine.begin() as conn:
+        reserve_write_lock(conn)
+        room_numbers.reserve(conn, chat.sid, row['id'])
+        ahead = room_numbers.number_for(conn, chat.sid, row['id'])
+        room_numbers.record(conn, row)
+        assert ahead and row['number'] == ahead

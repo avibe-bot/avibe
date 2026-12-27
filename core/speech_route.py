@@ -157,8 +157,8 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
         prepared = prepare_reply_media(text) if token == TURN or token in _shells else None
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            binding = (call.response_id, call) if token == TURN and speech.runs(conn, call) else live_shell(token)
-            if binding and binding[1] == call:
+            # ``say`` asks itself whether the Turn still runs; a command of Vibey has to be running too.
+            if token == TURN or ((binding := live_shell(token)) and binding[1] == call):
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
