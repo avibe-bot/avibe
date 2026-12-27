@@ -1,0 +1,39 @@
+name: What he sees of an answer, on either road
+
+# Runs only on this branch: one made-up home, an ordinary Session that answers with its final message and one that answers with vibe send.
+on:
+  push:
+    branches: [check/everyone-speaks]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  seen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          AVIBE_PACKAGE_CONTRACT_VERSION: 3.0.99rc1
+          SETUPTOOLS_SCM_PRETEND_VERSION: 3.0.99rc1
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: 3.0.99rc1
+        run: |
+          gh run download 52068160549 --repo "$GITHUB_REPOSITORY" --name ui-dist-linux --dir ui/dist
+          uv venv --python 3.12 "$RUNNER_TEMP/build"
+          uv pip install --python "$RUNNER_TEMP/build/bin/python" build
+          "$RUNNER_TEMP/build/bin/python" scripts/prepare_local_show_runtime_manifest.py
+          "$RUNNER_TEMP/build/bin/python" -m build --wheel
+          uv venv --python 3.12 "$RUNNER_TEMP/new"
+          uv pip install --python "$RUNNER_TEMP/new/bin/python" dist/*.whl
+          "$RUNNER_TEMP/new/bin/python" way-back/seen.py "$RUNNER_TEMP/new" "$RUNNER_TEMP/new" "$RUNNER_TEMP/work" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
