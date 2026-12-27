@@ -41,7 +41,10 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
     };
   }
   if (view === 'quiet' || view === 'strangers') {
-    return { tab: view === 'quiet' ? 'junk' : 'strangers', card: get('sender'), bot: null, open: null };
+    // It named a sender without a card by one of his letters. A card's id is a UUID, a letter's is not.
+    const sender = get('sender');
+    const card = sender?.includes('-') ? sender : null;
+    return { tab: view === 'quiet' ? 'junk' : 'strangers', card, bot: null, ...(sender && !card ? { like: sender } : {}), open: null };
   }
   if (stranger) return { tab: 'strangers', card: null, bot: null, open: { box: 'strangers', id: stranger } };
   if (junk) return { tab: 'junk', card: null, bot: null, open: { box: 'junk', id: junk } };
