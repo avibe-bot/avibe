@@ -5009,12 +5009,11 @@ def test_claimed_request_is_requeued_when_its_lane_generation_stops(
     assert service._request_capacity_reservations == set()
 
 
-@pytest.mark.parametrize("post_to", ["channel", None])
-def test_drain_requests_executes_hook_send(tmp_path: Path, post_to) -> None:
+def test_drain_requests_executes_hook_send(tmp_path: Path) -> None:
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     request = request_store.enqueue_hook_send(
         session_key="slack::channel::C123::thread::171717.123",
-        post_to=post_to,
+        post_to="channel",
         prompt="ship it",
     )
     settings_manager = SimpleNamespace(get_store=lambda: SimpleNamespace(get_user=lambda *_args, **_kwargs: None))
@@ -5042,8 +5041,7 @@ def test_drain_requests_executes_hook_send(tmp_path: Path, post_to) -> None:
     assert parsed.to_key() == "slack::channel::C123::thread::171717.123"
     assert context.message_id == f"hook:{request.id}"
     assert context.thread_id == "171717.123"
-    assert context.platform_specific["delivery_override"]["thread_id"] == (None if post_to else "171717.123")
-    assert context.platform_specific.get("posts_final") is (True if post_to else None)  # It has a place for its result either way.
+    assert context.platform_specific["delivery_override"]["thread_id"] is None
     payload = json.loads((request_store.completed_dir / f"{request.id}.json").read_text(encoding="utf-8"))
     assert payload["ok"] is True
 

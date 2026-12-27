@@ -168,12 +168,12 @@ def test_an_idle_bot_starts_on_the_users_message_at_once(isolated_state, bot_eve
     assert here == session_id or not _transcript(engine, session_id)
     # bots.md D13: the Bot the user just wrote to moves up, and every open list is told to read the order again.
     assert _bot_order() == ["main", "cso", "pm"]
-    assert bot_events == [{"handle": "cso"}]
+    assert bot_events == [{"handle": "cso", "order_only": True}]
 
     bot_events.clear()
     _send("ses_pm", "排一下下周的需求")
     assert _bot_order() == ["main", "pm", "cso"]
-    assert bot_events == [{"handle": "pm"}]
+    assert bot_events == [{"handle": "pm", "order_only": True}]
 
 
 @pytest.mark.parametrize(
@@ -205,7 +205,7 @@ def test_a_working_bot_takes_the_users_message_into_its_turn(  # noqa: F811
     if delivered:
         assert response.status_code == 201
         assert "先停一下，换成看 avault" in _transcript(engine, here)
-        assert bot_events == [{"handle": "cso"}]
+        assert bot_events == [{"handle": "cso", "order_only": True}]
     else:
         # Refused: it waits for the Turn to end, and nothing claims it arrived, the Bot's place included (D13).
         assert bot_events == []
