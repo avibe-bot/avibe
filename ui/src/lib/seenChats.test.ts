@@ -13,7 +13,8 @@ const its = (second: number, type = 'result') => (
   { id: `its${second}`, session_id: 'chat', author: 'agent', type, source: 'agent', created_at: at(second), content: {}, metadata: {} } as WorkbenchMessage
 );
 const stands = (chat = 'chat') => renderHook(() => useSeenChat(chat)).result.current;
-const emoji = { reactions: [{ emoji: '👍', by: 'agent' as const }] };
+const emoji = { reactions: [{ emoji: '👍', by: 'agent' as const }], reactions_count: 1 };
+const back = { reactions: [], reactions_count: 2 };
 
 describe('the chats whose eyes stand', () => {
   afterEach(() => {
@@ -32,10 +33,14 @@ describe('the chats whose eyes stand', () => {
     ['put back by a Stop and read anew', [his(1, { seen_over: true }), his(3)], true],
     ['read anew, and the end of the Turn before comes late', [his(3), his(1, { seen_over: true })], true],
     ['read anew, and an older copy comes late', [his(3), his(1), its(2)], true],
-    ['read anew, and an emoji on the message before comes late', [his(3), his(1, emoji)], true],
+    ['read anew, and an emoji on the message before comes late', [his(3), his(1, { id: 'before', ...emoji })], true],
+    ['read anew, and then given an emoji for the time before', [his(3), his(1, emoji)], false],
+    ['at work on it, with what it thinks and does shown', [his(1), its(2, 'assistant'), its(3, 'tool_call')], true],
     ['given an emoji', [his(1), his(1, emoji)], false],
-    ['given an emoji that was taken back', [his(1), his(1, emoji), his(1)], true],
-    ['answered, and an emoji taken back after that', [his(1), its(2), his(1, emoji), his(1)], false],
+    ['given an emoji, and an older copy comes late', [his(1), his(1, emoji), his(1)], false],
+    ['given an emoji, and a copy of the message before comes late', [his(1, { id: 'before' }), his(2), his(2, emoji), his(1, { id: 'before' })], false],
+    ['given an emoji that was taken back', [his(1), his(1, emoji), his(1, back)], true],
+    ['answered, and an emoji taken back after that', [his(1), its(2), his(1, emoji), his(1, back)], false],
   ])('%s', (_, events, standing) => {
     for (const event of events) seenChats.hear(event);
     expect(stands()).toBe(standing);

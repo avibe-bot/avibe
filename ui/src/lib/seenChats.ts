@@ -4,12 +4,16 @@
 import { useSyncExternalStore } from 'react';
 
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { isTranscriptMessage } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
 import { getLocalSnapshotEpoch, registerLocalSnapshotClearHook } from './localSnapshots';
+import { inPlaceOf } from './messageRevision';
 import { timestampOrderTimeMs } from './transcriptOrder';
 
 /** Chat -> when the message with the eyes went out. */
 const standing = new Map<string, string>();
+/** Chat -> the last message an event showed the eyes on, by the later of its copies, as in the transcript. */
+const pointed = new Map<string, WorkbenchMessage>();
 /** Chat -> through when nothing stands any more: an answer, or the end of a Turn. An older copy does not bring it back. */
 const closed = new Map<string, number>();
 /** Chat -> when an event last spoke of it, by this device's clock. A read that was asked for before that is older. */
@@ -27,8 +31,8 @@ const put = (chat: string, at: string | null) => {
   changed();
 };
 
-/** What of a transcript has a face: the words that take the eyes in. */
-export const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'agentNotice'].includes(chatRowKind(message).kind);
+/** What of a transcript has a face: the words that take the eyes in. What the partner thinks and does on the way has none. */
+export const hasFace = (message: WorkbenchMessage) => isTranscriptMessage(message) && ['agent', 'boundary', 'agentNotice'].includes(chatRowKind(message).kind);
 
 export const seenChats = {
   /** The whole map of a read whose request went out at `asked`. */
@@ -47,14 +51,17 @@ export const seenChats = {
     const chat = message.session_id;
     if (!chat) return;
     if (message.author === 'user') {
-      const at = message.seen_at;
-      if (!at) return;
+      if (!message.seen_at) return;
       heard.set(chat, Date.now());
+      if (message.seen_over) closed.set(chat, Math.max(timestampOrderTimeMs(message.seen_at), closed.get(chat) ?? 0));
+      const held = pointed.get(chat);
+      const row = held?.id === message.id ? inPlaceOf(held, message) : message;
+      const at = row.seen_at ?? message.seen_at;
       const time = timestampOrderTimeMs(at);
-      if (message.seen_over) closed.set(chat, Math.max(time, closed.get(chat) ?? 0));
-      // A copy from before the eyes went on says nothing about where they are.
-      if (time < timestampOrderTimeMs(standing.get(chat) ?? at)) return;
-      put(chat, (closed.get(chat) ?? 0) < time && !message.reactions?.some((each) => each.by === 'agent') ? at : null);
+      // Of two messages the one that went out later has the eyes.
+      if ([held?.seen_at, standing.get(chat)].some((had) => had && timestampOrderTimeMs(had) > time)) return;
+      pointed.set(chat, row);
+      put(chat, (closed.get(chat) ?? 0) < time && !row.reactions?.some((each) => each.by === 'agent') ? at : null);
     } else if (hasFace(message)) {
       heard.set(chat, Date.now());
       const time = timestampOrderTimeMs(message.created_at);
@@ -66,6 +73,7 @@ export const seenChats = {
   clear() {
     newest = 0;
     taken = new WeakSet();
+    pointed.clear();
     closed.clear();
     heard.clear();
     if (!standing.size) return;
