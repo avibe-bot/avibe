@@ -205,9 +205,17 @@ def engine_operation(function):
             self._gate_known_withdrawal()
         if function.__name__ == "oauth_status" and flow is not None and flow.state in {"success", "failed", "cancelled"}:
             return flow.snapshot()  # withdrawal may have settled it during recovery
-        if function.__name__ in _ENGINE_OPERATION_WAITS_FOR_ORDERS and gate.reason == "engine_updating":
+        continuation = getattr(flow, "lease", None)
+        inherited = _CURRENT.get()
+        held = continuation or (inherited[1] if inherited and inherited[0] is gate else None)
+        already_leased = held is not None and held.active and held in gate.leases
+        if (
+            function.__name__ in _ENGINE_OPERATION_WAITS_FOR_ORDERS
+            and gate.reason == "engine_updating"
+            and not already_leased
+        ):
             await gate.wait_until_open(ENGINE_OPERATION_ORDERS_WAIT_SECONDS)
-        lease, owned = gate.acquire(getattr(flow, "lease", None))
+        lease, owned = gate.acquire(continuation)
         task = asyncio.current_task()
         already_present = task in lease.tasks
         lease.tasks.add(task)
