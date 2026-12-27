@@ -115,11 +115,12 @@ export function useArchivedSessionRestore({
   );
 
   const hint = readArchivedRouteHint(locationState, sessionId);
+  const liveRestorable = session?.id === sessionId && session.restorable === true;
   const active = state && state.sessionId === sessionId ? state : null;
   const projectArchived =
     active && active.projectArchived !== null
       ? active.projectArchived
-      : hint?.code === 'project_archived' || session?.project_archived === true;
+      : session?.project_archived === true || (!liveRestorable && hint?.code === 'project_archived');
   const archiveUnfinished =
     active?.archiveUnfinished === true ||
     (hint?.code === 'archive_unfinished' && active?.unfinishedCleared !== true);

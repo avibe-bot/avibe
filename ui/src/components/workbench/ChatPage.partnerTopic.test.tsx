@@ -64,6 +64,7 @@ const mocks = vi.hoisted(() => ({
   events: null as null | {
     onConnected: () => void;
     onBotsChanged: (data: { handle?: string }) => void;
+    onProjectsChanged?: () => void;
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
     onQueueUpdated: (data: { session_id: string }) => void;
@@ -754,9 +755,10 @@ describe('a topic with a partner', () => {
 
   it('offers Bring back first in an ended topic menu and restores without sending a message', async () => {
     const activeTopic = { ...topic, title: 'Audit', status: 'active' as const, restorable: true };
-    mocks.api.restoreSession.mockResolvedValue(activeTopic);
+    mocks.api.restoreSession.mockResolvedValue({ session: activeTopic });
     mount({ ...topic, status: 'archived', restorable: true }, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
+    expect(screen.getByText('archived.title')).toBeTruthy();
 
     openMenu();
     const entries = [...screen.getByText('chat.find.menuAction').closest('[role="group"]')!.querySelectorAll('button')];
@@ -766,8 +768,65 @@ describe('a topic with a partner', () => {
     await act(async () => { fireEvent.click(entries[0]); });
     expect(mocks.api.restoreSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
     expect(mocks.apiFetch).not.toHaveBeenCalledWith(`/api/sessions/${TOPIC}/messages`, expect.anything());
+    await waitFor(() => expect(screen.queryByText('archived.title')).toBeNull());
     openMenu();
     expect(screen.queryByText('chat.archived.restore')).toBeNull();
+  });
+
+  it('clears the archived-Project bar on projects.changed when an open topic becomes restorable again', async () => {
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(screen.getByText('chat.archived.projectArchivedUnnamed')).toBeTruthy();
+    expect(mocks.composer).toBeNull();
+
+    mocks.api.getSession.mockResolvedValue({
+      ...topic,
+      title: 'Audit',
+      status: 'archived',
+      restorable: true,
+      project_id: 'p1',
+    });
+    act(() => mocks.events!.onProjectsChanged?.());
+    await waitFor(() => expect(screen.queryByText('chat.archived.projectArchivedUnnamed')).toBeNull());
+    expect(mocks.composer).not.toBeNull();
+    openMenu();
+    expect(screen.getByText('chat.archived.restore')).toBeTruthy();
+  });
+
+  it('re-reads the topic row when bots.changed arrives while initial bootstrap is still in flight', async () => {
+    let resolveBootstrap!: (value: unknown) => void;
+    mocks.api.getSessionBootstrap.mockReturnValue(new Promise((resolve) => { resolveBootstrap = resolve; }));
+    mocks.api.getSession.mockResolvedValue({ ...topic, title: 'Audit', status: 'active', model: 'new-model' });
+    render(
+      <MemoryRouter initialEntries={[`/chat/${TOPIC}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(mocks.events).not.toBeNull());
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso' }));
+    expect(mocks.api.getSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveBootstrap({
+        session: { ...topic, title: 'Audit', status: 'active', model: 'old-model', metadata: {} },
+        capabilities: { can_chat: true },
+        agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' }],
+        default_agent_name: 'vibey',
+        config: { ui: {} },
+        messages: [message('m1', TOPIC, { text: 'I looked.' })],
+        next_after_id: null,
+        next_before_id: null,
+        turn_state: state('idle'),
+        queued: [],
+        draft: { text: '', updated_at: null },
+      });
+    });
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledWith(TOPIC, expect.objectContaining({ cache: false })));
   });
 
   it('does not blame an archived Project on a non-restorable topic unless project_archived is true', async () => {

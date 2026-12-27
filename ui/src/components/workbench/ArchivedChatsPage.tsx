@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -71,6 +71,7 @@ function mergeArchivedRows(existing: ArchivedChatRow[], incoming: ArchivedChatRo
  */
 export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
+  const idPrefix = useId();
   const api = useApi();
   const { botForHandle, displayName, listed: botsListed } = useBots();
   const toast = useContext(ToastContext);
@@ -85,6 +86,8 @@ export function ArchivedChatsPage() {
   const [loadMoreError, setLoadMoreError] = useState(false);
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
   const restoringIdsRef = useRef(new Set<string>());
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const pendingFocusRef = useRef<{ nextId: string | null } | null>(null);
 
   const generationRef = useRef(0);
   const loadMoreGenRef = useRef(0);
@@ -353,7 +356,10 @@ export function ArchivedChatsPage() {
         restoredAtSeqRef.current.set(row.id, readSeqRef.current);
         setRows((prev) => {
           if (!prev) return prev;
+          const idx = prev.findIndex((item) => item.id === row.id);
           const next = prev.filter((item) => item.id !== row.id);
+          const nextId = idx >= 0 ? (next[idx]?.id ?? next[idx - 1]?.id ?? null) : null;
+          pendingFocusRef.current = { nextId };
           loadedCountRef.current = next.length;
           rememberArchivedLoadedCount(next.length);
           return next;
@@ -362,6 +368,13 @@ export function ArchivedChatsPage() {
         const code = (err as { code?: unknown } | null | undefined)?.code;
         const status = (err as { status?: unknown } | null | undefined)?.status;
         const projectName = row.project_name?.trim() || null;
+        const terminalRefusal =
+          code === 'project_archived'
+          || code === 'not_found'
+          || code === 'forbidden'
+          || code === 'not_chat'
+          || code === 'reserved_session'
+          || status === 404;
         const message =
           code === 'project_archived'
             ? projectName
@@ -375,13 +388,32 @@ export function ArchivedChatsPage() {
                   ? t('chat.archived.notFound')
                   : t('chat.archived.restoreFailed');
         toast?.showToast(message, 'error');
+        if (terminalRefusal) reloadPages(loadedCountRef.current);
       } finally {
         restoringIdsRef.current.delete(row.id);
         setRestoringIds(new Set(restoringIdsRef.current));
       }
     },
-    [api, t, toast],
+    [api, reloadPages, t, toast],
   );
+
+  // Move keyboard focus smoothly after a user-initiated row restore unmounts its
+  // button: focus the next row's link, or the page heading when the list empties.
+  useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    pendingFocusRef.current = null;
+    if (target.nextId) {
+      const nextLink = [...document.querySelectorAll<HTMLElement>('[data-archived-row]')].find(
+        (el) => el.dataset.archivedRow === target.nextId,
+      );
+      if (nextLink) {
+        nextLink.focus();
+        return;
+      }
+    }
+    headingRef.current?.focus();
+  }, [rows]);
 
   const listRows = rows ?? [];
   const showSkeleton = loading && listRows.length === 0;
@@ -401,7 +433,7 @@ export function ArchivedChatsPage() {
         >
           <ChevronLeft className="size-[18px]" />
         </button>
-        <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
+        <h2 ref={headingRef} tabIndex={-1} className="min-w-0 truncate text-sm font-semibold text-foreground outline-none">
           {t('archived.title')}
         </h2>
       </div>
@@ -451,6 +483,8 @@ export function ArchivedChatsPage() {
             );
             const restoring = restoringIds.has(row.id);
             const canRestore = row.restorable === true;
+            const titleId = `${idPrefix}-title-${row.id}`;
+            const restoreId = `${idPrefix}-restore-${row.id}`;
             return (
               <div
                 key={row.id}
@@ -471,7 +505,7 @@ export function ArchivedChatsPage() {
                   ) : null}
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex items-center gap-2">
-                      <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+                      <span id={titleId} className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
                         {displayTitle}
                       </span>
                       <span className="shrink-0 text-scope-meta leading-4 text-muted">
@@ -487,10 +521,12 @@ export function ArchivedChatsPage() {
                 </Link>
                 {canRestore ? (
                   <Button
+                    id={restoreId}
                     type="button"
                     variant="outline"
                     size="xs"
                     data-archived-restore={row.id}
+                    aria-labelledby={`${restoreId} ${titleId}`}
                     disabled={restoring}
                     onClick={() => void handleRestoreRow(row)}
                     className="mr-2 shrink-0"

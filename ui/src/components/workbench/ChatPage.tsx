@@ -455,6 +455,7 @@ export const ChatPage: React.FC = () => {
   // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
   // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
   const partnerTopic = session?.visibility === 'topic';
+  const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
@@ -2621,7 +2622,12 @@ export const ChatPage: React.FC = () => {
       // answers with: opening this chat again is not a reason to show the route the
       // user has already clicked past. ``installServerSession`` re-applies it.
       const bootstrapRow = bootstrap.session;
-      const overtaken = Boolean(bootstrapRow?.person_id && toldOfOthersRef.current.has(bootstrapRow.person_id));
+      const overtaken = Boolean(
+        bootstrapRow?.person_id && (
+          toldOfOthersRef.current.has(bootstrapRow.person_id)
+          || (isBotSessionId(bootstrapRow.person_id) && toldOfOthersRef.current.has('*'))
+        ),
+      );
       if (overtaken) turnEpochRef.current += 1;
       const rowFromSnapshot = rowFromSnapshotRef.current;
       rowFromSnapshotRef.current = false;
@@ -2749,6 +2755,8 @@ export const ChatPage: React.FC = () => {
         setWorking(false);
       }
       if (overtaken) {
+        sessionRowRefreshGateRef.current.invalidate();
+        void refreshSessionRow();
         void syncTurnState({ quiet: true });
         void refreshQueue();
       }
@@ -3231,11 +3239,22 @@ export const ChatPage: React.FC = () => {
         if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;
         const personId = personIdRef.current;
-        if (!personId || !isBotSessionId(personId)) return;
+        if (!personId || !isBotSessionId(personId)) {
+          toldOfOthersRef.current.add(handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : '*');
+          return;
+        }
         if (handle && personId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
         sessionRowRefreshGateRef.current.invalidate();
         void workbenchEventsCallbacksRef.current.refreshSessionRow();
         void workbenchEventsCallbacksRef.current.reconcile();
+      },
+      onProjectsChanged: () => {
+        const currentSessionId = sessionIdRef.current;
+        if (!currentSessionId) return;
+        if (offlineSessionIdRef.current === currentSessionId) return;
+        if (!archivedPartnerTopicRef.current) return;
+        sessionRowRefreshGateRef.current.invalidate();
+        void workbenchEventsCallbacksRef.current.refreshSessionRow();
       },
       onAuthorizationChanged: (data) => {
         const currentSessionId = sessionIdRef.current;
