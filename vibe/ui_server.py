@@ -3062,7 +3062,7 @@ def enforce_remote_access_cookie():
         return None
     if markdown_show_request:
         return _show_page_markdown_error_response("authentication_required", 401)
-    if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
+    if _wants_page(request._request):
         target = request.full_path if request.query_string else request.path
         return redirect(f"/auth/login?{urlencode({'next': _safe_remote_redirect_target(target)})}")
     return _browser_compatible_guard_refusal("error", "remote_access_login_required", status=401)
@@ -3682,8 +3682,17 @@ def compress_materialized_api_response(response: Response) -> Response:
     return _compress_materialized_api_response(response)
 
 
+def _page_response_policy(conn, response):
+    if getattr(conn.state, 'varies_page', False):
+        if not _answer_is_never_stored(response):
+            response.headers['Cache-Control'] = 'private, no-store'
+        for header in ('Accept', 'Sec-Fetch-Dest', 'Sec-Fetch-Mode'):
+            response.headers['Vary'] = _append_vary_header(response.headers.get('Vary'), header)
+
+
 @app.after_request
 async def add_public_show_representation_vary(response: Response) -> Response:
+    _page_response_policy(request._request, response)
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -4174,13 +4183,11 @@ def _is_retired_setup_document(conn, config, name) -> bool:
         or "/__show/" in path
     ):
         return False
-    accept = conn.headers.get("accept", "").lower()
-    if "text/html" not in accept and not (path == "/" and accept in {"", "*/*"}):
+    page = _wants_page(conn)
+    if not page and not (path == '/' and conn.headers.get('accept', '') in {'', '*/*'}):
         return False
-    # A declared custom origin selects presentation only, never a principal.
-    # Unlike the legacy private-IP root fallback, a wildcard Accept is not
-    # enough for a machine client to receive this document.
-    if ('text/html' in accept and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
+    # Custom origins, unlike private IPs, require a top-level document; no iframe or bare wildcard.
+    if (page and conn.headers.get('sec-fetch-mode', 'navigate') == 'navigate'
             and conn.headers.get('sec-fetch-dest', 'document') == 'document'):
         if _websocket_has_forwarded_metadata(conn):
             identity = _websocket_trusted_forwarded_origin_identity(conn)
@@ -4307,6 +4314,7 @@ class _SetupNetworkMiddleware:
                 code = "remote_access_config_unavailable" if config is None else "remote_access_host_mismatch"
                 response = JSONResponse({"ok": False, "error": code}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
+        _page_response_policy(conn, response)
         await response(scope, receive, send)
 
 
@@ -17858,14 +17866,26 @@ def _show_page_accept_quality(accept: str, target: str) -> float:
     return best_quality
 
 
-def _show_page_accepts_html() -> bool:
-    """Choose HTML only when it is preferred and explicitly acceptable."""
-    accept = request.headers.get("Accept", "").strip()
-    if not accept:
+def _wants_page(conn: HTTPConnection, *, form_post: bool = False) -> bool:
+    """Negotiate a representation, never identity, access or session renewal."""
+    method = conn.scope['method']
+    if method not in {'GET', 'HEAD'} and not (form_post and method == 'POST'):
         return False
-    html_quality = _show_page_accept_quality(accept, "text/html")
-    json_quality = _show_page_accept_quality(accept, "application/json")
-    return html_quality > 0.0 and html_quality > json_quality
+    conn.state.varies_page = True
+    accept = ','.join(conn.headers.getlist('accept')).strip()
+    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
+    quality = _show_page_accept_quality(accept, 'text/html')
+    if 'text/html' in media or 'application/xhtml+xml' in media:
+        if 'application/xhtml+xml' in media and 'text/html' not in media:
+            quality = _show_page_accept_quality(accept, 'application/xhtml+xml')
+        return (quality > 0 and not _show_page_accepts_markdown_value(accept)
+                and ('application/json' not in media or quality > _show_page_accept_quality(accept, 'application/json')))
+    if accept and (media != {'*/*'} or not quality):
+        return False
+    dest = conn.headers.get('sec-fetch-dest', '').strip().lower()
+    if dest:
+        return dest in {'document', 'iframe'}
+    return conn.headers.get('sec-fetch-mode', '').strip().lower() == 'navigate'
 
 
 def _show_page_accepts_markdown_value(accept: str) -> bool:
@@ -17997,13 +18017,7 @@ def _show_page_not_found_html_response():
 
 
 def _show_page_not_found_response():
-    accept = request.headers.get("Accept", "").strip()
-    wildcard = not accept or (
-        all(item.partition(";")[0].strip() == "*/*" for item in accept.split(","))
-        and _show_page_accept_quality(accept, "text/html") > 0
-    )
-    navigation = request.headers.get("Sec-Fetch-Dest") in {"document", "iframe"} or request.headers.get("Sec-Fetch-Mode") == "navigate"
-    if request.method in {"GET", "HEAD"} and (_show_page_accepts_html() or (wildcard and navigation)):
+    if _wants_page(request._request):
         response = _show_page_not_found_html_response()
     else:
         response = _show_page_file_not_found_response()
@@ -18052,10 +18066,7 @@ def _show_page_access_denied_html_response(*, include_back_link: bool = True):
 
 
 def _show_page_access_denied_response(*, include_back_link: bool = True):
-    if (
-        request.method in {"GET", "HEAD"}
-        and _show_page_accepts_html()
-    ):
+    if _wants_page(request._request):
         return _show_page_access_denied_html_response(include_back_link=include_back_link)
     response = jsonify({"error": "show_access_forbidden"})
     response.status_code = 403
@@ -18126,16 +18137,11 @@ def _is_show_page_spa_route_request(asset_path: str, starlette_request: FastAPIR
     relative = _decode_show_page_asset_path(asset_path)
     if relative in {"", "index.html"}:
         return True
-    accept = starlette_request.headers.get("accept", "")
-    if "text/html" not in accept.lower():
-        if not _show_page_accepts_markdown_value(accept):
-            return False
-        if _is_show_page_non_document_path(relative):
-            return False
-    segments = [segment for segment in relative.split("/") if segment]
-    if not segments or segments[0] in {"api", "__show"}:
-        return False
-    return True
+    accept = starlette_request.headers.get('accept', '')
+    if _is_show_page_non_document_path(relative):
+        # Keep the existing explicit-HTML behavior for asset URLs, not a new metadata fallback.
+        return relative.strip('/').partition('/')[0] not in {'api', '__show'} and 'text/html' in accept.lower()
+    return _show_page_accepts_markdown_value(accept) or _wants_page(starlette_request)
 
 
 def _is_public_show_page_document_candidate(
@@ -19765,15 +19771,13 @@ async def _show_page_runtime_response(
         return path
 
     forwarded_headers = _show_runtime_forwarded_headers(starlette_request.headers)
-    history_route_candidate = (
-        not _is_show_page_entry_asset(asset_path)
-        and not _is_show_page_non_document_path(asset_path)
-        and _is_show_page_spa_route_request(asset_path, starlette_request)
-    )
-    served_entry_fallback = history_route_candidate and not _show_page_runtime_asset_exists(
-        session_id,
-        asset_path,
-    )
+    # Files retain their own cache policy. Only history fallback depends on document negotiation.
+    history_path = (starlette_request.method in {'GET', 'HEAD'} and not _is_show_page_entry_asset(asset_path)
+                    and not _is_show_page_non_document_path(asset_path))
+    if history_path and await asyncio.to_thread(_show_page_runtime_asset_exists, session_id, asset_path):
+        history_path = False
+        starlette_request.state.varies_page = False
+    served_entry_fallback = history_path and _is_show_page_spa_route_request(asset_path, starlette_request)
     runtime_path = runtime_app_path("" if served_entry_fallback else asset_path)
     context = ShowRuntimeContext.SHARED if external_prefix else ShowRuntimeContext.PRIVATE
     envelope = ShowRuntimeProtocolEnvelope(context)
@@ -20820,7 +20824,7 @@ def _show_identity_error_response(error: str, status: int):
 
 def _show_identity_not_found_response():
     """Hide whether a share exists when identity admission is denied."""
-    if _show_page_accepts_html():
+    if _wants_page(request._request, form_post=True):
         return _show_page_not_found_html_response()
     response = jsonify({"error": "not_found"})
     response.status_code = 404
@@ -21278,7 +21282,7 @@ async def serve_public_show_page(share_id, asset_path):
                     authenticated_context is not None
                     and admission_navigation_method
                     and is_spa_navigation
-                    and (_show_page_accepts_html() or markdown_requested)
+                    and (markdown_requested or _wants_page(request._request))
                 ):
                     if not _show_limited_viewer_is_allowed(
                         authenticated_context,
