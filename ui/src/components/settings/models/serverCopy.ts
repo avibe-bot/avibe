@@ -43,6 +43,45 @@ export const serverText = (
   return typeof generic === 'string' && generic ? generic : null;
 };
 
+/** A local credential that could not be sealed keeps its own sentence, never
+ * "Model Hub is unavailable". One-time approval and desktop-session refusals
+ * keep the sentences and authorisation action they already have. */
+export const avaultAuthorizationFailure = (detail: string | null | undefined): boolean =>
+  detail === 'modelHub.errors.avault_authorization_required';
+
+const CREDENTIAL_STORAGE_COPY: Readonly<Record<string, TranslationKey>> = {
+  'modelHub.errors.credential_storage_keychain': 'modelHub.errors.credential_storage_keychain',
+  'modelHub.errors.credential_storage_unavailable': 'modelHub.errors.credential_storage_unavailable',
+  'modelHub.errors.avault_authorization_required': 'errors.avault_authorization_required',
+  'modelHub.errors.outside_gui_session': 'errors.outside_gui_session',
+  'modelHub.errors.stale_login_session': 'errors.stale_login_session',
+};
+
+export const credentialStorageFailureKey = (detail: string | null | undefined): TranslationKey | null =>
+  CREDENTIAL_STORAGE_COPY[detail ?? ''] ?? null;
+
+const CREDENTIAL_STORAGE_CODES = new Set([
+  'credential_storage_unavailable',
+  'avault_authorization_required',
+  'outside_gui_session',
+  'stale_login_session',
+]);
+
+const CREDENTIAL_STORAGE_DETAILS = new Set(Object.keys(CREDENTIAL_STORAGE_COPY));
+
+/** This server answer proves the write was refused before anything persisted:
+ * retrying is safe and the draft is editable again. */
+export const settledCredentialStorageFailure = (
+  failure: { code?: string; detail?: string; serverNamed?: boolean } | null,
+): boolean => {
+  if (!failure?.serverNamed) return false;
+  const code = failure.code?.startsWith('modelHub.errors.')
+    ? failure.code.slice('modelHub.errors.'.length)
+    : failure.code;
+  return CREDENTIAL_STORAGE_CODES.has(code ?? '')
+    || CREDENTIAL_STORAGE_DETAILS.has(failure.detail ?? '');
+};
+
 /**
  * Which journey a terminal OAuth failure belongs to. Required, not optional: the
  * SAME server code means two different things to the user depending on it, and a

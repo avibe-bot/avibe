@@ -511,6 +511,28 @@ describe('AddSourceDialog — the one write it owns', () => {
     expect((within(body()).getByLabelText('API key') as HTMLInputElement).value).toBe('sk-live-1');
   });
 
+  it('shows the credential storage sentence instead of Model Hub unavailable at 503', async () => {
+    vi.spyOn(modelsApi, 'createApiKeySource').mockRejectedValue(
+      new ApiCallError(
+        'credential_storage_unavailable',
+        'modelHub.errors.credential_storage_keychain',
+        true, [], [], [], 503,
+      ),
+    );
+    renderDialog();
+    const user = userEvent.setup();
+    await fill(user);
+
+    await user.click(primary());
+
+    expect(await screen.findByText(
+      "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. "
+      + 'On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.',
+    )).toBeTruthy();
+    expect(screen.queryByText('Model Hub is not responding — try again')).toBeNull();
+    expect((within(body()).getByLabelText('API key') as HTMLInputElement).value).toBe('sk-live-1');
+  });
+
   it('keeps the entries when the server refuses, and sends again on retry', async () => {
     const create = vi.spyOn(modelsApi, 'createApiKeySource')
       .mockRejectedValueOnce(new ApiCallError('source_invalid', 'bad key', true, [], [], [], 400))
