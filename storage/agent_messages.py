@@ -25,7 +25,8 @@ def speech_stamp(conn: Connection, sender: str, number: int) -> None:
     if token == TURN:
         from storage import turn_speech
 
-        if turn := turn_speech.of_a_shell(conn, sender):
+        turn, confirmed = turn_speech.of_a_shell(conn, sender)
+        if confirmed:
             conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE number=? AND sender_session_id=? AND room_message_id IS NULL',
                                  (turn, number, sender))
     elif binding := live_shell(token):

@@ -48,32 +48,32 @@ def live_shell(token):
     return None
 
 
-def _of_the_turn(conn, sid, key) -> CallInstance | None:
-    """The Turn a command of another backend speaks in; asked again with the same key, the one it has spoken in."""
-    from storage import turn_speech
-
-    turn = (conn.exec_driver_sql('SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
-            or turn_speech.of_a_shell(conn, sid))
-    return CallInstance(sid, turn, None, key) if turn else None
-
-
 def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
-    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one."""
+    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one.
+
+    One of another backend speaks in the Turn its Session has running; asked again with the same key, in the one it has spoken
+    in. Its first command can be quicker than the record of the start, so it waits a moment for that, and for no other Turn.
+    """
     if token != TURN:
         return token, _identity(token) if token else None
     if not (sid and key):
         return None, None
-    from storage.message_deliveries import active_turn
+    from storage import turn_speech
 
-    until = time.monotonic() + _START_CONFIRMED_WITHIN
+    until, waits_for = time.monotonic() + _START_CONFIRMED_WITHIN, None
     while True:
         with engine.connect() as conn:
-            if call := _of_the_turn(conn, sid, key):
-                return TURN, call
-            turn = active_turn(conn, sid)
-        if not turn or turn['state'] == 'active' or time.monotonic() > until:
+            spoke_in = conn.exec_driver_sql(
+                'SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
+            turn, confirmed = (spoke_in, True) if spoke_in else turn_speech.of_a_shell(conn, sid)
+        if not turn or turn != (waits_for or turn):
             return None, None
-        time.sleep(0.1)  # Its first command can be quicker than the word that it has begun.
+        if confirmed:
+            return TURN, CallInstance(sid, turn, None, key)
+        if time.monotonic() > until:
+            return None, None
+        waits_for = turn
+        time.sleep(0.1)
 
 
 def _identity(token: str) -> CallInstance | None:
