@@ -20,7 +20,7 @@ import {
   PartnerCardView,
   QuietBoxView,
   QuietLetterView,
-  resolveContactsHeaderStateWithFriends,
+  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
   SentRequestCardView,
@@ -365,13 +365,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
   const outsideFriends = buildFriendAndSentRows(friends, sent, t, NOW, resolveBotName);
   const blocked = buildBlockedRows(buildBlockedEntries(en), t);
-  const headerState = resolveContactsHeaderStateWithFriends({
-    waitsCounts: { waiting: 8, problem: 2 },
-    canReadWaits: true,
-    lettersEnabled: true,
-    waitingRequests: 3,
-    t,
-  });
+  const headerState = resolveContactsHeaderState(3, true, t);
   const waitsRow = resolveWaitsRowSummary({ waiting: 8, problem: 2 }, true, t);
 
   const detail = desktop ? (

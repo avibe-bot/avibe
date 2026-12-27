@@ -329,7 +329,7 @@ describe('ContactsPage', () => {
   it('keeps the desktop right side empty with no card request until a partner is opened', async () => {
     const { getBotCardMock } = renderContacts({ initialEntries: ['/contacts'] });
 
-    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
+    expect(await screen.findByText('274')).toBeTruthy();
     expect(getBotCardMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('complementary')).toBeNull();
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
@@ -338,12 +338,14 @@ describe('ContactsPage', () => {
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 
-    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
+    expect(await screen.findByText('274')).toBeTruthy();
+    // Two of the timers have a problem: this page does not speak of it, the one behind the row does.
+    expect(screen.queryByText(/出了问题|没有新的事/)).toBeNull();
+    expect(document.querySelector('[data-contacts-title] h1')?.parentElement?.children).toHaveLength(1);
     expect(screen.queryByText('没有陌生人来信。')).toBeNull();
 
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(waitsLink.getAttribute('href')).toBe('/harness');
-    expect(within(waitsLink).getByText('2 个出了问题')).toBeTruthy();
     expect(within(waitsLink).getByText('274')).toBeTruthy();
 
     expect(screen.getByText(/5 天前 · 整理本周发布清单与回归记录/)).toBeTruthy();
@@ -753,8 +755,6 @@ describe('ContactsPage', () => {
     expect(screen.queryByText('定时和等待')).toBeNull();
     expect(screen.queryByText('它的设置')).toBeNull();
     expect(screen.queryByText('正在跑的会话')).toBeNull();
-    expect(screen.queryByText(/个定时出了问题/)).toBeNull();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
     expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
   });
 
@@ -772,7 +772,7 @@ describe('ContactsPage', () => {
     expect(screen.getAllByText('Looks after releases').length).toBeGreaterThan(0);
   });
 
-  it('clears the header state line while preserving the waits row count when a re-read fails', async () => {
+  it('keeps the number in the waits row when a re-read fails', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let callCount = 0;
@@ -799,7 +799,6 @@ describe('ContactsPage', () => {
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(within(waitsLink).queryByText('没有')).toBeNull();
     expect(within(waitsLink).queryByText('0')).toBeNull();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
 
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
@@ -807,16 +806,14 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
-    expect(screen.getByText('没有新的事。')).toBeTruthy();
 
-    // Failed re-read: header line goes away, number in the row stays
+    // Failed re-read: the number in the row stays
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
       vi.advanceTimersByTime(5_500);
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
   });
 
   it('shows a skeleton on the card while bots have not finished their first load even after card answers', async () => {

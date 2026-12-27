@@ -11,12 +11,13 @@ import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
 
 import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
 import { ConversationRowBody } from '../ConversationRowContent';
 import { SessionPinIndicator } from '../SessionPinIndicator';
-import { TopicCount } from './TopicCount';
+import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
@@ -123,6 +124,7 @@ export const TopicRow = memo(function TopicRow({
 }) {
   const { t, i18n } = useTranslation();
   const responder = useResponderName(topic);
+  const seen = useSeenChat(topic.id);
   const linkRef = useRef<HTMLAnchorElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
@@ -165,7 +167,7 @@ export const TopicRow = memo(function TopicRow({
     displayTitle,
     responder,
     statusLabel,
-    unread > 0 ? t('topics.unreadCount', { count: unread }) : null,
+    unread > 0 ? t('topics.unreadCount', { count: unread }) : seen ? t('chat.seen') : null,
     relativeTime,
   ].filter((part): part is string => Boolean(part));
   const ariaLabel = new Intl.ListFormat(i18n?.resolvedLanguage ?? i18n?.language ?? 'en', {
@@ -278,7 +280,7 @@ export const TopicRow = memo(function TopicRow({
                 </span>
               )}
               <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-              <TopicCount count={unread} />
+              <RowSign count={unread} seen={seen} />
             </>
           )}
           summary={sentence}

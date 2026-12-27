@@ -10859,19 +10859,14 @@
       "loadFailed": "Cannot read the list right now; trying again soon."
     },
     "header": {
-      "nothingNew": "Nothing new.",
-      "problemWaits_one": "{{count}} timer has a problem.",
-      "problemWaits_other": "{{count}} timers have a problem.",
       "waitingRequests_one": "{{count}} friend request waiting.",
-      "waitingRequests_other": "{{count}} friend requests waiting.",
-      "bothParts": "{{first}} {{second}}"
+      "waitingRequests_other": "{{count}} friend requests waiting."
     },
     "partner": {
       "lastTurnFailed": "Last turn failed"
     },
     "waitsRow": {
-      "label": "Timers and waits",
-      "problem": "{{count}} failing"
+      "label": "Timers & waits"
     },
     "card": {
       "openConversation": "Open conversation",

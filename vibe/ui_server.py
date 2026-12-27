@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from enum import Enum
 from html.parser import HTMLParser
@@ -2969,6 +2969,8 @@ def enforce_remote_access_cookie():
     if _remote_access_public_url_invalid(config) and not (local_request or docker_probe_request):
         return jsonify({"ok": False, "error": "remote_access_public_url_invalid"}), 503
     remote_request = _is_remote_access_request(config)
+    if _is_show_page_response_path(request.path):
+        request._request.state.show_remote = remote_request
     if not remote_request:
         if binding_state(config) is BindingState.UNBOUND and _is_loopback_origin_proxy_request():
             g.authorization_context = instance_owner_context()
@@ -4428,6 +4430,77 @@ class _DirectIngressLiveHostMiddleware:
 
 
 app.add_middleware(_DirectIngressLiveHostMiddleware)
+
+
+class _ShowOpeningLog:
+    """Observe the final HTTP outcome, independently of page admission and routing."""
+
+    def __init__(self, app):
+        self.app, self.windows, self.lock = app, OrderedDict(), threading.Lock()
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or scope['method'] not in ('GET', 'HEAD') or not scope['path'].startswith(('/show/', '/p/')):
+            return await self.app(scope, receive, send)
+        started, status = time.monotonic(), 'no_response'
+
+        async def capture(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            await self.app(scope, receive, capture)
+        finally:
+            with suppress(Exception):  # A diagnostic must not replace the application's outcome.
+                await self.observe(scope, status, time.monotonic() - started)
+
+    async def observe(self, scope, status, elapsed):
+        from core.show_runtime_address import accept_kind, decoded_path, is_page_file
+
+        surface, _, rest = scope['path'][1:].partition('/')
+        page, _, name = rest.partition('/')
+        if not page or _is_show_page_non_document_path(name):
+            return
+        headers, state = FastAPIRequest(scope).headers, scope.get('state', {})
+        mode, dest = (headers.get('sec-fetch-' + k, '').strip().lower() for k in ('mode', 'dest'))
+        accept = accept_kind(','.join(headers.getlist('accept')))
+        if dest in ('script', 'image', 'style', 'font', 'worker'):
+            return
+        if not _is_show_page_entry_asset(name) and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
+            session = state.get('show_session') if status != 'no_response' else None
+            if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
+                                    and await is_page_file(paths.get_show_page_dir(session), name)):
+                return
+        key = surface + ':' + hashlib.sha256(page.encode()).hexdigest()[:12]
+        with self.lock:
+            now = time.monotonic()
+            until, count = self.windows.get(key, (0, 0))
+            skipped = max(0, count - 10) if now >= until else 0
+            if now >= until:
+                if len(self.windows) >= 1024 and key not in self.windows:
+                    if next(iter(self.windows.values()))[0] > now:
+                        return
+                    self.windows.popitem(last=False)
+                self.windows.pop(key, None)
+                until, count = now + 60, 0
+            self.windows[key] = until, count + 1
+            if count >= 10:
+                return
+        ua = headers.get('user-agent', '')[:1024]
+        client = direct_path_use.client_from_user_agent(ua) or ('browser' if _SHOW_PAGE_BROWSER_USER_AGENT_RE.search(ua) else 'other')
+        remote = state.get('show_remote', instance_address.is_managed_name(instance_address.normalize_host(headers.get('host'))))
+        via = 'direct' if scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None else 'tunnel' if remote else 'local'
+        mode = mode if mode in ('navigate', 'cors', 'no-cors', 'same-origin') else 'other' if mode else 'none'
+        dest = dest if dest in ('document', 'iframe', 'empty') else 'other' if dest else 'none'
+        sensitive = page in name or re.search(r'[@%?#:]|(?:\d{1,3}\.){3}\d{1,3}|(?:^|/)p/', name)
+        safe = '<redacted>' if sensitive else repr(name[:120])[1:-1][:120]
+        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d',
+                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped)
+
+
+app.add_middleware(_ShowOpeningLog)
+
 
 _request_counters = RequestCounters()
 
@@ -17554,6 +17627,10 @@ def inbox_list():
         )
         span.rows = len(result.get("sessions") or ())
         result["unread_by_session"] = per_session
+        result["seen_by_session"] = messages_service.seen_by_session(
+            conn, topics=topics, scope_ids=accessible_scope_ids,
+            include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
+        )
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
         category_counts = split_unread_counts(
@@ -19759,6 +19836,7 @@ async def _show_page_runtime_response(
         get_show_runtime_manager,
     )
 
+    starlette_request.state.show_session = session_id
     session_part = quote(session_id, safe="")
 
     def runtime_app_path(relative_asset_path: str) -> str:
@@ -19804,20 +19882,10 @@ async def _show_page_runtime_response(
         **request_options,
     )
     proxy_duration_ms = int((time.monotonic() - request_started) * 1000)
-    if (
-        proxy_duration_ms >= SHOW_RUNTIME_SLOW_REQUEST_MS
-        or _is_show_page_entry_asset(asset_path)
-        or served_entry_fallback
-    ):
-        logger.info(
-            "Show Runtime proxy %s %s session=%s asset=%s status=%s duration_ms=%s",
-            starlette_request.method,
-            runtime_path.split("?", 1)[0],
-            session_id,
-            asset_path or "<entry>",
-            proxied.status_code,
-            proxy_duration_ms,
-        )
+    if proxy_duration_ms >= SHOW_RUNTIME_SLOW_REQUEST_MS and _is_show_page_non_document_path(asset_path):
+        logger.info("Show Runtime proxy %s %s session=%s asset=%s status=%s duration_ms=%s",
+                    starlette_request.method, runtime_path.split("?", 1)[0], session_id, asset_path,
+                    proxied.status_code, proxy_duration_ms)
     if proxied.status_code == 404 and not proxied.headers.get("content-type"):
         return _show_page_not_found_response()
     response_headers = {

@@ -21,6 +21,13 @@ the reader-first invariants below remain the presentation contract.
 - Canonical media registration supplies authorized image URLs independently of
   trace persistence. IM formatting/delivery, activity visibility gates, Session
   ranking, canonical context, retention and audit remain unchanged.
+- What the user can read in one of a partner's own rooms is no step: a command that
+  only sends words there, changes a message or puts an emoji (`vibe send` and nothing
+  else), and did so, is neither counted, shown nor announced, whichever of its rooms
+  it was. The word on record with its Turn and response decides, else the command's
+  answer (`storage/tool_activity_service.py:own_words`). A sending that failed or was
+  cut off, a withdrawal, and a letter to another Session, partner or friend stay
+  steps. The `tool_calls` view for diagnostics keeps all of them.
 - Reads are bounded by retained response ids and each response's context interval;
   live work seeks one response. SQL diagnostics gain a read-only `tool_calls` view
   without changing the physical `agent_events` table or its access policy.

@@ -84,6 +84,15 @@ describe('the emoji catalog', () => {
 });
 
 describe('BotEmojiCatalog', () => {
+  it('lets a touch keep its tap, and a mouse leave the cursor in the search field', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    await renderCatalog();
+    search('火箭');
+    const rocket = await screen.findByRole('gridcell', { name: '火箭' });
+    const down = (pointerType: string) => fireEvent(rocket, Object.assign(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }), { pointerType }));
+    expect(['touch', 'pen', 'mouse'].map(down)).toEqual([true, true, false]);
+  });
+
   it('finds an emoji by its Chinese or English name, picks it, and lists it first next time', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     const onPick = await renderCatalog();
