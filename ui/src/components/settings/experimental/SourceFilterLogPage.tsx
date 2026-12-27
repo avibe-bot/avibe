@@ -201,7 +201,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   }, [filter, retryNonce]);
 
   const handleLoadMore = () => {
-    if (!nextCursor || loadingMore || clearingAll) return;
+    if (!nextCursor || loadingMore || listLoading || clearingAll) return;
     loadMoreControllerRef.current?.abort();
     const controller = new AbortController();
     loadMoreControllerRef.current = controller;
@@ -707,7 +707,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
             <Button
               type="button"
               variant="outline"
-              disabled={loadingMore}
+              disabled={loadingMore || listLoading}
               onClick={handleLoadMore}
               className="min-h-10 w-full rounded-xl"
             >
