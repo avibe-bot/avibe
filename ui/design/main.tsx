@@ -32,7 +32,7 @@ void i18n.changeLanguage(lang);
 declare global {
   interface Window {
     __DESIGN__?: {
-      frames: { id: string; file: string; title: string; status: string; width: number; height: number; themes: DesignTheme[]; hover?: string; click?: FrameStep[]; wait?: number; press?: string; keyHold?: 'Meta' | 'Control'; reducedMotion?: boolean; browserColorScheme?: boolean; safeArea?: FrameSafeArea }[];
+      frames: { id: string; file: string; title: string; status: string; width: number; height: number; themes: DesignTheme[]; hover?: string; click?: FrameStep[]; wait?: number; press?: string; drag?: { from: string; dx?: number; dy: number }; keyHold?: 'Meta' | 'Control'; reducedMotion?: boolean; browserColorScheme?: boolean; safeArea?: FrameSafeArea }[];
       unfixtured: () => string[];
       quiet: () => Promise<void>;
       t: (key: string) => string;
@@ -117,7 +117,7 @@ async function boot() {
   // The shell's notice bar after the phone link failed through every back-off on a restart-needed home.
   if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(shown.fixtures.deviceChannelRestartHint);
   window.__DESIGN__ = {
-    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
+    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, drag: f.drag, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
     unfixtured: () => designNetwork.unfixtured(),
     quiet: () => designNetwork.quiet(),
     // Click selectors name copy by key (`{t:<key>}`); the page resolves it in the frame's language.

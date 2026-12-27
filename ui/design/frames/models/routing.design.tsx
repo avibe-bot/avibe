@@ -118,6 +118,26 @@ const designFrames = frames([
     render: order('opencode'),
   },
   {
+    name: 'default-order-drag',
+    title: '默认路由 · 拖动行（桌面）',
+    width: 1280,
+    height: 800,
+    status: 'shipped',
+    fixtures: { api },
+    drag: { from: '.model-hub-order-row--ordered [data-drag-handle]', dy: 38 },
+    render: order('codex'),
+  },
+  {
+    name: 'default-order-drag-phone',
+    title: '默认路由 · 拖动行（手机）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    fixtures: { api },
+    drag: { from: '.model-hub-order-row--ordered [data-drag-handle]', dy: 38 },
+    render: order('opencode'),
+  },
+  {
     name: 'route-automatic',
     title: '模型路由 · 跟随默认路由',
     width: 1000,
@@ -153,6 +173,30 @@ const designFrames = frames([
     fixtures: {
       api: { ...hubApi({ agents: relayFirstAgents }), '/api/models/agents/claude/provenance?model=claude-opus-5': ok({ provenance: upstreamError }) },
     },
+    render: route('claude', 'claude-opus-5', relayFirstAgents),
+  },
+  {
+    name: 'route-drag',
+    title: '模型路由 · 拖动行（桌面）',
+    width: 1000,
+    height: 760,
+    status: 'shipped',
+    fixtures: {
+      api: { ...hubApi({ agents: relayFirstAgents }), '/api/models/agents/claude/provenance?model=claude-opus-5': ok({ provenance: upstreamError }) },
+    },
+    drag: { from: '.model-hub-route-hop [data-drag-handle]', dy: 34 },
+    render: route('claude', 'claude-opus-5', relayFirstAgents),
+  },
+  {
+    name: 'route-drag-phone',
+    title: '模型路由 · 拖动行（手机）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    fixtures: {
+      api: { ...hubApi({ agents: relayFirstAgents }), '/api/models/agents/claude/provenance?model=claude-opus-5': ok({ provenance: upstreamError }) },
+    },
+    drag: { from: '.model-hub-route-hop [data-drag-handle]', dy: 34 },
     render: route('claude', 'claude-opus-5', relayFirstAgents),
   },
   {

@@ -21,6 +21,7 @@ import { useDock } from '../context/DockContext';
 import { ShowPagesView } from '../components/ShowPagesPage';
 import { useShowPages, type ShowPage } from '../components/useShowPages';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
+import { useWindowDragCursor } from '../lib/dragCursor';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { SearchBox } from '../components/ui/search-box';
@@ -154,19 +155,21 @@ interface ResolvedRow {
 // `dragListener={false}`, so a drag starts ONLY from this grip — a plain click
 // on the row still opens the app. `touch-none` stops a touch-drag from being
 // stolen by the scroll container.
-const GripHandle: React.FC<{ controls: ReturnType<typeof useDragControls> }> = ({ controls }) => {
+const GripHandle: React.FC<{ controls: ReturnType<typeof useDragControls>; disabled?: boolean }> = ({ controls, disabled }) => {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-drag-handle=""
+      disabled={disabled}
       aria-label={t('library.apps.reorder')}
       title={t('library.apps.reorder')}
       onPointerDown={(e) => {
         e.stopPropagation();
-        controls.start(e);
+        if (!disabled) controls.start(e);
       }}
       onClick={(e) => e.stopPropagation()}
-      className="grid size-6 shrink-0 cursor-grab touch-none place-items-center rounded-md text-muted/50 transition-colors hover:text-foreground active:cursor-grabbing"
+      className="grid size-6 shrink-0 touch-none place-items-center rounded-md text-muted/50 transition-colors hover:text-foreground disabled:text-muted/30"
     >
       <GripVertical size={15} />
     </button>
@@ -295,12 +298,14 @@ const AppLibraryRow: React.FC<AppLibraryRowProps> = ({ item, leading, last, onOp
 const DockedReorderRow: React.FC<{
   item: ResolvedRow;
   last?: boolean;
+  canReorder: boolean;
   onOpen: (launch?: LaunchModifiers) => void;
   onDockToggle: () => void;
   onRemove?: () => void;
   onCommit: () => void;
-}> = ({ item, last, onOpen, onDockToggle, onRemove, onCommit }) => {
+}> = ({ item, last, canReorder, onOpen, onDockToggle, onRemove, onCommit }) => {
   const controls = useDragControls();
+  const dragCursor = useWindowDragCursor();
   // A handle drag can end with its trailing click landing on the row (the common
   // ancestor of the grip and the release point), which would open the app right
   // after a reorder (Codex P2). Set on drag start, consumed by the row click; a
@@ -317,13 +322,17 @@ const DockedReorderRow: React.FC<{
       }}
       onDragStart={() => {
         draggedRef.current = true;
+        dragCursor.start();
       }}
-      onDragEnd={onCommit}
+      onDragEnd={() => {
+        dragCursor.end();
+        onCommit();
+      }}
     >
       <AppLibraryRow
         item={item}
         last={last}
-        leading={<GripHandle controls={controls} />}
+        leading={<GripHandle controls={controls} disabled={!canReorder} />}
         onOpen={(launch) => {
           if (draggedRef.current) {
             draggedRef.current = false;
@@ -474,6 +483,7 @@ const AppsView: React.FC<{
                       key={id}
                       item={item}
                       last={id === lastDockId}
+                      canReorder={localOrder.length > 1}
                       onCommit={commitOrder}
                       {...handlers(item)}
                     />

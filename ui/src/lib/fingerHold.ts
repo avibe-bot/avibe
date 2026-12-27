@@ -6,6 +6,11 @@ type Press = { pointerType: string; pointerId: number; target: EventTarget };
 
 let release: (() => void) | null = null;
 
+/** End any active finger-hold selection lock immediately (for example once a horizontal swipe takes over). */
+export function releaseFingerHold(): void {
+  release?.();
+}
+
 /**
  * For a press that opens something when it is held. iOS starts its own text selection
  * after about half a second, on whatever lies under the finger by then: a sheet the hold

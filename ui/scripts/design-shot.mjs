@@ -142,6 +142,17 @@ async function shoot(frame, t) {
       await page.mouse.down();
       await page.waitForTimeout(300);
     }
+    if (frame.drag) {
+      // A dragged state lasts while the pointer holds a lifted row away from its resting slot.
+      const box = await page.locator(frame.drag.from).first().boundingBox({ timeout: 5_000 }).catch(() => null);
+      if (!box) return failure(`nothing to drag for ${frame.drag.from}`);
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + (frame.drag.dx ?? 0), y + frame.drag.dy, { steps: 10 });
+      await page.waitForTimeout(300);
+    }
     if (frame.keyHold) {
       await page.keyboard.down(frame.keyHold);
       await page.waitForTimeout(frame.wait ?? 0);
@@ -233,7 +244,7 @@ if (manifestPath && shots.length) {
   const fresh = new Map(
     shots.map((s) => [
       key({ ...s, canvas }),
-      { id: s.id, file: s.file, title: s.title, status: s.status, theme: s.theme, lang, width: s.width, height: s.height, interaction: Boolean(s.hover || s.click?.length || s.press || s.keyHold || s.safeArea), hash: s.hash, src: relative(dirname(manifestPath), s.png).split('\\').join('/'), canvas },
+      { id: s.id, file: s.file, title: s.title, status: s.status, theme: s.theme, lang, width: s.width, height: s.height, interaction: Boolean(s.hover || s.click?.length || s.press || s.drag || s.keyHold || s.safeArea), hash: s.hash, src: relative(dirname(manifestPath), s.png).split('\\').join('/'), canvas },
     ]),
   );
   const kept = previous.filter((s) => (s.canvas ?? 'canvas') !== canvas || (known.has(s.id) && !fresh.has(key(s))));
