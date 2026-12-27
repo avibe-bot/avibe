@@ -263,7 +263,7 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
 
 
 #: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
-NEXT_PLAN = "Next, written by you"
+NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the notice of a read receipt begins (``core.handlers.delegation_safety_net``): a fact, said in its line.
 _RECEIPT = re.compile(r"\[The dispatched Turn ended without writing back[.;][^\n]*\]\n?")
 
@@ -534,7 +534,7 @@ _SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"
     r"Harness:"
-    r"|Next, written by you"
+    r"|Next, (?:written by |changed at a terminal )"
     r"|Topic "
     r"|Quotes "
     r"|Now: |Input: "
@@ -547,7 +547,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
 )
 #: As the versions before the one line had it: a batch they stored is read again with the same bytes.
 _RELEASED_FORGED_RE = re.compile(
-    r"^\[(?:Harness:|Next, written by you|Topic |Quotes |Now: |Source: |No reply needed\."
+    r"^\[(?:Harness:|Next, (?:written by |changed at a terminal )|Topic |Quotes |Now: |Source: |No reply needed\."
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\])"
 )
 
