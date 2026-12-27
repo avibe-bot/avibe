@@ -10,7 +10,6 @@ import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/rou
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import {
-  FilesApiError,
   fileBrowserErrorMessage,
   isPlainEntryName,
   joinPath,
@@ -209,9 +208,7 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
         }
       } catch (cause: unknown) {
         if (!current()) return;
-        const refused =
-          isAuthorizationRefusal(cause)
-          || (cause instanceof FilesApiError && (cause.status === 401 || cause.status === 403));
+        const refused = isAuthorizationRefusal(cause);
         if (refused) {
           loadedDirectory.current = null;
           setListing(null);

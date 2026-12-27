@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { TFunction } from 'i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -148,9 +148,10 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
     expect(showToast).not.toHaveBeenCalled();
 
     // Current model stands as the active row and the backend's effort ladder stays usable.
-    const activeModelRow = screen.getByRole('button', { name: /claude-sonnet-4/i });
+    const modelColumn = within(screen.getByText('chat.picker.model').parentElement as HTMLElement);
+    const activeModelRow = modelColumn.getByRole('button', { name: /claude-sonnet-4/i });
     expect(activeModelRow.className).toContain('text-cyan-ink');
-    const highEffort = screen.getByRole('radio', { name: 'chat.picker.effortOptions.high' });
+    const highEffort = screen.getByRole('button', { name: 'chat.picker.effortOptions.high' });
     fireEvent.click(highEffort);
     expect(onChange).toHaveBeenCalledWith({ reasoning_effort: 'high' });
 
@@ -163,14 +164,10 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
   it('Vibey: keeps active model row and effort ladder when Hub is unread, and retains models on transient refresh failure', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
-    let hubCall = 0;
+    let hubOutcome: 'fail' | 'ok' = 'fail';
     apiFetch.mockImplementation(async (path: string) => {
       if (path.includes('/api/models/agents/vibey/models')) {
-        hubCall += 1;
-        if (hubCall === 1) {
-          return jsonResponse({ detail: 'hub-down' }, 500);
-        }
-        if (hubCall === 2) {
+        if (hubOutcome === 'ok') {
           return jsonResponse({
             ok: true,
             agent: {
@@ -190,7 +187,7 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
             },
           });
         }
-        return jsonResponse({ detail: 'transient-500' }, 500);
+        return jsonResponse({ detail: 'hub-down' }, 500);
       }
       return jsonResponse({ ok: true });
     });
@@ -212,16 +209,19 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
     expect(screen.queryByText('chat.picker.noModels')).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
 
-    const activeRow = screen.getByRole('button', { name: /vibey-current/i });
+    const modelColumn = within(screen.getByText('chat.picker.model').parentElement as HTMLElement);
+    const activeRow = modelColumn.getByRole('button', { name: /vibey-current/i });
     expect(activeRow.className).toContain('text-cyan-ink');
-    fireEvent.click(screen.getByRole('radio', { name: 'chat.picker.effortOptions.high' }));
+    fireEvent.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.high' }));
     expect(onChange).toHaveBeenCalledWith({ reasoning_effort: 'high' });
 
     // 2. Retry succeeds and shows Vibey Alpha.
+    hubOutcome = 'ok';
     fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
     expect(await screen.findByRole('button', { name: /Vibey Alpha/i })).toBeTruthy();
 
     // 3. Close and reopen: Hub hits transient 500 -> keeps Vibey Alpha + shows waits.loadError + Retry.
+    hubOutcome = 'fail';
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('button', { name: /Vibey Alpha/i })).toBeNull());
 

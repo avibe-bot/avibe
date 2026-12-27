@@ -35,10 +35,25 @@ const jsonResponse = (body: unknown, status = 200): Response =>
   });
 
 const BOTS_VALUE: BotsState = {
-  bots: [],
-  listed: true,
+  enabled: true,
   canManage: true,
-  refresh: async () => undefined,
+  bots: [],
+  loaded: true,
+  listed: true,
+  mainBot: null,
+  limit: null,
+  atLimit: false,
+  statusBySession: {},
+  botForSession: () => undefined,
+  botForAgent: () => undefined,
+  botForHandle: () => undefined,
+  displayName: (bot) => bot.display_name || bot.handle,
+  afterWrite: async () => undefined,
+  holdOrder: () => () => undefined,
+  setHideDetails: async () => false,
+  openProfile: () => undefined,
+  profileRequest: null,
+  closeProfile: () => undefined,
 };
 
 const CANONICAL_BLOCK: ContextRewriteBlock = {

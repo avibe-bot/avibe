@@ -12,10 +12,12 @@ const mocks = vi.hoisted(() => ({
   resolveDirectoryPath: vi.fn(),
 }));
 
+const PROJECTS = [{ id: 'p1', display_name: 'Docs', folder_path: '/Users/demo/Documents', last_active_at: null }];
+
 vi.mock('@/apps/useAppLaunch', () => ({ useAppLaunch: () => vi.fn() }));
 vi.mock('@/context/WorkbenchProjectsContext', () => ({
   useWorkbenchProjectsTree: () => ({
-    projects: [{ id: 'p1', display_name: 'Docs', folder_path: '/Users/demo/Documents', last_active_at: null }],
+    projects: PROJECTS,
     projectsError: null,
   }),
 }));
@@ -50,13 +52,20 @@ const LISTING = {
 };
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  mocks.listDir.mockReset();
+  mocks.searchNames.mockReset();
+  mocks.searchFiles.mockReset();
+  mocks.systemFavorites.mockReset();
+  mocks.resolveDirectoryPath.mockReset();
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     value: vi.fn().mockReturnValue({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
   });
   mocks.systemFavorites.mockResolvedValue([{ key: 'home', path: '/Users/demo' }]);
   mocks.resolveDirectoryPath.mockImplementation(async (p: string) => p);
+  mocks.listDir.mockResolvedValue(LISTING);
+  mocks.searchNames.mockResolvedValue({ ok: true, results: [], truncated: false });
+  mocks.searchFiles.mockResolvedValue({ ok: true, results: [], truncated: false });
 });
 
 afterEach(() => {
@@ -78,14 +87,14 @@ describe('AppsFileBrowserPage search failure and count honesty', () => {
     expect(screen.queryByText('apps.fileBrowser.empty')).toBeNull();
 
     cleanup();
-    vi.clearAllMocks();
-    mocks.systemFavorites.mockResolvedValue([{ key: 'home', path: '/Users/demo' }]);
-    mocks.listDir.mockResolvedValueOnce(LISTING);
+    mocks.listDir.mockReset().mockResolvedValue(LISTING);
     mocks.searchNames
+      .mockReset()
+      .mockResolvedValue({ ok: true, results: [], truncated: false })
       .mockRejectedValueOnce(new FilesApiError('search_failed', 'boom', false, undefined, 500))
       .mockResolvedValueOnce({
         ok: true,
-        results: [{ rel: 'notes.md', entry: LISTING.entries[0] }],
+        results: [{ ...LISTING.entries[0], path: '/Users/demo/Documents/notes.md', rel: 'notes.md' }],
         truncated: false,
       })
       .mockRejectedValueOnce(new FilesApiError('forbidden', 'forbidden', false, undefined, 403));
@@ -137,17 +146,18 @@ describe('FolderBrowser search failure and count honesty', () => {
     expect(screen.queryByText(/apps\.fileBrowser\.itemCount/)).toBeNull();
 
     cleanup();
-    vi.clearAllMocks();
-    mocks.systemFavorites.mockResolvedValue([{ key: 'home', path: '/Users/demo' }]);
-    mocks.resolveDirectoryPath.mockImplementation(async (p: string) => p);
     mocks.listDir
+      .mockReset()
+      .mockResolvedValue(LISTING)
       .mockResolvedValueOnce(LISTING)
       .mockRejectedValueOnce(new FilesApiError('forbidden', 'forbidden', false, undefined, 403));
     mocks.searchNames
+      .mockReset()
+      .mockResolvedValue({ ok: true, results: [], truncated: false })
       .mockRejectedValueOnce(new FilesApiError('search_failed', 'boom', false, undefined, 500))
       .mockResolvedValueOnce({
         ok: true,
-        results: [{ rel: 'notes.md', entry: LISTING.entries[0] }],
+        results: [{ ...LISTING.entries[0], path: '/Users/demo/Documents/notes.md', rel: 'notes.md' }],
         truncated: false,
       });
 

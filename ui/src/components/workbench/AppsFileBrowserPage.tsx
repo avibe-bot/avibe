@@ -235,9 +235,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         })
         .catch((e: unknown) => {
           if (seq === navSeq.current) {
-            const refused =
-              isAuthorizationRefusal(e)
-              || (e instanceof FilesApiError && (e.status === 401 || e.status === 403));
+            const refused = isAuthorizationRefusal(e);
             if (refused) setListing(null);
             setError((cur) => cur ?? fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));
           }
@@ -333,9 +331,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         })
         .catch((e: unknown) => {
           if (seq !== searchSeq.current || (e as { name?: string })?.name === 'AbortError') return;
-          const refused =
-            isAuthorizationRefusal(e)
-            || (e instanceof FilesApiError && (e.status === 401 || e.status === 403));
+          const refused = isAuthorizationRefusal(e);
           setSearchState((prev) => {
             const retain = !refused && prev !== null && prev.key === key && prev.rows !== null;
             return {

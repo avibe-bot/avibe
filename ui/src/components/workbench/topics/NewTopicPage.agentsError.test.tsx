@@ -97,11 +97,15 @@ vi.mock('../AgentRoutePicker', () => ({
 
 vi.mock('../Composer', () => ({
   Composer: React.forwardRef(function MockComposer(
-    props: { actions?: React.ReactNode; disabled?: boolean },
+    props: { actions?: React.ReactNode; disabled?: boolean; sendDisabled?: boolean },
     _ref,
   ) {
     return (
-      <div data-testid="mock-composer" data-disabled={String(Boolean(props.disabled))}>
+      <div
+        data-testid="mock-composer"
+        data-disabled={String(Boolean(props.disabled))}
+        data-send-disabled={String(Boolean(props.sendDisabled))}
+      >
         {props.actions}
       </div>
     );
@@ -148,7 +152,8 @@ describe('NewTopicPage Agents read failure and retry', () => {
 
     expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
     expect(screen.queryByText('newSession.loadError')).toBeNull();
-    expect(screen.getByTestId('mock-composer').getAttribute('data-disabled')).toBe('true');
+    expect(screen.getByTestId('mock-composer').getAttribute('data-disabled')).toBe('false');
+    expect(screen.getByTestId('mock-composer').getAttribute('data-send-disabled')).toBe('true');
 
     const retryButton = screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
     expect(retryButton.disabled).toBe(false);
@@ -162,6 +167,7 @@ describe('NewTopicPage Agents read failure and retry', () => {
     await waitFor(() => {
       expect(screen.queryByText('waits.loadErrorInitial')).toBeNull();
       expect(screen.getByTestId('mock-composer').getAttribute('data-disabled')).toBe('false');
+      expect(screen.getByTestId('mock-composer').getAttribute('data-send-disabled')).toBe('false');
     });
   });
 
@@ -178,6 +184,7 @@ describe('NewTopicPage Agents read failure and retry', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('mock-composer').getAttribute('data-disabled')).toBe('false');
+      expect(screen.getByTestId('mock-composer').getAttribute('data-send-disabled')).toBe('false');
     });
     expect(screen.queryByText('waits.loadErrorInitial')).toBeNull();
     expect(screen.queryByRole('button', { name: 'common.retry' })).toBeNull();
