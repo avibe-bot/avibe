@@ -465,7 +465,7 @@ def list_sessions(
     if unscoped and sessions:
         from storage import messages_service
 
-        counts = messages_service.unread_counts_by_session(conn, platform="avibe", session_ids=[s["id"] for s in sessions])
+        counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, session_ids=[s["id"] for s in sessions])
         for session in sessions:
             session["unread"] = counts.get(session["id"], 0)
     # Use the clamped page size for the cursor check — comparing against

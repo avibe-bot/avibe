@@ -465,7 +465,10 @@ def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypat
     monkeypatch.setattr(ui_server, "_accessible_project_scope_ids_for_context", lambda c, ctx: json.loads(ctx.subject) if ctx else None)
     monkeypatch.setattr(ui_server, "_hidden_bot_session_ids", lambda c, ctx: [ids["bot_hidden"]])
     event_type = "inbox.unread.changed"
-    payload = json.dumps({"type": event_type, "data": {"delta": -1, "unread_counts": {"stale": 1}}})
+    marked = {"ses_a_fg", "ses_b_fg", ids["bot_hidden"]}
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET marked_unread_at='now' WHERE id=?", [(s,) for s in marked])
+    payload = json.dumps({"type": event_type, "data": {"delta": -1, "marked_unread": list(marked), "unread_counts": {"stale": 1}}})
     a, b, bot = ids["scope_a"], ids["scope_b"], ids["bot_visible"]
     all_scopes = {a: 3, b: 2, ids["scope_archived_proj"]: 1}
     all_sessions = {
@@ -496,6 +499,7 @@ def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypat
             snapshots.clear()
             data = json.loads(ui_server._workbench_event_payload_for_context(context, event_type, payload))["data"]
             assert data["delta"] == -1
+            assert set(data["marked_unread"]) == marked.intersection(sessions)
             assert data["unread_counts"] == scopes
             assert data["unread_by_session"] == sessions
             bot_count = sessions.get(bot, 0)
@@ -674,7 +678,8 @@ def test_mark_read_batches_only_matching_ids_after_analyze(tmp_path: Path) -> No
         count, plans = _capture_sql_and_plans(engine, mark)
         assert count == 1205
         # Exclude our two verification reads. Only one anchor lookup per call.
-        anchor, *batches = plans[:-2]
+        anchor, *batches, reminder = plans[:-2]
+        assert "agent_sessions.marked_unread_at" in reminder[0]
         assert anchor[1] == ("m01204",)
         assert len(batches) == 6
         for _, _, steps in batches:
@@ -831,6 +836,7 @@ def test_noop_mark_read_skips_write_lock_even_under_active_writer_and_cuts_queri
     assert resp.status_code == 200
     assert resp.get_json() == {
         "updated": 0,
+        "marked_unread": [],
         "unread_counts": {proj_b["scope_id"]: 1},
         "unread_by_session": {"ses_other": 1, main_bot.session_id: 1},
         "unread_by_category": {"bot": 1, "session": 1},
@@ -933,6 +939,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert resp1.status_code == 200
     assert resp1.get_json() == {
         "updated": 2,
+        "marked_unread": [],
         "unread_counts": {proj["scope_id"]: 2},
         "unread_by_session": {"ses_cutoff": 2},
         "unread_by_category": {"bot": 0, "session": 2},
@@ -966,6 +973,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert resp2.status_code == 200
     assert resp2.get_json() == {
         "updated": 1,
+        "marked_unread": [],
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_cutoff": 1},
         "unread_by_category": {"bot": 0, "session": 1},
@@ -983,7 +991,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
         s for s in active_sql if "FROM messages" in s or "UPDATE messages" in s
     ]
     assert len(active_messages_stmts) == 7, active_messages_stmts
-    assert active_messages_stmts[2].count("UNION ALL") == 1
+    assert active_messages_stmts[2].count("UNION ALL") == 2  # plus the Session reminder arm
     # The writer lock is taken before the ID batch is read.
     assert active_messages_stmts[4].startswith("SELECT messages.id")
     assert active_sql.index("BEGIN IMMEDIATE") < active_sql.index(active_messages_stmts[4])
@@ -1016,6 +1024,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert resp3.status_code == 200
     assert resp3.get_json() == {
         "updated": 0,
+        "marked_unread": [],
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_cutoff": 1},
         "unread_by_category": {"bot": 0, "session": 1},
@@ -1051,6 +1060,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert resp_m2.status_code == 200
     assert resp_m2.get_json() == {
         "updated": 1,
+        "marked_unread": [],
         "unread_counts": {},
         "unread_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},

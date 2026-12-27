@@ -922,6 +922,7 @@ def insert_superseded_native_snapshot(
             "agent_status": "idle",
             "composer_draft_text": None,
             "composer_draft_updated_at": None,
+            "marked_unread_at": None,
             "metadata_json": json.dumps(metadata_value, separators=(",", ":"), ensure_ascii=False),
             "updated_at": now,
         }

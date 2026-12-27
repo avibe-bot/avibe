@@ -164,6 +164,7 @@ def test_reserve_forked_session_copies_row_and_applies_overrides(tmp_path: Path)
                 message_type="assistant",
                 text="hidden process log",
             )
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == source_id).values(marked_unread_at="now"))
     finally:
         engine.dispose()
     store = VibeAgentStore(db_path)
@@ -189,6 +190,7 @@ def test_reserve_forked_session_copies_row_and_applies_overrides(tmp_path: Path)
             row = conn.execute(
                 select(agent_sessions).where(agent_sessions.c.id == result.session_id)
             ).mappings().one()
+            assert row["marked_unread_at"] is None
     finally:
         engine.dispose()
 
