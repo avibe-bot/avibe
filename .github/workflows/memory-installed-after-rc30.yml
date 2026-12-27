@@ -12,11 +12,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Explicit pins for GitHub PR #6624 merge commit verification.
-  # Update CANDIDATE_MERGE_SHA (from refs/pull/6624/merge) and MASTER_BASE_SHA
-  # (its exact first parent on master) before pushing.
+  # Construct the merge on the hosted runner from these exact parents.
+  # The generated PR merge ref can lag the current master tip.
   PR_NUMBER: '6624'
-  MASTER_BASE_SHA: 'c712f2f143278eeb06d990f41f16dcb324e78bca'
+  MASTER_BASE_SHA: '3b6e5ed735539ecb369869082f0edbe545c8846e'
   PR_HEAD_SHA: 'c6f7617cf84d46ab064b6cc0e333f7c2abff4c22'
   # Identical pretend version for both candidate merge and clean master control wheels.
   PRETEND_VERSION: '3.2.15rc32'

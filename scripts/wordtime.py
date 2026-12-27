@@ -71,6 +71,7 @@ def environment(py, *, installing=False):
     result = dict(HOME=str(root), AVIBE_HOME=str(home), AGENT_DEFAULT_CWD=str(project), LANG='C.UTF-8',
                   TZ='UTC', TMPDIR=str(root), PATH=f'{Path(py).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
                   AVAULT_STORE='file', AVAULT_HOME=str(root / 'ipc-vault'), VIBE_SHOW_RUNTIME_OFFLINE='1',
+                  AVIBE_WEB_UI_SUPERVISOR='fixture', XDG_RUNTIME_DIR=str(root / 'run'),
                   VIBE_INSTALL_SKIP_ASKILL='1', VIBE_ASKILL_AUTO_UPDATE='0', VIBE_TMUX_RUNTIME_OFFLINE='1',
                   PYTHONNOUSERSITE='1', NO_PROXY='127.0.0.1,localhost,::1', XDG_CONFIG_HOME=str(root / 'config'),
                   XDG_CACHE_HOME=str(root / 'cache'), XDG_STATE_HOME=str(root / 'state'), XDG_DATA_HOME=str(root / 'data'))
@@ -81,6 +82,7 @@ def environment(py, *, installing=False):
 
 def setup():
     project.mkdir(parents=True)
+    (root / 'run').mkdir(mode=0o700)
     (project / 'probe.txt').write_text(READ_PROOF + '\n')
     cmd = '''
 import os, sys
@@ -138,11 +140,20 @@ def request(client, path, data=None, method=None):
 
 def receive(client, req):
     try:
-        with client.open(req, timeout=45) as res:
+        with client.open(req, timeout=5 if req.selector == '/ready' else 45) as res:
             return json.loads(res.read() or b'{}')
     except urllib.error.HTTPError as exc:
-        if req.selector != '/ready':
-            log('http', req.get_method(), req.selector.partition('/api/')[2].partition('/')[0], exc.code)
+        with exc:
+            if req.selector != '/ready':
+                log('http', req.get_method(), req.selector.partition('/api/')[2].partition('/')[0], exc.code)
+                if exc.code >= 500:
+                    # Never emit the error, which may include SQL, arguments, paths or credentials.
+                    raw = exc.read(65536).lower()
+                    known = ('readonly database', 'disk i/o error', 'database is locked', 'database is malformed',
+                             'no such table', 'no such column', 'unable to open database', 'operationalerror',
+                             'permission denied', 'is not defined', 'has no attribute', 'unexpected keyword',
+                             'cannot import', 'no module named', 'connection refused', 'timed out')
+                    log('server error matched classes', [key for key in known if key.encode() in raw])
         raise
 
 
@@ -185,6 +196,7 @@ def wait(predicate, code, timeout=45):
     while time.monotonic() < until:
         check(not lab.failed.is_set(), 'observer-failed')
         check(lab.proc.poll() is None, 'service-exited')
+        check(lab.listener.poll() is None, 'api-exited')
         if predicate():
             return
         time.sleep(.025)
@@ -209,9 +221,29 @@ def ignore_special(directory, names):
     return [name for name in names if (Path(directory) / name).is_socket() or (Path(directory) / name).is_fifo()]
 
 
+def stop_owned(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=55)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+            raise Failure('shutdown-timeout') from None
+
+
+def check_no_listener():
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        check(sock.connect_ex((HOST, port)) != 0, 'previous-api-still-listening')
+
+
 @contextlib.contextmanager
 def service(py, stage, *, seed=False):
     log('start', stage)
+    # The controller and HTTP API are independent installed processes. Do not
+    # copy or replace a home under a live listener with pooled SQLite handles.
+    check_no_listener()
     if not seed:
         if root.exists():
             shutil.rmtree(root)
@@ -220,11 +252,25 @@ def service(py, stage, *, seed=False):
     lab.api, lab.active, lab.capture = opener(), {}, None
     lab.closing = threading.Event()
     lab.events = None
+    lab.listener = None
+    receipt = root.parent / (stage + '.bind')
+    check(not receipt.exists(), 'stale-bind-receipt')
     proc = lab.proc = subprocess.Popen([py, '-I', '-m', 'vibe.service_main'], cwd=project, env=environment(py),
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        # Same installed API entry point as runtime.ui_server_argv. The fresh
+        # bind receipt is written only once this process owns the listener.
+        command = 'from vibe.ui_server import run_ui_server; import sys; run_ui_server(sys.argv[1], int(sys.argv[2]))'
+        lab.listener = subprocess.Popen([py, '-c', command, HOST, str(port)], cwd=project,
+                                        env=dict(environment(py), AVIBE_UI_BIND_RESULT_PATH=str(receipt)),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait(lambda: receipt.exists() and receipt.stat().st_size > 0, 'api-bind-receipt', 60)
+        check(receipt.read_bytes() == b'listening', 'api-bind-conflict')
         wait(ready, 'ready', 90)
+        inode = db.stat().st_ino
+        log('fresh API bound; controller ready; SQLite session count', rows('SELECT count(*) FROM agent_sessions')[0][0])
         wait(lambda: any(a['backend'] == 'vibey' for a in call('/api/agents')['agents']), 'vibey')
+        check(db.stat().st_ino == inode, 'database-replaced-while-serving')
         if not healthy():
             call('/api/models/runtime/start', {})
             wait(healthy, 'hub-readiness', 30)
@@ -232,7 +278,7 @@ def service(py, stage, *, seed=False):
             source, = call('/api/models/sources')['sources']
             check(source['id'] == lab.source, 'different-source')
         yield
-        check(proc.poll() is None and not lab.failed.is_set(), 'service-or-observer')
+        check(proc.poll() is None and lab.listener.poll() is None and not lab.failed.is_set(), 'service-or-observer')
     except Exception:
         # Only fixture state and counts, never headers, text, IDs or logs.
         turns = list(lab.active.values())
@@ -246,18 +292,16 @@ def service(py, stage, *, seed=False):
         for turn in list(lab.active.values()):
             turn.release.set()
             turn.visible.set()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=55)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
-                raise Failure('service-shutdown') from None
+        try:
+            stop_owned(proc)
+        finally:
+            stop_owned(lab.listener)
+        check_no_listener()
         if lab.events:
             lab.events.join(timeout=5)
             check(not lab.events.is_alive(), 'stream-shutdown')
-        log('end', stage, proc.returncode)
+        log('end', stage, 'controller/api exits', proc.returncode, getattr(lab.listener, 'returncode', None),
+            'listener closed')
     check(not lab.failed.is_set(), 'observer-shutdown')
 
 

@@ -5,6 +5,7 @@ An adapter-only test can't tell whether the actual Turn owner admitted a steer, 
 numbered Session message was delivered, or what the installed Hub sent next.
 """
 import contextlib
+import errno
 import http.cookiejar
 import json
 import os
@@ -48,6 +49,7 @@ def log(*args):
 def env(py):
     return dict(HOME=str(root), AVIBE_HOME=str(home), AGENT_DEFAULT_CWD=str(project), LANG='C.UTF-8',
                 TMPDIR=str(root), PATH=f'{Path(py).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
+                AVIBE_WEB_UI_SUPERVISOR='fixture', VIBE_TMUX_RUNTIME_OFFLINE='1',
                 AVAULT_STORE='file', AVAULT_HOME=str(root/'ipc-vault'), VIBE_SHOW_RUNTIME_OFFLINE='1',
                 VIBE_INSTALL_SKIP_ASKILL='1', VIBE_ASKILL_AUTO_UPDATE='0', PYTHONNOUSERSITE='1',
                 NO_PROXY='127.0.0.1,localhost', XDG_CONFIG_HOME=str(root/'config'), XDG_CACHE_HOME=str(root/'cache'),
@@ -99,7 +101,7 @@ def call(path, payload=None, method=None):
         data = json.dumps(payload).encode()
     req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     try:
-        with client.open(req, timeout=45) as res:
+        with client.open(req, timeout=5 if path == '/ready' else 45) as res:
             return json.loads(res.read() or b'{}')
     except urllib.error.HTTPError as exc:
         if path != '/ready':
@@ -122,24 +124,56 @@ def wait(fn, code, seconds=45):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         assert not lab.errors, 'upstream'
+        assert lab.controller.poll() is None, 'controller-exited'
+        assert lab.listener.poll() is None, 'api-exited'
         if fn():
             return
         time.sleep(.1)
     raise AssertionError(code)
 
 
+def no_listener():
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        assert probe.connect_ex(('127.0.0.1', port)) == errno.ECONNREFUSED, 'api-port-not-free'
+
+
+def stop_owned(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=55)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+            raise AssertionError('shutdown-timeout') from None
+
+
 @contextlib.contextmanager
 def service(py, stage):
     global client
     log('start', stage)
+    # An API started by the default watchdog can outlive a controller. Require a new
+    # bind from this interpreter, not a ready response from a previous installation.
+    no_listener()
+    receipt = root / f'{stage}.bind'
+    assert not receipt.exists(), 'stale-bind-receipt'
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), Local(),
                                          urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    lab.listener = None
     with (root/f'{stage}.log').open('wb') as out:
-        proc = subprocess.Popen([py, '-I', '-m', 'vibe.service_main'], cwd=project, env=env(py), stdout=out,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        lab.controller = subprocess.Popen([py, '-I', '-m', 'vibe.service_main'], cwd=project, env=env(py), stdout=out,
+                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     try:
+        command = 'from vibe.ui_server import run_ui_server; import sys; run_ui_server(sys.argv[1], int(sys.argv[2]))'
+        with (root/f'{stage}-api.log').open('wb') as out:
+            lab.listener = subprocess.Popen([py, '-c', command, '127.0.0.1', str(port)], cwd=project,
+                                            env=dict(env(py), AVIBE_UI_BIND_RESULT_PATH=str(receipt)),
+                                            stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        wait(lambda: receipt.exists() and receipt.stat().st_size > 0, 'api-bind-receipt', 60)
+        assert receipt.read_bytes() == b'listening', 'api-bind-conflict'
+
         def ready():
-            assert proc.poll() is None, 'service-exited'
             try:
                 return call('/ready').get('ready') is True
             except (OSError, ValueError):
@@ -157,16 +191,20 @@ def service(py, stage):
         if not healthy():
             call('/api/models/runtime/start', {})
             wait(healthy, 'hub-readiness', 20)
+        log('fresh API bound and controller ready', stage)
         yield
-        assert proc.poll() is None and not lab.errors, 'service-or-upstream'
+        assert lab.controller.poll() is None and lab.listener.poll() is None and not lab.errors, 'service-or-upstream'
     finally:
         for case in lab.cases.values():
             case.release.set()
             case.answer.set()
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=50)
-        log('end', stage, proc.returncode)
+        try:
+            stop_owned(lab.controller)
+        finally:
+            stop_owned(lab.listener)
+        no_listener()
+        log('end', stage, 'controller/api exits', lab.controller.returncode, getattr(lab.listener, 'returncode', None),
+            'listener closed')
 
 
 def configure():
@@ -248,7 +286,16 @@ class Model(BaseHTTPRequestHandler):
                 return self.reply(dict(type='error', error=dict(type='invalid_request_error', message='model is required')), 400)
             if req.get('model') != model or not req.get('stream'):
                 return self.reply({}, 400)
+            # Anthropic continuation bodies contain only the new suffix. Restore precisely the
+            # parent named on the wire, never a Session's latest history or the expected labels.
+            thread = req.get('thread') or {}
+            mode = thread.get('type', 'full')
             messages = req['messages']
+            if mode == 'continue':
+                parent = lab.parents.pop(thread['previous_message_id'])
+                messages = parent + messages
+            else:
+                assert mode in ('full', 'create') and 'previous_message_id' not in thread
             raw = json.dumps(messages)
             tags = MARK.findall(raw)
             if not tags:
@@ -274,6 +321,7 @@ class Model(BaseHTTPRequestHandler):
                     hold = (case.held, case.release)
             else:
                 kind = label
+                assert label not in ('probe', 'cold') or mode != 'continue', 'stale-parent'
                 case.chat.append((label, messages))
                 reply = case.tag(label+'ok')
                 if label == 'seed':
@@ -282,13 +330,13 @@ class Model(BaseHTTPRequestHandler):
                     usage = 165000
                 if label == 'input':
                     hold = (case.running, case.answer)
-            log('wire', name, kind, n)
-            self.stream(reply, usage, tool, hold)
+            log('wire', name, kind, n, mode, len(req['messages']), len(messages))
+            self.stream(reply, usage, tool, hold, history=messages if mode != 'full' else None)
         except BaseException as exc:
             lab.errors.append(type(exc).__name__)
             log('upstream error', type(exc).__name__, traceback.extract_tb(exc.__traceback__)[-1].lineno)
 
-    def stream(self, reply, usage, tool=None, hold=None):
+    def stream(self, reply, usage, tool=None, hold=None, *, history=None):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -317,6 +365,11 @@ class Model(BaseHTTPRequestHandler):
         frame('content_block_stop', index=0)
         frame('message_delta', delta=dict(stop_reason='tool_use' if tool else 'end_turn', stop_sequence=None),
               usage=dict(output_tokens=210 if reply.startswith('<checkpoint>') else 12))
+        if history is not None:
+            # Bind only the input actually received plus the response just streamed, including
+            # the assistant block omitted from a later delta. A held stream has no parent yet.
+            completed = dict(block, input=tool) if tool else dict(block, text=reply)
+            lab.parents[msg['id']] = history + [dict(role='assistant', content=[completed])]
         frame('message_stop')
 
 
@@ -505,7 +558,7 @@ def walk():
 try:
     setup()
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as lab:
-        lab.cases, lab.errors, lab.dummy = {}, [], secrets.token_hex(24)
+        lab.cases, lab.parents, lab.errors, lab.dummy = {}, {}, [], secrets.token_hex(24)
         threading.Thread(target=lab.serve_forever, daemon=True).start()
         try:
             walk()

@@ -304,6 +304,7 @@ class Case:
         self.receipt = None
         self.published = False
         self.fold = None
+        self.fold_on_wire = False
         self.did_edit = False
         self.nturns = 0
         lab.cases[self.key] = self
@@ -635,17 +636,34 @@ class Model(BaseHTTPRequestHandler):
             if req['model'] != MODEL or not req.get('stream'):
                 return self.reply({}, 400)
             messages = req['messages']
+            thread = req.get('thread', {}).get('type')
+            check(thread in (None, 'create', 'continue'), 'unexpected-thread')
+            if thread == 'continue':
+                # This POST carries just a suffix. Resolve the exact, single-use
+                # upstream parent, never the fixture's expected conversation.
+                previous = req['thread']['previous_message_id']
+                prefix = lab.parents.pop(previous, None)
+                check(prefix is not None, 'unknown-thread-parent')
+                log('thread', 'prior', len(prefix), 'suffix', len(messages))
+                messages = [*prefix, *messages]
             raw = json.dumps(messages)
             matches = [case for key, case in list(lab.cases.items()) if 'w'+key+'q' in raw]
             if not matches and PRIVATE not in raw:
                 return self.stream('incidental', None, 128, None, None)
             case, = matches
-            self.stream(*case.respond(messages), case)
+            # The first send after a fold must include the actual new prefix;
+            # an old parent cannot stand in for it. Keep verifying every
+            # subsequent request, including valid same-prefix continuations.
+            if FOLDED in raw and not case.fold_on_wire:
+                check(thread != 'continue', 'fold-inherited-parent')
+                case.fold_on_wire = True
+            log('wire', 'messages', len(messages), 'body-bytes', n, 'checkpoints', raw.count(FOLDED))
+            self.stream(*case.respond(messages), case, messages if thread else None)
         except Exception as exc:
             lab.errors.append(type(exc).__name__)
             diagnose('model', exc)
 
-    def stream(self, text, tool, tokens, gate, case):
+    def stream(self, text, tool, tokens, gate, case, history=None):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -658,9 +676,12 @@ class Model(BaseHTTPRequestHandler):
         def delta(value):
             frame('content_block_delta', index=0, delta=dict(type='text_delta', text=value))
 
-        frame('message_start', message=dict(id='msg_'+secrets.token_hex(8), type='message', role='assistant',
+        message_id = 'msg_'+secrets.token_hex(8)
+        content = []
+        frame('message_start', message=dict(id=message_id, type='message', role='assistant',
               model=MODEL, content=[], stop_reason=None, stop_sequence=None, usage=dict(input_tokens=tokens, output_tokens=0)))
         if text:
+            content.append(dict(type='text', text=text))
             frame('content_block_start', index=0, content_block=dict(type='text', text=''))
             if gate:
                 if gate.poison:
@@ -677,12 +698,15 @@ class Model(BaseHTTPRequestHandler):
             frame('content_block_stop', index=0)
         if tool:
             ident, args = tool
+            content.append(dict(type='tool_use', name='edit', id=ident, input=args))
             index = int(bool(text))
             frame('content_block_start', index=index, content_block=dict(type='tool_use', name='edit', id=ident, input={}))
             frame('content_block_delta', index=index, delta=dict(type='input_json_delta', partial_json=json.dumps(args)))
             frame('content_block_stop', index=index)
         frame('message_delta', delta=dict(stop_reason='tool_use' if tool else 'end_turn', stop_sequence=None),
               usage=dict(output_tokens=12))
+        if history is not None:
+            lab.parents[message_id] = [*history, dict(role='assistant', content=content)]
         frame('message_stop')
 
 
@@ -766,7 +790,7 @@ if __name__ == '__main__':
             setup()
             with ThreadingHTTPServer((HOST, 0), Model) as lab:
                 lab.dummy = secrets.token_hex(24)
-                lab.errors, lab.gates, lab.cases, lab.seconds = [], [], {}, {}
+                lab.errors, lab.gates, lab.cases, lab.seconds, lab.parents = [], [], {}, {}, {}
                 threading.Thread(target=lab.serve_forever, daemon=True).start()
                 try:
                     walk()
