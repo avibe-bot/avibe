@@ -20,6 +20,7 @@ import {
 import { joinDraft, splitDraft } from '../../draftWithQuote';
 import { getLocalSnapshotEpoch } from '../../localSnapshots';
 import { seenChats } from '../../seenChats';
+import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import type { Passage } from '../../letters';
@@ -519,12 +520,14 @@ export function createSessionsApi(deps: SessionsApiDeps) {
      *  says something else by now, nothing is put there and this fails with `message_changed`. `words`: on these alone. */
     reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null, words: Passage | null = null): Promise<Stands> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
-      const { payloadJson } = await requestJson<Stands & { code?: string }>(
+      const epoch = getLocalSnapshotEpoch();
+      const { payloadJson } = await requestJson<Stands & { code?: string; at_hand?: string[] }>(
         path,
         { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }), ...(words ? { words } : {}) }) },
         `PUT ${path}`,
         { handleError: false },
       );
+      atHand.take(payloadJson?.at_hand, Date.now(), epoch);
       if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
       return payloadJson;
     },
@@ -604,6 +607,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
       return answer.then((result) => {
         seenChats.read(result?.seen_by_session, asked, epoch);
+        atHand.take(result?.at_hand, asked, epoch);
         return result;
       });
     },

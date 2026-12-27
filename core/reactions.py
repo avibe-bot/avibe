@@ -15,6 +15,7 @@ import json
 from sqlalchemy.engine import Connection
 
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+from core.reaction_emojis import AT_HAND, known
 from core.revision_reply_lines import first_line_quote
 from storage import message_deliveries as deliveries, message_quotes, message_reactions as reactions
 from storage.agent_session_rows import is_bot_session
@@ -40,6 +41,14 @@ def target(conn: Connection, chat: str, message_id: str) -> dict | None:
     """A message somebody said in this chat, and has not taken back: the same ones that can be quoted."""
     row = message_quotes.source(conn, chat, message_id)
     return None if not row or json.loads(row["content_json"] or "{}").get("withdrawn") else row
+
+
+def at_hand(conn: Connection, who: str) -> list[str]:
+    """The emojis in ``who``'s menu: those used most of late, of two used as often the one used last, and the usual ones
+    where there are fewer. One this version has no drawing for falls out."""
+    used = [emoji for each in reactions.used(conn, who) if (emoji := known(each))]
+    first = sorted(dict.fromkeys(used), key=lambda emoji: -used.count(emoji))  # In the order of use, which a sort keeps.
+    return list(dict.fromkeys([*first, *AT_HAND]))[:len(AT_HAND)]
 
 
 def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, emoji: str | None, *,

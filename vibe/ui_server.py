@@ -15591,7 +15591,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
             else:
                 changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
         with engine.connect() as conn:
-            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed
+            return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed, reactions.at_hand(conn, who)
 
     try:
         done = await asyncio.to_thread(put)
@@ -15603,7 +15603,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         return _coded_error_response("message_changed", "This message has just changed.", 409)
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
-    row, changed = done
+    row, changed, at_hand = done
     if changed is None:
         return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
@@ -15613,7 +15613,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
     return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],
-                    "reactions_count": row.get("reactions_count", 0)})
+                    "reactions_count": row.get("reactions_count", 0), "at_hand": at_hand})
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
@@ -17608,6 +17608,7 @@ def inbox_list():
         split_unread_counts,
     )
     from core.notification_preferences import badge_total, get_notification_preferences
+    from core import reactions
 
     platform = request.args.get("platform") or "avibe"
     scope_filter = platform if platform != "all" else None
@@ -17662,6 +17663,7 @@ def inbox_list():
             conn, topics=topics, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
+        result["at_hand"] = reactions.at_hand(conn, message_reactions.person(context))
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
         category_counts = split_unread_counts(

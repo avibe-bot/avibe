@@ -6,7 +6,7 @@ import { Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSele
 import { Button } from '../ui/button';
 import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
-import { AT_HAND } from '../../lib/reactionEmojis';
+import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
 import { Drawing } from './EmojiDrawing';
 
@@ -82,6 +82,11 @@ const wordsToQuote = (range: Range, text: string): string => {
   for (const chip of mentions) chip.replaceWith(writtenOf(chip));
   return words.textContent!.trim();
 };
+
+/** The emojis at hand and, as `null`, the way to all of them. Mounted with the toolbar, so their order stays while it is up. */
+const Hand: React.FC<{ children: (emoji: string | null) => React.ReactNode }> = ({ children }) => (
+  <div className="flex items-center justify-between border-b border-border px-1">{[...useAtHand(), null].map(children)}</div>
+);
 
 // A floating toolbar that appears over a text selection inside the chat
 // transcript. "Quote" quotes the selection in the current composer
@@ -449,8 +454,8 @@ export const SelectionQuoteToolbar: React.FC<{
       className="flex flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
       {from && (
-        <div className="flex items-center justify-between border-b border-border px-1">
-          {[...AT_HAND, null].map((emoji) => (
+        <Hand>
+          {(emoji) => (
             <Button
               key={emoji ?? 'more'}
               variant="ghost"
@@ -463,8 +468,8 @@ export const SelectionQuoteToolbar: React.FC<{
             >
               {emoji ? <Drawing emoji={emoji} size={26} /> : <SmilePlus className="size-4" />}
             </Button>
-          ))}
-        </div>
+          )}
+        </Hand>
       )}
       <div className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action

@@ -109,6 +109,18 @@ def of_a_person(conn: Connection, message_id: str) -> str | None:
     return next((each["emoji"] for who, each in _read(conn, message_id)[0].items() if who != AGENT and each.get("emoji")), None)
 
 
+def used(conn: Connection, who: str, most: int = 50) -> list[str]:
+    """The emojis ``who`` has put on messages or on words of them and not taken back, the last one first, ``most`` of them.
+
+    Looked for on the newest messages that have any: the ids of messages rise with time, so their own index tells these
+    without a look at the others. Where many people react in one Avibe that may be fewer.
+    """
+    r = runtime_records.c
+    rows = conn.scalars(select(r.payload_json).where(r.id >= _KEY, r.id < "reaction;").order_by(r.id.desc()).limit(4 * most))
+    his = [(each.get("at") or "", each["emoji"]) for raw in rows for key, each in _people(raw)[0].items() if whose(key) == who and each.get("emoji")]
+    return [emoji for _, emoji in sorted(his, reverse=True)[:most]]
+
+
 def marks(conn: Connection, message_id: str, who: str) -> dict[str, dict]:
     """What ``who`` has on words of this message."""
     return {key: each for key, each in _read(conn, message_id)[0].items() if _ON in key and whose(key) == who and each.get("emoji")}
