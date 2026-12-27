@@ -6548,6 +6548,7 @@ extension NavigationPolicyTests {
         let window = try await makeHomeIndicatorWindow(rootViewController: controller)
         defer {
             window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
             window.rootViewController = nil
             window.isHidden = true
         }
@@ -6820,6 +6821,7 @@ extension NavigationPolicyTests {
         let window = try await makeHomeIndicatorWindow(rootViewController: controller)
         defer {
             window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
             window.rootViewController = nil
             window.isHidden = true
         }
@@ -6994,6 +6996,7 @@ extension NavigationPolicyTests {
         let window = try await makeHomeIndicatorWindow(rootViewController: controller)
         defer {
             window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
             window.rootViewController = nil
             window.isHidden = true
         }
@@ -7144,6 +7147,7 @@ extension NavigationPolicyTests {
         let window = try await makeHomeIndicatorWindow(rootViewController: controller)
         defer {
             window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
             window.rootViewController = nil
             window.isHidden = true
         }
@@ -7163,17 +7167,25 @@ extension NavigationPolicyTests {
         }
         let nav1 = try XCTUnwrap(lowerNav)
         let lowerController = try XCTUnwrap(nav1.topViewController)
-        let lowerWebView = try XCTUnwrap(
-            lowerController.view.subviews.compactMap { $0 as? WKWebView }.first
-        )
-        try await waitForTitle("Lower Popup", in: lowerWebView)
-        try await waitUntil("Lower popup settled") { !nav1.isBeingPresented }
-        _ = try await lowerWebView.evaluateJavaScript(
+        var lowerWebView: WKWebView?
+        try await waitUntil("Lower popup WebView attached") {
+            guard let view = lowerController.viewIfLoaded, view.window != nil,
+                  nav1.transitionCoordinator == nil,
+                  let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            lowerWebView = webView
+            return true
+        }
+        let lowerWV = try XCTUnwrap(lowerWebView)
+        try await waitForTitle("Lower Popup", in: lowerWV)
+        _ = try await lowerWV.evaluateJavaScript(
             "document.querySelector('#lower-input').value = 'still alive'"
         )
 
         // Open upper popup from lower popup.
-        _ = try await lowerWebView.evaluateJavaScript(
+        _ = try await lowerWV.evaluateJavaScript(
             "document.querySelector('#open-upper').click()"
         )
         var upperNav: UINavigationController?
@@ -7183,11 +7195,18 @@ extension NavigationPolicyTests {
         }
         let nav2 = try XCTUnwrap(upperNav)
         let upperController = try XCTUnwrap(nav2.topViewController)
-        let upperWebView = try XCTUnwrap(
-            upperController.view.subviews.compactMap { $0 as? WKWebView }.first
-        )
-        try await waitForTitle("Upper Popup", in: upperWebView)
-        try await waitUntil("Upper popup settled") { !nav2.isBeingPresented }
+        var upperWebView: WKWebView?
+        try await waitUntil("Upper popup WebView attached") {
+            guard let view = upperController.viewIfLoaded, view.window != nil,
+                  nav2.transitionCoordinator == nil,
+                  let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            upperWebView = webView
+            return true
+        }
+        try await waitForTitle("Upper Popup", in: try XCTUnwrap(upperWebView))
 
         // Tap Done on the upper popup: upper goes away, lower stays standing and usable.
         let upperDone = try XCTUnwrap(upperController.navigationItem.leftBarButtonItem)
@@ -7196,7 +7215,7 @@ extension NavigationPolicyTests {
         try await waitUntil("Upper popup closed while lower remains") {
             nav1.presentedViewController == nil && controller.presentedViewController === nav1
         }
-        let survived = try await lowerWebView.evaluateJavaScript(
+        let survived = try await lowerWV.evaluateJavaScript(
             "document.querySelector('#lower-input').value"
         ) as? String
         XCTAssertEqual(survived, "still alive")
@@ -7259,6 +7278,7 @@ extension NavigationPolicyTests {
         let window = try await makeHomeIndicatorWindow(rootViewController: controller)
         defer {
             window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
             window.rootViewController = nil
             window.isHidden = true
         }
