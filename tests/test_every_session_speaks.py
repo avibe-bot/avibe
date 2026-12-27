@@ -99,6 +99,68 @@ async def test_a_chat_that_is_only_called_like_a_partner_goes_by_its_own_id(chat
 
 
 @pytest.mark.asyncio
+async def test_an_answer_to_its_full_id_whose_receipt_is_lost_is_sent_once(chat, monkeypatch, capsys):
+    """The command asks again under the same key, and the chat has the words once. A partner's letter to itself is not repeated."""
+    import asyncio
+    import io
+    import sys
+    from types import SimpleNamespace
+
+    from core.agent_core.messages import ToolCallBlock
+    from core.agent_core.tools.base import CallInstance, ToolResult
+    from core.handlers.cli_requests import handle_control_request
+    from core.speech_route import ENV
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant
+    from tests.test_partner_speech import _running
+    from tests.test_speech_route import _tool
+    from tests.test_vibey_agent import _insert_session
+    from vibe import cli, internal_client
+    from vibe.cli_send import cmd_send
+
+    engine, owner, wakes, _ = chat
+    sid, asked = 'ses_vibey', []
+    with engine.begin() as conn:
+        _insert_session(conn, sid, None)
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    with engine.connect() as conn:
+        ref = f"{sid}/{room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])}"
+    entry = await SQLiteTranscriptStore(engine).append_response(
+        sid, assistant('', calls=(ToolCallBlock('call', 'bash', {'command': 'true'}),)), final=False, turn_id=tid)
+    call, loop = CallInstance(sid, entry.row_id, entry.context_seq, 'call'), asyncio.get_running_loop()
+
+    def service(payload, *, timeout, lost=1):
+        asked.append(payload['arguments'])
+        if payload['arguments']['address'] == 'ses_main':
+            raise internal_client.InternalServerTimeout
+        response = asyncio.run_coroutine_threadsafe(handle_control_request(SimpleNamespace(config=None), payload), loop).result(30)
+        if len(asked) <= lost:
+            raise internal_client.InternalServerTimeout
+        return response
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', service)
+
+    async def say(address):
+        monkeypatch.setattr(sys, 'stdin', io.StringIO('Two things'))
+        return await asyncio.to_thread(cmd_send, cli.build_parser().parse_args(['send', address]))
+
+    async def execute(_, ctx):
+        monkeypatch.setenv(ENV, ctx.env[ENV])
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        assert await say(ref) == 0
+        return ToolResult(())
+
+    with _running(tid, call):
+        await _tool(tid, call, execute)
+    assert len(asked) == 2 and asked[0] == asked[1] and capsys.readouterr().out.startswith('Sent as vibey/')
+    assert [row['text'] for row in rows(engine, sid)].count('Two things') == 1
+    asked.clear()
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    assert await say('ses_main') == 1 and len(asked) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
