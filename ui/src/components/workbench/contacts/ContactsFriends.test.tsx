@@ -1008,7 +1008,7 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);
   });
 
-  it('keeps another open card + edit dialog intact on removal (A1), never pulls user back from a chat after unmount (A2), and shows 没有新的事 when unpaired (E)', async () => {
+  it('keeps another open card + edit dialog intact on removal (A1), never pulls user back from a chat after unmount (A2), and has no line under the title when unpaired (E)', async () => {
     const server = createFakeFriendsServer({
       initial: {
         friends: [
@@ -1106,7 +1106,7 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/chat/ses_main');
     expect(screen.getByTestId('chat-route')).toBeTruthy();
 
-    // E: Unpaired owner (`available: false, reason: 'not_paired'`) still sees 「没有新的事。」.
+    // E: Unpaired owner (`available: false, reason: 'not_paired'`) sees no line under the title.
     cleanup();
     const unpairedServer = createFakeFriendsServer({
       initial: { available: false, reason: 'not_paired' },
@@ -1120,7 +1120,8 @@ describe('ContactsPage Friends slice', () => {
       });
     });
     renderContacts({ letters: true });
-    expect(await screen.findByText('没有新的事。')).toBeTruthy();
+    expect(await screen.findByRole('link', { name: /定时和等待/ })).toBeTruthy();
+    expect(document.querySelector('[data-contacts-title] h1')?.parentElement?.children).toHaveLength(1);
   });
 
   it('carries settingsOverlayContinuationState when navigating to Settings from PartnerMailbox on both desktop and phone', async () => {

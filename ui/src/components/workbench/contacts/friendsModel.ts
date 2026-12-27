@@ -4,7 +4,6 @@
 // formatting, bidi/zero-width sanitization, and combined header state.
 import type { TFunction } from 'i18next';
 
-import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import {
   FRIEND_NAME_MAX_LENGTH,
   FRIEND_NOTE_MAX_LENGTH,
@@ -20,7 +19,6 @@ import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/let
 import {
   formatRelativeTimestamp,
   normalizeSingleLine,
-  resolveContactsHeaderState,
 } from './contactsModel';
 
 export type FriendListRowTone = 'default' | 'warning' | 'failed';
@@ -256,50 +254,14 @@ export function resolveActorPartnerName(
   return resolvePartnerDisplayName(actor.bot, actor.name, resolveBotName);
 }
 
-/**
- * Combined Contacts subtitle when `letters` is enabled:
- * joins failing timers (`problem > 0`) and waiting friend requests (`waitingRequests > 0`).
- * Shows 「没有新的事。」 / "Nothing new." ONLY when EVERY readable source has answered with 0
- * (never while timers or friend requests are unread/loading).
- */
-export function resolveContactsHeaderStateWithFriends(input: {
-  waitsCounts: HarnessWaitsCounts | null | undefined;
-  canReadWaits: boolean;
-  waitsStale?: boolean;
-  lettersEnabled: boolean;
-  waitingRequests: number | null;
-  t: TFunction;
-}): string | undefined {
-  const { waitsCounts, canReadWaits, waitsStale, lettersEnabled, waitingRequests, t } = input;
-  if (!lettersEnabled) {
-    return resolveContactsHeaderState(waitsCounts, canReadWaits, t, { stale: waitsStale });
-  }
-
-  const problemKnown =
-    canReadWaits && !waitsStale && typeof waitsCounts?.problem === 'number' && Number.isFinite(waitsCounts.problem);
-  const problem = problemKnown ? waitsCounts!.problem! : null;
-  const requestsKnown = typeof waitingRequests === 'number' && Number.isFinite(waitingRequests);
-  const requests = requestsKnown ? waitingRequests : null;
-
-  const parts: string[] = [];
-  if (problem !== null && problem > 0) {
-    parts.push(t('contacts.header.problemWaits', { count: problem }));
-  }
-  if (requests !== null && requests > 0) {
-    parts.push(t('contacts.header.waitingRequests', { count: requests }));
-  }
-
-  if (parts.length === 2) {
-    return t('contacts.header.bothParts', { first: parts[0], second: parts[1] });
-  }
-  if (parts.length === 1) {
-    return parts[0];
-  }
-  const waitsReady = !canReadWaits || problemKnown;
-  if (waitsReady && requestsKnown) {
-    return t('contacts.header.nothingNew');
-  }
-  return undefined;
+/** The line under the Contacts title: only while a friend's request waits, otherwise none. */
+export function resolveContactsHeaderState(
+  waitingRequests: number | null,
+  lettersEnabled: boolean,
+  t: TFunction,
+): string | undefined {
+  if (!lettersEnabled || !waitingRequests || !Number.isFinite(waitingRequests)) return undefined;
+  return t('contacts.header.waitingRequests', { count: waitingRequests });
 }
 
 export function buildOutsideFriendRow(

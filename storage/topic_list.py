@@ -191,7 +191,12 @@ def _answer_columns():
             messages_service.transcript_order_value(messages).label("answer_at"))
 
 
-def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext) -> dict:
+def _sorted_at():
+    c = agent_sessions.c
+    return func.coalesce(messages_service.visible_message_at(c.id), c.created_at).label('sorted_at')
+
+
+def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext, stamps: dict) -> dict:
     """Hydrate only winners, including the ordinary Workbench assistant and quota projections."""
     if not ids:
         return {}
@@ -204,7 +209,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     sentences = _sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
         editable = context.has_role("member")
-        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=stamps[row['id']],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
                                      "can_move": editable, "can_edit": editable})
@@ -251,17 +256,19 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.manages(context))
     unread_projects = {}
     totals = defaultdict(int)
-    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
+    stamps = {}
+    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, _sorted_at()).where(
         eligible, *_eligible(conn, context),
     )):
         pid = access.project_id_from_scope_id(scope)
         group = pid or "root"
+        stamps[sid] = at
         keys[group].append((int(pin), at, sid))
         if sid in counts:
             unread_projects[sid] = pid
             totals[group] += counts[sid]
     pages = {pid: _page(keys[pid], counts, pid, size, _cursor(pid, cursor)) for pid, size in wanted.items()}
-    rows = _rows(conn, [sid for p in pages.values() for sid in p["rows"]], counts, context)
+    rows = _rows(conn, [sid for p in pages.values() for sid in p["rows"]], counts, context, stamps)
     for page in pages.values():
         page["rows"] = [rows[sid] for sid in page["rows"]]
     if place is not None:
@@ -321,8 +328,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
 
 def _live_placement(context=None, *, include_archived=False):
     c = agent_sessions.c
-    query = select(c.id, c.scope_id, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at).label("sorted_at"),
-                   scopes.c.native_id).select_from(
+    query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
     ).where(access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
@@ -336,7 +342,7 @@ def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answ
         return None
     if is_bot_session_id(sid) and sessions.is_bot_session(conn, sid):
         return None
-    query = _live_placement(context, include_archived=archived).where(agent_sessions.c.id == sid)
+    query = _live_placement(context, include_archived=archived).add_columns(_sorted_at()).where(agent_sessions.c.id == sid)
     if answer:
         query = query.add_columns(*_answer_columns()).outerjoin(messages, messages.c.id == _sentence_query())
     row = conn.execute(query).first()
@@ -371,10 +377,11 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     require_enabled(conn)
-    if not placement(conn, context, sid):
+    place = placement(conn, context, sid)
+    if place is None:
         raise ListError(404, "not_found")
     counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.manages(context))
-    return {"row": _rows(conn, [sid], counts, context)[sid]}
+    return {"row": _rows(conn, [sid], counts, context, {sid: place.sorted_at})[sid]}
 
 
 def readers(conn: Connection, pid: str, binding) -> int | None:

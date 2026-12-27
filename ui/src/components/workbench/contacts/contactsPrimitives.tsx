@@ -195,11 +195,10 @@ export function ContactsRow({
   );
 }
 
-/** A navigation door row: label on the left, optional alert + count on the right (`ValueRow` in kit/abilities.tsx). */
+/** A navigation door row: label on the left, the count on the right (`ValueRow` in kit/abilities.tsx). */
 export function ContactsValueRow({
   label,
   value,
-  alert,
   loading = false,
   selected = false,
   href,
@@ -209,7 +208,6 @@ export function ContactsValueRow({
 }: {
   label: string;
   value?: string;
-  alert?: string;
   loading?: boolean;
   selected?: boolean;
   href?: string;
@@ -227,10 +225,7 @@ export function ContactsValueRow({
       {loading ? (
         <Skeleton className="h-3.5 w-8 shrink-0 rounded" />
       ) : (
-        <>
-          {alert ? <span className="shrink-0 text-sm text-destructive-ink">{alert}</span> : null}
-          {value ? <span className="shrink-0 text-sm text-muted">{value}</span> : null}
-        </>
+        value ? <span className="shrink-0 text-sm text-muted">{value}</span> : null
       )}
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
     </>

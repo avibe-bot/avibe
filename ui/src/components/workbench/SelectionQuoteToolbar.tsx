@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
 import { Button } from '../ui/button';
+import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
 import { AT_HAND } from '../../lib/reactionEmojis';
 import { copyTextToClipboard } from '../../lib/utils';
@@ -29,6 +30,8 @@ type SelectionState = {
   // The selection widened to the whole bubble(s); null outside any bubble.
   whole: Range | null;
   from: string | null;
+  // Which of its words, for an emoji on them.
+  passage: Passage | null;
   top: number;
   bottom: number;
   left: number;
@@ -57,16 +60,18 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   height: rect.height,
 });
 
-/** The message whose bubble holds all of the selection. */
-const messageOf = (range: Range): string | null => {
+/** The message whose bubble holds all of the selection, and which of its words. */
+const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
+  const none = { from: null, passage: null };
   const start = range.startContainer;
-  const bubble = (start instanceof Element ? start : start.parentElement)?.closest('[data-message-bubble], [data-own-bubble]');
-  if (!bubble) return null;
+  const bubble = (start instanceof Element ? start : start.parentElement)?.closest<HTMLElement>('[data-message-bubble], [data-own-bubble]');
+  if (!bubble) return none;
   // A triple click ends at the start of what follows, and has none of it: the words decide, not where the range ends.
   const inside = range.cloneRange();
   if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
-  if (inside.toString().trim() !== range.toString().trim()) return null;
-  return bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+  if (inside.toString().trim() !== range.toString().trim()) return none;
+  const from = bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+  return { from, passage: from === null ? null : passageOf(bubble, inside) };
 };
 
 /** The words to quote. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
@@ -74,10 +79,7 @@ const wordsToQuote = (range: Range, text: string): string => {
   const words = range.cloneContents();
   const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
   if (!mentions.length) return text;
-  for (const chip of mentions) {
-    const { botMention, agentMention, sessionMention } = chip.dataset;
-    chip.replaceWith(botMention ? `@<bot:${botMention}>` : agentMention ? `@<agent:${agentMention}>` : `#<${sessionMention}>`);
-  }
+  for (const chip of mentions) chip.replaceWith(writtenOf(chip));
   return words.textContent!.trim();
 };
 
@@ -98,7 +100,7 @@ export const SelectionQuoteToolbar: React.FC<{
   // ``from`` is the message the words stand in, when they stand in one.
   onQuote?: (text: string, from: string | null) => void;
   /** The emojis at hand above the actions, when the words stand in one message; `null` is the way to all of them. */
-  onReact?: (from: string, emoji: string | null) => void;
+  onReact?: (from: string, emoji: string | null, words: Passage | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
@@ -164,7 +166,7 @@ export const SelectionQuoteToolbar: React.FC<{
       words: wordsToQuote(range, text),
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
-      from: messageOf(range),
+      ...messageOf(range),
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -433,7 +435,7 @@ export const SelectionQuoteToolbar: React.FC<{
 
   const from = onReact ? sel.from : null;
   const reactWith = (emoji: string | null) => () => {
-    if (from) onReact?.(from, emoji);
+    if (from) onReact?.(from, emoji, sel.passage);
     dismiss();
   };
   const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';

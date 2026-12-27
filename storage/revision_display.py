@@ -8,7 +8,7 @@ from vibe.authorization import manages
 
 
 FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision', 'revision_restored')
-PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', 'held_revision')
+PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', '_ticked', 'held_revision')
 
 
 class Projection:

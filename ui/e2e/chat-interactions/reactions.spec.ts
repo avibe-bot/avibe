@@ -74,3 +74,52 @@ test('for who wants less motion it stands there at once', async ({ page }) => {
   await expect(moving(page)).toHaveCount(0);
   expect(asked.filter((url) => /lottie|drawingFiles/.test(url))).toEqual([]);
 });
+
+test('on some words it stands over the end of the last line, and no letter moves for it', async ({ page }) => {
+  const { errors } = await open(page);
+  const bubble = page.locator('[data-message-id="two"] [data-message-bubble]');
+  /** Where every letter stands, and how large the bubble is. */
+  const letters = () => bubble.evaluate((node) => {
+    const home = node.getBoundingClientRect();
+    const all = [`${home.width} ${home.height}`];
+    const one = document.createRange();
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+      for (let at = 0; at < text.data.length; at += 1) {
+        one.setStart(text, at);
+        one.setEnd(text, at + 1);
+        const box = one.getBoundingClientRect();
+        if (box.width) all.push(`${text.data[at]} ${Math.round(box.left - home.left)} ${Math.round(box.top - home.top)}`);
+      }
+    }
+    return all;
+  });
+  const before = await letters();
+  await page.getByTestId('mark').click();
+  // The third is in the part of the table that is out of sight.
+  await expect(bubble.locator('[data-word-mark]')).toHaveCount(2);
+  await page.waitForTimeout(1_200);
+  expect(await letters()).toEqual(before);
+
+  const from = await bubble.evaluate((node) => {
+    const text = Array.from(node.querySelectorAll('p')).flatMap((each) => Array.from(each.childNodes)).find((each) => each.textContent?.includes('or drop')) as Text;
+    const words = document.createRange();
+    words.setStart(text, text.data.lastIndexOf('the end'));
+    words.setEnd(text, text.data.lastIndexOf('the end') + 'the end'.length);
+    const lines = words.getClientRects();
+    return { right: lines[lines.length - 1].right, top: lines[lines.length - 1].top };
+  });
+  const mark = (await bubble.locator('[data-word-mark]').last().boundingBox())!;
+  expect(Math.abs(mark.x + mark.width / 2 - from.right - 3)).toBeLessThan(1);
+  expect(Math.abs(mark.y + mark.height / 2 - from.top + 1)).toBeLessThan(1);
+  // The first passage goes over the end of a line and has one under each part; the other has one.
+  await expect(bubble.locator('[data-word-line]')).toHaveCount(3);
+
+  await bubble.evaluate((node) => {
+    let box = node.querySelector('table')!.parentElement!;
+    while (box !== node && box.scrollWidth <= box.clientWidth) box = box.parentElement!;
+    box.scrollLeft = box.scrollWidth;
+  });
+  await expect(bubble.locator('[data-word-mark]')).toHaveCount(3);
+  expect(errors).toEqual([]);
+});

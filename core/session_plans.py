@@ -27,6 +27,8 @@ MOST = 20
 LONGEST = 4000
 #: A plan that only waits for an answer comes back without one, so that none is lost (Product, 2026-12-27).
 PATIENCE = timedelta(days=7)
+#: So long a plan that has come still gives its message to one of the same name.
+JUST_COME = timedelta(days=1)
 #: So many Turns in a row may begin from its own plans with nothing from outside between them; then one an hour. It
 #: slows and never stops, and nothing is dropped (Product, 2026-12-27).
 IN_A_ROW, THEN_EVERY = 5, timedelta(hours=1)
@@ -62,21 +64,42 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
     return plans
 
 
+def _last_words(conn: Connection, session_id: str, name: str, now: datetime) -> str | None:
+    """What the plan of that name said that has just come. The prompt says that a plan named again keeps its message, and the
+    usual moment to put one off is when it has come. What ended last under this name counts: one that was dropped says nothing.
+    """
+    row = conn.execute(sql(" UNION ALL ".join(
+        f"SELECT coalesce(message, prompt) AS message, metadata_json, deleted_at, {ended} AS ended FROM run_definitions "
+        f"WHERE session_id = :sid AND enabled IN (0, 1) AND {which} >= :since AND +definition_type = 'scheduled' "
+        f"AND json_extract(metadata_json, '$.{PLAN}.name') = :name" for ended, which in (("retired_at", "deleted_at IS NULL AND retired_at"), ("deleted_at", "deleted_at"))
+    ) + " ORDER BY ended DESC LIMIT 1"), {"sid": session_id, "name": name, "since": (now - JUST_COME).isoformat()}).mappings().first()
+    if row is None or row["deleted_at"] or not _for_any_turn({"of": json.loads(row["metadata_json"]).get(RESOURCE_USER_CONTEXT_METADATA_KEY)}):
+        return None
+    return row["message"]
+
+
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
             read_time: Callable[[str], str], now: datetime) -> dict[str, Any]:
-    """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew."""
+    """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew.
+
+    With a time beside it, a message it cannot wait for (``unmet``) is no reason to lose the time.
+    """
     old = old or {}
-    message = plan.get("message", old.get("message"))
+    message = plan["message"] if "message" in plan else old["message"] if old else _last_words(conn, session_id, name, now)
     if not isinstance(message, str) or not message.strip():
         raise NotKept("it has no message")
     if len(message) > LONGEST:
         raise NotKept(f"its message is longer than {LONGEST} characters")
     if len(name) > 80:
         raise NotKept("its name is longer than 80 characters")
-    if "after" not in plan:
-        waits = {key: old[key] for key in ("after", "where") if old.get(key)}
-    else:
-        waits = {} if plan["after"] is None else {"after": _waits_for(conn, session_id, plan["after"]), "where": plan["after"].strip()}
+    waits = {key: old[key] for key in ("after", "where") if old.get(key)}
+    if "after" in plan:
+        try:
+            waits = {} if plan["after"] is None else {"after": _waits_for(conn, session_id, plan["after"]), "where": plan["after"].strip()}
+        except NotKept as why:
+            if plan.get("at") is None:
+                raise
+            waits["unmet"] = str(why)
     new = {"message": message, **waits}
     if (at := plan.get("at")) is not None:
         return {**new, "at": _time(at, read_time, now)}
@@ -150,6 +173,8 @@ def keep(engine: Any, session_id: str, turn_id: str, plans: Mapping[str, Any], *
                 change(task_id=old[name]["id"], message=new["message"], at=new["at"], plan=facts)
             else:
                 add(name=name, message=new["message"], at=new["at"], plan=facts)
+            if unmet := new.get("unmet"):
+                told.append(f'Your plan "{name[:80]}" has its new time. Its "after" was left out: {unmet}.')
         except Exception as why:
             if not isinstance(why, ValueError):  # Not one of ours, nor a refusal of the command.
                 logger.warning("A plan of Session=%s was not kept", session_id, exc_info=True)

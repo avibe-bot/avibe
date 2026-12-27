@@ -2,6 +2,10 @@
 import json
 
 
+# The model POST, not the raw snapshots or the full history behind a continuation.
+MAX_BODY_BYTES = 24 * 1024 * 1024
+
+
 def utf8(text: str) -> bytes:
     try:
         return text.encode()

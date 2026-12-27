@@ -59,7 +59,7 @@ const cardsSkeleton = () => screen.queryAllByRole('status').filter((node) => nod
 const spinning = () => document.querySelectorAll('.animate-spin');
 
 beforeEach(() => {
-  writeInboxFilter('unread', 0);
+  writeInboxFilter('unread');
   feed.inboxSessions = [];
   feed.unreadBySession = {};
   feed.loading = true;

@@ -48,7 +48,8 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 other Task says the same (`storage/harness_delivery.py:whose_note`), with the Session that wrote it.
 
 - Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
-  `after` takes that one away.
+  `after` takes that one away. One that came within the last day is a new Task by then, and still keeps its message: he puts a
+  reminder off when it has just come.
 - `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
   says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
   in which a Turn accepts it ends the Task and binds the words to the accepted message, which still has them when a
@@ -61,6 +62,7 @@ other Task says the same (`storage/harness_delivery.py:whose_note`), with the Se
 - A machine that slept through the time of a plan runs it late, unlike other one-time Tasks.
 - What cannot be kept (no message, no time, a time that has passed, a message it never sent, more than 20 plans, more
   than 4,000 characters, or a refusal of the command itself) starts nothing and is told in the next input, once.
+  Where a time is given beside a message it never sent, the time is kept, the message left out, and that is told.
 - The names and times of its plans stand in the environment block (`plans:`), so that a Session still knows them after
   a checkpoint.
 - Five Turns in a row may begin from its own plans with nothing from outside between them; those that wait to begin
@@ -73,5 +75,8 @@ other Task says the same (`storage/harness_delivery.py:whose_note`), with the Se
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A plan that has already come cannot be taken back with `null`.
+- After a letter or a read receipt a sentence of prose above a slip comes back too, and may become a message nobody
+  needed (2 of 64 such Turns in the trial). Leaving it alone was built and taken out: the letter can be the answer he is
+  waiting for, and a plan that comes with its answer looks like that letter.
 - Switched off again, plans that stand still come at their time, under their own header. That header is quoted in other
   people's words also while the key is off; nothing else differs.

@@ -29,7 +29,7 @@ import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
-import { MessageActions } from './MessageActions';
+import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
 import { TranscriptSkeleton } from './ChatTranscriptSkeleton';
@@ -240,7 +240,7 @@ interface TranscriptProps {
   onQuoteSelection: (text: string, message?: WorkbenchMessage) => void;
   /** Answer a whole message, or put an emoji on it. */
   onQuoteMessage?: (message: WorkbenchMessage) => void;
-  onReact?: (message: WorkbenchMessage, emoji: string) => void;
+  onReact?: MessageDeeds['onReact'];
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -442,7 +442,7 @@ export const Transcript = memo(function Transcript({
   const selectionActions = transcriptSelectionActions(session, readOnly);
   // Whoever may write here may also put an emoji on a message.
   const react = !readOnly && selectionActions.quote ? onReact : undefined;
-  const [pickEmojiFor, setPickEmojiFor] = useState<string | null>(null);
+  const [pickEmojiFor, setPickEmojiFor] = useState<EmojiTarget | null>(null);
   const latestRetryBoundary = useMemo(
     () => messages.reduce((last, message, index) =>
       message.type === 'user' || message.type === 'harness' || isRetryableFailureNotice(message)
@@ -2179,11 +2179,13 @@ export const Transcript = memo(function Transcript({
           containerRef={scrollRef}
           // Both write actions are omitted rather than offered just to fail —
           // see transcriptSelectionActions. Copy (and Select all, inside a bubble) stay.
-          onReact={react ? (from, emoji) => {
+          onReact={react ? (from, emoji, picked) => {
             const message = messageById.get(from);
             if (!canBeQuoted(message)) return;
-            if (emoji) react(message, emoji);
-            else setPickEmojiFor(from);
+            // On these words of a partner's message. His own keep it as a whole.
+            const words = message.author === 'agent' ? picked : null;
+            if (emoji) react(message, emoji, words);
+            else setPickEmojiFor({ id: from, words });
           } : undefined}
           onQuote={selectionActions.quote ? (text, from) => onQuoteSelection(text, from ? messageById.get(from) : undefined) : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).

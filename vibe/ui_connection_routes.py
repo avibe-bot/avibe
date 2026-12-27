@@ -6,10 +6,10 @@ import sys
 
 from fastapi import Request
 from starlette.background import BackgroundTask
-from starlette.responses import JSONResponse
 
 from config.v2_config import V2Config
 from vibe import connection_settings as cs
+from core.json_response import JSONResponse
 from vibe.ui_compat import request as current_request
 
 logger = logging.getLogger(__name__)
