@@ -1273,6 +1273,9 @@ export const UserList: React.FC = () => {
                   setPinnedBotFilterUsers({ bot: botFilter, keys: new Set() });
                 }
                 setRefreshTrigger((v) => v + 1);
+                if (configFailed) {
+                  retryLoadUsers();
+                }
               }}
               title={t('common.refresh')}
               className="px-3"

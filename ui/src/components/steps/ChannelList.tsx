@@ -120,6 +120,11 @@ const addDiscordGuildToAllowlist = (allowlist: string[], selectedGuild: string):
 const scopeRowKey = (platformId: string, channelId: string, topicId?: string) =>
   topicId ? `${platformId}::${channelId}::${topicId}` : `${platformId}::${channelId}`;
 
+const channelScopeKey = (platformId: string, guildId: string) =>
+  platformId === 'discord' ? `${platformId}:${guildId}` : platformId;
+
+const EMPTY_CHANNEL_ROWS: never[] = [];
+
 export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onBack, isPage, forcedPlatform, wizardPlatforms }) => {
   const { capabilities } = useInstanceAuthorization();
   const canBindBot = capabilities.can_manage_instance === true;
@@ -139,9 +144,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const [configFailed, setConfigFailed] = useState(false);
   const [configRetryNonce, setConfigRetryNonce] = useState(0);
   const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
-  const [singlePlatformLoaded, setSinglePlatformLoaded] = useState(false);
+  const [loadedAllPlatforms, setLoadedAllPlatforms] = useState<ReadonlySet<string>>(() => new Set());
   const [allPlatformsLoadFailed, setAllPlatformsLoadFailed] = useState(false);
-  const [singlePlatformLoadFailed, setSinglePlatformLoadFailed] = useState(false);
   const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
   const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
 
@@ -167,7 +171,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   }, [allPlatformsLoadFailed, allPlatformsLoaded, botFilter, isPage, lastPageLoadOrder, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
-  const [channels, setChannels] = useState<any[]>([]);
+  // Keyed by (platform, guildId for Discord) so rows, loaded, and failed never bleed across platforms or Discord guilds.
+  const [channelScopes, setChannelScopes] = useState<Record<string, { rows: any[]; loaded: boolean; failed: boolean }>>({});
   const [browseAll, setBrowseAll] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
   const channelLoadingCountsRef = useRef({ default: 0, all: 0 });
@@ -364,14 +369,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         if (isAuthorizationRefusal(err)) {
           setAllChannelsByPlatform({});
           setAllConfigsByPlatform({});
-          setChannels([]);
+          setChannelScopes({});
+          setLoadedAllPlatforms(new Set());
         }
         setConfigFailed(true);
         setConfigLoaded(true);
         setAllPlatformsLoadFailed(true);
-        setSinglePlatformLoadFailed(true);
         setAllPlatformsLoaded(false);
-        setSinglePlatformLoaded(false);
         setLastPageLoadOrder(nextBotActivityReadOrder());
       });
     }
@@ -380,6 +384,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const platform = isWizardMultiPlatform
     ? wizardActivePlatform
     : (forcedPlatform || pagePlatform || config.platform || data.platform || 'slack');
+  const activeScopeKey = channelScopeKey(platform, selectedGuild);
+  const activeScope = channelScopes[activeScopeKey];
+  const channels = activeScope?.rows ?? EMPTY_CHANNEL_ROWS;
+  const singlePlatformLoaded = activeScope?.loaded === true;
+  const singlePlatformLoadFailed = activeScope?.failed === true;
   useEffect(() => {
     currentPlatformRef.current = platform;
   }, [platform]);
@@ -400,7 +409,6 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     const saved = wizardConfigsMap[newPlatform];
     setConfigs(saved || data.channelConfigsByPlatform?.[newPlatform] || {});
     setWizardActivePlatform(newPlatform);
-    setChannels([]);
     setBrowseAll(false);
     setTelegramSummary(null);
   };
@@ -408,8 +416,12 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   useEffect(() => {
     if (!isPage) return;
     if (!platform) return;
+    let cancelled = false;
     api.getSettings(platform).then((settings) => {
-      setConfigs(settings.channels || {});
+      if (cancelled) return;
+      const stored = (settings.channels || {}) as Record<string, ChannelConfig>;
+      setConfigs(stored);
+      setAllConfigsByPlatform((prev) => ({ ...prev, [platform]: stored }));
       if (platform === 'telegram') setThreadConfigs(settings.threads || {});
       if (botFilter) {
         const matched: string[] = [];
@@ -430,6 +442,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         setSelectedGuild((current) => current || allowlist[0] || '');
       }
     }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [api, isPage, platform]);
   const botToken = platform === 'discord'
     ? (config.discord?.bot_token || data.discord?.bot_token || '')
@@ -611,18 +626,43 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     } else if (!botToken && !hasChannelCredentials(platform)) {
       return;
     }
+    const targetScopeKey = channelScopeKey(platform, selectedGuild);
     const isAll = all ?? browseAll;
     const loadingKey = beginChannelLoading(isAll);
-    setSinglePlatformLoadFailed(false);
+    const setScopeLoaded = (rows: typeof channels) => {
+      setChannelScopes((prev) => ({
+        ...prev,
+        [targetScopeKey]: { rows, loaded: true, failed: false },
+      }));
+    };
+    const setScopeFailed = (refused: boolean) => {
+      setChannelScopes((prev) => {
+        const cur = prev[targetScopeKey];
+        if (refused) {
+          return { ...prev, [targetScopeKey]: { rows: [], loaded: false, failed: true } };
+        }
+        return {
+          ...prev,
+          [targetScopeKey]: {
+            rows: cur?.rows ?? [],
+            loaded: cur?.loaded ?? false,
+            failed: true,
+          },
+        };
+      });
+    };
+    setChannelScopes((prev) => {
+      const cur = prev[targetScopeKey];
+      if (!cur || !cur.failed) return prev;
+      return { ...prev, [targetScopeKey]: { ...cur, failed: false } };
+    });
     try {
       if (platform === 'lark') {
         const result = await api.larkChats(larkAppId, larkAppSecret, larkDomain, force, showUnavailable, { quiet: true });
         if (channelRequestVersionRef.current !== requestVersion) return;
         recordRefreshMeta(platform, result);
         if (result.ok) {
-          setChannels(result.channels || []);
-          setSinglePlatformLoaded(true);
-          setSinglePlatformLoadFailed(false);
+          setScopeLoaded(result.channels || []);
           // Feishu's bot token can only ever list chats the bot already belongs
           // to — there is no member-vs-all-workspace distinction like Slack, so
           // "Browse All Groups" is simply a full re-discovery of the bot's
@@ -630,19 +670,17 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           // workspace groups" badge would be misleading for Lark.
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setSinglePlatformLoadFailed(true);
+          setScopeFailed(false);
         }
       } else if (platform === 'telegram') {
         const result = await api.telegramChats(false, showUnavailable);
         if (channelRequestVersionRef.current !== requestVersion) return;
         recordRefreshMeta(platform, result);
         if (result.ok) {
-          setChannels(result.channels || []);
+          setScopeLoaded(result.channels || []);
           setTelegramSummary(result.summary || null);
-          setSinglePlatformLoaded(true);
-          setSinglePlatformLoadFailed(false);
         } else {
-          setSinglePlatformLoadFailed(true);
+          setScopeFailed(false);
         }
       } else if (platform === 'discord') {
         if (!selectedGuild) {
@@ -653,34 +691,26 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         recordRefreshMeta(platform, result);
         if (result.ok) {
           const filtered = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
-          setChannels(filtered);
-          setSinglePlatformLoaded(true);
-          setSinglePlatformLoadFailed(false);
+          setScopeLoaded(filtered);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setSinglePlatformLoadFailed(true);
+          setScopeFailed(false);
         }
       } else {
         const result = await api.slackChannels(botToken, isAll, force, showUnavailable);
         if (channelRequestVersionRef.current !== requestVersion) return;
         recordRefreshMeta(platform, result);
         if (result.ok) {
-          setChannels(result.channels || []);
+          setScopeLoaded(result.channels || []);
           if (isAll) setBrowseAll(true);
-          setSinglePlatformLoaded(true);
-          setSinglePlatformLoadFailed(false);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
         } else {
-          setSinglePlatformLoadFailed(true);
+          setScopeFailed(false);
         }
       }
     } catch (e) {
       if (channelRequestVersionRef.current !== requestVersion) return;
-      if (isAuthorizationRefusal(e)) {
-        setChannels([]);
-        setSinglePlatformLoaded(false);
-      }
-      setSinglePlatformLoadFailed(true);
+      setScopeFailed(isAuthorizationRefusal(e));
       console.error('Failed to load channels:', e);
     } finally {
       endChannelLoading(loadingKey);
@@ -718,19 +748,18 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   // Reload the inventory shown by the current view. In the All tab the renderer
   // uses the per-platform `channels` state for the currently selected platform
   // and `allChannelsByPlatform` for the rest, so refresh both.
-  const reloadCurrentView = async () => {
+  const reloadCurrentView = async (force = false) => {
     if (configFailed) {
       setConfigFailed(false);
       setConfigLoaded(false);
       setAllPlatformsLoadFailed(false);
-      setSinglePlatformLoadFailed(false);
       setConfigRetryNonce((n) => n + 1);
       return;
     }
     if (isPage && pageTab === 'all') {
-      await Promise.all([loadAllPlatformsData(false), loadChannels(undefined, false)]);
+      await Promise.all([loadAllPlatformsData(force), loadChannels(undefined, force)]);
     } else {
-      await loadChannels(undefined, false);
+      await loadChannels(undefined, force);
     }
   };
 
@@ -1083,6 +1112,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     if (platforms.length === 0) {
       setAllChannelsByPlatform({});
       setAllConfigsByPlatform({});
+      setLoadedAllPlatforms(new Set());
       setAllPlatformsLoadFailed(false);
       setAllPlatformsLoaded(true);
       setLastPageLoadOrder(nextBotActivityReadOrder());
@@ -1203,6 +1233,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       const anyFailed = results.some((r) => r.failed);
       const anySucceeded = results.some((r) => !r.failed);
       const allRefused = results.length > 0 && results.every((r) => r.refused);
+      setLoadedAllPlatforms((prev) => {
+        const next = new Set(prev);
+        for (const r of results) {
+          if (!r.failed) next.add(r.platform);
+          else if (r.refused) next.delete(r.platform);
+        }
+        return next;
+      });
       setAllPlatformsLoadFailed(anyFailed);
       if (allRefused) {
         setAllPlatformsLoaded(false);
@@ -1254,18 +1292,44 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     config: ChannelConfig;
   };
 
+  const scopeStateForPlatform = (p: string) =>
+    channelScopes[channelScopeKey(p, p === 'discord' ? selectedGuild : '')];
+
+  const rowsForPlatformOnAllTab = (p: string) => {
+    const own = scopeStateForPlatform(p);
+    if (own?.loaded) return own.rows;
+    if (allChannelsByPlatform[p]) return allChannelsByPlatform[p];
+    return own?.rows ?? EMPTY_CHANNEL_ROWS;
+  };
+
+  const rowsForPlatformTab = (p: string) => {
+    const own = scopeStateForPlatform(p);
+    if (own) return own.rows;
+    // On a non-Discord tab, reuse already-fetched All-tab rows until the single-platform read settles;
+    // for Discord, rows are guild-scoped so only the matching (discord, selectedGuild) scope applies.
+    if (p !== 'discord' && allChannelsByPlatform[p]) return allChannelsByPlatform[p];
+    return EMPTY_CHANNEL_ROWS;
+  };
+
+  const configsForPlatform = (p: string) =>
+    allConfigsByPlatform[p] || (p === platform ? configs : {});
+
   const platformChannelCounts = useMemo(() => {
     const counts: Record<string, { total: number; active: number }> = {};
     const platforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
     for (const p of platforms) {
-      const channelList = p === platform ? channels : allChannelsByPlatform[p] || [];
-      const configMap = p === platform ? configs : allConfigsByPlatform[p] || {};
+      const own = channelScopes[channelScopeKey(p, p === 'discord' ? selectedGuild : '')];
+      const channelList =
+        pageTab === p
+          ? (own ? own.rows : (p !== 'discord' ? (allChannelsByPlatform[p] || EMPTY_CHANNEL_ROWS) : EMPTY_CHANNEL_ROWS))
+          : (own?.loaded ? own.rows : (allChannelsByPlatform[p] || own?.rows || EMPTY_CHANNEL_ROWS));
+      const configMap = allConfigsByPlatform[p] || (p === platform ? configs : {});
       const total = channelList.length;
       const active = channelList.filter((c: any) => configMap[c.id]?.enabled !== false && configMap[c.id]?.enabled !== undefined && configMap[c.id]?.enabled).length;
       counts[p] = { total, active };
     }
     return counts;
-  }, [config, platform, channels, configs, allChannelsByPlatform, allConfigsByPlatform]);
+  }, [config, pageTab, platform, selectedGuild, channelScopes, configs, allChannelsByPlatform, allConfigsByPlatform]);
 
   const allTabCounts = useMemo(() => {
     let total = 0;
@@ -1476,9 +1540,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   if (isPage) {
     const tabPlatforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
 
-    const buildRowsForPlatform = (p: string): AggregatedRow[] => {
-      const channelList = p === platform ? channels : (allChannelsByPlatform[p] || []);
-      const configsMap = p === platform ? configs : (allConfigsByPlatform[p] || {});
+    const buildRowsForPlatform = (p: string, mode: 'all' | 'tab' = 'all'): AggregatedRow[] => {
+      const channelList = mode === 'tab' ? rowsForPlatformTab(p) : rowsForPlatformOnAllTab(p);
+      const configsMap = configsForPlatform(p);
       return channelList.map((c: any) => ({
         platform: p,
         channel: c,
@@ -1486,10 +1550,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }));
     };
 
-    const allPlatformRows: AggregatedRow[] = tabPlatforms.flatMap(buildRowsForPlatform);
+    const allPlatformRows: AggregatedRow[] = tabPlatforms.flatMap((p) => buildRowsForPlatform(p, 'all'));
     const rawRows: AggregatedRow[] = pageTab === 'all'
       ? allPlatformRows
-      : buildRowsForPlatform(pageTab);
+      : buildRowsForPlatform(pageTab, 'tab');
 
     const filteredBot = botFilter ? botForHandle(botFilter) : undefined;
     const botFilterName = filteredBot ? botDisplayName(filteredBot) : botFilter ? `@${botFilter}` : '';
@@ -1553,6 +1617,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       if (botFilter) {
         setPinnedBotFilterRows({ bot: botFilter, keys: new Set() });
       }
+      if (configFailed) {
+        void reloadCurrentView(true);
+        return;
+      }
       if (pageTab === 'all') {
         void loadAllPlatformsData(true);
       } else {
@@ -1565,7 +1633,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     const displayedPlatformCounts: Record<string, { total: number; active: number }> = botFilter
       ? Object.fromEntries(
           tabPlatforms.map((p) => {
-            const matched = buildRowsForPlatform(p).filter(rowMatchesBotFilter);
+            const matched = buildRowsForPlatform(p, pageTab === p ? 'tab' : 'all').filter(rowMatchesBotFilter);
             return [
               p,
               {
@@ -1605,8 +1673,22 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         }, 0)
       : 0;
     const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
-    const activeTabLoaded = pageTab === 'all' ? allPlatformsLoaded : singlePlatformLoaded;
-    const activeTabLoadFailed = configFailed || (pageTab === 'all' ? allPlatformsLoadFailed : singlePlatformLoadFailed);
+    const activeTabScope = pageTab === 'all' ? undefined : scopeStateForPlatform(pageTab);
+    const platformCountKnown = (p: string) =>
+      p === 'discord' && pageTab === 'discord'
+        ? scopeStateForPlatform(p)?.loaded === true
+        : (loadedAllPlatforms.has(p) || scopeStateForPlatform(p)?.loaded === true);
+    const allTabCountKnown =
+      allPlatformsLoaded && (tabPlatforms.length === 0 || tabPlatforms.some(platformCountKnown));
+    const activeTabLoaded =
+      pageTab === 'all'
+        ? allTabCountKnown
+        : (activeTabScope?.loaded === true || (pageTab !== 'discord' && loadedAllPlatforms.has(pageTab)));
+    const activeTabLoadFailed = configFailed || (
+      pageTab === 'all'
+        ? (allPlatformsLoadFailed || (singlePlatformLoadFailed && !loadedAllPlatforms.has(platform)))
+        : (activeTabScope?.failed === true || (pageTab !== 'discord' && !activeTabScope?.loaded && allPlatformsLoadFailed && !loadedAllPlatforms.has(pageTab)))
+    );
     const pageReadsPending =
       !configLoaded ||
       isRescanLoading ||
@@ -1696,18 +1778,21 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             >
               <Globe size={16} className={pageTab === 'all' ? 'text-mint-ink' : 'text-muted'} />
               <span>{t('channelList.allChannelsTab')}</span>
-              <span
-                className={clsx(
-                  'rounded-full px-1.5 py-0.5 font-mono text-[10px]',
-                  pageTab === 'all' ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted'
-                )}
-              >
-                {displayedAllTabCounts.active}
-              </span>
+              {allTabCountKnown && (
+                <span
+                  className={clsx(
+                    'rounded-full px-1.5 py-0.5 font-mono text-[10px]',
+                    pageTab === 'all' ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted'
+                  )}
+                >
+                  {displayedAllTabCounts.active}
+                </span>
+              )}
             </button>
             {tabPlatforms.map((p) => {
               const counts = displayedPlatformCounts[p] || { active: 0, total: 0 };
               const active = pageTab === p;
+              const showPill = platformCountKnown(p);
               return (
                 <button
                   key={p}
@@ -1722,14 +1807,16 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 >
                   <PlatformIcon platform={p} size={16} />
                   <span>{platformText(t, p, 'title')}</span>
-                  <span
-                    className={clsx(
-                      'rounded-full px-1.5 py-0.5 font-mono text-[10px]',
-                      active ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted'
-                    )}
-                  >
-                    {counts.active}
-                  </span>
+                  {showPill && (
+                    <span
+                      className={clsx(
+                        'rounded-full px-1.5 py-0.5 font-mono text-[10px]',
+                        active ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted'
+                      )}
+                    >
+                      {counts.active}
+                    </span>
+                  )}
                 </button>
               );
             })}

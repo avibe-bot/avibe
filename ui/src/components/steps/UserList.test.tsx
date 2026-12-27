@@ -150,4 +150,36 @@ describe('UserList bind-code countdown timer', () => {
     fireEvent.click(retryButtons[0]);
     await waitFor(() => expect(api.getBindCodes).toHaveBeenCalledTimes(2));
   });
+
+  it('recovers via the header Refresh button after an initial getConfig failure (including under ?bot= filter)', async () => {
+    api.getConfig
+      .mockRejectedValueOnce(Object.assign(new Error('config down'), { status: 500 }))
+      .mockResolvedValue({ platform: 'slack', platforms: { enabled: ['slack'] } });
+    api.getBindCodes.mockResolvedValue({ ok: true, bind_codes: [] });
+    api.getUsers.mockResolvedValue({
+      ok: true,
+      users: {
+        u1: {
+          display_name: 'Bob',
+          enabled: true,
+          is_admin: false,
+          show_message_types: ['assistant'],
+          routing: { bot_handle: 'cso' },
+        },
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
+        <UserList />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('bots.settings.readFailed')).toBeTruthy();
+    expect(api.getConfig).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTitle('common.refresh'));
+    await waitFor(() => expect(api.getConfig).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Bob')).toBeTruthy();
+  });
 });
