@@ -296,6 +296,11 @@ function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
   if (kind === 'junk') {
     return {
       ...base, id: 'ol_login', address: 'help@avibe-login.example', at: '2026-12-24T10:00:00Z', reason: 'scam',
+      // A picture in the junk box is not drawn: it stands as a row, and he opens it when he asks for it.
+      outside: {
+        proven: true, known: false, cut: false, missing: [], moreMissing: 0,
+        files: [{ name: d('登录页.png', 'sign-in-page.png'), size: 86_412, id: 'letter_00000000000000000000000002_0', picture: { width: 960, height: 540 } }],
+      },
       subject: d('你的账号将在今天停用', 'Your account will be closed today'),
       text: d('请立即登录确认：\navibe.bot/login (≠ https://avibe-login.example/a7)', 'Sign in now to confirm:\navibe.bot/login (≠ https://avibe-login.example/a7)'),
     };

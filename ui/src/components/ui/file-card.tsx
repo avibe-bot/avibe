@@ -53,7 +53,9 @@ export const FileCard: React.FC<{
   children?: React.ReactNode;
   /** The caller knows the file (a letter's): nothing is asked, and nothing opens or plays here but by `onLook`. */
   known?: { size: number; onLook?: () => void };
-}> = ({ href, children, known }) => {
+  /** The row stands on a card already (a letter's paper): it is drawn without a box of its own. */
+  plain?: boolean;
+}> = ({ href, children, known, plain = false }) => {
   const { t } = useTranslation();
   const viewer = useFileViewer();
   const sessionId = useMediaSession();
@@ -115,7 +117,12 @@ export const FileCard: React.FC<{
   const previewable = known ? Boolean(known.onLook) : renderKind !== null && !inlineAudio;
 
   return (
-    <span className="my-1 inline-flex min-w-[240px] max-w-full flex-col gap-2 rounded-[10px] border border-edge bg-surface-2 px-3 py-2.5 align-middle no-underline shadow-elevation-0">
+    <span
+      className={cn(
+        'my-1 inline-flex min-w-[240px] max-w-full flex-col gap-2 align-middle no-underline',
+        !plain && 'rounded-[10px] border border-edge bg-surface-2 px-3 py-2.5 shadow-elevation-0',
+      )}
+    >
       <span className="flex min-w-0 items-center gap-3">
         <span className={cn('grid size-10 shrink-0 place-items-center rounded-lg', tile)}>
           <Icon className="size-5" />

@@ -1,5 +1,6 @@
-// What came with a letter, on the chat's own picture and file card. A picture is drawn; every other file can only be
-// saved, and never opens here: anybody can write to this address.
+// What came with a letter, on the chat's own picture and file row. A picture is drawn; every other file can only be
+// saved, and never opens here: anybody can write to this address. It all stands on the letter's paper, under a
+// hairline: the rows have no box of their own (no card inside a card), and pictures stand side by side where they fit.
 import { ChatImage } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
 import { ImageViewerProvider } from '@/components/ui/image-viewer';
@@ -30,9 +31,13 @@ export function LetterFiles({ files, veiled = false }: { files: LetterFile[]; /*
   return (
     <ImageViewerProvider images={drawn.map((file) => urlOf(file)!)}>
       <div data-letter-files="" className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
-        {drawn.map((file) => (
-          <ChatImage key={file.id} src={urlOf(file)!} alt={sanitizeDisplayText(file.name)} {...file.picture!} />
-        ))}
+        {drawn.length > 0 ? (
+          <div data-letter-pictures="" className="flex flex-wrap items-end gap-x-2">
+            {drawn.map((file) => (
+              <ChatImage key={file.id} src={urlOf(file)!} alt={sanitizeDisplayText(file.name)} {...file.picture!} />
+            ))}
+          </div>
+        ) : null}
         {rows.map((file, index) => (
           <Row key={file.id ?? `${index}:${file.name}`} file={file} />
         ))}
@@ -55,7 +60,7 @@ function Row({ file }: { file: LetterFile }) {
     );
   }
   return (
-    <FileCard href={url} known={{ size: file.size, onLook: file.picture ? () => viewer?.open(url, { isolated: true }) : undefined }}>
+    <FileCard plain href={url} known={{ size: file.size, onLook: file.picture ? () => viewer?.open(url, { isolated: true }) : undefined }}>
       {name}
     </FileCard>
   );
