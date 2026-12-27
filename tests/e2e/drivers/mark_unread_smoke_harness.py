@@ -29,7 +29,6 @@ if str(REPO_ROOT) not in sys.path:
 from tests.e2e.drivers.browser_main_flow_harness import (  # noqa: E402
     BrowserMainFlowHarness,
     IsolatedAvibeInstance,
-    _ReusableHTTPServer,
 )
 from tests.fixtures.device_test_helpers import (  # noqa: E402
     register_owned_process,
@@ -168,6 +167,7 @@ class MarkUnreadSmokeHarness(BrowserMainFlowHarness):
             key_path=orig.key_path,
             egress_log_path=orig.egress_log_path,
             stop_event=orig.stop_event,
+            sock_prefix=orig.sock_prefix,
         )
 
     def _start_control_server(self) -> None:
