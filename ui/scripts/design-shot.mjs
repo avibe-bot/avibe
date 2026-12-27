@@ -293,6 +293,32 @@ async function wordsWalk(dir, walkTheme) {
       await chip('清空'); await page.waitForTimeout(500); await snap('cleared'); seen.cleared = await facts();
     });
     seen.moved = await page.evaluate(() => window.__wordsMoved ?? []);
+    // A list given by the address, as the page he holds is given the partner's own: a link, the partner's own
+    // emojis in the lines, words in bold, words that reach across bold.
+    await step('given by the address', async () => {
+      const given = {
+        text: [
+          '**新版可以试了，三分钟：** https://example.com ，页面还开着就先刷新。找「歪比」开个新话题：',
+          '',
+          '1. 先问它一句。它答了以后，**碰一下它的气泡**，挑个 🎉。再碰一次就收回。',
+          '2. 再碰气泡，挑「**引用**」，写句话发出去。',
+          '3. 只选它回答里的**一句话**，「引用」，发出去。然后点那段引用，会跳回原句，↩ 回来。',
+          '4. 发一句「这条不用回字，放个表情就行」。你消息上的 👀 会变成它放的表情。',
+          '',
+          '图我看过，和你定的一样。真手机还没人试过。',
+        ].join('\n'),
+        marks: [
+          { words: '碰一下它的气泡', emoji: '✅' },
+          { words: '挑「引用」，写句话发出去', emoji: '✅' },
+          { words: '这条不用回字，放个表情就行', emoji: '👍' },
+        ],
+      };
+      await page.goto(`${base}design.html?frame=${encodeURIComponent('chat/seen/point-try')}&theme=${walkTheme}&lang=zh&touch=1&form=${form}&four=${encodeURIComponent(JSON.stringify(given))}`);
+      await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).catch(() => notes.push('given: never ready'));
+      await page.waitForTimeout(1200); await snap('given'); seen.given = await facts();
+      await put('four', '只选它回答里的一句话', '🎉', 'given-third'); seen.givenThird = await facts();
+      seen.movedGiven = await page.evaluate(() => window.__wordsMoved ?? []);
+    });
     all[form] = { notes, seen };
     await page.close();
   }
