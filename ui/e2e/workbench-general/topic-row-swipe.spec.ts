@@ -1,0 +1,345 @@
+import type { CDPSession, Page } from '@playwright/test';
+
+import { expect, test } from '../support/browserTest';
+import { NARROW, open, serveProduct } from './support';
+
+// Phone topic-row left swipe (ui/design: topics/swipe/*):
+// - Pull a partner topic left -> stays open showing 「End」; tap End -> row leaves with 「Topic ended」 + 「Undo」;
+//   tap Undo -> restores the row back into the list.
+// - Pull an ordinary chat left -> stays open showing 「Archive」; tap Archive -> opens the Archive confirmation
+//   dialog (Cancel keeps the row; Confirm archives it).
+// - Tap on an open row closes it without opening the chat.
+// - Downward touch drag scrolls the list while keeping the row closed.
+// Chromium exercises real touch via CDP `Input.dispatchTouchEvent`; WebKit exercises touch pointer events.
+
+interface SwipeFixture {
+  denied: string[];
+  archiveCalls: string[];
+  restoreCalls: string[];
+}
+
+async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
+  const denied = await serveProduct(page, 'en');
+  const now = new Date().toISOString();
+  const archiveCalls: string[] = [];
+  const restoreCalls: string[] = [];
+  const archived = new Set<string>();
+  const pendingEvents: string[] = [];
+
+  const makeRow = (
+    id: string,
+    title: string,
+    opts: { partner?: string | null; visibility?: 'topic' | 'foreground'; projectId?: string | null; minutesAgo?: number } = {},
+  ) => {
+    const at = new Date(Date.now() - (opts.minutesAgo ?? 1) * 60_000).toISOString();
+    const isPartner = opts.visibility !== 'foreground';
+    return {
+      id,
+      scope_id: isPartner ? `avibe::topic::${id}` : `avibe::project::${opts.projectId ?? 'proj-1'}`,
+      project_id: opts.projectId ?? null,
+      title,
+      agent_id: isPartner ? null : 'agent_vibey',
+      agent_name: isPartner ? null : 'Vibey',
+      agent_backend: isPartner ? null : 'vibey',
+      agent_variant: null,
+      model: null,
+      reasoning_effort: null,
+      status: 'active',
+      visibility: opts.visibility ?? 'topic',
+      pinned: false,
+      agent_status: 'idle',
+      workdir: '/fixture/work',
+      native_session_id: isPartner ? null : `native_${id}`,
+      created_at: at,
+      updated_at: at,
+      last_active_at: at,
+      partner: isPartner ? (opts.partner ?? 'main') : null,
+      sentence: { text: `Summary for ${title}`, message_id: `msg_${id}`, at },
+      sorted_at: at,
+      unread: 0,
+      capabilities: { can_chat: true, can_move: true, can_edit: true },
+    };
+  };
+
+  // Enough rows so the phone viewport can scroll vertically.
+  const allRows = [
+    makeRow('top_end_1', 'Friday release check', { visibility: 'topic', partner: 'main', minutesAgo: 1 }),
+    makeRow('top_chat_1', 'Fix swipe gesture', { visibility: 'foreground', projectId: null, minutesAgo: 2 }),
+    ...Array.from({ length: 16 }, (_, idx) =>
+      makeRow(`top_fill_${idx}`, `Follow-up topic ${idx + 1}`, {
+        visibility: 'topic',
+        partner: 'main',
+        minutesAgo: idx + 3,
+      }),
+    ),
+  ];
+  const byId = new Map(allRows.map((row) => [row.id, row]));
+
+  await page.route('**/api/session', (route) =>
+    route.fulfill({
+      json: {
+        remote: false,
+        authenticated: true,
+        authorization_state: 'current',
+        instance_kind: 'personal',
+        instance_role: 'owner',
+        topic_list: true,
+      },
+    }),
+  );
+
+  await page.route('**/api/inbox**', (route) =>
+    route.fulfill({
+      json: { sessions: [], unread_by_session: {} },
+    }),
+  );
+
+  // Short-retry SSE mock so pending `session.activity` (`restored`) events are delivered promptly after Undo.
+  await page.route('**/api/events**', (route) => {
+    const chunks = pendingEvents.splice(0, pendingEvents.length);
+    const body = chunks.length > 0 ? `retry: 80\n\n${chunks.join('')}` : 'retry: 80\n\n: idle\n\n';
+    return route.fulfill({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+      body,
+    });
+  });
+
+  await page.route('**/api/topic-list/row/*', (route) => {
+    const id = decodeURIComponent(route.request().url().split('/api/topic-list/row/')[1]!.split('?')[0]!);
+    const row = byId.get(id);
+    if (!row || archived.has(id)) {
+      return route.fulfill({ status: 404, json: { error: 'not found' } });
+    }
+    return route.fulfill({ json: { row } });
+  });
+
+  await page.route('**/api/topic-list**', (route) => {
+    const visible = allRows.filter((row) => !archived.has(row.id));
+    return route.fulfill({
+      json: {
+        root: {
+          rows: visible.slice(0, 20),
+          next: null,
+          unread_rest: 0,
+          total: visible.length,
+          unread: 0,
+        },
+        projects: [
+          {
+            id: 'proj-1',
+            scope_id: 'avibe::project::proj-1',
+            display_name: 'avibe',
+            folder_path: '/fixture/work/avibe',
+            created_at: '2026-01-01T00:00:00Z',
+            last_active_at: now,
+            archived: false,
+            capabilities: { can_chat: true, has_folder: true },
+            total: 0,
+            unread: 0,
+          },
+        ],
+        open: {},
+        unread_projects: {},
+      },
+    });
+  });
+
+  await page.route('**/api/sessions/*/archive-preview', (route) =>
+    route.fulfill({
+      json: { tasks: 0, watches: 0, runs: 0, queued: 0, show_page_online: false },
+    }),
+  );
+
+  await page.route('**/api/sessions/*/restore', (route) => {
+    const match = /\/api\/sessions\/([^/]+)\/restore/.exec(route.request().url());
+    const id = match ? decodeURIComponent(match[1]!) : '';
+    restoreCalls.push(id);
+    archived.delete(id);
+    const row = byId.get(id)!;
+    pendingEvents.push(
+      `event: session.activity\ndata: ${JSON.stringify({
+        type: 'session.activity',
+        data: {
+          session_id: id,
+          scope_id: row.scope_id,
+          project_id: row.project_id,
+          event: 'restored',
+        },
+      })}\n\n`,
+    );
+    return route.fulfill({ json: { session: { ...row, status: 'active' } } });
+  });
+
+  await page.route('**/api/sessions/*', (route) => {
+    if (route.request().method() === 'DELETE') {
+      const id = decodeURIComponent(route.request().url().split('/api/sessions/')[1]!.split('?')[0]!);
+      archiveCalls.push(id);
+      archived.add(id);
+      const row = byId.get(id)!;
+      return route.fulfill({ json: { ...row, status: 'archived' } });
+    }
+    return route.fallback();
+  });
+
+  await page.setViewportSize(NARROW);
+  await open(page, '/projects', { lang: 'en', theme: 'light' });
+  await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible();
+  return { denied, archiveCalls, restoreCalls };
+}
+
+async function cdpDrag(
+  cdp: CDPSession,
+  page: Page,
+  from: { x: number; y: number },
+  dx: number,
+  dy: number,
+  steps = 8,
+  holdMs = 200,
+) {
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+  for (let i = 1; i <= steps; i += 1) {
+    await page.waitForTimeout(16);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [
+        {
+          x: Math.round(from.x + (dx * i) / steps),
+          y: Math.round(from.y + (dy * i) / steps),
+        },
+      ],
+    });
+  }
+  await page.waitForTimeout(holdMs);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
+async function pointerTouchDrag(page: Page, selector: string, dx: number, dy: number) {
+  await page.evaluate(
+    ({ sel, deltaX, deltaY }) => {
+      const target = document.querySelector<HTMLElement>(sel)!;
+      const rect = target.getBoundingClientRect();
+      const startX = Math.round(rect.right - 40);
+      const startY = Math.round(rect.top + rect.height / 2);
+      const fire = (type: string, x: number, y: number) => {
+        target.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 1,
+            pointerType: 'touch',
+            isPrimary: true,
+            button: 0,
+            clientX: x,
+            clientY: y,
+          }),
+        );
+      };
+      fire('pointerdown', startX, startY);
+      const steps = 6;
+      for (let i = 1; i <= steps; i += 1) {
+        fire(
+          'pointermove',
+          Math.round(startX + (deltaX * i) / steps),
+          Math.round(startY + (deltaY * i) / steps),
+        );
+      }
+      fire('pointerup', startX + deltaX, startY + deltaY);
+    },
+    { sel: selector, deltaX: dx, deltaY: dy },
+  );
+}
+
+const settledTx = async (page: Page, id: string): Promise<number> => {
+  const slider = page.locator(`[data-flip-id="${id}"] [data-swipe-slider]`);
+  await slider.evaluate((el) =>
+    Promise.all(el.getAnimations().map((animation) => animation.finished.catch(() => undefined))),
+  );
+  return slider.evaluate((el) => {
+    const transform = getComputedStyle(el).transform;
+    const match = /matrix\(([^)]+)\)/.exec(transform);
+    return match ? Number(match[1].split(',')[4]) : 0;
+  });
+};
+
+test('phone topic row swipe opens and stays, End + Undo works, Archive opens confirm dialog, tap closes without navigating, and down still scrolls', async ({
+  page,
+  browserName,
+}) => {
+  const { denied, archiveCalls, restoreCalls } = await mountTopicSwipeFixture(page);
+  const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
+
+  const pullRowLeft = async (id: string) => {
+    const link = page.locator(`a[data-topic="${id}"]`);
+    await link.scrollIntoViewIfNeeded();
+    if (cdp) {
+      const box = (await link.boundingBox())!;
+      await cdpDrag(cdp, page, { x: Math.round(box.x + box.width - 36), y: Math.round(box.y + box.height / 2) }, -96, 0);
+    } else {
+      await pointerTouchDrag(page, `a[data-topic="${id}"]`, -96, 0);
+    }
+  };
+
+  // 1. Pull partner topic left, let go -> stays open at -78px.
+  await pullRowLeft('top_end_1');
+  await expect.poll(() => settledTx(page, 'top_end_1')).toBeLessThanOrEqual(-76);
+
+  // 2. Tap on the open row itself closes it and does NOT open the chat.
+  const openLink = page.locator('a[data-topic="top_end_1"]');
+  const openBox = (await openLink.boundingBox())!;
+  await page.mouse.click(Math.max(40, openBox.x + 140), openBox.y + openBox.height / 2);
+  await expect.poll(() => settledTx(page, 'top_end_1')).toBe(0);
+  expect(page.url()).toContain('/projects');
+
+  // 3. Pull partner topic left again, tap End -> row leaves, toast shows 「Topic ended」 + 「Undo」, Undo brings it back.
+  await pullRowLeft('top_end_1');
+  await expect.poll(() => settledTx(page, 'top_end_1')).toBeLessThanOrEqual(-76);
+  const endBtn = page.locator('[data-flip-id="top_end_1"] [data-topic-swipe-action="end"]');
+  await expect(endBtn).toBeVisible();
+  await endBtn.click();
+
+  await expect(page.locator('a[data-topic="top_end_1"]')).toHaveCount(0);
+  expect(archiveCalls).toEqual(['top_end_1']);
+
+  const undoBtn = page.getByRole('button', { name: 'Undo' });
+  await expect(undoBtn).toBeVisible();
+  await undoBtn.click();
+  await expect.poll(() => restoreCalls).toEqual(['top_end_1']);
+  await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible({ timeout: 5_000 });
+
+  // 4. Ordinary chat pulls left to reveal Archive; tapping opens ArchiveSessionDialog; Cancel keeps it closed in place.
+  await pullRowLeft('top_chat_1');
+  await expect.poll(() => settledTx(page, 'top_chat_1')).toBeLessThanOrEqual(-76);
+  const archiveBtn = page.locator('[data-flip-id="top_chat_1"] [data-topic-swipe-action="archive"]');
+  await expect(archiveBtn).toBeVisible();
+  await archiveBtn.click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('a[data-topic="top_chat_1"]')).toBeVisible();
+  await expect.poll(() => settledTx(page, 'top_chat_1')).toBe(0);
+  expect(archiveCalls).toEqual(['top_end_1']);
+
+  // 5. Real touch drag downward on Chromium scrolls the list without moving the row.
+  if (cdp) {
+    const scroller = page.locator('#app-shell-scroll');
+    const row = page.locator('a[data-topic="top_end_1"]');
+    const box = (await row.boundingBox())!;
+    await cdpDrag(
+      cdp,
+      page,
+      { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) },
+      18,
+      -260,
+      10,
+      40,
+    );
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(80);
+    expect(await settledTx(page, 'top_end_1')).toBe(0);
+    expect(page.url()).toContain('/projects');
+  }
+
+  expect(denied).toEqual([]);
+});

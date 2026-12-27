@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Ellipsis } from 'lucide-react';
@@ -17,8 +17,11 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
 import { ConversationRowBody } from '../ConversationRowContent';
 import { SessionPinIndicator } from '../SessionPinIndicator';
+import { closeActiveSwipe, useCardSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
+import { topicRowLeaveAction } from '../useEndTopic';
 import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
+import { TOPIC_ROW_SWIPE_WIDTH, TopicSwipeAction } from './TopicSwipeAction';
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
@@ -111,6 +114,7 @@ export const TopicRow = memo(function TopicRow({
   topic,
   unread,
   onMenu,
+  onLeave,
   onOpen,
   renaming = false,
   onRenameDone,
@@ -118,6 +122,7 @@ export const TopicRow = memo(function TopicRow({
   topic: TopicRowData;
   unread: number;
   onMenu?: TopicMenuHandler;
+  onLeave?: (topic: TopicRowData) => void;
   onOpen?: (topic: TopicRowData) => void;
   renaming?: boolean;
   onRenameDone?: () => void;
@@ -132,7 +137,13 @@ export const TopicRow = memo(function TopicRow({
   const scrollCleanupRef = useRef<(() => void) | null>(null);
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
-  const cancelLongPress = () => {
+  const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic) : null;
+  const swipe = useCardSwipe({
+    end: leaveAction ? { mode: 'open', width: TOPIC_ROW_SWIPE_WIDTH } : null,
+  });
+  useHoldTopicList(swipe.open || swipe.dragging);
+
+  const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -140,7 +151,13 @@ export const TopicRow = memo(function TopicRow({
     startRef.current = null;
     scrollCleanupRef.current?.();
     scrollCleanupRef.current = null;
-  };
+  }, []);
+
+  useEffect(() => {
+    if (swipe.dragging || swipe.open) {
+      cancelLongPress();
+    }
+  }, [cancelLongPress, swipe.dragging, swipe.open]);
 
   useEffect(
     () => () => {
@@ -148,7 +165,7 @@ export const TopicRow = memo(function TopicRow({
       clickSwallowCleanupRef.current?.();
       clickSwallowCleanupRef.current = null;
     },
-    [],
+    [cancelLongPress],
   );
 
   if (renaming) {
@@ -178,6 +195,7 @@ export const TopicRow = memo(function TopicRow({
   const handlePointerDown = (event: PointerEvent<HTMLAnchorElement>) => {
     if (!onMenu) return;
     if (event.button !== 0 && event.button !== undefined) return;
+    if (swipe.isOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
     cancelLongPress();
     longPressFiredRef.current = false;
     startRef.current = { x: event.clientX, y: event.clientY };
@@ -230,6 +248,7 @@ export const TopicRow = memo(function TopicRow({
     // Touch long press already opened the sheet via our timer; allow mouse/keyboard context menu
     // without double-firing when the long press just fired.
     if (longPressFiredRef.current || timerRef.current !== null) return;
+    closeActiveSwipe();
     onMenu(topic, linkRef.current, 'sheet');
   };
 
@@ -237,72 +256,97 @@ export const TopicRow = memo(function TopicRow({
     if (!onMenu) return;
     if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
       event.preventDefault();
+      closeActiveSwipe();
       onMenu(topic, linkRef.current, 'sheet');
     }
   };
 
+  const handleLeaveClick = () => {
+    if (!swipe.isOpenNow()) return;
+    swipe.close();
+    onLeave?.(topic);
+  };
+
   return (
-    <div data-flip-id={topic.id} className="relative flex items-center">
-      <Link
-        ref={linkRef}
-        to={`/chat/${encodeURIComponent(topic.id)}`}
-        data-topic={topic.id}
-        aria-label={ariaLabel}
-        draggable={false}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={cancelLongPress}
-        onPointerCancel={cancelLongPress}
-        onClick={handleClick}
-        onContextMenu={handleContextMenu}
-        onKeyDown={handleKeyDown}
-        className={clsx(
-          CONVERSATION_ROW_SURFACE_CLASS,
-          'select-none [-webkit-touch-callout:none]',
-        )}
-      >
-        <ConversationRowBody
-          pointerEventsNone
-          face={<TopicFace topic={topic} size={24} className="pointer-events-none" />}
-          title={(
-            <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
-              {displayTitle}
-            </span>
-          )}
-          line1End={(
-            <>
-              {topic.context_edited === true && (
-                <span
-                  data-session-context-edited=""
-                  className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
-                >
-                  {t('chat.contextEditedShortBadge')}
-                </span>
-              )}
-              <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-              <RowSign count={unread} seen={seen} />
-            </>
-          )}
-          summary={sentence}
-          time={(
-            <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
-              {relativeTime}
-            </span>
-          )}
+    <div
+      data-flip-id={topic.id}
+      {...swipe.row}
+      className={clsx('relative overflow-x-clip', leaveAction && 'touch-pan-y touch-pinch-zoom')}
+    >
+      {leaveAction && (
+        <TopicSwipeAction
+          ref={swipe.actionRef}
+          variant="phone"
+          action={leaveAction}
+          open={swipe.open}
+          onTrigger={handleLeaveClick}
         />
-      </Link>
-      {onMenu && hasTopicRowMenuActions(topic) && (
-        <button
-          type="button"
-          data-settings-interaction-owner="true"
-          aria-label={t('workbench.sessionActions')}
-          title={t('workbench.sessionActions')}
-          onClick={(event) => onMenu(topic, event.currentTarget, 'sheet')}
-          className="sr-only pointer-events-none focus-visible:not-sr-only focus-visible:pointer-events-auto focus-visible:absolute focus-visible:right-1.5 focus-visible:top-1/2 focus-visible:z-10 focus-visible:inline-flex focus-visible:size-8 focus-visible:-translate-y-1/2 focus-visible:items-center focus-visible:justify-center focus-visible:rounded-md focus-visible:bg-surface focus-visible:text-muted focus-visible:shadow-elevation-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring hover:text-foreground"
-        >
-          <Ellipsis className="size-3.5" aria-hidden="true" />
-        </button>
       )}
+      <div ref={swipe.sliderRef} data-swipe-slider="" className="relative flex items-center">
+        <Link
+          ref={linkRef}
+          to={`/chat/${encodeURIComponent(topic.id)}`}
+          data-topic={topic.id}
+          aria-label={ariaLabel}
+          draggable={false}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={cancelLongPress}
+          onPointerCancel={cancelLongPress}
+          onClick={handleClick}
+          onContextMenu={handleContextMenu}
+          onKeyDown={handleKeyDown}
+          className={clsx(
+            CONVERSATION_ROW_SURFACE_CLASS,
+            'select-none [-webkit-touch-callout:none]',
+          )}
+        >
+          <ConversationRowBody
+            pointerEventsNone
+            face={<TopicFace topic={topic} size={24} className="pointer-events-none" />}
+            title={(
+              <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+                {displayTitle}
+              </span>
+            )}
+            line1End={(
+              <>
+                {topic.context_edited === true && (
+                  <span
+                    data-session-context-edited=""
+                    className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
+                  >
+                    {t('chat.contextEditedShortBadge')}
+                  </span>
+                )}
+                <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
+                <RowSign count={unread} seen={seen} />
+              </>
+            )}
+            summary={sentence}
+            time={(
+              <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
+                {relativeTime}
+              </span>
+            )}
+          />
+        </Link>
+        {onMenu && hasTopicRowMenuActions(topic) && (
+          <button
+            type="button"
+            data-settings-interaction-owner="true"
+            aria-label={t('workbench.sessionActions')}
+            title={t('workbench.sessionActions')}
+            onClick={(event) => {
+              closeActiveSwipe();
+              onMenu(topic, event.currentTarget, 'sheet');
+            }}
+            className="sr-only pointer-events-none focus-visible:not-sr-only focus-visible:pointer-events-auto focus-visible:absolute focus-visible:right-1.5 focus-visible:top-1/2 focus-visible:z-10 focus-visible:inline-flex focus-visible:size-8 focus-visible:-translate-y-1/2 focus-visible:items-center focus-visible:justify-center focus-visible:rounded-md focus-visible:bg-surface focus-visible:text-muted focus-visible:shadow-elevation-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring hover:text-foreground"
+          >
+            <Ellipsis className="size-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </div>
   );
 });

@@ -13,6 +13,7 @@ import { changeSessionVisibility } from '../../lib/sessionVisibilityActions';
 import { archiveRequestIsLive, isSessionReadOnly, isSessionRestorableAfterArchive } from './sessionArchived';
 import { ArchiveSessionDialog } from './ArchiveSessionDialog';
 import type { SessionActionDescriptor } from './sessionActions';
+import { sessionLeaveAction, useEndTopic } from './useEndTopic';
 
 // ── One session action model, four render sites ───────────────────────────────
 // The desktop sidebar row, its right-click menu, the mobile projects row and the
@@ -102,13 +103,12 @@ export const useSessionActions = ({
   const [pinning, setPinning] = useState(false);
   const [forking, setForking] = useState(false);
   const [movingVisibility, setMovingVisibility] = useState(false);
-  const [ending, setEnding] = useState(false);
   // Refs, not the state above: a second click can land before React re-renders
   // with the disabled row (a double fork spawns two sessions).
   const pinningRef = useRef(false);
   const forkingRef = useRef(false);
   const movingVisibilityRef = useRef(false);
-  const endingRef = useRef(false);
+  const { endTopic: runEndTopic, endingId } = useEndTopic();
 
   // A read-only session (archived, or a runtime-owned ``system`` row) refuses every
   // one of these server-side — 409 archived / 403 reserved_session — so the whole
@@ -129,31 +129,18 @@ export const useSessionActions = ({
 
   // A topic with a partner is ended, not archived: nothing is lost with it, so it goes at once and can be taken back.
   const partnerTopic = target?.visibility === 'topic';
-  const endTopic = useCallback(async () => {
-    if (!targetId || endingRef.current) return;
-    endingRef.current = true;
-    setEnding(true);
-    try {
-      await archiveSession(ownerProjectId, targetId);
-      showToast(t('topics.ended'), 'success', {
-        label: t('common.undo'),
-        onClick: () => void api.restoreSession(targetId).catch((err: { code?: string }) => showToast(t(
-          err?.code === 'project_archived' ? 'chat.archived.projectArchivedUnnamed' : 'chat.archived.restoreFailed'), 'error')),
-      });
-      onArchived?.(targetId);
-    } catch {
-      // apiFetch already surfaced the error toast.
-    } finally {
-      endingRef.current = false;
-      setEnding(false);
-    }
-  }, [api, archiveSession, onArchived, ownerProjectId, showToast, t, targetId]);
+  const leaveAction = sessionLeaveAction(session, { writable, lifecycleWritable, botSession });
+  const ending = targetId !== null && endingId === targetId;
+  const endTopic = useCallback(() => {
+    if (!targetId) return;
+    void runEndTopic(ownerProjectId, targetId, onArchived);
+  }, [onArchived, ownerProjectId, runEndTopic, targetId]);
 
   const requestArchive = useCallback(() => {
     if (!targetId) return;
-    if (partnerTopic) void endTopic();
-    else setArchiveRequestId(targetId);
-  }, [endTopic, partnerTopic, targetId]);
+    if (leaveAction === 'end') endTopic();
+    else if (leaveAction === 'archive') setArchiveRequestId(targetId);
+  }, [endTopic, leaveAction, targetId]);
 
   const togglePinned = useCallback(async () => {
     if (!target || pinningRef.current) return;
@@ -231,7 +218,7 @@ export const useSessionActions = ({
     // A topic with a partner runs nothing itself: there is nothing to fork, to hide or to refer to.
     const canReference = !partnerTopic && insertTarget != null && insertTarget.sessionId !== target.id;
     const rows: SessionActionDescriptor[] = botSession ? [] : [
-      ...(partnerTopic && lifecycleWritable
+      ...(leaveAction === 'end'
         ? [
             {
               id: 'end' as const,
@@ -242,7 +229,7 @@ export const useSessionActions = ({
               mint: true,
               pending: ending,
               disabled: ending,
-              onSelect: () => void endTopic(),
+              onSelect: endTopic,
             },
           ]
         : []),
@@ -309,7 +296,7 @@ export const useSessionActions = ({
       disabled: movingVisibility,
       onSelect: () => void toggleVisibility(),
     });
-    if (lifecycleWritable && !botSession && !partnerTopic) {
+    if (leaveAction === 'archive') {
       rows.push({
         id: 'archive',
         group: 'lifecycle',
@@ -335,6 +322,7 @@ export const useSessionActions = ({
     movingVisibility,
     toggleVisibility,
     partnerTopic,
+    leaveAction,
     ending,
     endTopic,
     requestArchive,
@@ -343,7 +331,7 @@ export const useSessionActions = ({
     botSession,
   ]);
 
-  const archiveDialog = lifecycleWritable && target && !botSession && !partnerTopic ? (
+  const archiveDialog = leaveAction === 'archive' && target ? (
     <ArchiveSessionDialog
       sessionId={archiveOpen ? archiveRequestId : null}
       sessionTitle={target.title}
@@ -361,6 +349,6 @@ export const useSessionActions = ({
     actions,
     archiveDialog,
     requestArchive,
-    canArchive: lifecycleWritable && target != null && !botSession,
+    canArchive: leaveAction !== null,
   };
 };

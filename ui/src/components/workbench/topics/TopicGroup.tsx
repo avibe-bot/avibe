@@ -71,6 +71,7 @@ export interface TopicGroupProps {
   onLeaveToChat: () => void;
   onLoadMore: (projectId: string) => void;
   onTopicMenu?: TopicMenuHandler;
+  onTopicLeave?: (topic: TopicRowData) => void;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
   onNewTopicInProject?: (projectId: string) => void;
@@ -98,6 +99,7 @@ export const TopicGroup = memo(function TopicGroup({
   onLeaveToChat,
   onLoadMore,
   onTopicMenu,
+  onTopicLeave,
   renamingSessionId,
   onRenameDone,
   onNewTopicInProject,
@@ -340,6 +342,7 @@ export const TopicGroup = memo(function TopicGroup({
                 topic={topic}
                 unread={unread.of(topic.id)}
                 onMenu={onTopicMenu}
+                onLeave={onTopicLeave}
                 onOpen={onLeaveToChat}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}

@@ -44,11 +44,13 @@ import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectList';
 import { SidebarProjectRowsSkeleton, SkeletonHandoverRows } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { SidebarTopicRow, SidebarTopicRowsSkeleton } from './SidebarTopicRow';
 import { TopicCount } from './TopicCount';
 import { TopicMoreRow } from './TopicMoreRow';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
@@ -76,6 +78,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   newTopicOpen,
   onNavigate,
   onTopicMenu,
+  onTopicLeave,
   activeMenuSessionId,
   renamingSessionId,
   onRenameDone,
@@ -103,6 +106,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   newTopicOpen: boolean;
   onNavigate: (path: string) => void;
   onTopicMenu?: TopicMenuHandler;
+  onTopicLeave?: (topic: TopicRowData) => void;
   activeMenuSessionId?: string | null;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
@@ -356,6 +360,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
                 menuOpen={activeMenuSessionId === topic.id}
                 onNavigate={onNavigate}
                 onMenu={onTopicMenu}
+                onLeave={onTopicLeave}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}
               />
@@ -440,8 +445,16 @@ export function SidebarTopics({
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const hold = useTopicListHoldController({
     externalHold: menuOpen,
@@ -454,6 +467,7 @@ export function SidebarTopics({
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -657,6 +671,7 @@ export function SidebarTopics({
                       menuOpen={effectiveActiveMenuSessionId === topic.id}
                       onNavigate={stableNavigate}
                       onMenu={effectiveOnTopicMenu}
+                      onLeave={handleLeaveTopic}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
                     />
@@ -700,6 +715,7 @@ export function SidebarTopics({
                         newTopicOpen={newTopicPlace === project.id}
                         onNavigate={stableNavigate}
                         onTopicMenu={effectiveOnTopicMenu}
+                        onTopicLeave={handleLeaveTopic}
                         activeMenuSessionId={effectiveActiveMenuSessionId}
                         renamingSessionId={effectiveRenamingId}
                         onRenameDone={effectiveOnRenameDone}
@@ -736,6 +752,12 @@ export function SidebarTopics({
           onClose={() => setMenuState(null)}
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
+          onArchived={handleArchivedTopic}
+        />
+
+        <TopicRowLeaveHost
+          topic={leaveTopic}
+          onDone={handleLeaveDone}
           onArchived={handleArchivedTopic}
         />
       </div>
