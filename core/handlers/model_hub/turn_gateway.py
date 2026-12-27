@@ -268,6 +268,7 @@ class _TurnExecution:
 
     resolved: ResolvedInvocation | None = None
     thread_receipt: bool = False
+    background_checkpoint: bool = False
     plain_thread_recovery: bool = False
     # Set the moment this gateway takes the upstream body, which is also the
     # moment it takes the call's metering from the resolver. Assigned before
@@ -542,6 +543,8 @@ class ModelHubTurnGateway:
         self._site: web.SockSite | None = None
         self._base_url: str | None = None
         self._turn_requests: dict[str, set[_OwnedGatewayRequest]] = {}
+        self._checkpoint_scopes: dict[str, str] = {}
+        self.checkpoint_lane = None
         self._turn_completions: dict[str, asyncio.Task[None]] = {}
         self._native = NativeGateway(self)
 
@@ -769,6 +772,34 @@ class ModelHubTurnGateway:
         return f"{self._base_url}/{backend}", token
 
     @asynccontextmanager
+    async def checkpoint_endpoint(self, route) -> AsyncIterator[tuple[str, str, dict[str, str]]]:
+        """Re-admit a frozen launch under a separate, short-lived gateway owner.
+
+        No caller header selects this path. A private scope has no hosted-tool
+        executor and no native continuation grant. Finish it even on cancellation.
+        """
+        turn = f"checkpoint-{secrets.token_hex(16)}"
+        scope = f"vibey:{turn}"
+        self._checkpoint_scopes[scope] = turn
+        try:
+            base, token = await self.endpoint(
+                "vibey", process_scope=scope, turn_id=turn, source_id=route.source_id,
+                requested_model_id=route.requested_model_id, resolved_model_id=route.resolved_model_id,
+                gateway_request_model_id=route.gateway_request_model_id, primary_origin=route.primary_origin,
+                primary_identity=route.primary_identity, routing_effort=route.routing_effort,
+            )
+            yield base, token, {VIBEY_TURN_HEADER: turn}
+        finally:
+            def retire() -> None:
+                self.correlation.settle(turn, settled_by=None)
+                self.correlation.retire_scope("vibey", scope)
+                self._checkpoint_scopes.pop(scope, None)
+
+            cleanup = self.finalize_turn(turn, settled_by=None, finish=retire)
+            if cleanup:
+                await await_owned_task(cleanup)
+
+    @asynccontextmanager
     async def hook_gateway_env(self) -> AsyncIterator[dict[str, str]]:
         """A source filter hook's gateway address and a key that lives only while the hook runs.
 
@@ -787,6 +818,8 @@ class ModelHubTurnGateway:
             self.correlation.retire_scope("vibey", scope)
 
     async def close(self) -> None:
+        if self.checkpoint_lane is not None:
+            await self.checkpoint_lane.close()
         self._native.close()
         runner = self._runner
         self._runner = None
@@ -1020,6 +1053,10 @@ class ModelHubTurnGateway:
         )
         execution = _TurnExecution()
         with self._own_turn_request(terminalizer, execution), terminalizer:
+            if scope in self._checkpoint_scopes:
+                if terminalizer.turn_id != self._checkpoint_scopes[scope] or not terminalizer.primary_origin:
+                    return self._error_response(status=409, code="model_unavailable")
+                execution.background_checkpoint = True
             resources = AsyncExitStack()
             await resources.__aenter__()
             request_task = asyncio.create_task(
@@ -1369,7 +1406,14 @@ class ModelHubTurnGateway:
             )
 
         protocol = "google" if google_request else _REQUEST_PROTOCOLS[endpoint]
-        buffer_responses = stream and protocol == "openai_responses" and self.service.recovery.window_seconds > 0
+        if execution.background_checkpoint:
+            primary = terminalizer.primary_origin
+            if (pin_source_id and pin_source_id != primary.source) or (pin_model_id and pin_model_id != primary.model):
+                terminalizer.hand_back()
+                return self._error_response(status=409, code="model_unavailable")
+            pin_source_id, pin_model_id = primary.source, primary.model
+        buffer_responses = (not execution.background_checkpoint and stream and protocol == "openai_responses"
+                            and self.service.recovery.window_seconds > 0)
         replayed = False
 
         def adopt(resolved: ResolvedInvocation) -> None:
@@ -1423,6 +1467,7 @@ class ModelHubTurnGateway:
                     request=ModelHubRequest(
                         payload,
                         protocol=protocol,
+                        background_checkpoint=execution.background_checkpoint,
                         buffer_responses=buffer_responses,
                         vibey_stream=execution.vibey_stream,
                         headers=caller_headers,
@@ -1522,7 +1567,7 @@ class ModelHubTurnGateway:
                 response.headers.update(execution.vibey_stream.headers())
             return await self._through_committed_stream(execution, protocol, response)
 
-        if execution.handle is not None and execution.settlement_task is None:
+        if not execution.background_checkpoint and execution.handle is not None and execution.settlement_task is None:
             # The execution boundary must own cleanup before an awaited health
             # write: cancellation here still settles and meters this handle.
             await self.service._observe_handle_recovery(

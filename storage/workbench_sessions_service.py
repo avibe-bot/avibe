@@ -2796,8 +2796,10 @@ def archive_session(
         )
     )
 
+    from storage.agent_transcript import discard_checkpoint_work
     from storage.browser_handover_receipts import has_grant_storage
 
+    discard_checkpoint_work(conn, session_id)
     if has_grant_storage(conn):
         from storage.browser_handover_grants import end_session
 

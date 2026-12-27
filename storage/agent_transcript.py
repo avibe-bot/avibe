@@ -250,8 +250,12 @@ def _work_id(session_id: str) -> str:
     return f"checkpoint_work:{session_id}"
 
 
+def _owner_id(session_id: str) -> str:
+    return f"checkpoint_owner:{session_id}"
+
+
 def discard_checkpoint_work(conn: Connection, session_id: str) -> None:
-    conn.execute(state_meta.delete().where(state_meta.c.key == _work_id(session_id)))
+    conn.execute(state_meta.delete().where(state_meta.c.key.in_((_work_id(session_id), _owner_id(session_id)))))
 
 
 class SQLiteTranscriptStore:
@@ -769,9 +773,36 @@ class SQLiteTranscriptStore:
 
         return await asyncio.to_thread(read)
 
-    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None:
+    async def claim_checkpoint(self, session_id: str, owner: str) -> None:
+        """The Session writer grants one revocable claim before releasing its frozen view."""
+        def write(conn: Connection):
+            if conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)) != "active":
+                raise TranscriptError("Inactive checkpoint Session")
+            values = dict(value_json=json.dumps(owner), updated_at=utc_now_iso_z())
+            stmt = sqlite_insert(state_meta).values(key=_owner_id(session_id), **values)
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+        await self._write(session_id, write)
+
+    async def owns_checkpoint(self, session_id: str, owner: str) -> bool:
+        """A queued step may have outlived a reset, restore, archive or replacement writer."""
+        def read():
+            with self._engine.connect() as conn:
+                return conn.scalar(select(state_meta.c.value_json).where(
+                    state_meta.c.key == _owner_id(session_id),
+                )) == json.dumps(owner)
+
+        return await asyncio.to_thread(read)
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None, *, owner: str | None = None) -> None:
         """A single replacement, joined on cancellation just like a transcript commit."""
         def write(conn: Connection):
+            claim = state_meta.c.key == _owner_id(session_id)
+            if owner is not None:
+                if conn.scalar(select(state_meta.c.value_json).where(claim)) != json.dumps(owner):
+                    raise TranscriptError("Retired checkpoint work")
+            elif data is not None:
+                conn.execute(state_meta.delete().where(claim))
             if data is None:
                 discard_checkpoint_work(conn, session_id)
                 return

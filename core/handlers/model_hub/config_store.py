@@ -452,6 +452,8 @@ class ResolvedInvocation:
     inventory_member: bool = True
     # Stream settlement must re-inspect the same tier, not the default member.
     routing_effort: str | None = None
+    # A privately metered checkpoint owns no Source health or recovery settlement.
+    background_checkpoint: bool = False
 
 
 @dataclass(frozen=True)

@@ -23,7 +23,10 @@ from bisect import bisect_right
 from collections import Counter
 from itertools import accumulate
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence
+
+if TYPE_CHECKING:
+    from core.agent_core.agent.background import CheckpointLane
 
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools
 from core.agent_core.ai.claude_thinking import is_claude_model
@@ -394,7 +397,11 @@ class ImageSizeHost(Protocol):
 class CheckpointStore(Protocol):
     async def checkpoint_work(self, session_id: str) -> str | None: ...
 
-    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None: ...
+    async def claim_checkpoint(self, session_id: str, owner: str) -> None: ...
+
+    async def owns_checkpoint(self, session_id: str, owner: str) -> bool: ...
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None, *, owner: str | None = None) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -412,6 +419,7 @@ class ContextConfig:
     clear_tool_results: bool = False
     clock: Callable[[], float] = field(default=time.time, repr=False)
     checkpoint_store: CheckpointStore | None = None
+    background: CheckpointLane | None = None
     #: Shutdown can close the gateway before the running Agent receives cancellation.
     service_stopping: Callable[[], bool] = field(default=lambda: False, repr=False)
 

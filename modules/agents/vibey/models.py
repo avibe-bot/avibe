@@ -19,6 +19,7 @@ is ``native``, and pins that request to the hop's Source
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -257,6 +258,47 @@ class HubModelRouter:
                 await close()
             except Exception:
                 logger.warning("Vibey could not close its %s provider adapter", protocol, exc_info=True)
+
+
+def checkpoint_lane(gateway, providers: ProviderFactory):
+    """One pool per gateway, not one per adapter or backend generation."""
+    from core.agent_core.agent.background import CheckpointLane
+
+    if gateway is None:
+        return None
+    if gateway.checkpoint_lane is not None:
+        return gateway.checkpoint_lane
+
+    @asynccontextmanager
+    async def open_route(route, selected: ModelSelection):
+        async with gateway.checkpoint_endpoint(route) as (base, token, headers):
+            suffix = "v1beta" if selected.endpoint.protocol == "google" else "v1"
+            private = replace(selected, endpoint=replace(selected.endpoint, base_url=f"{base}/{suffix}", token=token,
+                                                         request_headers=headers))
+
+            async def resolve() -> ModelSelection:
+                return private
+
+            router = HubModelRouter(resolve, providers)
+            try:
+                yield router
+            finally:
+                await router.aclose()
+
+    def freeze(session_id: str, selected: ModelSelection):
+        # Copy routing facts before the foreground Turn ends, not its transport authority.
+        endpoint = selected.endpoint
+        route = gateway.correlation.prepared_gateway_route(backend="vibey", token=endpoint.token)
+        if (not route or not route.primary_origin or not route.primary_identity
+                or route.primary_identity != endpoint.source_identity or route.source_id != endpoint.source_id
+                or gateway.correlation.credential_scope("vibey", endpoint.token) != f"vibey:{session_id}"):
+            raise HopResolutionError("No matching checkpoint route")
+        return open_route(route, replace(selected, endpoint=replace(
+            endpoint, token="", request_headers={}, native_responses_grant=None, native_responses_refusal=None,
+        )))
+
+    gateway.checkpoint_lane = CheckpointLane(freeze)
+    return gateway.checkpoint_lane
 
 
 def registry_providers(*, media_loader: Any, client: Any = None) -> ProviderFactory:

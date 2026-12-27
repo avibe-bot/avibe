@@ -8802,7 +8802,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         record_quota_cut: Callable[[QuotaCutEvidence], None] | None = None,
     ) -> HandleSettlement:
         observed_output = False
-        if resolved is not None and resolved.handle is not None and not allow_buffered_replay:
+        private = resolved is not None and resolved.background_checkpoint
+        if not private and resolved is not None and resolved.handle is not None and not allow_buffered_replay:
             observed_output = await self._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
                 backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
@@ -8828,6 +8829,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("post-handle settlement requires a hub stream")
         if outcome is None:
             raise AssertionError("upstream handle termination requires an outcome")
+        if private:
+            # No refresh, success probe, quota projection or shared health decision. Metering
+            # belongs to the gateway, independently of this consumption of the handle.
+            decision = classify_outcome(outcome, refresh_attempted=True, inventory_member=resolved.inventory_member)
+            if decision.action != "return":
+                decision = ResolutionDecision("surface", error_code=decision.error_code or "stream_interrupted")
+            record_attempt(outcome, decision)
+            return HandleSettlement(outcome=outcome, decision=decision, turn_outcome=self._produce_attempt_terminal_outcome(
+                backend=resolved.backend, model_id=resolved.requested_model_id, source_id=resolved.source_id,
+                source_model_id=resolved.model_id, reasoning_effort=resolved.routing_effort, outcome=outcome,
+                decision=decision,
+            ))
         decision = await self._classify_credential_outcome(
             resolved.credential_ref,
             outcome,
@@ -9171,9 +9184,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if self._engine_synced:
                     if recovery_request is not None and recovery_request.expired:
                         raise _RecoveryWindowClosed
-                    generation = self._reserve_settlement_generation(source.id, source=source, model_id=model_id)
-                    if not self.recovery.claim(source, model_id, generation):
-                        raise _InvocationPlanChanged
+                    if getattr(request, "background_checkpoint", False):
+                        # A private call never owns the half-open probe or supersedes a
+                        # foreground settlement. Recheck the account under the admission lock.
+                        if (primary is None or primary.identity != identity or pinned_hop != (source.id, model_id)
+                                or source.state_for(model_id).status not in {"active", "standby"}
+                                or self.recovery.has_pending_state(source.id, model_id)):
+                            raise _pin_unavailable()
+                    else:
+                        generation = self._reserve_settlement_generation(source.id, source=source, model_id=model_id)
+                        if not self.recovery.claim(source, model_id, generation):
+                            raise _InvocationPlanChanged
                     # Lock order matches config sync. The adapter hands exclusion
                     # back only after owning the transport that sync must drain.
                     return await self._engine_call(self.adapter.invoke(
@@ -9519,6 +9540,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable")
         pinned_hop = _pinned_hop(request, backend)
+        private = getattr(request, "background_checkpoint", False)
+        if private and (backend != "vibey" or pinned_hop is None or supply_channel != "hub"):
+            raise _pin_unavailable()
         thread_attempt = (
             pinned_hop is not None
             and getattr(request, "protocol", None) == "anthropic"
@@ -9752,6 +9776,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except _RecoveryWindowClosed:
                 window_closed = not non_retryable_failure
                 break
+            if private:
+                if cancelled is not None:
+                    raise cancelled
+                if outcome is not None:
+                    # A bodyless attempt was metered by _invoke. Its refusal is terminal
+                    # for this worker, not evidence about any conversation or route.
+                    decision = classify_outcome(outcome, refresh_attempted=True, inventory_member=inventory_member)
+                    if decision.action != "return":
+                        raise ModelHubError(
+                            decision.error_code or "stream_interrupted", origin=origin,
+                            status=outcome.http_status if outcome.http_status and 400 <= outcome.http_status <= 599 else 502,
+                            turn_outcome=REQUEST_NONFALLBACK_TURN_OUTCOME,
+                        )
+                return ResolvedInvocation(
+                    backend="vibey", requested_model_id=model_id, source_id=source.id, source_label=source.display_name,
+                    model_id=target_model, handle=handle, outcome=outcome, origin=origin, source_identity=identity,
+                    inventory_member=inventory_member, routing_effort=_routing_effort(request), background_checkpoint=True,
+                )
             if outcome is None:
                 if cancelled is not None:
                     self.recovery.release(source.id, target_model, settlement_generation)
@@ -10179,7 +10221,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         that replay shares this pending request rather than opening a new window.
         """
 
-        if self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False):
+        if (self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False)
+                or getattr(kwargs.get("request"), "background_checkpoint", False)):
             # Single walk for probes and the caller's one final recovery send.
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)

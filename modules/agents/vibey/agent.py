@@ -123,7 +123,7 @@ from modules.agents.vibey.prompt_snapshot import (
     with_folder, Prefix, State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity,
 )
 from modules.agents.vibey.media import MediaSnapshots
-from modules.agents.vibey.models import HubModelRouter, ProviderFactory, registry_providers, selection_from_hop
+from modules.agents.vibey.models import HubModelRouter, ProviderFactory, checkpoint_lane, registry_providers, selection_from_hop
 from modules.agents.vibey.native_search_recovery import (
     SEARCH_TOOLS, interrupted_native_searches, response_recovery_metadata, should_switch, turn_recovery_facts,
 )
@@ -1558,6 +1558,7 @@ class VibeyAgent(BaseAgent):
                 host=self.context_host,
                 scratch_dir=str(self._state_dir / "scratch" / session_id),
                 checkpoint_dir=str(self._state_dir / "checkpoints" / session_id),
+                background=checkpoint_lane(getattr(self.controller, "model_hub_turn_gateway", None), self._providers),
                 checkpoint_store=None if (self._state_dir.parent / "disable-checkpoint-work").exists() else self._transcript,
                 service_stopping=lambda: getattr(self.controller, "shutdown_requested", False) is True,
             ),
