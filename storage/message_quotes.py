@@ -12,6 +12,12 @@ from storage.sender_identity import attach_sender_labels
 from storage.shown_words import shown_words
 
 KEY = '_chat_quote'
+#: What he put into his own text with 「引用」: where it stands there, and where it comes from.
+PASSAGES = '_chat_passages'
+_MARKS = (('「', '」'), ('“', '”'))
+#: Marks inside the words, so that the end is always the end (``ui/src/lib/passages.ts``).
+_INNER = str.maketrans('『』‘’', '「」“”')
+_MOST = 40
 
 
 @contextmanager
@@ -199,11 +205,59 @@ def capture(conn, sid, value, *, previous=None):
                         quoted = _render(conn, sid, old, row, None, True)
                         if (quoted.get('selection') or '') == selection:
                             return old
-            version, span = body.get('revision') if row['author'] == 'agent' else None, _place(_fold(text), selection)
-            if version and selection and not span:
-                version, span = _earlier(conn, sid, row, version, selection) or (version, None)
+            version, span = _found(conn, sid, row, body, text, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
+
+
+def _found(conn, sid, row, body, text, selection):
+    version, span = body.get('revision') if row['author'] == 'agent' else None, _place(_fold(text), selection)
+    if version and selection and not span:
+        version, span = _earlier(conn, sid, row, version, selection) or (version, None)
+    return version, span
+
+
+def targets(value):
+    """(message, words) of each passage, as they stand between the marks."""
+    if not isinstance(value, list):
+        return []
+    return [(each['message_id'], each['text']) for each in value[:_MOST] if isinstance(each, dict)
+            and isinstance(each.get('message_id'), str) and isinstance(each.get('text'), str) and each['text'].strip()]
+
+
+def passages(conn, sid, text, value):
+    """The passages of ``text`` that are certain: put in with 「引用」, unchanged there, and standing in their message.
+
+    Every other one is his own text, and nothing is said about it. The same words from two messages are told apart by
+    the order in which he put them in.
+    """
+    found, taken = [], set()
+    with _optional(conn):
+        wished = targets(value)
+        rows = _sources(conn, {(sid, mid) for mid, _ in wished}) if wished else {}
+        for mid, words in wished:
+            row = rows.get((sid, mid))
+            body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
+            place = next(((at, at + len(words) + 2) for before, after in _MARKS for at in _all(text, before + words + after)
+                          if at not in taken), None)
+            if body.get('withdrawn') or not place:
+                continue
+            shown = _display(row, body)[0]
+            for selection in dict.fromkeys((_fold(words), _fold(words.translate(_INNER)))):
+                version, span = _found(conn, sid, row, body, shown, selection)
+                if span:
+                    taken.add(place[0])
+                    found.append(dict(place=place, message_id=mid, author=row['author'], at=row['created_at'],
+                                      version=version, span=span, form=2))
+                    break
+    return sorted(found, key=lambda each: each['place'])
+
+
+def _all(text, words):
+    at = text.find(words)
+    while at >= 0:
+        yield at
+        at = text.find(words, at + 1)
 
 
 def _earlier(conn, sid, row, version, selection):
@@ -296,6 +350,26 @@ def line(sid, quote):
     return f"> [{', '.join(filter(None, (what, where)))}]"
 
 
+def named(conn, sid, content):
+    """What the header of an input says after ``quotes``: the numbers in the order of the passages, one for each, or one
+    alone when all come from the same message. Of a whole message its first words. None when nothing is quoted."""
+    from core.first_prompt import first_words
+
+    content = content or {}
+    whole, inside = content.get(KEY), content.get(PASSAGES) or []
+    said = []
+    with _optional(conn):
+        if whole and not whole['span']:
+            row, = project(conn, [{'session_id': sid, 'content': {KEY: whole}}])
+            quote = row['quote']
+            words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
+            said.append(f"all of {quote['number'] or quote['message_id']}" + (
+                f' "{words}"' if words else ' (taken back since)' if quote['state'] != 'ok' else ''))
+        numbers = [str(room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']) for each in inside]
+        said += numbers if len(set(numbers)) > 1 else numbers[:1]
+    return ', '.join(said) or None
+
+
 def heard(conn, sid, content):
     """The line above an input that quotes a message, from the server's own reference and never from a sender's."""
     row, = project(conn, [{'session_id': sid, 'content': content}])
@@ -373,9 +447,12 @@ def _sentences(conn, sid, answer, answered):
 
 def project(conn, rows, context=None, *, editable=False):
     """Remove private fields before fallible reads. Resolve only within the parent chat."""
-    pending = []
+    pending, inside = [], []
     for row in rows:
         content = row.get('content') or {}
+        if isinstance(content, dict) and PASSAGES in content:
+            row['content'] = content = dict(content)
+            inside.append((row, content.pop(PASSAGES)))
         if isinstance(content, dict) and KEY in content:
             row['content'] = dict(content)
             ref = row['content'].pop(KEY)
@@ -406,7 +483,22 @@ def project(conn, rows, context=None, *, editable=False):
                             row['quote']['sentences'] = sentences
                     if context is not None:
                         _name(conn, row['quote'], context)
+    if inside and conn is not None:
+        with _optional(conn):
+            sources = _sources(conn, {(row.get('session_id'), each['message_id']) for row, refs in inside for each in refs})
+            for row, refs in inside:
+                row['passages'] = [found for each in refs if (row.get('session_id'), each['message_id']) in sources
+                                   and (found := _shown_place(row.get('text') or '', each))]
     return rows
+
+
+def _shown_place(text, ref):
+    """Where the page finds the passage: it counts in units of UTF-16. None when his text says something else there now."""
+    start, end = ref['place']
+    if (text[start:start + 1], text[end - 1:end]) not in _MARKS:
+        return None
+    before = len(text[:start].encode('utf-16-le')) // 2
+    return dict(start=before, end=before + len(text[start:end].encode('utf-16-le')) // 2, message_id=ref['message_id'])
 
 
 def _name(conn, quote, context):
@@ -434,23 +526,25 @@ def saved(conn, pairs, context=None):
             for sid, mid, author, at, text, raw, meta in sources:
                 if (sid, mid) not in hits:
                     continue
-                if raw and KEY in raw and (ref := _parse_json_dict(raw).get(KEY)):
-                    refs.append({'session_id': sid, 'id': mid, 'content': {KEY: ref}})
+                content = _parse_json_dict(raw) if raw and (KEY in raw or PASSAGES in raw) else {}
+                if private := {key: content[key] for key in (KEY, PASSAGES) if content.get(key)}:
+                    refs.append({'session_id': sid, 'id': mid, 'text': text, 'content': private})
                 elif meta and 'answer_to' in meta:
                     refs.append({'session_id': sid, 'id': mid, 'author': author, 'created_at': at, 'text': text,
                                  'metadata': _parse_json_dict(meta)})
             for entry in project(conn, refs, context):
-                if 'quote' in entry:
-                    hits[entry['session_id'], entry['id']]['quote'] = entry['quote']
+                hits[entry['session_id'], entry['id']].update({key: entry[key] for key in ('quote', 'passages') if key in entry})
 
 
-def save_draft(conn, sid, stamp, value, previous):
+def save_draft(conn, sid, stamp, value, previous, inside=None):
+    """``inside``: which passages of the text he put in with 「引用」, kept as he sent them. They are looked up when it goes out."""
     key = 'draft-quote:' + sid
     with _optional(conn):
         if value is ...:
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
-        elif ref := capture(conn, sid, value, previous=previous):
+        elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
+                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text) for mid, text in targets(inside)]) else {})}:
             conn.exec_driver_sql('''INSERT INTO runtime_records(id,record_type,record_key,payload_json,created_at,updated_at)
                 VALUES (?,'draft_quote',?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 payload_json=excluded.payload_json, updated_at=excluded.updated_at''',
@@ -464,8 +558,9 @@ def draft(conn, sid, stamp, context):
         raw = stamp and conn.exec_driver_sql('SELECT payload_json FROM runtime_records WHERE id=? AND updated_at=?',
                                              ('draft-quote:' + sid, stamp)).scalar()
         if raw:
-            row = {'session_id': sid, 'content': {KEY: json.loads(raw)}}
+            ref = json.loads(raw)
+            kept = {'passages': inside} if (inside := ref.pop('passages', None)) else {}
+            row = {'session_id': sid, 'content': {KEY: ref} if ref else {}}
             project(conn, [row], context, editable=True)
-            if 'quote' in row:
-                return {'quote': row['quote']}
+            return {**kept, **({'quote': row['quote']} if 'quote' in row else {})}
     return {}

@@ -15682,9 +15682,9 @@ async def sessions_messages_create(session_id: str):
     text = payload.get("text")
     content = payload.get("content")
     if isinstance(content, dict):
-        content.pop(message_quotes.KEY, None)
-        content.pop('quote', None)
-    quote = payload.get('quote') if not retry_for else None
+        for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
+            content.pop(private, None)
+    quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
     # A quick-reply click tags the row with the agent message it answers.
@@ -15924,7 +15924,7 @@ async def sessions_messages_create(session_id: str):
             def composer_key(actor):
                 return message_deliveries.composer_delivery_key(
                     session_id, actor, client_id,
-                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote,
+                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote, passages=passages,
                     answer_to=answer.request_id if answer else None,
                     message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
                 )
@@ -15972,6 +15972,8 @@ async def sessions_messages_create(session_id: str):
             stored = content if isinstance(content, dict) else None
             if quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
+            if passages and isinstance(text, str) and (certain := message_quotes.passages(conn, session_id, text, passages)):
+                stored = {**(stored or {}), message_quotes.PASSAGES: certain}
             envelope = InputEnvelope(
                 session_id=where.person,
                 room_id=where.topic,
@@ -16803,7 +16805,7 @@ def _session_draft_payload(draft: dict | None) -> dict:
     return {
         "text": (draft or {}).get("text") or "",
         "updated_at": (draft or {}).get("updated_at"),
-        **({'quote': draft['quote']} if draft and 'quote' in draft else {}),
+        **{key: draft[key] for key in ('quote', 'passages') if draft and key in draft},
     }
 
 
@@ -16872,7 +16874,8 @@ def sessions_draft_set(session_id: str):
                 conn,
                 session_id,
                 text if isinstance(text, str) else None,
-                quote=payload.get('quote', ...), previous=current_updated_at,
+                quote=payload.get('quote', None if 'passages' in payload else ...), previous=current_updated_at,
+                passages=payload.get('passages'),
             )
             saved = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     except LookupError as err:

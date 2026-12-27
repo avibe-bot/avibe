@@ -1,0 +1,128 @@
+"""「引用」 puts the selected words into his own text. What is certain is named to the partner by its number; his text is never touched."""
+import asyncio
+
+import pytest
+
+from storage import message_quotes
+from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_quotes_both_ways import _read, _spoken
+from tests.test_rooms import PERSON, here, page  # noqa: F401
+from tests.two_rooms import begin, step
+
+TEA = "Green tea likes 80 degrees. Black tea likes 95.\n\n| Tea | Minutes |\n| --- | --- |\n| Green | two |\n| Black | four |"
+
+
+async def _two(talk, room):
+    """Two messages of the partner's to quote from."""
+    engine, owner, wakes = talk
+    first = await _spoken(engine, owner, wakes, room, TEA)
+    assert owner("POST", f"/api/sessions/{room}/messages", payload={"text": "And white?", "metadata": {"client_message_id": "white"}}).status_code == 202
+    turn = await begin(engine, wakes[-1], "turn_white")
+    _, word = await step(engine, turn, "white", address=room, words="White tea likes 85, says 「the book」.")
+    assert end(engine, turn)
+    return first, next(row for row in page(owner, room)["messages"] if row["id"] == word.message_id)
+
+
+async def _sends(talk, room, text, passages, quote=None):
+    """What the partner reads, what its header names, and the row as the page has it."""
+    engine, owner, wakes = talk
+    response = owner("POST", f"/api/sessions/{room}/messages", payload={
+        "text": text, "metadata": {"client_message_id": "said"}, **({"quote": quote} if quote else {}),
+        "passages": [{"message_id": row["id"], "text": words} for row, words in passages]})
+    assert response.status_code == 202, response.text
+    lines = await asyncio.to_thread(_read, engine, wakes[-1:])
+    await begin(engine, wakes[-1], "turn_reads")
+    row = next(row for row in reversed(page(owner, room)["messages"]) if row["author"] == "user")
+    with engine.connect() as conn:
+        raw = message_quotes.json.loads(conn.exec_driver_sql("SELECT content_json FROM messages WHERE id=?", (row["id"],)).scalar_one())
+        return lines, message_quotes.named(conn, room, raw), row
+
+
+def _tapped(row):
+    """The passages as the page cuts them out: it counts in UTF-16."""
+    units = row["text"].encode("utf-16-le")
+    return [(units[2 * each["start"]:2 * each["end"]].decode("utf-16-le"), each["message_id"]) for each in row.get("passages", [])]
+
+
+async def test_his_text_goes_word_for_word_and_the_header_names_the_message(talk, here):  # noqa: F811
+    first, _ = await _two(talk, here)
+    text = "你说「Black tea likes 95.」，那「Green tea likes 80 degrees.」呢？"
+    lines, named, row = await _sends(talk, here, text, [(first, "Green tea likes 80 degrees."), (first, "Black tea likes 95.")])
+    assert lines[-1] == text and not [line for line in lines if line.startswith("> ")]
+    assert named == str(first["number"])  # Both are from one message: it is named once.
+    assert _tapped(row) == [("「Black tea likes 95.」", first["id"]), ("「Green tea likes 80 degrees.」", first["id"])]
+
+
+async def test_from_several_messages_each_passage_has_its_number_in_their_order(talk, here):  # noqa: F811
+    first, second = await _two(talk, here)
+    text = "🍵 「White tea likes 85」, but 「Black tea likes 95.」 and 「White tea likes 85」 again?"
+    lines, named, row = await _sends(talk, here, text, [
+        (first, "Black tea likes 95."), (second, "White tea likes 85"), (second, "White tea likes 85")])
+    assert lines[-1] == text and named == f"{second['number']}, {first['number']}, {second['number']}"
+    assert [words for words, _ in _tapped(row)] == ["「White tea likes 85」", "「Black tea likes 95.」", "「White tea likes 85」"]
+
+
+@pytest.mark.parametrize("text, passages", [
+    ("Is it 「Black tea likes 90.」?", ["Black tea likes 95."]),  # He changed the words in the box.
+    ("Is it Black tea likes 95.?", ["Black tea likes 95."]),  # Or took the marks away.
+    ("Is it 「Black tea likes 95.」?", []),  # He typed it himself.
+    ("Is it 「Blue tea」?", ["Blue tea"]),  # The message does not say so.
+])
+async def test_what_is_not_certain_is_his_own_text(talk, here, text, passages):  # noqa: F811
+    first, _ = await _two(talk, here)
+    lines, named, row = await _sends(talk, here, text, [(first, words) for words in passages])
+    assert lines[-1] == text and named is None and not row.get("passages")
+
+
+async def test_a_table_over_several_lines_and_marks_inside_the_words_are_found(talk, here):  # noqa: F811
+    first, second = await _two(talk, here)
+    table, inner = "Green | two\nBlack | four", "says 『the book』"
+    text = f"「{table}」\n\n“{inner}”?"
+    lines, named, row = await _sends(talk, here, text, [(first, table), (second, inner)])
+    assert "\n".join(lines).endswith(text) and named == f"{first['number']}, {second['number']}"
+    assert [words for words, _ in _tapped(row)] == [f"「{table}」", f"“{inner}”"]
+
+
+async def test_the_words_he_saw_are_found_after_the_partner_changed_them(talk, here):  # noqa: F811
+    first, second = await _two(talk, here)
+    engine, owner, _ = talk
+    with engine.connect() as conn:
+        certain = message_quotes.passages(conn, here, "「White tea likes 85」", [{"message_id": second["id"], "text": "White tea likes 85"}])
+    assert [(each["message_id"], each["version"]) for each in certain] == [(second["id"], 1)]
+
+
+async def test_a_whole_message_is_named_with_its_first_words(talk, here):  # noqa: F811
+    first, second = await _two(talk, here)
+    text = "And 「White tea likes 85」?"
+    _, named, _ = await _sends(talk, here, text, [(second, "White tea likes 85")], quote={"message_id": first["id"], "text": None})
+    assert named == f'all of {first["number"]} "Green tea likes 80 degrees.…", {second["number"]}'
+
+
+async def test_the_draft_keeps_which_words_he_put_in(talk, here):  # noqa: F811
+    first, _ = await _two(talk, here)
+    _, owner, _ = talk
+    url, inside = f"/api/sessions/{here}/draft", [{"message_id": first["id"], "text": "Black tea likes 95."}]
+    stands = owner("GET", url).get_json()["updated_at"]
+    saved = owner("PUT", url, payload={"text": "「Black tea likes 95.」", "quote": None, "passages": inside,
+                                       "expected_updated_at": stands}).get_json()["draft"]
+    assert saved["passages"] == inside and "quote" not in saved
+    assert owner("GET", url).get_json()["passages"] == inside
+    # Beside a whole message above the box.
+    both = owner("PUT", url, payload={"text": "「Black tea likes 95.」", "quote": {"message_id": first["id"], "text": None}, "passages": inside,
+                                      "expected_updated_at": saved["updated_at"]}).get_json()["draft"]
+    assert both["passages"] == inside and both["quote"]["message_id"] == first["id"]
+    cleared = owner("PUT", url, payload={"text": "", "quote": None, "passages": [], "expected_updated_at": both["updated_at"]}).get_json()["draft"]
+    assert "passages" not in cleared and "quote" not in cleared
+
+
+async def test_a_page_cannot_claim_a_passage(talk, here):  # noqa: F811
+    first, _ = await _two(talk, here)
+    engine, owner, wakes = talk
+    claimed = {"message_id": first["id"], "place": [0, 5], "span": [0, 3], "version": 1, "author": "agent", "at": "", "form": 2}
+    response = owner("POST", f"/api/sessions/{here}/messages", payload={
+        "text": "Hello there", "content": {message_quotes.PASSAGES: [claimed], "passages": [claimed]}, "metadata": {"client_message_id": "claim"}})
+    assert response.status_code == 202
+    await begin(engine, wakes[-1], "turn_reads")
+    row = next(row for row in reversed(page(owner, here)["messages"]) if row["author"] == "user")
+    assert not row.get("passages") and message_quotes.PASSAGES not in (row.get("content") or {})

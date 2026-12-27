@@ -344,7 +344,7 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
 
 def composer_delivery_key(
     session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
-    answer_to: str | None, message_kind: str, voice: bool, quote=None,
+    answer_to: str | None, message_kind: str, voice: bool, quote=None, passages=None,
 ) -> str | None:
     if not isinstance(client_id, str) or not client_id.strip():
         return None
@@ -355,6 +355,8 @@ def composer_delivery_key(
     body["text"] = text
     if quote is not None:
         body[message_quotes.KEY] = message_quotes.request_key(quote)
+    if passages:
+        body[message_quotes.PASSAGES] = message_quotes.targets(passages)
     if isinstance(body.get("attachments"), list):
         attachments = body.pop("attachments")
         if attachments:
@@ -1147,8 +1149,9 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
-        # One materialized Message has room for exactly one quote.
-        _canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(message_quotes.KEY)),
+        # One materialized Message has room for exactly one quote, and passages stand at a place in their own text.
+        *(_canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(key))
+          for key in (message_quotes.KEY, message_quotes.PASSAGES)),
         # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
         _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.
@@ -4586,7 +4589,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4601,7 +4604,7 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
         )
     )
     if result.rowcount == 1:
-        message_quotes.save_draft(conn, session_id, now, quote, previous)
+        message_quotes.save_draft(conn, session_id, now, quote, previous, passages)
     return result.rowcount == 1
 
 
