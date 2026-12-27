@@ -100,7 +100,7 @@ def _learnt_the_old_way(conn, session_id) -> str | None:
             way = 'asker'
         if _showed_finals(conn, session_id, until):
             return 'final'
-        if back or last is not None or not (link := fork_link(conn, session_id)):
+        if not (link := fork_link(conn, session_id)):  # A silent Turn of its own said nothing: what it took along counts.
             return None
         session_id, until = link[0], link[1] if until is None else min(until, link[1])
     return None
@@ -203,11 +203,11 @@ def _was_told(conn, turn_id) -> bool:
     return any(_tells(row) for row in store.deliveries_for_turn(conn, turn_id))
 
 
-def first_input(conn: Connection, message_id: str) -> bool | str | None:
+def first_input(conn: Connection, message_id: str) -> bool | str:
     from storage import message_deliveries as store
 
     row = store.get_delivery(conn, message_id)
-    return _tells(row) if row and row.get('message_id') == message_id else None
+    return bool(row and row.get('message_id') == message_id) and (_tells(row) or False)
 
 
 def facts(conn, turn_id):
