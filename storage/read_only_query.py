@@ -304,12 +304,15 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
 RECALL_VIEWS = {
     "transcript": transcript_view(),
     "sessions": (
-        "SELECT s.id AS session_id, s.title, s.agent_name, s.agent_backend AS backend, s.model, "
+        "SELECT s.id AS session_id, s.title, "
+        "CASE WHEN s.visibility='topic' THEN partner.name ELSE s.agent_name END AS agent_name, "
+        "CASE WHEN s.visibility='topic' THEN partner.backend ELSE s.agent_backend END AS backend, s.model, "
         "s.status, s.workdir, s.created_at, s.last_active_at, "
         "(SELECT r.source_actor FROM main.agent_runs r WHERE r.session_id = s.id AND r.source_kind = 'agent' "
         "AND r.session_policy IN ('none', 'create', 'fork') ORDER BY r.created_at, r.id LIMIT 1) "
         "AS parent_session_id "
-        "FROM agent_sessions s"
+        "FROM agent_sessions s LEFT JOIN agents partner ON s.visibility='topic' AND partner.id = "
+        "json_extract(CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json END, '$.partner_agent_id')"
     ),
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "
@@ -330,7 +333,7 @@ RECALL_VIEWS = {
         f"|| coalesce({_GAP} || '# Latest reply' || char(10) || (SELECT m.content_text FROM messages m "
         "WHERE m.session_id = s.session_id AND m.type = 'result' AND m.content_text != '' "
         "ORDER BY m.created_at DESC, m.id DESC LIMIT 1), ''), "
-        "char(10)), '') END AS text "
+        "char(10)), '') END AS text, s.backend "
         "FROM sessions s LEFT JOIN session_digests d ON d.session_id = s.session_id) "
         "WHERE text IS NOT NULL"
     ),

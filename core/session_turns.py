@@ -2566,7 +2566,7 @@ class SessionTurnManager:
     ) -> tuple[bool, str | None, bool]:
         """Undo a terminal-claimed successor Turn when a generation/reset/drain/shutdown fence won."""
         try:
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, successor_turn_id)
                 if turn is None or turn["state"] != "starting":
@@ -3050,7 +3050,7 @@ class SessionTurnManager:
         could not be released.
         """
         try:
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, turn_id)
                 if turn is None or turn["state"] == "terminal":
@@ -3676,6 +3676,12 @@ class SessionTurnManager:
         erase a Watch report by stamping it as a user cancellation.
         """
 
+        # The Turn notifies its owner. A requeue or retirement also changes the
+        # room's queue. Coalesce batch members and publish only after commit.
+        if delivery and delivery.get("room_id"):
+            from storage.background_turn_runs import _defer_queue_updated_from_connection
+
+            _defer_queue_updated_from_connection(conn, delivery["room_id"])
         if delivery is None or delivery.get("state") != "retired":
             return []
         from storage.background import (
@@ -4357,7 +4363,7 @@ class SessionTurnManager:
         delivery_id = str(deliveries[0]["id"])
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
-        self._publish_queue_update(str(deliveries[0]["session_id"]))
+        self._publish_queue_update(room_of(deliveries[0]))
         denied_ids: set[str] | None = set()
         try:
             from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
@@ -5000,7 +5006,7 @@ class SessionTurnManager:
                 )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
-                        self._publish_queue_update(request.session_id)
+                        self._publish_queue_update(room_of(delivery))
                         return replace(live_result, queue_update_published=True)
                     return live_result
                 if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
@@ -5011,7 +5017,7 @@ class SessionTurnManager:
                         None if retry_denial else wake_outcome.turn_id,
                         reason=retry_denial,
                     )
-            self._publish_queue_update(request.session_id)
+            self._publish_queue_update(room_of(delivery))
             if cancelled:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -5443,7 +5449,7 @@ class SessionTurnManager:
                 )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
-                        self._publish_queue_update(request.session_id)
+                        self._publish_queue_update(room_of(delivery))
                         return replace(live_result, queue_update_published=True)
                     return live_result
                 if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
@@ -5453,7 +5459,7 @@ class SessionTurnManager:
                         "claimed",
                         wake_outcome.turn_id,
                     )
-            self._publish_queue_update(request.session_id)
+            self._publish_queue_update(room_of(delivery))
             if cancelled:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -5988,7 +5994,7 @@ class SessionTurnManager:
                     and delivery_id in wake_outcome.claimed_delivery_ids
                 ):
                     return DeliveryResult(delivery_id, None, "claimed", wake_outcome.turn_id)
-            self._publish_queue_update(session_id)
+            self._publish_queue_update(room_of(observed_head))
             if cancelled:
                 rearm_caught_cancellation()
             assert early_result is not None
@@ -6058,6 +6064,7 @@ class SessionTurnManager:
         terminal_target: dict[str, Any] | None = None
         target_turn_id = ""
         session_id = ""
+        observed = None
         caught_cancel = False
         browser = getattr(self, "browser_channel", None)
         accepted_delivery_ids: tuple[str, ...] = ()
@@ -6358,7 +6365,7 @@ class SessionTurnManager:
                     delivery_id,
                 )
             if session_id:
-                self._publish_queue_update(session_id)
+                self._publish_queue_update(room_of(observed) if observed else session_id)
             if caught_cancel:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -6419,7 +6426,7 @@ class SessionTurnManager:
         if saved is not None:
             # Publish only after the receipt transaction commits, including
             # recovery refusal: otherwise a viewer stays stuck in confirming.
-            self._publish_queue_update(session_id)
+            self._publish_queue_update(room_of(observed) if observed else session_id)
         if caught_cancel:
             rearm_caught_cancellation()
         if should_drain:
@@ -13489,7 +13496,7 @@ class SessionTurnManager:
                     reservation = latest
             if retired:
                 if delivery_store.is_web_composer_input(reservation):
-                    self._publish_queue_update(target_session)
+                    self._publish_queue_update(room_of(reservation))
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13522,7 +13529,7 @@ class SessionTurnManager:
                 )
                 if result.state != "reserved":
                     if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
-                        self._publish_queue_update(target_session)
+                        self._publish_queue_update(room_of(reservation))
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(

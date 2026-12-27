@@ -528,7 +528,7 @@ def resolve_mentions_in_conn(
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
                 if is_partner_topic(sid):
-                    # Its title is the owner's. Without a known reader (a chat app, a log) it stays a marker.
+                    # Without a known reader never resolve a topic's title.
                     if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
                         continue
                 elif bot_handle is not None and is_bot_session(conn, sid):
@@ -704,6 +704,28 @@ def _session_public_url(session_id: str, config: V2Config | None) -> str | None:
     return workbench_url(f"/chat/{quote(session_id, safe='')}", config=config)
 
 
+def _anonymous_im_topics(text: str, language: str | None, config: V2Config | None) -> str:
+    """No reader in an IM channel. Remove addresses before any lookup, including on failure.
+
+    Use the normal renderer for whole links and code mentions, then cover literal
+    markers even in protected spans that Markdown normally leaves alone.
+    """
+    from vibe.i18n import t
+
+    def address(match: re.Match[str]) -> str:
+        if not match[0].startswith('#'):
+            return ''
+        return match.group('bare_session') or (match.group('inner') or '').strip()
+
+    topics = {sid for match in _AGENT_MENTION_RE.finditer(text) if is_partner_topic(sid := address(match))}
+    if not topics:
+        return text
+    label = t('mention.topic', language or _configured_language(config))
+    anonymous = ResolvedMentions(sessions={sid: ResolvedSession(sid, None, label) for sid in topics})
+    rendered = render_mentions_as_text(text, anonymous)
+    return _AGENT_MENTION_RE.sub(lambda m: label if address(m) in topics else m[0], rendered)
+
+
 def render_im_mentions(
     text: str,
     *,
@@ -721,6 +743,7 @@ def render_im_mentions(
     """
     if not text or not _might_contain_mentions(text, include_bare_sessions=True):
         return text
+    text = _anonymous_im_topics(text, language, config)
     session_ids, bot_handles, agent_names = extract_mention_candidates(
         text, include_bare_sessions=True
     )
