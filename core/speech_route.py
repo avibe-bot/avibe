@@ -69,9 +69,10 @@ def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
             if call := _of_the_turn(conn, sid, key):
                 return TURN, call
             turn = active_turn(conn, sid)
-        if not turn or turn['state'] == 'active' or time.monotonic() > until:
+        if turn and turn['state'] == 'active' or time.monotonic() > until:
             return None, None
-        time.sleep(0.1)  # Its first command can be quicker than the word that it has begun.
+        # Its first command can be quicker than the record of the start, also where a program goes on by itself.
+        time.sleep(0.1)
 
 
 def _identity(token: str) -> CallInstance | None:

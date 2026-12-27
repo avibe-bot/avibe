@@ -3216,10 +3216,10 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        # No reply of the program is a word of its Session then: not its last one, and none it gave before more came in.
-        # What belongs to no Turn (``detached``) stays as it was.
-        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and current_runtime_turn
-                                 and not is_error and not output_semantics.detached)
+        # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
+        # none about something it had in the background (``detached``).
+        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
+                                 and (current_runtime_turn or output_semantics.detached))
         kept = None
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
@@ -3805,7 +3805,7 @@ class ConsolidatedMessageDispatcher:
                         terminal_error=terminal_error,
                         output_semantics=output_semantics,
                     )
-                elif canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS:
+                elif not marked and (canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS):
                     self._record_suppressed_run_message(
                         context,
                         written_recorded_text,

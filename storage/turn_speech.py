@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session, is_partner_topic
-from storage.models import agent_messages, agent_sessions, message_deliveries, messages, session_turns, state_meta
+from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
 
@@ -177,6 +177,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     """
     from storage import topic_list_setting
 
+    if backend != 'vibey' and _runs_on(conn, session_id):
+        return _as_before(conn, session_id)
     if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
             or not in_web_chat(conn, session_id) or not _ready()
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
@@ -187,6 +189,24 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     if backend == 'vibey' and slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
+
+
+def _runs_on(conn: Connection, session_id: str) -> bool:
+    """Whether something the program of this Session has started in the background still runs. Such a program is not started
+    anew for the next Turn: that would end the work. So it keeps the prompt and the shell it has."""
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    rows = conn.execute(select(runtime_records.c.record_type, runtime_records.c.payload_json).where(
+        runtime_records.c.scope_id.is_(None), runtime_records.c.session_anchor == session_id)).all()
+    return any(row.record_type == ACTIVITY_RECORD_TYPE and json.loads(row.payload_json or '{}').get('phase') == 'active' for row in rows)
+
+
+def _as_before(conn: Connection, session_id: str) -> str:
+    """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
+    t = session_turns.c
+    last = conn.scalar(select(t.id).where(t.session_id == session_id, t.started_at.is_not(None), t.state.in_(('active', 'terminal')))
+                       .order_by(t.started_at.desc()).limit(1))
+    return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
 
 
 def speaks(conn: Connection, session_id: str) -> bool:

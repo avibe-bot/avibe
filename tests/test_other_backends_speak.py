@@ -223,9 +223,9 @@ async def test_an_answer_that_does_not_end_its_turn_is_a_step_too_and_counts_as_
     assert await h.controller.emit_agent_message(context, 'result', 'Another one.', output=MessageOutput(completes_turn=False, completes_run=False))
     assert [row['content_text'] for row in h.rows('assistant')] == ['The first answer.', 'Another one.'] and not h.rows('result')
     assert said(chat) == before
-    # What belongs to no Turn stays as it was, until it has been walked with the real program.
-    await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
-    assert said(chat) == [*before, ('agent', 'The server is up.')]
+    # Nor what it says about something it had in the background.
+    assert await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
+    assert said(chat) == before and [row['content_text'] for row in h.rows('assistant')][-1] == 'The server is up.'
 
 
 @pytest.mark.asyncio
@@ -279,3 +279,28 @@ async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat,
         assert turn_speech.marked(conn, 'turn_own') is spoke and not turn_speech.facts(conn, 'turn_own').get('pending')
     for task in [turn.task for turn in manager.in_flight.values()]:
         task.cancel()
+
+
+@pytest.mark.parametrize('before', [True, False])
+def test_while_something_runs_in_the_background_the_way_stays_as_it_was(chat, before):
+    """The program is not started anew then, so it keeps its prompt: switched meanwhile, he is answered as it was told."""
+    from storage.models import runtime_records
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, before)
+    begin(chat, 'Start the server', 'turn_first')
+    assert end(chat.engine, 'turn_first')
+    now = '2026-12-28T00:00:00Z'
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, not before)
+        conn.execute(runtime_records.insert().values(id='activity', record_type=ACTIVITY_RECORD_TYPE, session_anchor=chat.sid, workdir='/tmp', created_at=now,
+                                                     updated_at=now, payload_json='{"phase":"active","activity":{}}'))
+    begin(chat, 'How is it?', 'turn_second')
+    assert end(chat.engine, 'turn_second')
+    with chat.engine.begin() as conn:
+        assert turn_speech.marked(conn, 'turn_second') is before
+        conn.execute(runtime_records.delete())
+    begin(chat, 'And now?', 'turn_third')
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, 'turn_third') is not before

@@ -984,6 +984,8 @@ class SessionTurnManager:
     # period.
     RESTART_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
     RESTART_RECOVERY_RETRY_PERIOD: float = 600.0
+    #: The start of a Turn is written again so long after a busy database refused it. Each attempt has waited for itself before.
+    NATIVE_START_RECORD_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0, 5.0)
     # Match one SQLite busy attempt, without making the controller loop wait.
     # A failed attempt retains its evidence for the runner / recovery's retry.
     TERMINAL_WRITE_RETRY_SECONDS: float = 5.0
@@ -11346,21 +11348,31 @@ class SessionTurnManager:
 
             result: tuple[list[dict[str, Any]], bool, bool] | None = None
             try:
-                step, _cancelled = await land_step(
-                    self._run_off_loop(
-                        partial(
-                            self._commit_native_start_db,
-                            session_id=session_id,
-                            logical_turn_id=logical_turn_id,
-                            runtime_key=runtime_key,
-                            runtime_turn_id=runtime_turn_id,
-                            native_turn_id=native_turn_id,
-                            execution=execution,
-                            handoff_id=handoff_id,
+                for wait in (*self.NATIVE_START_RECORD_RETRY_DELAYS, None):
+                    step, _cancelled = await land_step(
+                        self._run_off_loop(
+                            partial(
+                                self._commit_native_start_db,
+                                session_id=session_id,
+                                logical_turn_id=logical_turn_id,
+                                runtime_key=runtime_key,
+                                runtime_turn_id=runtime_turn_id,
+                                native_turn_id=native_turn_id,
+                                execution=execution,
+                                handoff_id=handoff_id,
+                            )
                         )
                     )
-                )
-                result = step.result()
+                    try:
+                        result = step.result()
+                        break
+                    except OperationalError:
+                        # A busy database must not cost the Turn its voice: until its start is on record, no other program
+                        # than Vibey may speak in it (``turn_speech.of_a_shell``).
+                        if wait is None:
+                            raise
+                        logger.warning("the start of Turn=%s is recorded again in %ss", logical_turn_id, wait, exc_info=True)
+                    await asyncio.sleep(wait)
             except Exception:
                 logger.exception(
                     "durable native start binding deferred to reconciliation for Turn=%s",

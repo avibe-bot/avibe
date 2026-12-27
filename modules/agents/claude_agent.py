@@ -2535,6 +2535,7 @@ class ClaudeAgent(BaseAgent):
                     buffer_assistant = (
                         message_type == "assistant"
                         and self._should_buffer_assistant_message(composite_key)
+                        and not self._goes_on_by_itself(context, composite_key)
                     )
                     # A proven human turn takes the path its human Result would
                     # replay it on, only earlier: attributed to the pending
@@ -4961,6 +4962,18 @@ class ClaudeAgent(BaseAgent):
         ):
             self._activity_provenance_barriers.add(composite_key)
             self._activity_provenance_barrier_owners[composite_key] = owner
+
+    def _goes_on_by_itself(self, context: MessageContext, composite_key: str) -> bool:
+        """Whether these are frames nobody asked for, in a Session that speaks with ``vibe send``.
+
+        Its texts are steps then, whosever they are, so none has to wait for its Result. Its Turn has to be open before
+        its first command: a word is said in a Turn, or not at all.
+        """
+        return (
+            (context.platform_specific or {}).get("speaks_by_send") is True
+            and not self._buffered_assistant_messages.get(composite_key)
+            and all(getattr(request, "_claude_synthetic_owner", False) for request in self._pending_requests.get(composite_key) or [])
+        )
 
     def _should_buffer_assistant_message(self, composite_key: str) -> bool:
         """Hold an origin-less Assistant frame while Activity ownership is open."""
