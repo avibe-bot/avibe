@@ -4009,13 +4009,13 @@
         "ownedPointerFile": "这块来自说明文件，这里只能看。要改，直接编辑这个文件。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
         "ownedPointerSkills": "这块是已安装技能的目录，这里只能看。要改它，去「技能」页面安装或停用技能。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
         "ownedPointerMcp": "这块是 MCP 服务的目录，这里只能看。要改它，去 MCP 设置里增减服务。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
-        "ownedPointerAgent": "这块是这个 Agent 的自定义说明，这里只能看。要改它，去 Agent 设置里改，下一轮起生效。",
+        "ownedPointerAgent": "这块是这个 Agent 的自定义说明，这里只能看。要改它，去「智能」里打开它的设置，下一轮起生效。",
         "copyPath": "复制路径",
         "pathCopied": "已复制",
         "openFile": "打开文件",
         "openSkillsPage": "打开技能页面",
         "openMcpPage": "打开 MCP 设置",
-        "openAgentsPage": "打开 Agent 设置",
+        "openAgentsPage": "打开「智能」",
         "insertTitle": "添加消息",
         "insertDraftEmpty": "输入要插入的消息文字…",
         "insertAfterHeading": "插在「{{label}}」之后",
@@ -6251,8 +6251,8 @@
     "remoteReadOnly": "只读",
     "remoteReadOnlyHint": "远程模式下此资源为只读。",
     "tabs": {
-      "definitions": "定义",
-      "running": "运行"
+      "definitions": "模板",
+      "running": "运行中"
     },
     "onboarding": {
       "title": "组织访问",
@@ -6429,7 +6429,7 @@
     "noSearchMatchWithBots": "没有匹配的伙伴或 Agent。",
     "selectPrompt": "选择一个 Agent 查看配置。",
     "makeDefault": "设为默认",
-    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从 Agent 列表中消失，但已有会话和自动化仍会使用已保存的配置。",
+    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从「Agent 模板」里消失，但已有会话和自动化仍会使用已保存的配置。",
     "detail": {
       "enabled": "已启用",
       "on": "启用",
@@ -6794,7 +6794,7 @@
   },
   "harness": {
     "title": "Harness",
-    "subtitle": "定时任务、Watch 及其运行历史。",
+    "subtitle": "定时、等待，和每一次运行的记录。",
     "create": "创建",
     "searchPlaceholder": "搜索…",
     "searchRunsPlaceholder": "搜索运行记录…",
@@ -6850,9 +6850,9 @@
     "unknownSchedule": "未知计划",
     "pageLabel": "第 {{page}} 页",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "定时",
+      "watches": "等一件事",
+      "runs": "运行记录"
     },
     "detail": {
       "schedule": "计划",
@@ -7990,7 +7990,7 @@
       "empty": "没有匹配的密钥",
       "reset": "清除搜索和筛选",
       "tags": "标签",
-      "skills": "Skills",
+      "skills": "技能",
       "tagsByUsage": "标签 · 按使用次数",
       "selectedTags": "标签（{{count}}）",
       "entry": "{{name}} · {{count}}",

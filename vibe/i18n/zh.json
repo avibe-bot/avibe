@@ -1985,7 +1985,7 @@
       "nodeNotReady": "安装受支持的 Node.js 版本（^20.19.0 或 >=22.12.0）。",
       "dependencyPlatformUnsupported": "在支持的情况下使用系统依赖，或在发布该运行时的平台上运行 Avibe。",
       "dependencyArchiveUrlUnsupported": "将依赖清单配置为 HTTPS 或 file URL。",
-      "avaultAuthorizationRequired": "在 Avibe 的 Vault 页面选择「授权 avault」，或在运行 Avibe 的 Mac 上执行 `vibe vault key authorize`。macOS 对话框会出现在那台 Mac 上，而不是浏览器里：输入它的登录密码并选择「始终允许」。",
+      "avaultAuthorizationRequired": "在 Avibe 的保险库页面选择「授权 avault」，或在运行 Avibe 的 Mac 上执行 `vibe vault key authorize`。macOS 对话框会出现在那台 Mac 上，而不是浏览器里：输入它的登录密码并选择「始终允许」。",
       "vaultAgentBinaryRepair": "请联网后重启 Avibe，或运行 `vibe doctor repair avault --yes`。",
       "vaultAgentUntrustedSocket": "移除 Avibe 运行时目录下的符号链接并重启 Avibe。",
       "dependencyNotReady": "{retry}",

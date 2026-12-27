@@ -4009,13 +4009,13 @@
         "ownedPointerFile": "From an instruction file — view-only here. Edit the file. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerSkills": "Catalog of installed skills — view-only here. Install or turn off skills on the Skills page. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerMcp": "Catalog of MCP servers — view-only here. Add or remove servers in MCP settings. This session updates after about half an hour of no activity, or when the conversation is condensed.",
-        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in Agent settings; changes apply on the next turn.",
+        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in its settings under Intelligence; changes apply on the next turn.",
         "copyPath": "Copy path",
         "pathCopied": "Copied",
         "openFile": "Open file",
         "openSkillsPage": "Open Skills",
         "openMcpPage": "Open MCP settings",
-        "openAgentsPage": "Open Agent settings",
+        "openAgentsPage": "Open Intelligence",
         "insertTitle": "Add message",
         "insertDraftEmpty": "Type message text to insert…",
         "insertAfterHeading": "Insert after \"{{label}}\"",
@@ -6251,8 +6251,8 @@
     "remoteReadOnly": "Read-only",
     "remoteReadOnlyHint": "This resource is read-only in remote mode.",
     "tabs": {
-      "definitions": "Definitions",
-      "running": "Runs"
+      "definitions": "Templates",
+      "running": "Running"
     },
     "onboarding": {
       "title": "Organization access",
@@ -6429,7 +6429,7 @@
     "empty": "No agents yet. Create one to start a conversation.",
     "selectPrompt": "Select an agent to view its configuration.",
     "makeDefault": "Make default",
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing sessions and automations keep their saved configuration.",
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
       "on": "On",
@@ -6794,7 +6794,7 @@
   },
   "harness": {
     "title": "Harness",
-    "subtitle": "Scheduled tasks, watches, and the run history of both.",
+    "subtitle": "Timers, waits, and the record of every run.",
     "create": "Create",
     "searchPlaceholder": "Search…",
     "searchRunsPlaceholder": "Search runs…",
@@ -6850,9 +6850,9 @@
     "unknownSchedule": "unknown schedule",
     "pageLabel": "page {{page}}",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "Timers",
+      "watches": "Waits",
+      "runs": "Run history"
     },
     "detail": {
       "schedule": "Schedule",

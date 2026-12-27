@@ -139,7 +139,7 @@
         "endGone": "This conversation is no longer live."
       }
     },
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing conversations and automations keep their saved configuration."
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing conversations and automations keep their saved configuration."
   },
   "projectSettings": {
     "description": "Configure where this project runs and which Agent its new topics use.",
