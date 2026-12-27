@@ -513,9 +513,9 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     /** `null` takes his own back. Answers what stands on the message then. `revision`: the words he saw; when the message
      *  says something else by now, nothing is put there and this fails with `message_changed`. */
-    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null): Promise<{ reactions: MessageReaction[] }> => {
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null): Promise<{ reactions: MessageReaction[]; reactions_count?: number }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
-      const { payloadJson } = await requestJson<{ reactions: MessageReaction[]; code?: string }>(
+      const { payloadJson } = await requestJson<{ reactions: MessageReaction[]; reactions_count?: number; code?: string }>(
         path,
         { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }) }) },
         `PUT ${path}`,

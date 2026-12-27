@@ -12,44 +12,34 @@ export function afterMyTap(message: Pick<WorkbenchMessage, 'reactions'>, emoji: 
   return { mine, reactions: mine ? [...others, { emoji: mine, by: 'user', mine: true }] : others };
 }
 
-type Reactions = WorkbenchMessage['reactions'];
-type Open = { tap: number; shown: Reactions; stood: Reactions; line: Promise<void> };
+/** What stands on a message, and by which count of the instance. */
+export type Stands = Pick<WorkbenchMessage, 'reactions' | 'reactions_count'>;
 
 /** His taps on the way to the instance. An emoji stands there with the tap; for each message one request is under way at
- *  a time, and of what he taps meanwhile only the last goes out, so the last tap is also the last one saved. */
+ *  a time, and of what he taps meanwhile only the last goes out, so the last tap is also the last one saved. The row
+ *  itself holds only what the instance told: what he tapped lies over it until the answer is in. */
 export class ReactionTaps {
-  private readonly open = new Map<string, Open>();
+  private readonly open = new Map<string, { tap: number; line: Promise<void> }>();
 
-  /** A row that comes in while a tap is under way tells of the time before it: he goes on seeing what he tapped. */
-  incoming<T extends { id: string; reactions?: Reactions }>(row: T): T {
-    const one = this.open.get(row.id);
-    if (!one) return row;
-    one.stood = row.reactions;
-    return { ...row, reactions: one.shown };
-  }
-
-  /** `show` draws what stands there from now on; after a failure that is what the instance told last. */
-  put(message: Pick<WorkbenchMessage, 'id' | 'reactions'>, emoji: string, { send, show, failed }: {
-    send: (mine: string | null) => Promise<Reactions>; show: (reactions: Reactions) => void; failed: (error: unknown) => void;
+  /** `message` as he sees it. `show(null)`: what lay over the row goes. */
+  put(message: Pick<WorkbenchMessage, 'id' | 'reactions'>, emoji: string, { send, show, saved, failed }: {
+    send: (mine: string | null) => Promise<Stands>;
+    show: (reactions: MessageReaction[] | null) => void;
+    saved: (stands: Stands) => void;
+    failed: (error: unknown) => void;
   }): void {
     const { mine, reactions } = afterMyTap(message, emoji);
-    const one = this.open.get(message.id) ?? { tap: 0, shown: reactions, stood: message.reactions, line: Promise.resolve() };
+    const one = this.open.get(message.id) ?? { tap: 0, line: Promise.resolve() };
     this.open.set(message.id, one);
     const tap = one.tap += 1;
-    one.shown = reactions;
     show(reactions);
-    const last = () => one.tap === tap;
     one.line = one.line.then(async () => {
-      if (!last()) return;
-      let error: unknown = null;
-      try {
-        one.stood = await send(mine);
-      } catch (reason) {
-        error = reason ?? new Error('reaction_not_saved');
-      }
-      if (!last()) return;
+      if (one.tap !== tap) return;
+      const [stands, error] = await send(mine).then((answer) => [answer, null], (reason: unknown) => [null, reason ?? new Error('reaction_not_saved')]);
+      if (stands) saved(stands);
+      if (one.tap !== tap) return;
       this.open.delete(message.id);
-      show(one.stood);
+      show(null);
       if (error) failed(error);
     });
   }

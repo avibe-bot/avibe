@@ -15523,7 +15523,7 @@ async def sessions_message_reaction(session_id: str, message_id: str):
             broker.publish("message.updated", row)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
-    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or []})
+    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "reactions_count": row.get("reactions_count", 0)})
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])

@@ -335,6 +335,8 @@ export type WorkbenchMessage = {
   seen_at?: string;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
+  /** How often they have changed. The higher one is the later one, whichever comes in last. */
+  reactions_count?: number;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;

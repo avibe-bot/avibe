@@ -302,6 +302,32 @@ def test_the_service_goes_on_while_send_now_waits_for_the_database(managers):  #
     assert time.monotonic() - began < 4
 
 
+async def test_every_change_is_counted_so_that_an_older_answer_is_told_apart(talk, here, vibe, published, clock, teller):  # noqa: F811
+    from vibe import ui_server
+    from vibe.authorization import instance_owner_context
+
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here)
+    _, word = await step(engine, turn, "say", address=here, words="It is.")
+
+    def counts():
+        return [row.get("reactions_count") for row in page(owner, here)["messages"] if row["id"] in (his["id"], word.message_id)]
+
+    assert counts() == [None, None]
+    assert [_react(owner, here, word.message_id, emoji).get_json()["reactions_count"] for emoji in ("👍", "👍", None)] == [1, 1, 2]
+    # Taken back before anybody heard of it, and still the later one of the two.
+    assert counts() == [None, 2] and _on(owner, here, word.message_id) == []
+    row = next(row for row in page(owner, here)["messages"] if row["id"] == word.message_id)
+    live = ui_server._workbench_event_payload_for_context(
+        instance_owner_context(), "message.updated", json.dumps({"type": "message.updated", "data": row}))
+    assert json.loads(live)["data"]["reactions_count"] == 2
+    published.clear()
+    await vibe("send", "--react", "👍", f"{'main' if here == PERSON else here}/{his['number']}")
+    assert counts() == [1, 2] and [data["reactions_count"] for _, data in published] == [1]
+    clock(6)
+    assert await teller() is None
+
+
 async def test_a_request_that_names_no_emoji_takes_none_back(talk):  # noqa: F811
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, PERSON)

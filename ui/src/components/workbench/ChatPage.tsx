@@ -64,6 +64,7 @@ import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
 import {
   applyMessageUpdateById,
+  withStanding,
   createVisitRevisionTracker,
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
@@ -1579,6 +1580,10 @@ export const ChatPage: React.FC = () => {
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
   const reactionTapsRef = useRef(new ReactionTaps());
+  const [tappedReactions, setTappedReactions] = useState<ReadonlyMap<string, WorkbenchMessage['reactions']>>(new Map());
+  const shownRows = useMemo(() => (
+    tappedReactions.size ? transcriptRows.map((row) => (tappedReactions.has(row.id) ? { ...row, reactions: tappedReactions.get(row.id) } : row)) : transcriptRows
+  ), [tappedReactions, transcriptRows]);
   // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
   // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
   const liveRevisionsRef = useRef(new Map<string, number>());
@@ -3003,8 +3008,7 @@ export const ChatPage: React.FC = () => {
         }
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
-        const row = reactionTapsRef.current.incoming(msg);
-        setMessages((current) => applyMessageUpdateById(current, row));
+        setMessages((current) => applyMessageUpdateById(current, msg));
         // A read that began before the row was taken away may still land with it. And a sign on a message this
         // page does not hold yet (the answer to its send is on the way) is read with it.
         if (msg.removed || (msg.seen_at && !held && !historicalWindowRef.current)) void cb.reconcile({ force: true });
@@ -4962,10 +4966,14 @@ export const ChatPage: React.FC = () => {
     const sid = sessionId;
     void nativeHapticImpact('light');
     reactionTapsRef.current.put(message, emoji, {
-      send: (mine) => api.reactToMessage(sid, message.id, mine, revisionOf(message)).then((saved) => saved.reactions),
-      show: (reactions) => {
-        if (sessionIdRef.current === sid) setMessages((rows) => rows.map((row) => (row.id === message.id ? { ...row, reactions } : row)));
-      },
+      send: (mine) => api.reactToMessage(sid, message.id, mine, revisionOf(message)),
+      show: (reactions) => setTappedReactions((held) => {
+        const next = new Map(held);
+        if (reactions) next.set(message.id, reactions);
+        else next.delete(message.id);
+        return next;
+      }),
+      saved: (stands) => setMessages((rows) => rows.map((row) => (row.id === message.id ? withStanding(row, stands) : row))),
       failed: (error) => {
         if (sessionIdRef.current !== sid) return;
         if ((error as Error).message !== 'message_changed') showToast(t('chat.react.failed'), 'error');
@@ -5455,7 +5463,7 @@ export const ChatPage: React.FC = () => {
             externalScrollRef={transcriptScrollRef}
           find={transcriptFind}
           findOverlay={transcriptFindOverlay}
-          messages={transcriptRows}
+          messages={shownRows}
           isLiveMessage={isLiveMessage}
           onGoToMessage={goToMessage}
           isLiveRevision={isLiveRevision}
