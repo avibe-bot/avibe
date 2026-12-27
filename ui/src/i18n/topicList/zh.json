@@ -4,12 +4,6 @@
     "noSessions": "暂无话题",
     "sessions": "{{count}} 个话题"
   },
-  "topics": {
-    "summary": {
-      "image": "图片",
-      "imageNamed": "图片：{{name}}"
-    }
-  },
   "newSession": {
     "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开对话查看，避免重复发送。",
     "inspectSession": "查看对话",
@@ -94,7 +88,6 @@
       "newChat": "新建话题"
     },
     "inbox": {
-      "emptyBody": "Agent 有新回复时，会显示在这里。",
       "moreUnreadBeyond": "还有未读对话在后面的分页里，点击「加载更多」查看。",
       "moreUnreadInFull": "有未读对话不在这个预览里，打开完整收件箱查看。"
     },

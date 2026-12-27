@@ -15,7 +15,7 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
     inboxSessions: [], unreadBySession: {}, totalUnread: 0, unreadSessions: 0,
     nextCursor: null, loading: false, loadingMore: false,
-    feedStatus: 'loaded', refresh: vi.fn(), loadMore: vi.fn(), markRead: vi.fn(),
+    feedStatus: 'loaded', refresh: vi.fn(), loadMore: vi.fn(), markRead: vi.fn(), markAllRead: vi.fn(), commitMarkAllRead: vi.fn(),
   }),
 }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({

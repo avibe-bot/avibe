@@ -95,6 +95,7 @@ const designFrames = frames([
     status: 'shipped',
     route: '/inbox',
     fixtures: workbenchFixtures({}, { inboxSessions: rows.map((row) => ({ ...row, unread: false, unread_count: 0 })) }),
+    click: ['[data-inbox-filter="unread"]'],
     render: consolePage(page),
   },
   {

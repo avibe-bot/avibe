@@ -4,12 +4,6 @@
     "noSessions": "No topics",
     "sessions": "{{count}} topics"
   },
-  "topics": {
-    "summary": {
-      "image": "Image",
-      "imageNamed": "Image: {{name}}"
-    }
-  },
   "newSession": {
     "title": "New topic",
     "createFailed": "Couldn't start the topic. Please try again."
@@ -87,7 +81,6 @@
       "newChat": "New topic"
     },
     "inbox": {
-      "emptyBody": "New replies from your Agents show up here.",
       "moreUnreadBeyond": "More unread conversations may be further down — load more to see them.",
       "moreUnreadInFull": "Some unread conversations aren't in this preview — open the full inbox."
     },

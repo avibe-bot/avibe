@@ -52,9 +52,9 @@ const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
 const INBOX = {
   sessions: [
-    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
-    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
-    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
+    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', summary: { text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。' }, preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
+    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', summary: { text: 'The prefix broke when old tool results were cleared; the PR is open.' }, preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
+    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', summary: { text: 'The weekly report draft is in Feishu, waiting for your go-ahead.' }, preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
   ],
   next_cursor: null,
   unread_by_session: { ses_cso: 2, ses4project1: 3 },
@@ -248,9 +248,9 @@ for (const theme of ['light'] as const) {
     await expect(inbox).toHaveText('2');
     await inbox.hover();
     const popover = page.getByRole('dialog', { name: '收件箱' });
-    // The muted kind is grey on its own row, the other keeps the mint that asks for attention.
-    await expect(popover.locator('[data-inbox-peek-id="ses4project1"]')).not.toHaveClass(/bg-mint/);
-    await expect(popover.locator('[data-inbox-peek-id="ses_cso"]')).toHaveClass(/bg-mint/);
+    // The muted kind is grey on its own count pill, the other keeps the mint that asks for attention.
+    await expect(popover.locator('[data-inbox-peek-id="ses4project1"] [data-unread-count]')).not.toHaveClass(/bg-mint/);
+    await expect(popover.locator('[data-inbox-peek-id="ses_cso"] [data-unread-count]')).toHaveClass(/bg-mint/);
     const bell = popover.getByRole('button', { name: '通知设置' });
     await expect(bell).toContainText('仅伙伴');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
@@ -275,7 +275,7 @@ for (const theme of ['light'] as const) {
     // The full Inbox: the same one list, and the switches behind one button.
     await open(page, '/inbox', { lang: 'zh', theme });
     const main = page.getByRole('main');
-    await expect(main.getByRole('button', { name: /^通知：全部/ })).toBeVisible();
+    await expect(main.getByRole('button', { name: '通知设置' })).toBeVisible();
     await expect(main.locator('[data-inbox-session-id]').first()).toContainText('首席安全官');
     await expect(main.locator('[data-inbox-session-id]').nth(1)).toContainText('Fix the cache break');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-page-${theme}.png` });
@@ -1445,7 +1445,8 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
   })).toEqual([36, '0px', 'none']);
   await expect(page.locator('header').getByRole('button')).toHaveCount(0);
-  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toBeVisible();
+  await expect(page.locator('main [data-inbox-bell]')).toBeVisible();
+  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toHaveCount(0);
   await search.click();
   await expect(page).toHaveURL(/\/search/);
 });

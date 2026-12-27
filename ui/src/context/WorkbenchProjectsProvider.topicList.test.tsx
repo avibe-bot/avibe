@@ -25,7 +25,10 @@ vi.mock('./ApiContext', async () => {
   const actual = await vi.importActual<typeof import('./ApiContext')>('./ApiContext');
   return { ...actual, useApi: () => apiRef.current };
 });
-vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('./ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ToastContext')>()),
+  useToast: () => ({ showToast: vi.fn() }),
+}));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 type Server = ReturnType<typeof topicServer>;

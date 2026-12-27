@@ -18,6 +18,8 @@ const inbox = vi.hoisted(() => ({
   inboxSessions: [] as unknown[],
   unreadBySession: {} as Record<string, number>,
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 const hookCalls = vi.hoisted(() => ({
   inbox: vi.fn(),

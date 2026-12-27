@@ -154,8 +154,10 @@ describe('Inbox "Load more"', () => {
     const server = fakeServer(45, {});
     await mount();
     server.hold = true;
-    // A refresh the reader started: the page read waits behind it.
-    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.inbox.refresh' })[0]);
+    // A broad reconcile started by reconnect: the page read waits behind it.
+    act(() => {
+      for (const handler of server.handlers) handler.onConnected?.();
+    });
     await settle();
 
     await click();
@@ -216,7 +218,9 @@ describe('Inbox "Load more"', () => {
     );
     await settle();
     server.hold = true;
-    fireEvent.click(screen.getAllByRole('button', { name: 'workbench.inbox.refresh' })[0]);
+    act(() => {
+      for (const handler of server.handlers) handler.onConnected?.();
+    });
     await settle();
     await click();
     expect(indicator).toBe(true);

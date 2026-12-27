@@ -14,15 +14,21 @@ const open = async (page: Page) => {
   await expect(page.locator('[data-inbox-session-id]')).toHaveCount(60);
 };
 
-test('「Mark read」 sits at the bottom right of its card', async ({ page }) => {
+test('「Mark read」 takes the time\'s place on hover on desktop, and is hidden on touch phones', async ({ page, isMobile }) => {
   await open(page);
   const card = row(page, 1);
-  const button = card.getByRole('button', { name: copy('workbench.inbox.markRead') });
+  const button = page.locator('[data-flip-id="session-1"]').getByRole('button', { name: copy('workbench.inbox.markRead') });
   const outer = (await card.boundingBox())!;
+  if (isMobile) {
+    // On a touch phone, no visible button: sr-only (<= 1px) so swipe owns the row.
+    const inner = (await button.boundingBox())!;
+    expect(inner.width).toBeLessThanOrEqual(1);
+    return;
+  }
+  await card.hover();
   const inner = (await button.boundingBox())!;
-  // At the end of the card's last line, inside its 16 px padding and 1 px border.
-  expect(Math.abs(outer.x + outer.width - 17 - (inner.x + inner.width))).toBeLessThanOrEqual(1);
-  expect(Math.abs(outer.y + outer.height - 17 - (inner.y + inner.height))).toBeLessThanOrEqual(1);
+  // At the right end of line 2 inside the 12 px horizontal padding.
+  expect(Math.abs(outer.x + outer.width - 12 - (inner.x + inner.width))).toBeLessThanOrEqual(2);
 });
 
 /** One finger from `from` through each point of `path`, 16 ms apart, held still for `hold` ms (while

@@ -142,7 +142,10 @@ vi.mock('./ApiContext', async () => {
 // The provider reports its one never-sent refusal through the toast surface, which
 // this tree does not mount. Nothing here asserts that copy — a no-op keeps the
 // dependency from throwing.
-vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: () => {} }) }));
+vi.mock('./ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ToastContext')>()),
+  useToast: () => ({ showToast: () => {} }),
+}));
 
 function settle() {
   return act(async () => {

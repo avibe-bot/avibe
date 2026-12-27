@@ -16,6 +16,8 @@ const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
   markRead: vi.fn(async () => true),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
@@ -93,36 +95,37 @@ describe('Inbox page with Bots', () => {
     expect(card('ses_cso').textContent).toContain('CSO');
   });
 
-  it("leads a topic's card with its partner's face, before the project and the title", () => {
+  it("leads a topic's row with its partner's face, and places the project after the title", () => {
     feed.inboxSessions = [
       { ...row('topic1', 'Pricing page'), partner: 'cso', agent_backend: 'vibey' },
       { ...row('sesb2', 'Audit'), agent_backend: 'codex' },
       row('sesc3', 'Billing'),
     ];
     mount();
-    const head = (id: string) => card(id).firstElementChild!;
-    expect(head('topic1').firstElementChild!.querySelector('.bot-avatar')).not.toBeNull();
-    expect(head('topic1').textContent).toMatch(/avibe·Pricing page/);
-    expect(head('sesb2').firstElementChild!.getAttribute('aria-hidden')).toBe('true');
-    expect(head('sesb2').querySelector('.bot-avatar')).toBeNull();
-    // An older server names nobody: no face rather than a wrong one.
-    expect(head('sesc3').firstElementChild!.textContent).toBe('avibe');
+    expect(card('topic1').firstElementChild!.querySelector('.bot-avatar')).not.toBeNull();
+    expect(card('topic1').textContent).toContain('Pricing page · avibe');
+    expect(card('sesb2').firstElementChild!.getAttribute('aria-hidden')).toBe('true');
+    expect(card('sesb2').querySelector('.bot-avatar')).toBeNull();
+    expect(card('sesc3').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(card('sesc3').children).toHaveLength(2);
   });
 
   it('marks everything read from the one button', () => {
     mount();
     fireEvent.click(screen.getByRole('button', { name: 'workbench.inbox.markAllRead' }));
-    expect(feed.markRead.mock.calls.map(([id]) => id).sort()).toEqual(['ses_cso', 'sesa1', 'sesb2']);
+    expect(feed.markAllRead).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the mode on its Notifications button, greys the muted kind on its cards, and opens the switches', () => {
+  it('shows the mode on its Notifications bell, greys the muted kind count pill, and opens the switches', () => {
     mount({ enabled: true, bots: true, sessions: false });
 
-    expect(card('ses_cso').className).toContain('border-mint/45');
-    expect(card('sesa1').className).not.toContain('border-mint/45');
-    expect(card('sesa1').className).toContain('bg-foreground/[0.03]');
+    const csoPill = card('ses_cso').querySelector('[data-unread-count]')!;
+    const sesPill = card('sesa1').querySelector('[data-unread-count]')!;
+    expect(csoPill.className).toContain('bg-mint');
+    expect(sesPill.className).not.toContain('bg-mint');
+    expect(sesPill.className).toContain('bg-foreground/[0.18]');
 
-    const button = screen.getByRole('button', { name: /workbench.notifications.button/ });
+    const button = screen.getByRole('button', { name: 'workbench.notifications.open' });
     expect(button.textContent).toContain('workbench.notifications.mode.bots');
     fireEvent.click(button);
     expect(screen.getAllByRole('switch').map((node) => [node.getAttribute('aria-label'), node.getAttribute('aria-checked')])).toEqual([
