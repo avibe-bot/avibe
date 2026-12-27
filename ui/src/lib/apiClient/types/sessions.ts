@@ -546,13 +546,10 @@ export type WorkbenchSessionBootstrap = {
 };
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
-// Aggregated per session at query time: ``preview_text`` is the session's latest
-// agent ``result`` (aligned with the avibe chat, which only shows results),
-// ``last_activity_at`` is the most recent message of *any* author (the sort
-// key), and ``replied`` is true when the session is awaiting the agent — the
-// user's latest message is newer than the agent's latest reply, so it stays set
-// for the whole agent turn (even mid-stream) and clears only once the agent
-// replies.
+// Aggregated per session at query time: ``preview_text`` is the latest reply the
+// chat shows. ``last_activity_at`` (the sort key) is the time of the last message
+// a person can see in that chat, theirs or the Agent's: no step, no unseen final
+// text and no machine input moves it. ``last_message_author`` wrote that message.
 export type InboxSession = {
   session_id: string;
   scope_id: string | null;

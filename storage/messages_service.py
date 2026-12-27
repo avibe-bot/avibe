@@ -2573,6 +2573,62 @@ def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
     return cte.prefix_with("MATERIALIZED") if materialized else cte
 
 
+# inboxActivity is also the predicate of a shipped index that includes
+# machine work. Keep that index for resolving the author at an exact stamp.
+_VISIBLE_INPUT_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)['render'] in ('user', 'annotation'))
+
+
+def _inbox_message(msg, session_id, platform):
+    where = and_(msg.c.session_id == session_id, _in_chat(msg),
+                 msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), msg.c.id.not_like('stop:%'))
+    return where if platform is None else and_(where, msg.c.platform == platform)
+
+
+def _latest_message_value(session_id, platform, column_name=None, *, at=None):
+    msg = messages.alias()
+    stamp = transcript_order_value(msg)
+    types = _INBOX_PREVIEW_TYPES if at is None else INBOX_ACTIVITY_TYPES
+    # Only code-owned catalog values are literal: parameterized IN lists
+    # don't imply SQLite's partial indexes.
+    query = select(stamp if column_name is None else msg.c[column_name]).where(
+        _inbox_message(msg, session_id, platform),
+        msg.c.type.in_(bindparam('type', types, expanding=True, literal_execute=True, unique=True)),
+    ).order_by(stamp.desc(), msg.c.id.desc()).limit(1).correlate(session_id.table)
+    if at is not None:
+        query = query.where(stamp == at, msg.c.type.in_(_INBOX_PREVIEW_TYPES + _VISIBLE_INPUT_TYPES))
+    return query.scalar_subquery()
+
+
+def visible_message_at(session_id, platform='avibe', *, preview_at=None):
+    """Transcript acceptance of the last word in this room, or NULL."""
+    msg = messages.alias('clock_input')
+    stamp = transcript_order_value(msg)
+    # Keep platform as a filter, not a seek key: after ANALYZE SQLite
+    # otherwise reads every annotation on the platform once per Session.
+    where = _inbox_message(msg, session_id, None)
+    if platform is not None:
+        where = and_(where, literal_column('+clock_input.platform') == platform)
+    # Ordinary user input has no read stamp. Pin the three leading keys of
+    # ix_messages_mark_read, skipping steps and machine input altogether.
+    user = and_(where, msg.c.author == 'user', literal_column('+clock_input.type').in_(_VISIBLE_INPUT_TYPES))
+    latest = select(stamp).where(user, msg.c.read_at.is_(None))
+    if preview_at is None:
+        preview_at = _latest_message_value(session_id, platform)
+    else:
+        # Inbox already admitted this Session by a non-null preview.
+        latest = latest.where(stamp > preview_at)
+    latest = latest.order_by(stamp.desc()).limit(1)
+    # The generic append and delivery snapshot paths can carry read_at.
+    # Annotations are two-way and may also be authored by the harness.
+    # Don't let SQLite optimize MAX into a walk of the full transcript index.
+    # Aggregate only the Session's stamped user rows or its annotations.
+    newest = func.max(func.nullif(stamp, ''))
+    stamped = select(newest).where(user, msg.c.read_at.is_not(None))
+    notes = select(newest).where(where, msg.c.type == ANNOTATION_TYPE)
+    clocks = [preview_at, *(q.correlate(session_id.table).scalar_subquery() for q in (latest, stamped, notes))]
+    return func.nullif(func.max(*(func.coalesce(value, '') for value in clocks)), '')
+
+
 def list_inbox_sessions(
     conn: Connection,
     *,
@@ -2596,9 +2652,8 @@ def list_inbox_sessions(
     the ones this reader may not see (``core.bots.hidden_bot_session_ids``).
 
     One row per session that has at least one agent reply. Sorted by the
-    session's most recent message of *any* author (the activity clock),
-    descending. The preview text is the session's latest *agent* reply
-    (distinct from the sort key).
+    session's last visible message, descending. The preview text is the
+    session's latest *agent* reply (distinct from the sort key).
 
     Keyset pagination via ``before`` (an opaque ``"<last_activity_at>|<session_id>"``
     cursor returned as ``next_cursor``, only when a further row exists).
@@ -2608,34 +2663,6 @@ def list_inbox_sessions(
 
     normalized_category = normalize_category(category)
     bot_session_predicate = current_bot_session_predicate(agent_sessions.c.id)
-
-    def _latest_message_value(
-        column_name: Optional[str],
-        types: tuple[str, ...],
-        *,
-        session_id=agent_sessions.c.id,
-    ) -> Any:
-        msg = messages.alias()
-        order_value = transcript_order_value(msg)
-        selected_value = order_value if column_name is None else getattr(msg.c, column_name)
-        query = (
-            select(selected_value)
-            .where(msg.c.session_id == session_id, _in_chat(msg))
-            .order_by(order_value.desc(), msg.c.id.desc())
-            .limit(1)
-            .correlate(session_id.table)
-        )
-        if platform is not None:
-            query = query.where(msg.c.platform == platform)
-        # Parameterized IN lists don't imply the catalog's literal partial
-        # indexes. Render just these code-owned values literally, not caller data.
-        query = query.where(msg.c.type.in_(bindparam(
-            "type", types, expanding=True, literal_execute=True, unique=True,
-        )))
-        query = query.where(msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"))
-        if types == INBOX_ACTIVITY_TYPES:
-            query = query.where(msg.c.id.not_like("stop:%"))
-        return query.scalar_subquery()
 
     def _unread_count_expr(session_id_column) -> Any:
         # A post-commit card publisher may be on an autocommit connection. Its
@@ -2673,7 +2700,7 @@ def list_inbox_sessions(
         agent_sessions.c.id.label("session_id"),
         agent_sessions.c.title,
         agent_sessions.c.scope_id,
-        _latest_message_value("id", _INBOX_PREVIEW_TYPES).label("preview_id"),
+        _latest_message_value(agent_sessions.c.id, platform).label("preview_stamp"),
     ]
     if filter_unread_in_sql:
         candidate_columns.append(_unread_count_expr(agent_sessions.c.id).label("unread_count"))
@@ -2704,22 +2731,21 @@ def list_inbox_sessions(
     )
 
     # Stage 2 (ranking): only sessions with a preview compute last_activity_at
-    # (index-only on ix_messages_inbox_activity) and take the top limit + 1 rows.
+    # and take the top limit + 1 rows.
     # One row past the page says whether another page exists. Without it a page the
     # feed fills exactly would carry a cursor to an empty page, and the Inbox would
     # offer a "Load more" that finds nothing.
-    eligible_where = [candidates_cte.c.preview_id.is_not(None)]
+    eligible_where = [candidates_cte.c.preview_stamp.is_not(None)]
     if filter_unread_in_sql:
         eligible_where.append(candidates_cte.c.unread_count > 0)
 
-    last_activity_col = _latest_message_value(
-        None, INBOX_ACTIVITY_TYPES, session_id=candidates_cte.c.session_id
+    last_activity_col = visible_message_at(
+        candidates_cte.c.session_id, platform, preview_at=candidates_cte.c.preview_stamp,
     ).label("last_activity_at")
     ranked_columns: list[Any] = [
         candidates_cte.c.session_id,
         candidates_cte.c.title,
         candidates_cte.c.scope_id,
-        candidates_cte.c.preview_id,
         last_activity_col,
     ]
     if filter_unread_in_sql:
@@ -2762,7 +2788,7 @@ def list_inbox_sessions(
     )
     page_columns = [
         ranked_cte,
-        _latest_message_value("author", INBOX_ACTIVITY_TYPES, session_id=page.session_id).label("last_author"),
+        _latest_message_value(page.session_id, platform, 'author', at=page.last_activity_at).label("last_author"),
         scopes.c.native_id.label("project_id"),
         scopes.c.display_name.label("project_name"),
         page_category_expr.label("category"),
@@ -2799,6 +2825,7 @@ def list_inbox_sessions(
     query = (
         select(
             *page_columns,
+            preview_msg.c.id.label('preview_id'),
             fallback.label('previous_preview'),
             transcript_order_value(preview_msg).label("preview_at"),
             preview_msg.c.type.label("preview_type"),
@@ -2807,7 +2834,7 @@ def list_inbox_sessions(
             case((preview_msg.c.type == NOTIFY_TYPE, preview_msg.c.metadata_json)).label("preview_meta"),
         )
         .select_from(
-            ranked_cte.join(preview_msg, preview_msg.c.id == page.preview_id)
+            ranked_cte.join(preview_msg, preview_msg.c.id == _latest_message_value(page.session_id, platform, 'id'))
             .join(agent_sessions, agent_sessions.c.id == page.session_id)
             .outerjoin(scopes, scopes.c.id == page.scope_id)
         )
