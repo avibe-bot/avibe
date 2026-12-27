@@ -20,6 +20,8 @@ class OneTry:
     #: It stands there: its display was written.
     out: bool = False
     silent: bool = False
+    #: A part of it, or one form, is there.
+    taken: bool = False
     #: The app has refused a form of it, in its own words.
     refused: str | None = None
     #: Files of it that did not get there, by name.
@@ -78,7 +80,7 @@ class Once:
                 reason = refusal(exc)
                 self._word.silent, self._word.refused = reason is None, reason or self._word.refused
                 raise
-            self._word.silent = not sent  # It took it, or so it says, and gave no id for it.
+            self._word.silent, self._word.taken = not sent, self._word.taken or bool(sent)  # Without an id it says nothing.
             return sent
 
         return once

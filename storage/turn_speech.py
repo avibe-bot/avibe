@@ -112,12 +112,12 @@ def in_web_chat(conn, session_id) -> bool:
 
 
 def chat_app(conn, session_id) -> str | None:
-    """The chat app a Session has its chat in."""
+    """The chat app a Session has its chat in. One in the background has nobody there."""
     from core.input_source import IM_PLATFORMS
 
     s = agent_sessions.c
     row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
-    platform = (row.scope_id or '').partition('::')[0] if row and row.visibility in ('foreground', 'background') else ''
+    platform = (row.scope_id or '').partition('::')[0] if row and row.visibility == 'foreground' else ''
     return platform if platform in IM_PLATFORMS else None
 
 

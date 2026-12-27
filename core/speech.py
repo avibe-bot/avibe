@@ -152,9 +152,13 @@ def _keep(conn, sid, agent, text, turn, name, platform):
     return row
 
 
-def is_out(conn, message_id: str) -> bool:
-    """Whether a word for a chat app has got there: only then is its display written."""
-    return conn.exec_driver_sql("SELECT json_extract(content_json,'$.kind') FROM messages WHERE id=?", (message_id,)).scalar() is not None
+def is_out(conn, message_id: str) -> tuple[bool, list[str]]:
+    """Whether such a word has got there, and which files of it did not. Only then is its display written; one that is kept
+    here alone has one too (``delivery_suppressed``)."""
+    kind, kept_here, lost = conn.exec_driver_sql(
+        "SELECT json_extract(content_json,'$.kind'), json_extract(metadata_json,'$.delivery_suppressed'), json_extract(metadata_json,'$.lost_files') "
+        "FROM messages WHERE id=?", (message_id,)).first() or (None, None, None)
+    return kind is not None and not kept_here, json.loads(lost or '[]')
 
 
 async def send_out(controller, engine, row, context) -> OneTry:
@@ -173,8 +177,11 @@ async def send_out(controller, engine, row, context) -> OneTry:
         logging.getLogger(__name__).warning('A word could not be carried to %s', row['platform'], exc_info=True)
     finally:
         ONE_TRY.reset(this)
-    with engine.connect() as conn:  # What came back from there says which output it was, not that it was sent.
-        word.out = is_out(conn, row['id'])
+    with engine.begin() as conn:  # What came back from there says which output it was, not that it was sent.
+        if word.lost_files:
+            conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.lost_files',json(?)) WHERE id=?",
+                                 (json.dumps(word.lost_files), row['id']))
+        word.out, _ = is_out(conn, row['id'])
     return word
 
 

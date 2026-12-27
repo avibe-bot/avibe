@@ -4097,11 +4097,14 @@ class ConsolidatedMessageDispatcher:
                                     scheduled_anchor_message_id = attachment_message_id
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
-                            await im_client.send_message(
-                                target_context,
-                                self._t("error.resultAttachmentUploadFailed"),
-                                parse_mode=parse_mode,
-                            )
+                            if one_try:  # Who said it hears it, not the room.
+                                one_try.lost_files.append("result.md (the full text)")
+                            else:
+                                await im_client.send_message(
+                                    target_context,
+                                    self._t("error.resultAttachmentUploadFailed"),
+                                    parse_mode=parse_mode,
+                                )
 
                 # --- Fallback: card content rejected (e.g. table over limit) ---
                 if primary_message_id is None and display_text:
@@ -4886,7 +4889,8 @@ class ConsolidatedMessageDispatcher:
 
         lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
         if one_try := ONE_TRY.get():
-            lost = one_try.lost_files = [(fl.label or "").strip() or os.path.basename(fl.path) for fl in files]
+            lost = one_try.lost_files
+            lost.extend((fl.label or "").strip() or os.path.basename(fl.path) for fl in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return

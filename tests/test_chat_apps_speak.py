@@ -147,8 +147,40 @@ async def test_a_file_that_did_not_get_there_is_named(there, published, tmp_path
     note.write_text('hello')
     begin(there)
     there.app.fail_uploads = 0 if taken else 5
-    said = await ask(there, asks(SID, message=f'Here [note.txt](file://{note})'))
+    request = asks(SID, message=f'Here [note.txt](file://{note})')
+    said = await ask(there, request)
     assert said['ok'] and said.get('lost_files') == (None if taken else ['note.txt']) and len(there.app.sent) == 1
+    assert await ask(there, request) == said and len(there.app.sent) == 1  # Asked again: the same, and nothing is sent.
+
+
+@pytest.mark.asyncio
+async def test_a_part_of_it_that_is_there_is_no_refusal(there, published, monkeypatch):  # noqa: F811
+    """Two parts, and the app refuses the second one and every other form."""
+    from core.message_dispatcher import _ResultSplit
+    from modules.im.base import SendRejected
+
+    begin(there)
+    given = []
+
+    async def give(context, text=None, *args, **kwargs):
+        given.append(text)
+        if len(given) > 1:
+            raise SendRejected('too much')
+        return 'im-1'
+
+    for name in ('send_message', 'send_markdown_message', 'send_message_with_buttons', 'upload_file_from_path'):
+        setattr(there.app, name, give)
+    dispatcher = there.h.controller.message_dispatcher
+    monkeypatch.setattr(dispatcher, '_result_within_limit', lambda *_: False)
+    monkeypatch.setattr(dispatcher, '_should_split_long_result', lambda *_: True)
+    monkeypatch.setattr(dispatcher, '_plan_result_split_for_context', lambda *_: _ResultSplit(chunks=['One.', 'Two.'], links_whole=True))
+    assert (await ask(there, asks(SID)))['code'] == 'room_not_confirmed' and given[:2] == ['One.', 'Two.']
+
+
+def test_one_in_the_background_has_nobody_there(there):
+    with there.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (SID,))
+        assert turn_speech.chat_app(conn, SID) is None and not turn_speech.speaks(conn, SID)
 
 
 @pytest.mark.asyncio
