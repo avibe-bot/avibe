@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -75,6 +75,13 @@ def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None
 def address_of(session_id: str) -> str:
     """How a Session's main topic is called: a partner's by its handle, any other's by its own id."""
     return session_id.removeprefix(BOT_SESSION_ID_PREFIX) if is_bot_session_id(session_id) else session_id
+
+
+def as_called(conn: Connection, session_id: str, address: str) -> str:
+    """``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id too. A partner's is a letter to itself."""
+    if address == session_id != address_of(session_id) and not is_bot_session(conn, session_id):
+        return address_of(session_id)
+    return address
 
 
 def spoken_in(session_id: str | None, address: str) -> str | None:

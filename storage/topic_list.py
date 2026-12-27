@@ -18,6 +18,7 @@ from storage.agent_session_rows import (
 )
 from storage.db import escape_sql_like
 from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
+from storage.revision_display import Projection
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
 
@@ -367,7 +368,9 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if card is not None:
         fields['sentence'] = card['sentence']
     elif answer:
-        fields["sentence"] = messages_service.row_sentences(conn, [row._mapping], context).get(sid)
+        # Live fields are asked for only while topics are on.
+        fields["sentence"] = messages_service.row_sentences(
+            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
     return fields
 
 
