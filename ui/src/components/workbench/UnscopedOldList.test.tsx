@@ -45,7 +45,7 @@ import { WorkbenchInboxProvider } from '@/context/WorkbenchInboxProvider';
 import { UNSCOPED_SESSIONS_KEY, useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
-import { clearLocalSnapshots, setLocalSnapshotPrincipal, writeLocalSnapshot } from '@/lib/localSnapshots';
+import { clearLocalSnapshots, forgetLocalSnapshots, setLocalSnapshotPrincipal, writeLocalSnapshot } from '@/lib/localSnapshots';
 import { readExpandedProjects, rememberExpandedProjects } from '@/lib/projectExpansionSnapshot';
 import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ProjectsPage } from './ProjectsPage';
@@ -53,7 +53,6 @@ import { WorkbenchSidebar } from './WorkbenchSidebar';
 import { ChatPage } from './ChatPage';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 import { RedirectNewTopic } from './topics/RedirectNewTopic';
-import { resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
 import { ComposerBridgeContext, type ComposeTarget } from '../../context/ComposerBridgeContext';
 import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 
@@ -1194,16 +1193,16 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
     // Match routePages.ts: preload MentionEditor so navigating /topics/new -> /chat/__new_* does not suspend inside startTransition.
     await DeferredMentionEditor.preload();
     tellTopicListSwitch(true);
+    await forgetLocalSnapshots();
     setLocalSnapshotPrincipal('local');
-    resetPendingTopicsForTests();
     document.cookie = 'vibe_csrf_token=test-csrf';
     await i18n.changeLanguage('zh');
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
-    resetPendingTopicsForTests();
+    await forgetLocalSnapshots();
     cleanup();
     vi.restoreAllMocks();
   });

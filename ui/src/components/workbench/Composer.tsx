@@ -675,9 +675,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [value, setValue] = useState('');
   const [homeVoiceKey] = useState(() => `draft:${newLocalId()}`);
   const prevSessionIdRef = useRef<string | undefined>(sessionId);
-  // Keep an in-progress voice capture pinned to homeVoiceKey if a pending topic
-  // adopts its real sessionId mid-recording so the active take is never orphaned.
-  const voiceKey = voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))
+  // Keep any active or failed-retryable voice capture pinned to homeVoiceKey if a pending topic
+  // adopts its real sessionId mid-capture so neither an active take nor Retry/Discard controls are orphaned.
+  const voiceKey = voiceSessionsById.has(homeVoiceKey)
     ? homeVoiceKey
     : (sessionId ?? (stageMedia ? homeVoiceKey : undefined));
   const currentVoiceKey = useRef(voiceKey);
@@ -951,7 +951,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   useEffect(() => {
     setRealtimeAnnouncement('');
-    if (!voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))) {
+    if (!voiceSessionsById.has(homeVoiceKey)) {
       setVoiceRetainedSession(null);
       setRestoringRecording(
         voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),

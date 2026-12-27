@@ -5463,8 +5463,9 @@ export const ChatPage: React.FC = () => {
         if (isPendingTopicId(leavingId)) {
           const current = readPendingTopic(leavingId);
           if (current && current === leavingPendingEntry && !current.adopted && !current.sending) {
-            if (snapshot?.hasDraftQuote || hasUnsentComposer) return;
-            discardPendingTopic(leavingId, api, leavingPendingEntry);
+            discardPendingTopic(leavingId, api, leavingPendingEntry, {
+              preserve: Boolean(snapshot?.hasDraftQuote || hasUnsentComposer),
+            });
           }
           return;
         }

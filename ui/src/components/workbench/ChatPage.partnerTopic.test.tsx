@@ -223,7 +223,7 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
-import { resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
+import { forgetLocalSnapshots } from '../../lib/localSnapshots';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -646,7 +646,7 @@ describe('a topic with a partner', () => {
     ['a topic', topic, null],
     ['a topic in a Project', { ...topic, project_id: 'p1' }, 'p1'],
   ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, projectId) => {
-    resetPendingTopicsForTests();
+    await forgetLocalSnapshots();
     mocks.api.createSession.mockClear();
     mocks.api.cacheSessionDraft.mockClear();
     mount(session, [message('m1', TOPIC, { text: 'I looked.' })]);

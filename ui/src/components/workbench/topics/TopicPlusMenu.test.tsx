@@ -10,7 +10,7 @@ import type { ApiContextType, WorkbenchProject } from '@/context/ApiContext';
 import { ApiContext } from '@/context/apiContextInstance';
 import type { Bot } from '@/lib/bots';
 import { useRef } from 'react';
-import { resetPendingTopicsForTests } from '@/lib/pendingTopicCreate';
+import { forgetLocalSnapshots } from '@/lib/localSnapshots';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
 
@@ -100,7 +100,7 @@ function ProjectPlus() {
 describe('the plus of the one list', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    resetPendingTopicsForTests();
+    await forgetLocalSnapshots();
     mocks.capabilities = { can_chat: true, can_manage_projects: true, can_use_files: true };
     // As the server lists them: by when he last wrote to each.
     mocks.bots = [bot('main', 'Main', '2026-12-01T00:00:00Z'), bot('cso', 'Security', '2026-11-20T00:00:00Z'), bot('product', 'Product', '2026-11-08T00:00:00Z')];

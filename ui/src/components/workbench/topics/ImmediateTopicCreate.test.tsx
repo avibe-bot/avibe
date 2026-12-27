@@ -36,7 +36,7 @@ import { WindowManagerProvider } from '@/context/WindowManagerProvider';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { ApiError } from '@/lib/apiClient/transport';
-import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import { forgetLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import {
   buildPendingUpdatePayload,
   composerKeyForSession,
@@ -45,7 +45,6 @@ import {
   markPendingTopicAdopted,
   peekAdoptedSession,
   readPendingTopic,
-  resetPendingTopicsForTests,
   retryPendingTopicCreate,
   startPendingTopicCreate,
   takeAdoptedSession,
@@ -105,8 +104,9 @@ const EMPTY_BOTS: BotsState = {
 };
 
 describe('pendingTopicCreate + RedirectNewTopic', () => {
-  beforeEach(() => {
-    resetPendingTopicsForTests();
+  beforeEach(async () => {
+    await forgetLocalSnapshots();
+    setLocalSnapshotPrincipal('local');
   });
 
   afterEach(() => {
@@ -267,6 +267,30 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     await second.promise;
   });
 
+  it('clears pending recovery drafts on sign-out and ignores late callbacks from before sign-out', async () => {
+    setLocalSnapshotPrincipal('remote:alice');
+    let rejectCreate!: (err: Error) => void;
+    const createSession = vi.fn(
+      () => new Promise<WorkbenchSession>((_resolve, reject) => { rejectCreate = reject; }),
+    );
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const entry = startPendingTopicCreate({ api, partner: 'main', projectId: 'proj_signout' });
+    updatePendingTopicDraft(entry.id, 'private draft before signout');
+    const storageKey = 'avibe:new-topic-draft:v1:remote:alice::with:main@proj_signout';
+    expect(window.sessionStorage.getItem(storageKey)).toBe('private draft before signout');
+
+    // Real sign-out boundary clears storage + active entries and fences late rejections.
+    await forgetLocalSnapshots();
+    expect(window.sessionStorage.getItem(storageKey)).toBeNull();
+    expect(readPendingTopic(entry.id)).toBeNull();
+
+    rejectCreate(new Error('late network error'));
+    await entry.promise;
+    expect(window.sessionStorage.getItem(storageKey)).toBeNull();
+  });
+
   it('redirects legacy /topics/new links into immediate /chat/<pending> creation, or / when disabled', async () => {
     const createSession = vi.fn(async () => makeSession('top_from_link'));
     const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
@@ -351,16 +375,16 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
       ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
     await DeferredMentionEditor.preload();
     tellTopicListSwitch(true);
+    await forgetLocalSnapshots();
     setLocalSnapshotPrincipal('local');
-    resetPendingTopicsForTests();
     document.cookie = 'vibe_csrf_token=test-csrf';
     await i18n.changeLanguage('en');
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
-    resetPendingTopicsForTests();
+    await forgetLocalSnapshots();
     cleanup();
     vi.restoreAllMocks();
   });

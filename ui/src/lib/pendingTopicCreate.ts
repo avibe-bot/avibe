@@ -16,7 +16,11 @@
 import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, WorkbenchSessionUpdate } from '@/context/ApiContext';
 import { ApiError } from '@/lib/apiClient/transport';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
-import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import {
+  getLocalSnapshotPrincipal,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '@/lib/localSnapshots';
 
 export const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
@@ -82,6 +86,8 @@ export type PendingRoomMeta = {
 
 export interface PendingTopicEntry {
   id: string;
+  /** Sign-out / principal-switch epoch at creation; late callbacks from an older epoch are ignored. */
+  epoch: number;
   partner: string | null;
   projectId: string | null;
   initialDraft: string | null;
@@ -121,10 +127,59 @@ interface StartOptions {
 
 let seq = 0;
 let version = 0;
+let readerEpoch = 0;
+let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
 const entries = new Map<string, PendingTopicEntry>();
 const adoptedKeyBySessionId = new Map<string, string>();
 const adoptedSessionBySessionId = new Map<string, WorkbenchSession>();
 const listeners = new Set<() => void>();
+
+function clearStoredDraftKeys(filter?: (key: string) => boolean): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key && key.startsWith(LEGACY_DRAFT_KEY_PREFIX) && (!filter || filter(key))) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
+}
+
+function resetOnReaderBoundary(clearAllKeys: boolean, previousPrincipal?: string | null): void {
+  readerEpoch += 1;
+  entries.clear();
+  adoptedKeyBySessionId.clear();
+  adoptedSessionBySessionId.clear();
+  if (clearAllKeys) {
+    clearStoredDraftKeys();
+  } else if (previousPrincipal) {
+    const exact = `${LEGACY_DRAFT_KEY_PREFIX}${previousPrincipal}`;
+    const prefixed = `${exact}${LEGACY_ADDRESSEE_MARK}`;
+    clearStoredDraftKeys((key) => key === exact || key.startsWith(prefixed));
+  }
+  notify();
+}
+
+subscribeLocalSnapshotForget(() => {
+  lastKnownPrincipal = getLocalSnapshotPrincipal();
+  resetOnReaderBoundary(true);
+});
+
+subscribeLocalSnapshotPrincipal((next) => {
+  if (next === null) return;
+  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+    const prev = lastKnownPrincipal;
+    lastKnownPrincipal = next;
+    resetOnReaderBoundary(false, prev);
+    return;
+  }
+  lastKnownPrincipal = next;
+});
 
 function notify(): void {
   version += 1;
@@ -281,6 +336,9 @@ function runCreate(
   const promise = api
     .createSession(payload, { quiet: true })
     .then((session) => {
+      if (entry.epoch !== readerEpoch) {
+        return null;
+      }
       if (entry.discarded) {
         if (hasPendingUserState(entry)) {
           persistAbandonedEdits(entry, session, api);
@@ -300,6 +358,9 @@ function runCreate(
       return session;
     })
     .catch((err: unknown) => {
+      if (entry.epoch !== readerEpoch) {
+        return null;
+      }
       if (entry.discarded) {
         if (entry.draftText.trim().length > 0) {
           savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
@@ -330,6 +391,7 @@ export function startPendingTopicCreate({
   const seededDraft = migratedDraft && migratedDraft.length > 0 ? migratedDraft : null;
   const entry: PendingTopicEntry = {
     id,
+    epoch: readerEpoch,
     partner,
     projectId,
     initialDraft: seededDraft,
@@ -378,12 +440,13 @@ export function discardPendingTopic(
   pendingId: string,
   api: PendingCreateApi,
   expectedEntry?: PendingTopicEntry | null,
+  options?: { preserve?: boolean },
 ): void {
   const entry = entries.get(pendingId);
   if (!entry || entry.adopted || entry.sending) return;
   if (expectedEntry && entry !== expectedEntry) return;
   entry.discarded = true;
-  if (hasPendingUserState(entry)) {
+  if (options?.preserve || hasPendingUserState(entry)) {
     if (entry.status === 'resolved' && entry.session) {
       persistAbandonedEdits(entry, entry.session, api);
       adoptedKeyBySessionId.delete(entry.session.id);
@@ -410,12 +473,5 @@ export function discardPendingTopic(
   } else if (entry.status === 'failed') {
     entries.delete(pendingId);
   }
-  notify();
-}
-
-export function resetPendingTopicsForTests(): void {
-  entries.clear();
-  adoptedKeyBySessionId.clear();
-  adoptedSessionBySessionId.clear();
   notify();
 }

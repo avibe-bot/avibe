@@ -111,7 +111,7 @@ export type ApiTransport = {
   postJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
+    opts?: { handleError?: boolean; quiet?: boolean; expectedCodes?: readonly string[] },
   ) => Promise<T>;
   deleteJson: <T = ApiJsonPayload>(
     path: string,
