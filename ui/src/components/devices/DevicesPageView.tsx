@@ -104,9 +104,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
   list?: 'loading' | 'unknown';
   /** A member of a shared instance sees only their own devices and nothing of the owner's. */
   viewer?: 'owner' | 'member';
-  /** The viewer is a member who may operate the instance: they keep the remote-access switch and
-   *  「优化线路」. Binding, the domain, the connection settings and other people's devices stay the
-   *  owner's. */
+  /** The viewer is a member who may operate the instance: they keep the remote-access switch,
+   *  connection settings and 「优化线路」. Binding, the domain, host LAN and other people's devices
+   *  stay the owner's. */
   operate?: boolean;
   optimize?: OptimizeState;
   /** The account the person looking is signed in as, when the page knows it. */
@@ -196,7 +196,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   selfKind?: 'desktop' | 'phone';
   /** The terminal's way of binding exists on this instance. */
   terminal?: boolean;
-  /** A member who may operate the instance: the switch and 「优化线路」, nothing of the owner's. */
+  /** A member who may operate the instance: the switch, connection settings and 「优化线路」, nothing owner-only. */
   operate?: boolean;
   optimize?: OptimizeState;
   actions: DevicesPageActions;

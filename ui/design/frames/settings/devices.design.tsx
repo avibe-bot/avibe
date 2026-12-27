@@ -348,7 +348,7 @@ const designFrames = frames([
     { reach: on, devices: signedInAgain, activity: signedInAgainActivity, bulk: 'all_remote' }),
   frame('list-signed-in-again-phone', '同上 · 390 宽', PHONE_390,
     { reach: on, devices: signedInAgain, activity: signedInAgainActivity, bulk: 'all_remote' }),
-  frame('member-operate', '能管理这个 Avibe 的成员：自己的设备，加上远程访问的开关和「优化线路」；绑定、域名、连接方式、别人的设备都没有', at(760),
+  frame('member-operate', '能管理这个 Avibe 的成员：自己的设备，加上远程访问开关、连接方式和「优化线路」；绑定、域名、别人的设备都没有', at(760),
     { reach: onForMember, viewer: 'member', operate: true, viewerAccount: 'sara@example.test', bulk: 'other_sessions', devices: memberDevices }),
   frame('member-operate-phone', '能管理的成员 · 375 宽', PHONE,
     { reach: onForMember, viewer: 'member', operate: true, viewerAccount: 'sara@example.test', bulk: 'other_sessions', devices: memberDevices }),

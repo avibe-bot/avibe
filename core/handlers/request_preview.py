@@ -56,7 +56,12 @@ def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
     if caller.get("kind") != "remote" or not isinstance(caller.get(RESOURCE_USER_CONTEXT_METADATA_KEY), dict):
         raise InstanceAuthorizationError(minimum)
     authority = resource_user_context_from_metadata(caller)
-    if authority is None:
+    if authority is None or not authority.subject or not authority.instance_id:
+        raise InstanceAuthorizationError(minimum)
+    from storage.resource_access_service import _configured_resource_instance
+
+    configured = _configured_resource_instance()
+    if not isinstance(configured, tuple) or configured[0] != authority.instance_id:
         raise InstanceAuthorizationError(minimum)
     return require_instance_role(authority, minimum)
 

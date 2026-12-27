@@ -213,6 +213,23 @@ def test_inherited_topic_copies_gate_and_conflicting_overrides_are_invalid(store
         assert error.value.status == 400 and error.value.code == "invalid_changes"
 
 
+def test_member_enabling_topic_under_disabled_open_bot_parent_tightens_require_bind(store):
+    patch(CHANNEL, enabled=False, routing={"bot_handle": "main"}, require_bind=False)
+    # Non-routing first enable by a Member tightens require_bind on the new active topic row.
+    topic_a = {**TOPIC, "thread_id": "10"}
+    with pytest.raises(InstanceAuthorizationError, match="owner"):
+        patch(topic_a, context=MEMBER, bot="main", enabled=True, require_bind=False)
+    saved_a = patch(topic_a, context=MEMBER, enabled=True)
+    assert saved_a["enabled"] is True and saved_a["routing"]["bot_handle"] == "main" and saved_a["require_bind"] is True
+
+    # Same-handle routing first enable by a Member also tightens require_bind and refuses require_bind=False.
+    topic_b = {**TOPIC, "thread_id": "11"}
+    with pytest.raises(InstanceAuthorizationError, match="owner"):
+        patch(topic_b, context=MEMBER, bot="main", enabled=True, routing={"bot_handle": "main"}, require_bind=False)
+    saved_b = patch(topic_b, context=MEMBER, bot="main", enabled=True, routing={"bot_handle": "main"})
+    assert saved_b["enabled"] is True and saved_b["routing"]["bot_handle"] == "main" and saved_b["require_bind"] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "im_stop", "resume", "new", "settings", "setup"])
 async def test_agent_commands_in_bot_room_stop_before_side_effects(store, caplog, tmp_path, command):

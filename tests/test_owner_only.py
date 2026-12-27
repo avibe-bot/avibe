@@ -126,10 +126,20 @@ def test_step3_ipc_and_cli_doors_admit_member_refuse_viewer(management_http):  #
 
     caller = preview_caller(member_ctx)
     assert require_preview_owner(caller).can_manage_instance
+    incomplete_no_sub = {
+        "kind": "remote",
+        "resource_user_context": {**caller["resource_user_context"], "sub": None},
+    }
+    incomplete_no_inst = {
+        "kind": "remote",
+        "resource_user_context": {**caller["resource_user_context"], "vibe_instance_id": None},
+    }
     for check in (
         lambda: preview_caller(viewer_ctx),
         lambda: require_preview_owner(None),
         lambda: require_preview_owner({}),
+        lambda: require_preview_owner(incomplete_no_sub),
+        lambda: require_preview_owner(incomplete_no_inst),
     ):
         try:
             check()

@@ -679,6 +679,11 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 hint={
                   showBindTurnedOnNote ? (
                     <span className="text-mint-ink">{t('channelList.requireBindEnabledByBot')}</span>
+                  ) : !canManageAccessMembers && !readOnly ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Lock size={12} className="shrink-0" />
+                      {t('channelList.botLockedOwnerOnly')}
+                    </span>
                   ) : (
                     t('channelList.requireBindSubline')
                   )

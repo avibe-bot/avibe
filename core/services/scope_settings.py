@@ -258,18 +258,29 @@ def apply_scope_change(
             merged = {**routing_to_dict(updated.routing), **routing_changes}
             updated.routing = normalize_routing_settings(RoutingSettings(**merged))
         bot_handle = updated.routing.bot_handle
-        if bot_handle is not None and bot_handle != stored_bot:
+        activating_bot_topic = (
+            kind == "thread"
+            and existing is None
+            and not source.enabled
+            and updated.enabled
+            and bot_handle is not None
+        )
+        if bot_handle is not None and (bot_handle != stored_bot or activating_bot_topic):
             # The Bot owns its model, effort, native variant and directory.
             updated.routing = RoutingSettings(bot_handle=bot_handle)
             updated.custom_cwd = None
             if kind != "user":
-                if changes.get("require_bind") is False:
-                    from storage.resource_access_service import resolve_resource_access_context
-                    from vibe.authorization import InstanceAuthorizationError
+                from storage.resource_access_service import resolve_resource_access_context
+                from vibe.authorization import InstanceAuthorizationError
 
-                    if user_context is None or not resolve_resource_access_context(user_context).can_manage_access_members:
-                        raise InstanceAuthorizationError("owner")
-                updated.require_bind = changes.get("require_bind") is not False
+                is_access_admin = (
+                    user_context is not None
+                    and resolve_resource_access_context(user_context).can_manage_access_members
+                )
+                if changes.get("require_bind") is False and not is_access_admin:
+                    raise InstanceAuthorizationError("owner")
+                if bot_handle != stored_bot or not is_access_admin:
+                    updated.require_bind = changes.get("require_bind") is not False
         elif bot_handle is not None and (updated.custom_cwd or updated.routing != RoutingSettings(bot_handle=bot_handle)):
             # A matching token with an incompatible override is an invalid
             # edit (400), not an optimistic-concurrency conflict (409).

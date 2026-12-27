@@ -4035,7 +4035,7 @@
           "emptyEditText": "Edited or added message text cannot be blank."
         },
         "errors": {
-          "notOwner": "Only the instance owner can use context rewrite. Sign in as the owner.",
+          "notOwner": "You do not have permission to use context rewrite.",
           "featureOff": "Context rewrite is off. Turn it on in Settings › Experimental.",
           "notFound": "Session not found. It may have been deleted. Go back and pick another.",
           "notVibey": "Context rewrite is available for Vibey sessions only. Pick a Vibey session.",
@@ -7316,7 +7316,7 @@
         "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
         "not_found": "That restore point could not be found. Refresh the list.",
         "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
-        "not_owner": "Only the instance owner can manage restore points. Ask the owner, or sign in as the owner.",
+        "not_owner": "You do not have permission to manage restore points.",
         "invalid_payload": "Enter a name up to 160 characters with no control characters."
       }
     },
@@ -9730,7 +9730,7 @@
       "not_generated": "Not generated"
     },
     "stateMissing": "{{state}}: {{names}}",
-    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until an Owner approves it.",
+    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until it is approved.",
     "needsConfigHint": "Set these variables to finish setup: {{names}}",
     "notGeneratedHint": "The tools have not been generated for the current definition. Refresh to connect and generate them.",
     "approve": "Approve",
