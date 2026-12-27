@@ -384,3 +384,36 @@ def test_sse_broker_filters_only_user_key_before_queue_fanout():
             b.unsubscribe(bob_id)
 
     asyncio.run(exercise())
+
+
+def test_exclude_session_ids_prevents_reusing_browser_drafted_empty_topic(management_http, tmp_path):
+    """Codex P2: remote non-owner drafts live in the browser only; exclude_session_ids avoids reusing them."""
+    pid = _enable_topics_and_project(tmp_path)
+    member = management_http("member")
+
+    first = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert first.status_code == 201
+    sid_drafted = first.get_json()["id"]
+
+    # Non-owner draft stays browser-local (stored=False); passing exclude_session_ids creates an independent topic.
+    draft_res = member("PUT", f"/api/sessions/{sid_drafted}/draft", payload={"text": "local-only draft"})
+    assert draft_res.status_code == 200
+    assert draft_res.get_json().get("stored") is False
+
+    second = member(
+        "POST",
+        "/api/sessions",
+        payload={"project_id": pid, "reuse_empty": True, "exclude_session_ids": [sid_drafted]},
+    )
+    assert second.status_code == 201
+    sid_fresh = second.get_json()["id"]
+    assert sid_fresh != sid_drafted
+
+    # Still reuses an unexcluded truly-empty topic.
+    third = member(
+        "POST",
+        "/api/sessions",
+        payload={"project_id": pid, "reuse_empty": True, "exclude_session_ids": [sid_drafted]},
+    )
+    assert third.status_code == 201
+    assert third.get_json()["id"] == sid_fresh

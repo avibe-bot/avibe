@@ -222,15 +222,20 @@ export function clearAdoptedSession(sessionId: string): void {
   adoptedSessionBySessionId.delete(sessionId);
 }
 
-let pendingVoiceChecker: ((sessionId: string) => boolean) | null = null;
+let pendingVoiceReader: (() => string[]) | null = null;
 
-export function registerPendingVoiceChecker(checker: (sessionId: string) => boolean): void {
-  pendingVoiceChecker = checker;
+export function registerPendingVoiceReader(reader: () => string[]): void {
+  pendingVoiceReader = reader;
+}
+
+/** Session IDs that still have active, transcribing, or retryable voice capture in memory. */
+export function listPendingVoiceSessionIds(): string[] {
+  return pendingVoiceReader ? pendingVoiceReader() : [];
 }
 
 /** True while a session still has active, transcribing, or retryable voice capture in memory. */
 export function hasPendingVoiceForSession(sessionId: string | undefined | null): boolean {
-  return Boolean(sessionId && pendingVoiceChecker?.(sessionId));
+  return Boolean(sessionId && pendingVoiceReader?.().includes(sessionId));
 }
 
 export function openedEmptyTokenOf(session: WorkbenchSession | null | undefined): string | undefined {

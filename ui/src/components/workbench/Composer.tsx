@@ -88,7 +88,7 @@ import { COMPOSER_COLUMN } from './composerColumn';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
-import { registerPendingVoiceChecker } from '../../lib/pendingTopicCreate';
+import { registerPendingVoiceReader } from '../../lib/pendingTopicCreate';
 import {
   sessionDraftAttachmentsCache,
   type SessionDraftAttachment,
@@ -262,7 +262,7 @@ const voiceSessionLocksDraft = (session?: VoiceRecordingSession): boolean => (
   session != null && ['recording', 'transcribing', 'ready'].includes(session.status)
 );
 
-registerPendingVoiceChecker((sessionId) => voiceSessionsById.has(sessionId));
+registerPendingVoiceReader(() => Array.from(voiceSessionsById.keys()));
 
 const newVoiceDictationId = (): string => (
   globalThis.crypto?.randomUUID?.()

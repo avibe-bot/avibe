@@ -12886,6 +12886,12 @@ def sessions_create():
 
     reuse_empty = bool(payload.get("reuse_empty"))
     opened_empty = bool(payload.get("opened_empty") or reuse_empty)
+    raw_exclude = payload.get("exclude_session_ids")
+    exclude_ids = (
+        tuple(item.strip() for item in raw_exclude[:64] if isinstance(item, str) and item.strip())
+        if isinstance(raw_exclude, list)
+        else ()
+    )
     if 'partner' in payload and payload.get('project_id') is not None and not isinstance(payload['project_id'], str):
         return jsonify({'code': 'invalid_project'}), 400
     project_id = (payload.get("project_id") or "").strip()
@@ -12905,6 +12911,7 @@ def sessions_create():
                     project_id or None,
                     opened_empty=opened_empty,
                     reuse_empty=reuse_empty,
+                    exclude_ids=exclude_ids,
                 )
         except ListError as exc:
             return jsonify({'code': exc.code}), exc.status
@@ -13020,6 +13027,7 @@ def sessions_create():
                         partner_agent_id=None,
                         agent_id=reuse_agent_id,
                         agent_name=reuse_agent_name,
+                        exclude_ids=exclude_ids,
                     )
             if reused_id is not None:
                 session = workbench_sessions_service.get_session(

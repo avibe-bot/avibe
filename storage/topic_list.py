@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict
+from collections.abc import Collection
 import json
 from pathlib import Path
 import re
@@ -42,6 +43,7 @@ def create(
     *,
     opened_empty: bool = False,
     reuse_empty: bool = False,
+    exclude_ids: Collection[str] = (),
 ) -> dict:
     """An empty topic with a partner. The first words said in it name it."""
     from core.bots import bot_session_id, is_valid_handle
@@ -60,7 +62,8 @@ def create(
     scope_id = access.project_scope_id(project_id) if project_id is not None else None
     if reuse_empty:
         reused = empty_topic.find_reusable(
-            conn, context, scope_id=scope_id, partner_agent_id=agent, now_iso=sessions._utc_now_iso(),
+            conn, context, scope_id=scope_id, partner_agent_id=agent,
+            exclude_ids=exclude_ids, now_iso=sessions._utc_now_iso(),
         )
         if reused is not None:
             return sessions.get_session(conn, reused, authorization_context=context)

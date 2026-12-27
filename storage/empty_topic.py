@@ -1,6 +1,7 @@
 """Empty topics created immediately on `+`: private to their creator, reusable, and silently discarded if left untouched."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime, timezone
 import json
 import secrets
@@ -191,6 +192,7 @@ def find_reusable(
     partner_agent_id: str | None,
     agent_id: str | None = None,
     agent_name: str | None = None,
+    exclude_ids: Collection[str] = (),
     now_iso: str | None = None,
 ) -> str | None:
     """Return, bump, and rotate token on an abandoned empty topic for the same person and place."""
@@ -206,6 +208,8 @@ def find_reusable(
         owner_expr == owner,
         c.scope_id.is_(None) if scope_id is None else c.scope_id == scope_id,
     ]
+    if exclude_ids:
+        filters.append(c.id.notin_(exclude_ids))
     if partner_agent_id is not None:
         partner_expr = func.json_extract(case((func.json_valid(c.metadata_json), c.metadata_json)), "$.partner_agent_id")
         filters.append(partner_expr == partner_agent_id)

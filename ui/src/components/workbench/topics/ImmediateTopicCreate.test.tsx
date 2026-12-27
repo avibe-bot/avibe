@@ -26,7 +26,7 @@ vi.hoisted(() => {
 import '@/i18n';
 import i18n from '@/i18n';
 import { ApiProvider, type ApiContextType, type WorkbenchSession } from '@/context/ApiContext';
-import { ApiContext } from '@/context/apiContextInstance';
+import { ApiContext, useApi } from '@/context/apiContextInstance';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
 import { DockProvider } from '@/context/DockProvider';
@@ -708,5 +708,41 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     });
     await waitFor(() => expect(discardUrls.length).toBe(1));
     expect(discardUrls[0]).toContain('token=tok_keep_safe');
+  });
+
+  it('sends exclude_session_ids for locally cached drafts when creating with reuse_empty', async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        createBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify(makeSession('ses_fresh_2', { visibility: 'foreground', partner: undefined })), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    let capturedApi: ApiContextType | null = null;
+    function CaptureApi() {
+      capturedApi = useApi();
+      return null;
+    }
+
+    render(
+      <ToastProvider>
+        <ApiProvider>
+          <CaptureApi />
+        </ApiProvider>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(capturedApi).not.toBeNull());
+    capturedApi!.cacheSessionDraft('ses_remote_draft_1', 'unsent non-owner draft');
+    await capturedApi!.createSession({ project_id: 'proj_1', reuse_empty: true });
+
+    expect(createBodies.length).toBe(1);
+    expect(createBodies[0].exclude_session_ids).toContain('ses_remote_draft_1');
   });
 });

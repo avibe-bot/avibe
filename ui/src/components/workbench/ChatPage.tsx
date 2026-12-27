@@ -5822,7 +5822,7 @@ export const ChatPage: React.FC = () => {
       {/* Attachment cards keep their metadata with this conversation (lib/localStore). */}
       <MediaSessionContext.Provider value={sessionId ?? null}>
       <VaultProvisionDialogProvider
-        key={sessionId ?? 'no-session'}
+        key={composerKeyForSession(sessionId) ?? 'no-session'}
         requests={vaultRequests}
         onResolved={refreshVaultRequests}
         onProvisionRequestHidden={markVaultRequestHidden}

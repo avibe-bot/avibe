@@ -23,6 +23,8 @@ import { seenChats } from '../../seenChats';
 import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
 import { passages } from '../../passages';
+import { isPendingTopicId, listPendingVoiceSessionIds } from '../../pendingTopicCreate';
+import { sessionDraftAttachmentsCache } from '../../sessionDraftAttachmentsCache';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
@@ -110,8 +112,22 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     createSession: (
       payload: WorkbenchSessionCreate,
       options?: { quiet?: boolean },
-    ): Promise<WorkbenchSession> =>
-      postJson('/api/sessions', payload, options),
+    ): Promise<WorkbenchSession> => {
+      if (payload.reuse_empty) {
+        const excluded = new Set<string>(payload.exclude_session_ids ?? []);
+        const addIfReal = (sid: string) => {
+          if (sid && !isPendingTopicId(sid)) excluded.add(sid);
+        };
+        for (const sid of drafts.persistence.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftAttachmentsCache.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftQuotes.listSessionIds()) addIfReal(sid);
+        for (const sid of listPendingVoiceSessionIds()) addIfReal(sid);
+        if (excluded.size > 0) {
+          payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
+        }
+      }
+      return postJson('/api/sessions', payload, options);
+    },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
     getSession: async (
