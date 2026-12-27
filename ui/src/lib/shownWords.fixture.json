@@ -217,5 +217,46 @@
         3
       ]
     ]
+  },
+  {
+    "markdown": "👍 yes, @<agent:Merge Helper>: yes\n\n| 👍🏽 | yes |\n| --- | --- |\n| yes | 🎉 yes |\n\n`@<bot:main>` yes",
+    "words": "👍 yes, @<agent:Merge Helper>: yes 👍🏽 | yes yes | 🎉 yes @<bot:main> yes",
+    "places": [
+      [
+        "yes",
+        0,
+        1
+      ],
+      [
+        "yes",
+        1,
+        19
+      ],
+      [
+        "yes",
+        2,
+        24
+      ],
+      [
+        "yes",
+        4,
+        31
+      ],
+      [
+        "yes",
+        5,
+        39
+      ],
+      [
+        "@<agent:merge-helper>",
+        0,
+        5
+      ],
+      [
+        "🎉 yes",
+        0,
+        30
+      ]
+    ]
   }
 ]

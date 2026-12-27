@@ -24,7 +24,9 @@ describe('the words a bubble shows', () => {
   it.each(cases.flatMap(({ markdown, places = [] }) => places.map(([words, nth, before]) => ({ markdown, words: String(words), nth, before }))))(
     'stand at the same places: %j', ({ markdown, words, nth, before }) => {
       const { container } = render(<Markdown content={markdown} />);
-      expect(spanOf(wordsOf(container), { text: words, nth: Number(nth) })?.start).toBe(before);
+      const all = wordsOf(container);
+      // Counted as Python counts: an emoji is one, or as many as it has parts.
+      expect(Array.from(all.text.slice(0, spanOf(all, { text: words, nth: Number(nth) })?.start))).toHaveLength(Number(before));
     },
   );
 });

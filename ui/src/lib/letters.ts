@@ -76,7 +76,7 @@ export function wordsOf(bubble: HTMLElement, by: 'written' | 'read' = 'written')
     }
   }
   const words: Words = { text: '', units: [], letters };
-  const all = by === 'written' ? unitsOf(written) : Array.from(written, (letter, at) => ({ at, said: read(letter), written: letter })).filter(({ said }) => said);
+  const all = by === 'written' ? unitsOf(written) : written.split('').map((letter, at) => ({ at, said: read(letter), written: letter })).filter(({ said }) => said);
   for (const { at, said, written: as } of all) {
     words.units.push({ from: drawn[at].from, to: drawn[at + as.length - 1].to, start: words.text.length, said, written: as });
     words.text += said;

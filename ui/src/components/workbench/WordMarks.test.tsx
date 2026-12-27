@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageMark, WorkbenchMessage } from '../../context/ApiContext';
-import { bare, passageOf, spanOf, wordsOf } from '../../lib/letters';
+import { bare, passageOf, rangeOf, spanOf, spanRead, wordsOf } from '../../lib/letters';
 import { keyOf } from '../../lib/reactions';
 import { givingWay, passageAt } from '../../lib/wordPlaces';
 import { Markdown } from '../ui/markdown';
@@ -235,6 +235,12 @@ describe('the words he has selected', () => {
     expect(select([last.node, last.at - 3], [last.node, last.at + 1])).toEqual({ text: 'slow', nth: 1 });
     // Who quotes from it means what it says itself.
     expect(wordsOf(bubble(), 'read').text).toBe('slow');
+  });
+
+  it.each(['written', 'read'] as const)('stand where they are after an emoji too, as they are %s', (by) => {
+    render(<div data-message-bubble=""><Markdown content="😀👍🏽 hello there" /></div>);
+    const all = wordsOf(bubble(), by);
+    expect(rangeOf(all, by === 'read' ? spanRead(all, 'hello')! : spanOf(all, { text: 'hello', nth: 0 })!)?.toString()).toBe('hello');
   });
 
   it('leave out what is not the message, and call an Agent as the message does', () => {
