@@ -6,7 +6,7 @@
 // on 「交给」 to report truthfully whether it is still waiting or already gone.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft, Forward, UserPlus } from 'lucide-react';
+import { Ban, ChevronLeft, Forward, MailCheck, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { LETTERS_POST_DEADLINE_MS } from '@/components/workbench/letters/lettersWire';
@@ -44,6 +44,8 @@ export interface QuietLetterViewProps {
   resolveBotName: (handle: string) => string;
   onLoadLetter?: (id: string, signal?: AbortSignal) => Promise<QuietLetterResult>;
   onHandOver?: (id: string, nextOlderId?: string | null) => Promise<QuietActionResult<void>>;
+  /** 「不是垃圾」 for everything this sender wrote, for what was judged junk. */
+  onHandOverAll?: (letterId: string) => Promise<QuietActionResult<void>>;
   /** A stranger's letter: the two things the owner can do about its writer. */
   onAddFriend?: (address: string) => void;
   onAddPerson?: (address: string) => Promise<FriendsActionResult<unknown>>;
@@ -71,6 +73,7 @@ export function QuietLetterView({
   resolveBotName,
   onLoadLetter,
   onHandOver,
+  onHandOverAll,
   onAddFriend,
   onAddPerson,
   onBlockStranger,
@@ -342,6 +345,26 @@ export function QuietLetterView({
     }
   };
 
+  const handOverAll = async () => {
+    if (!onHandOverAll || blockingRef.current) return;
+    blockingRef.current = true;
+    const targetId = letter.id;
+    setActionErrorState(null);
+    setBlocking(true);
+    try {
+      const res = await onHandOverAll(targetId);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        onOpenQuietBox?.();
+        return;
+      }
+      setActionErrorState({ id: targetId, message: t('contacts.mailFriends.quiet.letter.handOverFailed', { partner: partnerLabel }) });
+    } finally {
+      blockingRef.current = false;
+      if (mountedRef.current) setBlocking(false);
+    }
+  };
+
   const decide = async (context: 'block' | 'add', act?: () => Promise<FriendsActionResult<unknown> | FriendsActionResult<void>>) => {
     // Two taps before the next render would leave this letter twice.
     if (!act || blockingRef.current) return;
@@ -442,12 +465,13 @@ export function QuietLetterView({
     foot = isLetterGone ? null : fate;
     actions = (
       <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           variant="secondary"
           size="sm"
-          className={cn('self-start', CARD_BUTTON)}
-          disabled={isHandingOver || partnerRemoved || isLetterGone}
+          className={CARD_BUTTON}
+          disabled={isHandingOver || partnerRemoved || isLetterGone || blocking}
           onClick={() => void handleHandOver()}
         >
           <Forward aria-hidden="true" />
@@ -460,6 +484,21 @@ export function QuietLetterView({
                 { partner: partnerLabel },
               )}
         </Button>
+        {onHandOverAll && isJudgedJunk(letter.reason) ? (
+          // The same for everything this sender wrote: the quiet one beside it.
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={cn('ml-auto text-muted', CARD_BUTTON)}
+            disabled={isHandingOver || partnerRemoved || isLetterGone || blocking}
+            onClick={() => void handOverAll()}
+          >
+            <MailCheck aria-hidden="true" />
+            {t('contacts.mail.notJunkAll')}
+          </Button>
+        ) : null}
+        </div>
         {partnerRemoved ? (
           <p role="status" className="px-1 text-xs leading-relaxed text-muted">
             {t('contacts.mailFriends.quiet.letter.noPartner', { partner: partnerLabel })}

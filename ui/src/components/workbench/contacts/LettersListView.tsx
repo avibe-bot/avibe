@@ -21,7 +21,7 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { ConversationRowBody } from '../ConversationRowContent';
 import { ContactsListSkeleton } from './contactsPrimitives';
-import { monogramInitial, sanitizeStrangerName } from './friendsModel';
+import { monogramInitial, sanitizeStrangerName, senderReasonKey } from './friendsModel';
 import { EXCHANGED_STATE_KEYS, LETTERS_TAB_KEYS, NOT_DELIVERED, ON_ITS_WAY, letterHead } from './lettersListModel';
 
 /** One letter in a list. `title`, `first`, and for a stranger or a bare address also `who.name`, are what the
@@ -39,6 +39,8 @@ export type LetterRow = {
     id: string | null;
     name: string | null;
     address: string;
+    /** For a letter that uses the address of somebody he knows without proof: that one's name, to say whose. */
+    known?: string | null;
   };
   partner: { bot: string | null; name: string; avatar?: BotAvatarSpec | null };
   /** Empty when the letter has none, as most letters between Avibes. */
@@ -58,7 +60,8 @@ export type LettersTab = 'all' | 'strangers' | 'junk';
 
 export interface LettersListViewProps {
   tab: LettersTab;
-  counts: { strangers: number; junk: number } | null;
+  /** `strangers: null`: this Avibe takes no strangers' letters, and the tab does not stand. */
+  counts: { strangers: number | null; junk: number } | null;
   onTab: (tab: LettersTab) => void;
   /** Opened from a card: only that one's letters. */
   narrowed: { kind: 'friend' | 'partner' | 'blocked'; name: string } | null;
@@ -126,6 +129,16 @@ function LetterRowItem({
   // Today's words for how far it got, without their full stop: here they stand before the letter's own words.
   const stateWords = state !== null && (failed || pending) ? t(EXCHANGED_STATE_KEYS[state]).replace(/[。.]\s*$/, '') : null;
   const strange = tab === 'all' && !row.mine && (row.who.kind === 'stranger' || row.who.kind === 'address');
+  // Why it lies where it lies, in today's words. A warning (the address of somebody he knows without proof, a
+  // key that changed) stands in every list, in gold; in 垃圾箱 every row says why it is there.
+  const warns = !row.mine && (row.reason === 'outside_posing' || row.reason === 'new_key');
+  const reasonWords =
+    !row.mine && row.reason && (warns || tab === 'junk')
+      ? t(senderReasonKey(row.reason), {
+          name: row.reason === 'no_name' ? row.partner.name.split('@')[0] : sanitizeStrangerName(row.who.known ?? row.who.address).trim(),
+          domain: row.who.address.split('@').pop() ?? '',
+        })
+      : null;
   const address = (text: string) => <bdi className="ml-1.5 font-mono text-scope-meta font-normal text-muted">{text}</bdi>;
 
   return (
@@ -181,6 +194,12 @@ function LetterRowItem({
             {stateWords ? (
               <span data-letter-state="" className={failed ? 'text-destructive-ink' : undefined}>
                 {stateWords}
+                <span aria-hidden="true" className="mx-1.5 text-muted">·</span>
+              </span>
+            ) : null}
+            {reasonWords ? (
+              <span data-letter-reason={row.reason ?? undefined} className={warns ? 'text-gold-ink' : undefined}>
+                {reasonWords}
                 <span aria-hidden="true" className="mx-1.5 text-muted">·</span>
               </span>
             ) : null}
@@ -255,7 +274,7 @@ export function LettersListView({
               aria-label={t('contacts.mail.title')}
               className="flex max-w-full gap-1 self-start overflow-x-auto rounded-lg border border-edge bg-surface p-1 shadow-elevation-0"
             >
-              {TABS.map((item) => {
+              {TABS.filter((item) => item !== 'strangers' || !counts || counts.strangers !== null).map((item) => {
                 const active = tab === item;
                 const count = item === 'all' ? null : counts?.[item] ?? null;
                 return (

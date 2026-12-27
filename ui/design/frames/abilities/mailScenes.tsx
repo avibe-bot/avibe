@@ -24,6 +24,7 @@ const GIT: Who = { kind: 'person', id: 'frd_git', name: 'GitHub', address: 'noti
 const SHU: Who = { kind: 'stranger', id: null, name: '阿树', address: 'shu@tree-lab' };
 const NOTION: Who = { kind: 'address', id: null, name: 'Notion', address: 'no-reply@mail.notion.example' };
 const SHOP: Who = { kind: 'address', id: null, name: '悦购商城', address: 'promo@yuegou-deals.example' };
+const POSING: Who = { kind: 'address', id: null, name: null, address: 'li@acme.example', known: '李工' };
 const PRIZE: Who = { kind: 'address', id: null, name: null, address: 'winner-notice@lucky-draw.example' };
 
 let count = 0;
@@ -49,6 +50,7 @@ const ALL: LetterRow[] = [
   letter(HANG, MAIN, true, 4 * HOUR, '', '上次说的那份报价单我整理好了，一共三档。', { state: 'noMailbox' }),
   letter(SHU, MAIN, false, 5 * HOUR, '', '你好，我是做语音输入法的。看到你们的更新说明，想问问延迟是怎么测的。', { reason: 'avibe', read: false }),
   letter(NOTION, PM, false, 6 * HOUR, '你的登录验证码是 482 913', '这个验证码 10 分钟内有效。如果不是你本人在登录，请忽略这封邮件。', { reason: 'outside' }),
+  letter(POSING, PM, false, 9 * HOUR, '付款账户变更通知', '因财务系统升级，本月起请把款项付到下面这个新账户。', { reason: 'outside_posing' }),
   letter(CHEN, PM, true, 20 * HOUR, 'Re: 服务协议修订稿（第二版）', '收到。7.1 条的通知期限想从 30 天改成 15 天，理由写在批注里。', { state: null }),
   letter(LIN, PM, false, DAY + 2 * HOUR, '关于下个季度合作范围、排期、验收标准以及付款节点的几点想法（请在周三例会前看完）', '先说结论：范围不变，排期顺延两周。'),
   letter(GIT, CSO, false, DAY + 5 * HOUR, '[avibe] Run failed: lint (master)', 'The run of lint on master failed. View the results in the Actions tab.'),
@@ -59,6 +61,7 @@ const ALL: LetterRow[] = [
 const STRANGERS: LetterRow[] = [
   ALL[4],
   ALL[5],
+  ALL[6],
   letter({ kind: 'stranger', id: null, name: '周航', address: 'hang@zhou-home' }, MAIN, false, 2 * DAY, '', '我换了一台电脑，之前的信还在吗？', { reason: 'new_key' }),
 ];
 const JUNK: LetterRow[] = [
