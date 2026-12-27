@@ -8,6 +8,7 @@ import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext'
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -15,7 +16,7 @@ import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionActionsTrigger } from '../sessionActions';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { SESSION_ROW_INDENT_CLASS } from '../sessionRowLayout';
-import { TopicCount } from './TopicCount';
+import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
@@ -131,6 +132,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onRenameDone?: () => void;
 }) {
   const { t } = useTranslation();
+  const seen = useSeenChat(topic.id);
 
   const rowRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -226,9 +228,9 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     onNavigate(`/chat/${encodeURIComponent(topic.id)}`);
   };
 
-  const hasPinOrUnread = topic.pinned || unread > 0;
-  const contextEditedSolo = topic.context_edited === true && !hasPinOrUnread;
-  const hasRestEndSlot = hasPinOrUnread || contextEditedSolo;
+  const hasMark = topic.pinned || unread > 0 || seen;
+  const contextEditedSolo = topic.context_edited === true && !hasMark;
+  const hasRestEndSlot = hasMark || contextEditedSolo;
   const fadeTitleUnderEllipsis = showEllipsis && !hasRestEndSlot;
 
   const contextEditedBadge = topic.context_edited === true ? (
@@ -296,7 +298,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           >
             {contextEditedSolo && contextEditedBadge}
             <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-            <TopicCount count={unread} />
+            <RowSign count={unread} seen={seen} size={14} />
           </span>
         )}
       </button>

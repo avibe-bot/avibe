@@ -20,6 +20,7 @@ import { useNotificationPreferences } from './NotificationPreferencesContext';
 import { useBotRoster } from './BotRosterContext';
 import { badgeTotal as loudUnread, inboxCategory, isCategoryLoud, unreadByCategory as splitUnread } from '../lib/notificationPreferences';
 import { sessionActivityInboxAction } from '../lib/inboxActivity';
+import { seenChats } from '../lib/seenChats';
 import { syncFaviconBadge } from '../lib/faviconBadge';
 import { useConsumerActivation } from '../lib/useConsumerActivation';
 import {
@@ -1333,6 +1334,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         if (hadHold && heldAllRef.current === null) dismissHoldToast();
         syncProjectedUnread();
       },
+      onMessageNew: seenChats.hear,
+      onMessageUpdated: seenChats.hear,
       onInboxUnreadChanged: (data) => {
         if (data?.unread_by_session) {
           // The event IS the newest whole map: fence the reads in flight, then adopt it.

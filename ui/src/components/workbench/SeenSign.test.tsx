@@ -209,7 +209,8 @@ describe('the sign on the last message that went out to the model', () => {
     const page = open([his('one', 1, 2)], { isLiveMessage: () => false });
     page.show([his('one', 1, 2)], { isLiveMessage: () => false, working: true });
     expect(page.signed()).toEqual(['one']);
-    page.show([his('one', 1, 2), its('answer', 5)], { isLiveMessage: () => false });
+    // The answer and the end of its Turn, in one read.
+    page.show([{ ...his('one', 1, 2), seen_over: true }, its('answer', 5)], { isLiveMessage: () => false });
     expect(page.signed()).toEqual([]);
     expect(page.travelling()).toBe(0);
   });

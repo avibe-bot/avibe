@@ -333,7 +333,7 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
   seen_at?: string;
-  /** The Turn that took it in has ended, and the partner said nothing in this chat after it. */
+  /** The Turn that took it in has ended. */
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
@@ -546,13 +546,10 @@ export type WorkbenchSessionBootstrap = {
 };
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
-// Aggregated per session at query time: ``preview_text`` is the session's latest
-// agent ``result`` (aligned with the avibe chat, which only shows results),
-// ``last_activity_at`` is the most recent message of *any* author (the sort
-// key), and ``replied`` is true when the session is awaiting the agent — the
-// user's latest message is newer than the agent's latest reply, so it stays set
-// for the whole agent turn (even mid-stream) and clears only once the agent
-// replies.
+// Aggregated per session at query time: ``preview_text`` is the latest reply the
+// chat shows. ``last_activity_at`` (the sort key) is the time of the last message
+// a person can see in that chat, theirs or the Agent's: no step, no unseen final
+// text and no machine input moves it. ``last_message_author`` wrote that message.
 export type InboxSession = {
   session_id: string;
   scope_id: string | null;
@@ -580,6 +577,8 @@ export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
   unread_by_session: Record<string, number>;
+  /** The chats whose eyes stand, and since when (`lib/seenChats`). */
+  seen_by_session?: Record<string, string>;
   unread_total: number;
   unread_sessions: number;
   /** ``unread_total`` split by category. The page splits its own live map the
