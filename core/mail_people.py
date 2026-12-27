@@ -119,7 +119,7 @@ def everybody(scope, *columns):
     return select(*columns).select_from(letters).join(refs, refs.c.row_id == c.id).join(work, work.c.slot == func.lower(c.from_addr)).where(
         *(table.c[k] == v for table in (refs, work) for k, v in scope.items()), work.c.kind == KIND, c.route == "incoming", c.to_bot != "",
         func.json_extract(c.outside, "$.proof").in_(_SOUND), c.quiet.is_(None), c.stranger.is_(None),
-        ~select(shut.c.id).where(*(shut.c[k] == v for k, v in scope.items()), shut.c.kind == "blocked", shut.c.slot == refs.c.peer_instance_id).exists())
+        ~select(shut.c.id).where(*(shut.c[k] == v for k, v in scope.items()), shut.c.kind == "blocked", shut.c.slot == c.peer_instance_id).exists())
 
 
 def listed(conn, scope, names) -> list[dict]:

@@ -14,7 +14,7 @@ from tests.test_mail_friends import _next
 from tests.test_mail_outside import _contact, post as post
 from tests.test_mail_owner_reads import _answer
 from tests.test_mail_quiet import _letter, _start
-from tests.test_mail_strangers import _open
+from tests.test_mail_strangers import _open, _pull, _send
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
@@ -144,6 +144,18 @@ def test_narrowed_to_a_card_a_partner_or_both(homes, post):  # noqa: F811
     assert _all(homes, card="entry") == []
     row, = _all(homes, box="junk", card="entry")
     assert (row["reason"], row["who"]["kind"], row["who"]["id"], row["who"]["name"]) == ("blocked", "friend", "entry", "Desk")
+
+
+def test_a_blocked_strange_avibe_has_a_card_and_its_junk(homes):  # noqa: F811
+    _open(homes)
+    _send(homes)
+    _pull(homes)
+    row, = _all(homes, box="strangers")
+    assert (row["who"]["kind"], row["who"]["id"], row["who"]["address"], row["reason"]) == ("stranger", None, "alice@one", "avibe")
+    _api(homes, "Two", "block", id=row["id"])
+    card = _api(homes, "Two")["blocked"][0]["id"]
+    junk, = _all(homes, box="junk", card=card)
+    assert (junk["id"], junk["who"]["id"], junk["reason"]) == (row["id"], card, "blocked") and _all(homes, card=card) == _all(homes) == []
 
 
 def test_pages_meet_without_a_gap_also_when_the_last_letter_shown_is_gone(homes, monkeypatch):  # noqa: F811

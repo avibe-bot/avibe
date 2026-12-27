@@ -11,7 +11,7 @@ from sqlalchemy import func, select, tuple_
 
 from core import mail, mail_friend_settings as settings, mail_people, mail_quiet
 from core.mail import MailError
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
 PAGE = 30
 BOXES = ("all", "strangers", "junk")
@@ -49,7 +49,7 @@ def _sources(scope, box, whose, bot, strangers):
     if box != "all" or not whose and strangers:
         query = mail_quiet._current(scope, c.date, c.id, box=mail_quiet._JUNK if box == "junk" else mail_quiet._STRANGERS)
         if whose:
-            query = query.where(refs.c.peer_instance_id == (mail_people.person(who) if kind == mail_people.KIND else who))
+            query = query.where(c.peer_instance_id == (mail_people.person(who) if kind == mail_people.KIND else who))
         yield query.where(c.to_bot == bot) if bot else query
 
 
@@ -69,12 +69,12 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, stra
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    f.entry_id, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
-        outbox, o.row_id == c.id).outerjoin(refs, refs.c.row_id == c.id).outerjoin(
+        outbox, o.row_id == c.id).outerjoin(
         friends, (f.instance_id == c.peer_instance_id) & (f.backend_origin == scope["backend_origin"])
         & (f.local_instance_id == scope["local_instance_id"])).outerjoin(
         p.id.table, c.outside.is_not(None) & (p.kind == mail_people.KIND) & (p.slot == func.lower(c.from_addr))
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
-        b.id.table, (b.kind == "blocked") & (b.slot == refs.c.peer_instance_id)
+        b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
     rows = [_row(row, names) for row in conn.execute(query.where(c.id.in_(shown)).order_by(*order))]
     return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None)

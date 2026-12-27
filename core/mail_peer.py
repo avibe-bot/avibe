@@ -283,6 +283,7 @@ class PeerMailStore:
                                             peer_message_id=value.message_id, claimed_date=value.date))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        conn.execution_options(mail_friends_changed=True)  # The list of letters shows it.
         self.answered(conn, parent, bot)
         if envelope.quiet:
             mail_quiet.keep(conn, uid, now)
@@ -547,6 +548,7 @@ class PeerMailStore:
             receipt=secrets.token_urlsafe(32), stranger=None if friend else True,
             wire_parent=wire_parent, wire_thread=wire_thread,
         ))
+        conn.execution_options(mail_friends_changed=True)  # The list of letters shows it.
         return queued
 
     def status(self, letter_id: str, *, session_id: str | None = None) -> Outgoing | None:

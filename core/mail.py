@@ -151,6 +151,7 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     conn.execute(mail_numbers.update().where(mail_numbers.c.row_id.in_(rows)).values(ended_at=end))
     conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
                                                          sealed_for=None, sealed_at=None, **values))
+    conn.execution_options(mail_friends_changed=True)  # The list of letters shows how far it got.
 
 
 @dataclass(frozen=True)
