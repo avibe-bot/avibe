@@ -116,3 +116,74 @@ def test_that_the_way_has_changed_stands_above_the_first_input(chat):
             assert accept(conn, tid)
         assert [row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == tid] == [number]
         assert end(chat.engine, tid)
+
+
+@pytest.mark.asyncio
+async def test_its_final_message_is_kept_once_as_a_step(chat, tmp_path):
+    from core.message_output import terminal_turn_output
+    from tests.test_vibey_agent import _context, _Harness
+
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    for tid, speaks, author in (('turn_one', True, 'assistant'), ('turn_two', False, 'result')):
+        begin(chat, tid, tid)
+        context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+        context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
+                                         **({'speaks_by_send': True} if speaks else {}))
+        before = said(chat)
+        await h.controller.emit_agent_message(context, 'result', f'Done with {tid}', output=terminal_turn_output())
+        kept = [(kind, row['content_text']) for kind in ('assistant', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
+        assert kept == [(author, f'Done with {tid}')]
+        assert said(chat)[len(before):] == ([] if speaks else [('agent', f'Done with {tid}')])
+        end(chat.engine, tid)
+
+
+@pytest.mark.parametrize('how', ['joins', 'waits'])
+def test_his_words_have_their_number_however_they_come_in(chat, how):
+    """Beside a running Turn, or as the next one after he has cut that one off."""
+    from tests.test_quotes_both_ways import _read
+
+    first = begin(chat, 'Long work', 'turn_first')
+    send(chat.owner, chat.sid, 'And this?', key='second')
+    with chat.engine.begin() as conn:
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        if how == 'joins':
+            assert store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=first,
+                                            attempt_id='atm_second', expected_native_turn_id='native')
+        else:
+            store.insert_turn(conn, turn_id='turn_second', session_id=chat.sid, initial_delivery_id=row['id'], state='waiting', backend=chat.backend)
+            row = store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=(row['state'],), values={
+                'state': 'interrupt_waiting', 'turn_id': 'turn_second', 'turn_role': 'initial', 'turn_position': 0})
+    if how == 'waits':
+        assert end(chat.engine, first, 'canceled', settled_by='stopped')
+        with chat.engine.begin() as conn:
+            assert store.activate_waiting_successor(conn, turn=store.get_turn(conn, 'turn_second'), delivery=store.get_delivery(conn, row['id']))
+    turn = first if how == 'joins' else 'turn_second'
+    number = int(re.match(rf'\[Topic {chat.sid}/(\d+)\b', _read(chat.engine, [row], turn)[0])[1])
+    with chat.engine.begin() as conn:
+        assert (store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='atm_second', turn_id=first, evidence={})
+                if how == 'joins' else accept(conn, turn))
+    assert [row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'And this?'] == [number]
+
+
+def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
+    from storage.agent_mailbox import keep_message
+    from storage.agent_messages import speech_call
+
+    token = speech_call.set(TURN)
+    try:
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'Before it ran')
+        tid = begin(chat)
+        with chat.engine.begin() as conn:
+            kept = keep_message(conn, chat.sid, 'ses_main', 'It is done')
+            assert [(word.destination, word.number) for word in spoken(conn, tid)] == [('ses_main', kept['number'])]
+    finally:
+        speech_call.reset(token)
+
+
+def test_it_is_asked_for_no_slip(chat):
+    with chat.engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+    tid = begin(chat)
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, tid) and not turn_speech.facts(conn, tid).get('slip')
