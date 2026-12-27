@@ -165,12 +165,14 @@ async def test_once_it_is_on_its_way_a_change_is_a_change(talk, here, said, cloc
     _mark(owner, here, said, "❤️", "The hint")
     clock(31)
     assert await teller() == 30 and len(wakes) == count  # Not before it is known whether he has read the first.
+    _say(owner, here, "And this", "this")  # Nor above the next words: these say nothing about it.
+    assert not any(line.startswith("The user ") for line in await asyncio.to_thread(_read, engine, wakes[-1:]))
     with run_update_event_transaction(engine) as conn:
         assert accept(conn, "turn_away")
-    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-2] == _about(said, "put ✅ on", "The hint")
+    assert (await asyncio.to_thread(_read, engine, wakes[count - 1:count]))[-2] == _about(said, "put ✅ on", "The hint")
     assert end(engine, "turn_away")
     await teller()
-    assert await _heard(engine, wakes, count) == [[_about(said, "changed ✅ to ❤️ on", "The hint")]]
+    assert await _heard(engine, wakes, count) == [[], [_about(said, "changed ✅ to ❤️ on", "The hint")]]
 
 
 async def test_if_he_takes_the_message_back_it_is_owed_again(talk, here, said, clock, teller):  # noqa: F811

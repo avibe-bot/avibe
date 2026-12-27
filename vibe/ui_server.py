@@ -16031,7 +16031,11 @@ async def sessions_messages_create(session_id: str):
                     admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
                 if ticked and row["id"] == delivery_id:
-                    bind(delivery_id)
+                    try:
+                        with optional_step(conn):
+                            bind(delivery_id)
+                    except StepFailed:
+                        logger.warning("Emojis told with the words are still owed", exc_info=True)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)

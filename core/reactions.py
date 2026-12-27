@@ -111,7 +111,8 @@ def along(conn: Connection, chat: str, who: str) -> tuple[list[str], Callable[[s
             continue
         _arrived(conn, now, key, entry)
         ride, row = entry.get("rides"), target(conn, chat, message_id)
-        if row and (entry.get("owed") or ride and deliveries.words_of_his(conn, ride["on"]) == "unsent"):
+        # What rides on words that wait or are on their way is told with those, and a change of it once they are read.
+        if row and (deliveries.words_of_his(conn, ride["on"]) == "unsent" if ride else entry.get("owed")):
             lines.append(_about(conn, chat, row, entry, entry.get("emoji")))
             goes.append((message_id, key, entry, (ride or entry["owed"])["speaker"]))
             left |= {ride["on"]} if ride else set()
