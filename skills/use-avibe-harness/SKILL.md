@@ -45,7 +45,7 @@ Title every new Session; `delegate-work` picks Agent, model, effort. Put text un
 ### Reporting
 A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
 
-`vibe send --no-reply`: nobody owes you an answer.
+`vibe send main --no-reply`: no answer is owed.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).
