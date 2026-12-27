@@ -33,7 +33,9 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import type { MessageDeeds } from './MessageActions';
 import { MessageMarks } from './MessageMarks';
+import { WordMarks } from './WordMarks';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
 import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
@@ -255,7 +257,7 @@ export type MessageRowProps = {
   /** What it points at stands at the top of its bubble. */
   quoteShown?: boolean;
   /** He taps an emoji that stands on the message. */
-  onReact?: (message: WorkbenchMessage, emoji: string) => void;
+  onReact?: MessageDeeds['onReact'];
   /** Go from this message to the one it quotes, and to the words there. */
   onOpenQuote?: (messageId: string, quotedId: string, words?: string) => void;
   /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
@@ -551,7 +553,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // inbound records a media token rather than a URL, and reading ``url`` directly
   // dropped those rows from the transcript entirely.
   const attachmentsNode = messageAttachments.length > 0 ? (
-    <div data-message-attachments={isAgentRevisionEligible ? '' : undefined} className="mt-2 flex flex-col gap-2">
+    <div data-message-attachments={isAgentRevisionEligible ? '' : undefined} data-not-words="" className="mt-2 flex flex-col gap-2">
       {messageAttachments.map((att, i) => {
         // Nothing to point at — no URL and no token to mint one from. Existing
         // behaviour: the transcript says nothing rather than offering a dead card.
@@ -1125,6 +1127,7 @@ const MessageRowInner = memo(function MessageRowInner({
             />
           )}
           <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
+          {isAgent && <WordMarks message={message} canReact={Boolean(onReact)} />}
         </div>
       ) : null}
       {quickRepliesNode}

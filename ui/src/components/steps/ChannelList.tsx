@@ -38,6 +38,7 @@ import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange, type ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 import { CompactSelect, ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
+import { InfoHint } from '../ui/info-hint';
 import { SearchBox } from '../ui/search-box';
 import { TelegramTopicList } from './TelegramTopicList';
 
@@ -47,6 +48,14 @@ const PLATFORM_BRAND_COLORS: Record<string, string> = {
   telegram: '#0088CC',
   lark: '#4C6EB5',
   wechat: '#07C160',
+};
+
+/** How the bot gets into a channel the list does not show. */
+const inviteHintKey = (platformId: string) => {
+  if (platformId === 'discord') return 'channelList.discordInviteBotHint' as const;
+  if (platformId === 'lark') return 'channelList.larkInviteBotHint' as const;
+  if (platformId === 'telegram') return 'channelList.telegramInviteBotHint' as const;
+  return 'channelList.inviteBotHint' as const;
 };
 
 const platformBoxStyle = (platformId: string): React.CSSProperties => {
@@ -1756,21 +1765,20 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               {browseAll && pageTab === platform && (
                 <span className="text-[11px] text-muted">{t('channelList.showingAll')}</span>
               )}
-              <span className="group relative inline-flex">
-                <span className="flex cursor-help items-center gap-1 text-[12px] text-muted">
-                  <HelpCircle size={13} />
-                  {t('channelList.cantFindChannel')}
-                </span>
-                <span className="pointer-events-none absolute bottom-full left-0 z-10 mb-2 w-[min(16rem,calc(100vw-2.5rem))] whitespace-normal rounded bg-text px-3 py-2 text-xs text-bg opacity-0 shadow-elevation-2 transition-opacity group-hover:opacity-100">
-                  {pageTab === 'discord'
-                    ? t('channelList.discordInviteBotHint')
-                    : pageTab === 'lark'
-                      ? t('channelList.larkInviteBotHint')
-                      : pageTab === 'telegram'
-                        ? t('channelList.telegramInviteBotHint')
-                        : t('channelList.inviteBotHint')}
-                </span>
-              </span>
+              <InfoHint
+                hover
+                collisionPadding={8}
+                label={t('channelList.cantFindChannel')}
+                className="rounded focus-visible:ring-2 focus-visible:ring-ring"
+                contentClassName="whitespace-pre-line"
+                trigger={(
+                  <span className="flex cursor-help items-center gap-1 text-[12px] text-muted">
+                    <HelpCircle size={13} />
+                    {t('channelList.cantFindChannel')}
+                  </span>
+                )}
+                content={t(inviteHintKey(pageTab))}
+              />
             </div>
           )}
 
@@ -2190,21 +2198,20 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             {refreshStatusText && (
               <span className="text-xs text-muted">{refreshStatusText}</span>
             )}
-            <span className="relative group">
-              <span className="flex items-center gap-1 text-sm text-muted cursor-help">
-                <HelpCircle size={14} />
-                {t('channelList.cantFindChannel')}
-              </span>
-              <span className="absolute bottom-full left-0 mb-2 px-3 py-2 bg-text text-bg text-xs rounded shadow-elevation-2 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 w-[min(16rem,calc(100vw-2.5rem))] whitespace-normal">
-                {platform === 'discord'
-                  ? t('channelList.discordInviteBotHint')
-                  : platform === 'lark'
-                    ? t('channelList.larkInviteBotHint')
-                    : platform === 'telegram'
-                      ? t('channelList.telegramInviteBotHint')
-                      : t('channelList.inviteBotHint')}
-              </span>
-            </span>
+            <InfoHint
+              hover
+              collisionPadding={8}
+              label={t('channelList.cantFindChannel')}
+              className="rounded focus-visible:ring-2 focus-visible:ring-ring"
+              contentClassName="whitespace-pre-line"
+              trigger={(
+                <span className="flex cursor-help items-center gap-1 text-sm text-muted">
+                  <HelpCircle size={14} />
+                  {t('channelList.cantFindChannel')}
+                </span>
+              )}
+              content={t(inviteHintKey(platform))}
+            />
             {channels.length === 0 && !loading && (
               <span className="text-sm text-gold-ink">{t('channelList.noChannelsFound')}</span>
             )}

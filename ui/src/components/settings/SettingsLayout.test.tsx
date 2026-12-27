@@ -47,9 +47,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock('../LanguageSwitcher', () => ({
-  LanguageSwitcher: ({ openUpward }: { openUpward?: boolean }) => (
-    <div data-testid="language-switcher" data-open-upward={String(openUpward)} />
-  ),
+  LanguageSwitcher: () => <div data-testid="language-switcher" />,
 }));
 vi.mock('../ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }));
 vi.mock('../AccountMenu', () => ({

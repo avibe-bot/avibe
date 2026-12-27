@@ -82,18 +82,27 @@ def request_key(value):
     return None
 
 
-#: A mention is one word however it is spelled: ``@<agent:name>`` and ``@<name>``, ``#<session>`` and ``#session``.
+#: A mention is one word however it is spelled: ``@<agent:name>``, ``@<Name>`` and ``@name``, ``#<session>`` and ``#session``.
 _MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
 
 
+_NAME = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')
+
+
 def _letters(text):
-    """The letters of the words, and where each stands."""
-    at, spans = 0, []
-    for mention in _MENTION.finditer(text):
-        spans += [(at, mention.start()), mention.span(1)]
-        at = mention.end()
-    places = [i for start, end in (*spans, (at, len(text))) for i in range(start, end) if text[i] not in ' |']
-    return ''.join(text[i] for i in places), places
+    """The letters of the words, and where each stands. The page knows an Agent by its name, not by how it was written."""
+    at, found = 0, []
+    for mention in (*_MENTION.finditer(text), None):
+        found += [(text[i], i) for i in range(at, mention.start() if mention else len(text)) if text[i] not in ' |']
+        if mention:
+            found += [(name if (name := text[i].lower()) in _NAME else '-', i) for i in range(*mention.span(1))]
+            at = mention.end()
+    return ''.join(letter for letter, _ in found), [i for _, i in found]
+
+
+def letters(words):
+    """These words for comparing, however spaces, cells and mentions are written."""
+    return _letters(_fold(words))[0]
 
 
 def _place(text, selection):
@@ -115,6 +124,55 @@ def _place(text, selection):
         end = next((mention.end() for mention in _MENTION.finditer(text) if mention.start() < end <= mention.end()), end)
         selection = text[start:end]
     return [start, min(len(selection), 501)]
+
+
+def places(text):
+    """Where words stand in a shown text: asked with some, it tells each place in its order, (start, end). Letter by letter,
+    as ``_place``; the text is gone through once."""
+    text = _fold(text)
+    letters, at = _letters(text)
+    ends = {i: mention.end() for mention in _MENTION.finditer(text) for i in range(*mention.span(1))}
+
+    def standing(words):
+        bare, found = _letters(_fold(words))[0], []
+        first = letters.find(bare) if bare else -1
+        while first >= 0:
+            last = at[first + len(bare) - 1]
+            found.append((at[first], ends.get(last, last + 1)))
+            first = letters.find(bare, first + 1)
+        return found
+    return standing
+
+
+#: How much is told at most of what stands beside some words, to say which of several places is meant.
+_BESIDE = 15
+
+
+def which(text, start, end, nth, of):
+    """Which of several places where the same words stand in a shown text, for the partner: `` (2nd of 2, after "…")``. The
+    figure decides; what stands beside the words in their own line or row lets him check it: before them, or else after."""
+    if of < 2:
+        return ''
+    words, at, before, behind = _fold(text)[start:end], 0, '', ''
+    for line in filter(None, map(_fold, text.split('\n'))):
+        if start <= at + len(line):
+            # Up to the same words: just these must not be taken for one another.
+            before = line[:start - at].rpartition(words)[2].rstrip(' |').lstrip(',;.，、；。 |')
+            behind = line[end - at:].partition(words)[0].rstrip(' |').lstrip(',;.，、；。 |:：')
+            break
+        at += len(line) + 1
+    side, beside = ('after', before) if any(map(str.isalnum, before)) else ('before', behind)
+    if len(beside) > _BESIDE:
+        # Cut from the far end, and no word in two.
+        near = (lambda told: told[::-1]) if side == 'after' else str
+        far = near(beside)
+        cut, rest = far[:_BESIDE], far[_BESIDE]
+        if rest.isalnum() and cut[-1].isascii() and cut[-1].isalnum() and ' ' in cut:
+            cut = cut.rpartition(' ')[0]
+        beside = near(cut.rstrip() + '…')
+    n = nth + 1
+    told = f"{n}{'th' if n % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')} of {of}"
+    return f" ({told}, {side} \"{beside.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, beside)) else f' ({told})'
 
 
 def capture(conn, sid, value, *, previous=None):

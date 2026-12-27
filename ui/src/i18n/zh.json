@@ -4698,6 +4698,8 @@
     "errors": {
       "authentication_failed": "API Key 无效或无权限，请检查或更换。",
       "credential_replacement_unverified": "暂时无法验证新密钥，原密钥未改动，请稍后重试",
+      "credential_storage_keychain": "API Key 没有保存：运行 Avibe 的 Mac 没能把它存进钥匙串。请在那台 Mac 上解锁钥匙串，弹出确认窗口时点「始终允许」，然后再试一次。",
+      "credential_storage_unavailable": "API Key 没有保存：运行 Avibe 的电脑没能安全地存下它。请再试一次。",
       "source_model_tiers_managed": "这个模型的档位是自动确定的，这次改动没有保存"
     }
   },
@@ -7287,6 +7289,7 @@
     "seen": "已看到",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
+      "onWords": "{{emoji}} {{words}}",
       "more": "更多表情",
       "failed": "表情没有放上，请重试。",
       "changed": "这条消息刚改过，看过新的再点。"
@@ -10859,19 +10862,14 @@
       "loadFailed": "暂时读不到名单，稍后会再试。"
     },
     "header": {
-      "nothingNew": "没有新的事。",
-      "problemWaits_one": "{{count}} 个定时出了问题。",
-      "problemWaits_other": "{{count}} 个定时出了问题。",
       "waitingRequests_one": "{{count}} 份好友申请在等你。",
-      "waitingRequests_other": "{{count}} 份好友申请在等你。",
-      "bothParts": "{{first}}{{second}}"
+      "waitingRequests_other": "{{count}} 份好友申请在等你。"
     },
     "partner": {
       "lastTurnFailed": "上一轮出错了"
     },
     "waitsRow": {
-      "label": "定时和等待",
-      "problem": "{{count}} 个出了问题"
+      "label": "定时和等待"
     },
     "card": {
       "openConversation": "打开对话",

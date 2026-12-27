@@ -49,9 +49,6 @@ def over(session_id: str, engine: Engine, said: dict[str, str]) -> None:
     from core.inbox_events import bus
 
     try:
-        with engine.connect() as conn:
-            if not any(seen_messages.unanswered(conn, *each) for each in said.items()):
-                return  # As a rule he has his answer: no write.
         now = messages_service.canonical_message_timestamp(datetime.now(timezone.utc).isoformat())
         with engine.begin() as conn:
             reserve_write_lock(conn)

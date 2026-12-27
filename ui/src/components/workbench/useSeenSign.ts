@@ -2,7 +2,7 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
-import { chatRowKind } from '../../lib/chatRowKind';
+import { hasFace } from '../../lib/seenChats';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { HEAD_ATTRIBUTE, WORKING_ATTRIBUTE } from '../../lib/transcriptMotion';
 import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
@@ -13,8 +13,6 @@ const LEAVE_MS = 380;
 export const SEEN_EYES = '👀';
 /** What the sign stands in, on its bubble and on its way. */
 export const SEEN_PILL = 'flex h-6 min-w-6 items-center justify-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
-
-const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'agentNotice'].includes(chatRowKind(message).kind);
 
 /** The last message that went out, and the first words that came after it did. Words that stand below it but were
  *  written before it went out answer something else: the partner was still at them when it was sent. */
@@ -116,7 +114,7 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
   // What the last commit showed: the sign, the bubble it stood on, and whether the working bubble's face was there.
   const shown = useRef<{ session: string; id: string | null; sign: HTMLElement | null; bubble: HTMLElement | null; working: boolean } | null>(null);
   const answer = seen?.answer ?? null;
-  const over = seen?.over ? seen.id : null;
+  const over = seen?.over && !answer ? seen.id : null;
   const endSlide = useRef<() => void>(() => undefined);
   // The column outlives a switch to another chat; what travels in it does not.
   useLayoutEffect(() => () => endSlide.current(), [sessionId]);

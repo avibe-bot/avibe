@@ -57,6 +57,26 @@ def _create_public_page(session_id: str) -> tuple[Path, str]:
         store.close()
 
 
+def _create_limited_page(session_id: str) -> tuple[Path, str]:
+    page_dir = ensure_show_page_dir(session_id)
+    store = ShowPageStore()
+    try:
+        page = store.ensure(session_id)
+        result = store.apply_access(
+            session_id,
+            expected_revision=page.access_revision,
+            target_access_mode="limited",
+            target_share_id=page.share_id,
+            target_emails=["viewer@example.com"],
+        )
+        assert result.status == "applied"
+        updated = store.get(session_id)
+        assert updated is not None and updated.share_id
+        return page_dir, updated.share_id
+    finally:
+        store.close()
+
+
 @pytest.fixture
 async def show_browser_env(tmp_path, monkeypatch):
     configured = os.environ.get("AVIBE_SHOW_API_RUNTIME_ROOT")
@@ -89,7 +109,12 @@ async def show_browser_env(tmp_path, monkeypatch):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AVIBE_ALLOW_DEV_STATE_MIGRATION", "1")
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
+    config = _save_config(tmp_path)
+    cloud = config.remote_access.vibe_cloud
+    cloud.backend_url = "https://backend.test"
+    cloud.issuer = "https://backend.test"
+    cloud.jwks_uri = "https://backend.test/oauth/jwks.json"
+    config.save()
     ensure_sqlite_state()
 
     manager = show_runtime.ShowRuntimeManager(
@@ -101,16 +126,38 @@ async def show_browser_env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(show_runtime, "get_show_runtime_manager", lambda: manager)
 
+    last_nav_headers: dict[str, str] = {}
+
+    def _record_nav_headers(scope) -> None:
+        path = scope.get("path", "")
+        if not path.endswith(("/point", "/point/")):
+            return
+        hdrs = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", ())}
+        last_nav_headers.clear()
+        last_nav_headers.update(
+            {
+                "path": path,
+                "accept": hdrs.get("accept", ""),
+                "secFetchDest": hdrs.get("sec-fetch-dest", ""),
+                "secFetchMode": hdrs.get("sec-fetch-mode", ""),
+            }
+        )
+
     async def handle_control(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await reader.read(4096)
-            old_pid = manager._process.pid if manager._process is not None else None
-            await asyncio.to_thread(manager.stop)
-            ready = await manager.ensure()
-            new_pid = manager._process.pid if manager._process is not None else None
-            ok = bool(ready.available and new_pid is not None and new_pid != old_pid)
-            payload = json.dumps({"ok": ok}).encode("utf-8")
-            status = "200 OK" if ok else "500 Internal Server Error"
+            raw = await reader.read(4096)
+            first_line = raw.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            if " /last-nav-headers " in first_line:
+                payload = json.dumps(last_nav_headers).encode("utf-8")
+                status = "200 OK"
+            else:
+                old_pid = manager._process.pid if manager._process is not None else None
+                await asyncio.to_thread(manager.stop)
+                ready = await manager.ensure()
+                new_pid = manager._process.pid if manager._process is not None else None
+                ok = bool(ready.available and new_pid is not None and new_pid != old_pid)
+                payload = json.dumps({"ok": ok}).encode("utf-8")
+                status = "200 OK" if ok else "500 Internal Server Error"
             writer.write(
                 f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -124,25 +171,47 @@ async def show_browser_env(tmp_path, monkeypatch):
     control_server = await asyncio.start_server(handle_control, "127.0.0.1", 0)
     control_port = control_server.sockets[0].getsockname()[1]
 
-    with socket.socket() as listener:
+    async def local_app(scope, receive, send):
+        if scope["type"] == "http":
+            _record_nav_headers(scope)
+        await ui_server.app(scope, receive, send)
+
+    async def remote_app(scope, receive, send):
+        if scope["type"] == "http":
+            _record_nav_headers(scope)
+            headers = [(k, v) for k, v in scope.get("headers", ()) if k.lower() != b"host"]
+            headers.append((b"host", b"alex.avibe.bot"))
+            scope = {**scope, "scheme": "https", "client": ("203.0.113.10", 54321), "headers": headers}
+        await ui_server.app(scope, receive, send)
+
+    with socket.socket() as listener, socket.socket() as remote_listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
+        remote_listener.bind(("127.0.0.1", 0))
+        remote_port = remote_listener.getsockname()[1]
         server = uvicorn.Server(
-            uvicorn.Config(ui_server.app, host="127.0.0.1", port=port, lifespan="off", log_level="error"),
+            uvicorn.Config(local_app, host="127.0.0.1", port=port, lifespan="off", log_level="error"),
+        )
+        remote_server = uvicorn.Server(
+            uvicorn.Config(remote_app, host="127.0.0.1", port=remote_port, lifespan="off", log_level="error"),
         )
         task = None
+        remote_task = None
         try:
             ready = await manager.ensure()
             assert ready.available, ready.reason
             task = asyncio.create_task(server.serve(sockets=[listener]))
+            remote_task = asyncio.create_task(remote_server.serve(sockets=[remote_listener]))
             for _ in range(100):
-                if server.started:
+                if server.started and remote_server.started:
                     break
                 await asyncio.sleep(0.02)
-            assert server.started
+            assert server.started and remote_server.started
             yield {
                 "origin": f"http://127.0.0.1:{port}",
+                "remote_origin": f"http://127.0.0.1:{remote_port}",
                 "restart_url": f"http://127.0.0.1:{control_port}/restart-runtime",
+                "headers_url": f"http://127.0.0.1:{control_port}/last-nav-headers",
                 "node": node,
                 "playwright_env": playwright_env,
                 "tmp_path": tmp_path,
@@ -151,9 +220,12 @@ async def show_browser_env(tmp_path, monkeypatch):
             control_server.close()
             await control_server.wait_closed()
             server.should_exit = True
+            remote_server.should_exit = True
             try:
                 if task is not None:
                     await asyncio.wait_for(task, 10)
+                if remote_task is not None:
+                    await asyncio.wait_for(remote_task, 10)
             finally:
                 manager.stop()
 
@@ -456,6 +528,65 @@ def _seed_all_pages() -> dict[str, dict[str, str]]:
         encoding="utf-8",
     )
 
+    # 11. Page with its own client route opened directly with query parameters,
+    # trailing slash, reload, and fetched by the page itself with a parameter.
+    route_dir, _ = record("own_routes", "sesrte11")
+    (route_dir / "src/pages/point.tsx").write_text(
+        textwrap.dedent(
+            """\
+            import { useEffect, useState } from "react"
+            import type { PageProps } from "../router"
+
+            export default function PointPage({ query }: PageProps) {
+              const form = query.get("form") ?? ""
+              const view = query.get("view") ?? ""
+              const doFetch = query.get("doFetch") === "1"
+              const [fetchStatus, setFetchStatus] = useState("idle")
+
+              useEffect(() => {
+                if (!doFetch) return
+                let cancelled = false
+                const base = window.location.pathname.match(/^\\/(?:show|p)\\/[^/]+\\//)?.[0] ?? "./"
+                fetch(`${base}point?form=${encodeURIComponent(form || "b")}`)
+                  .then(async (res) => {
+                    const text = await res.text()
+                    if (!cancelled) {
+                      const ok = res.status === 200 && text.includes('<div id="root">')
+                      setFetchStatus(ok ? `fetched:200:${form || "b"}` : `fetched:${res.status}`)
+                    }
+                  })
+                  .catch(() => { if (!cancelled) setFetchStatus("fetched:error") })
+                return () => { cancelled = true }
+              }, [doFetch, form])
+
+              return (
+                <main>
+                  <h1 id="route-heading">Own Route Point</h1>
+                  <p id="route-form">form={form}</p>
+                  <p id="route-view">view={view}</p>
+                  <p id="route-fetch">{fetchStatus}</p>
+                </main>
+              )
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # 13. Limited-access Show Page with the same client route for Accept: */* parity checks.
+    limited_dir, limited_share_id = _create_limited_page("seslim13")
+    (limited_dir / "src/pages/point.tsx").write_text(
+        (route_dir / "src/pages/point.tsx").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    pages["limited_routes"] = {
+        "sessionId": "seslim13",
+        "shareId": limited_share_id,
+        "showPath": "/show/seslim13/",
+        "publicPath": f"/p/{limited_share_id}/",
+        "workspace": str(limited_dir),
+    }
+
     return pages
 
 
@@ -466,7 +597,9 @@ async def test_every_kind_of_show_page_opens_in_browser(show_browser_env):
         json.dumps(
             {
                 "origin": show_browser_env["origin"],
+                "remoteOrigin": show_browser_env["remote_origin"],
                 "restartUrl": show_browser_env["restart_url"],
+                "headersUrl": show_browser_env["headers_url"],
                 "pages": pages,
             },
             ensure_ascii=False,

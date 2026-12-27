@@ -18,7 +18,12 @@ import {
   sessionDraftServerState,
 } from '../sessionDrafts';
 import { joinDraft, splitDraft } from '../../draftWithQuote';
+import { getLocalSnapshotEpoch } from '../../localSnapshots';
+import { seenChats } from '../../seenChats';
+import { inFlightGetSince } from '../../inFlightGets';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
+import type { Passage } from '../../letters';
+import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
@@ -35,7 +40,6 @@ import type {
   WorkbenchSessionCreate,
   WorkbenchSessionReadResult,
   WorkbenchSessionUpdate,
-  MessageReaction,
 } from '../types';
 
 type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
@@ -512,12 +516,12 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       return res.json();
     },
     /** `null` takes his own back. Answers what stands on the message then. `revision`: the words he saw; when the message
-     *  says something else by now, nothing is put there and this fails with `message_changed`. */
-    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null): Promise<{ reactions: MessageReaction[]; reactions_count?: number }> => {
+     *  says something else by now, nothing is put there and this fails with `message_changed`. `words`: on these alone. */
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null, words: Passage | null = null): Promise<Stands> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
-      const { payloadJson } = await requestJson<{ reactions: MessageReaction[]; reactions_count?: number; code?: string }>(
+      const { payloadJson } = await requestJson<Stands & { code?: string }>(
         path,
-        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }) }) },
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }), ...(words ? { words } : {}) }) },
         `PUT ${path}`,
         { handleError: false },
       );
@@ -593,9 +597,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         });
       }
       const options = { handleError: params?.handleError };
-      return params?.cache === false
+      const epoch = getLocalSnapshotEpoch();
+      const asked = inFlightGetSince(path) ?? Date.now();
+      const answer = params?.cache === false
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
+      return answer.then((result) => {
+        seenChats.read(result?.seen_by_session, asked, epoch);
+        return result;
+      });
     },
     setSessionVisibility: async (
       sessionId: string,

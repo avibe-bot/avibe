@@ -497,7 +497,7 @@ async def test_every_message_of_a_chat_has_emojis_of_its_own(talk, here, vibe, c
         assert await vibe("send", "--react", "👍", f"{room}/{row['number']}") == f"👍 is on {room}/{row['number']}. Nobody was notified."
     clock(6)
     assert await teller() is None
-    lines = await asyncio.to_thread(_read, engine, wakes[-2:])
+    lines = await asyncio.to_thread(_read, engine, wakes[-1:])  # One input for both.
     assert [line for line in lines if line.startswith("The user put")] == [
         f'The user put 👍 on your message {first.number}: "The page is green."',
         f'The user put 🎉 on your message {second.number}: "The build is green too."']

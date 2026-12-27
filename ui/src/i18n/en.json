@@ -4698,6 +4698,8 @@
     "errors": {
       "authentication_failed": "API key invalid or lacks permission. Check or replace it.",
       "credential_replacement_unverified": "The new key could not be verified yet. Your old key is unchanged; please try again later.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
       "source_model_tiers_managed": "This model's tiers are set automatically, so the change was not saved"
     }
   },
@@ -7287,6 +7289,7 @@
     "seen": "Seen",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
+      "onWords": "{{emoji}} {{words}}",
       "more": "More emojis",
       "failed": "The emoji was not saved. Try again.",
       "changed": "This message just changed. Read it first."
@@ -10859,19 +10862,14 @@
       "loadFailed": "Cannot read the list right now; trying again soon."
     },
     "header": {
-      "nothingNew": "Nothing new.",
-      "problemWaits_one": "{{count}} timer has a problem.",
-      "problemWaits_other": "{{count}} timers have a problem.",
       "waitingRequests_one": "{{count}} friend request waiting.",
-      "waitingRequests_other": "{{count}} friend requests waiting.",
-      "bothParts": "{{first}} {{second}}"
+      "waitingRequests_other": "{{count}} friend requests waiting."
     },
     "partner": {
       "lastTurnFailed": "Last turn failed"
     },
     "waitsRow": {
-      "label": "Timers and waits",
-      "problem": "{{count}} failing"
+      "label": "Timers & waits"
     },
     "card": {
       "openConversation": "Open conversation",
@@ -11088,7 +11086,7 @@
       "quiet": {
         "rowLabel": "Junk",
         "title": "Junk",
-        "subtitle": "No partner was told about these. Kept for 30 days, then deleted.",
+        "subtitle": "No Bot was told about these. Kept for 30 days, then deleted.",
         "empty": "No letters here.",
         "filteredEmpty": "No kept letters from this sender.",
         "showAll": "Show all",
@@ -11124,7 +11122,7 @@
           "autoDeleteDate": "Do nothing: deleted automatically on {{date}}.",
           "notHandedOverYet": "Not handed over to {{partner}} yet.",
           "goneFromQuiet": "This letter is no longer in Junk.",
-          "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
+          "factsNoName": "There is no {{name}} here, so no Bot was told. Perhaps a typo.",
           "factsBlockedStranger": "Blocked by you · Address verified.",
           "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
           "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
@@ -11145,12 +11143,12 @@
       },
       "strangers": {
         "title": "Letters from strangers",
-        "subtitle": "They wake no partner; it reads them when it has time.",
+        "subtitle": "They wake no Bot; it reads them when it has time.",
         "empty": "No letters here.",
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not a friend yet",
-          "new_key": "A partner wrote to it before, but its key has changed"
+          "new_key": "A Bot wrote to it before, but its key has changed"
         },
         "facts": {
           "avibe": "Not a friend yet, so {{partner}} was not woken. It did come from the Avibe {{avibe}}; nobody vouches for who wrote it.",

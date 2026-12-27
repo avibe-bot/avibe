@@ -123,7 +123,7 @@ const renderPage = () => (
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'], now: Date.UTC(2026, 10, 6, 8, 0, 0) });
-  writeInboxFilter('all', 0);
+  writeInboxFilter('all');
   const sessions: InboxSession[] = [makeSession('bot-0', 0)];
   const unread: Record<string, number> = { 'bot-0': 1 };
   for (let i = 1; i < 150; i += 1) {

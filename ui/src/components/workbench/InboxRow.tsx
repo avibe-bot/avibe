@@ -8,11 +8,12 @@ import type { InboxSession } from '../../context/ApiContext';
 import type { Bot } from '../../lib/bots';
 import { inboxRowStale } from '../../lib/inboxPreview';
 import { formatRelativeTime } from '../../lib/relativeTime';
+import { useSeenChat } from '../../lib/seenChats';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { CONVERSATION_ROW_SURFACE_CLASS, formatRowPlace, formatRowSummary } from '../../lib/conversationRowSummary';
 import { ConversationRowBody } from './ConversationRowContent';
-import { TopicCount } from './topics/TopicCount';
+import { RowSign } from './topics/RowSign';
 import { TopicFace } from './topics/TopicFace';
 import { chatHref, useCardOpen } from './useCardOpen';
 import { useCardSwipe } from './useCardSwipe';
@@ -104,6 +105,7 @@ export const InboxRow = memo(function InboxRow({
   onMarkRead,
   t,
 }: InboxRowProps) {
+  const seen = useSeenChat(s.session_id);
   const title = bot ? botLabel : s.title?.trim() || t('workbench.untitledSession');
   // A partner's main chat reads as the partner alone (no Project). For other conversations,
   // Project follows the title inside the same truncating link so a long title pushes it out first.
@@ -154,7 +156,7 @@ export const InboxRow = memo(function InboxRow({
             {place ? <span data-inbox-place="" className="font-normal text-muted">{formatRowPlace(place)}</span> : null}
           </Link>
         )}
-        line1End={<TopicCount count={unread} quiet={quiet} />}
+        line1End={<RowSign count={unread} quiet={quiet} seen={seen} />}
         summary={
           stale ? (
             <SkeletonShimmer label={t('common.loading')} className="inline-flex w-full max-w-[10rem] align-middle">

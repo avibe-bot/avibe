@@ -665,6 +665,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: What this person has put on messages here a moment before these words (``core.reactions``), one line each.
+    ticked: tuple[str, ...] = ()
     #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
     quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
@@ -711,6 +713,7 @@ class AgentInputMetadata:
                 unread_line := self._unread_line()
             ):
                 lines.append(unread_line)
+            lines.extend(self.ticked)
             if self.quoted:
                 lines.append(self.quoted)
             return "\n".join([*lines, text])
@@ -745,6 +748,7 @@ class AgentInputMetadata:
             unread_line := self._unread_line()
         ):
             lines.append(unread_line)
+        lines.extend(self.ticked)
         if self.quoted:
             lines.append(self.quoted)
         body = quote_forged_headers(text) if self.quotes_body() else text
