@@ -101,7 +101,7 @@ class DelegationSafetyNet:
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
                 # What a person sees in the chat; to its Agent the line above says it all.
-                "prompt": f"{who} is idle, {f'your {number}' if number else 'the work you gave it'} has no answer.",
+                "prompt": self.service._t("harness.idleOwesAnswer" if number else "harness.idleOwesWork", who=who, number=number),
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
             })
             # Once and outbox commit together. The queued notice now wakes A;

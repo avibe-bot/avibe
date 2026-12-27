@@ -89,6 +89,7 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         run = conn.execute(select(
             agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.session_id,
             agent_runs.c.source_kind, agent_runs.c.source_actor, agent_runs.c.metadata_json, agent_runs.c.parent_run_id,
+            agent_runs.c.callback_terminal_turn_id,
         ).where(agent_runs.c.id == source.get("task_execution_id"))).mappings().first()
         if run is None or run["run_type"] != "agent_run" or run["session_id"] != recipient:
             continue
@@ -111,11 +112,14 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
             session_delegations.c.state.in_(("open", "notified")),
         )
         if run["source_kind"] == "callback":
-            # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile.
+            # That work did not complete is said of the Runs this notice stands for, not of a letter he wrote meanwhile. One
+            # notice stands for all of a Turn, also for those that are not linked to it yet.
             covered = agent_runs.alias("covered")
+            its_turn = exists(select(message_deliveries.c.id).where(
+                message_deliveries.c.id == covered.c.delivery_id, message_deliveries.c.turn_id == run["callback_terminal_turn_id"]))
             reverse = reverse.where(exists(select(covered.c.id).where(
                 covered.c.id == session_delegations.c.run_id,
-                or_(covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"]),
+                or_(covered.c.id == run["parent_run_id"], covered.c.callback_run_id == run["id"], its_turn),
             )))
         answered = conn.execute(reverse.values(state="answered", updated_at=at)).rowcount
         facts = _object(run["metadata_json"])
