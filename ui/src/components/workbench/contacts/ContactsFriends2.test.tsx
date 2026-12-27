@@ -932,8 +932,8 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
       view.unmount();
     };
     await says(false, '/contacts?view=requests', '1 位想给你的伙伴写信。你同意了，信才进得来。');
-    await says(true, '/contacts?view=requests', '1 位想加你为好友。你同意以后，它来信就叫醒伙伴。');
+    await says(true, '/contacts?view=requests', '1 位想加你为好友。同意后，它的来信会叫醒伙伴。');
     await says(false, '/contacts?sent=se_1', '对方同意以后，两边才能写信。');
-    await says(true, '/contacts?sent=se_1', '对方同意以后，两边来信都会叫醒伙伴。');
+    await says(true, '/contacts?sent=se_1', '对方同意后，两边的来信都会叫醒伙伴。');
   });
 });
