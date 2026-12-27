@@ -101,6 +101,104 @@ async def test_read_paths_survive_and_the_latest_tool_result_is_not_history(prot
     assert not sent(bodies[-1], _noise_png((75, 72))) and sent(bodies[-1], _noise_png((76, 72)))
 
 
+def _image_route():
+    from tests.agent_core.agent.test_compaction import ROOMY
+
+    return replace(ROOMY, endpoint=replace(ROOMY.endpoint, protocol="anthropic", source_identity="first"),
+                   capabilities=replace(ROOMY.capabilities, supports_images=True))
+
+
+async def test_413_does_not_retry_a_closing_request(media):
+    from core.agent_core.ai.registry import create_adapter
+    from tests.agent_core.agent import test_compaction as compaction
+    from tests.agent_core.fakes import input_row
+
+    store = InMemoryTranscriptStore()
+    image = await picture(media, _noise_png((80, 80)))
+    await store.consume_input(SESSION, "old", UserMessage((text("/old.png"), image)))
+    await store.append_response(SESSION, assistant(), final=True)
+    seen = []
+
+    async def closing(message):
+        return input_row("closing", "last request")
+
+    def handle(packet):
+        seen.append(json.loads(packet.content))
+        return httpx.Response(413, text="size") if len(seen) > 1 else httpx.Response(200, text=SUCCESS)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = create_adapter("anthropic", client=client, media_loader=media)
+        agent = compaction.make_agent(adapter, store=store, selection=_image_route(), closing=closing)
+        await compaction.run(agent)
+    assert agent.closed and "last request" in json.dumps(seen[1])
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_an_answered_read_batch_does_not_force_a_history_drop(media, monkeypatch, remote):
+    from core.agent_core.ai.registry import create_adapter
+    from tests.agent_core.agent import test_compaction as compaction
+
+    store = InMemoryTranscriptStore()
+    await store.consume_input(SESSION, "old", UserMessage((text("compare these"),)))
+    calls = tuple(ToolCallBlock(f"call{i}", "read", {"path": f"/p/{i}.png"}) for i in range(3))
+    await store.append_response(SESSION, assistant("", calls=calls), final=False)
+    for i, call in enumerate(calls):
+        image = await picture(media, _noise_png((80 + i, 80)))
+        await store.append_tool_result(SESSION, ToolResultMessage(call.id, "read", (text("Read image file"), image)), details={})
+    await store.append_response(SESSION, assistant("comparison"), final=True)
+    for i in range(3):
+        await store.consume_input(SESSION, f"later-{i}", UserMessage((text(f"question {i}"),)))
+        await store.append_response(SESSION, assistant(), final=True)
+    if not remote:
+        monkeypatch.setattr(wire_json, "MAX_BODY_BYTES", 56_000)
+    seen = []
+
+    def handle(packet):
+        seen.append(json.loads(packet.content))
+        if len(packet.content) > 56_000:
+            assert remote
+            return httpx.Response(413, text="size")
+        return httpx.Response(200, text=SUCCESS)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = create_adapter("anthropic", client=client, media_loader=media)
+        events = await compaction.run(compaction.make_agent(adapter, store=store, selection=_image_route()), "hello")
+    assert events[-1].reason == "completed"
+    assert [r.payload["mode"] for r in await store.load(SESSION) if r.kind == "compaction"] == []
+    assert len(seen) == (2 if remote else 1)
+    assert len(list(_pictures(seen[-1]))) == (0 if remote else 1)
+    delivered = json.dumps(seen[-1])
+    assert all(value in delivered for value in ("compare these", "comparison", "hello"))
+    assert all(call.arguments["path"] in delivered for call in calls)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_obsolete_cuts_do_not_crowd_out_new_cuts_on_cold_replay(media, monkeypatch, remote):
+    scope = (SESSION, "conversation", "first")
+    stale = [f"{i:064x}" for i in range(250)]
+    media.image_cut(scope, stale)
+    store = InMemoryTranscriptStore()
+    for i in range(9):
+        image = await picture(media, _noise_png((80 + i, 80)))
+        await store.consume_input(SESSION, f"old-{i}", UserMessage((text(f"/picture/{i}.png"), image)))
+        await store.append_response(SESSION, assistant(), final=True)
+    if not remote:
+        monkeypatch.setattr(wire_json, "MAX_BODY_BYTES", 90_000)
+
+    def refuse_large(body):
+        return "size" if size(body) > 90_000 else None
+
+    for turn in ("cut", "cold"):
+        cold = MediaSnapshots(media._engine, media._root)
+        bodies, reason = await run("anthropic", cold, store, refuse_large, status=413, turn=turn)
+        assert reason == "completed" and len(bodies) == (2 if remote and turn == "cut" else 1)
+        count = len(list(_pictures(bodies[-1])))
+        assert count == (0 if remote else 2)
+        keys = cold.image_cut(scope)
+        assert len(keys) == 9 - count and not set(keys).intersection(stale)
+
+
 @pytest.mark.parametrize("remote", [True, False])
 async def test_tool_call_does_not_turn_the_question_into_history(media, monkeypatch, remote):
     from tests.agent_core.ai.test_anthropic_deferred import CLIENT, _sse as tool_response
@@ -145,11 +243,9 @@ async def test_checkpoint_borrows_the_accepted_chat_cut_on_a_cold_load(media):
         reply = compaction.CHECKPOINT if "<context-checkpoint-request>" in json.dumps(body) else "ok"
         return httpx.Response(200, text=SUCCESS.replace('"ok"', json.dumps(reply)))
 
-    sel = replace(compaction.ROOMY, endpoint=replace(compaction.ROOMY.endpoint, protocol="anthropic",
-                  source_identity="first"), capabilities=replace(compaction.ROOMY.capabilities, supports_images=True))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         adapter = create_adapter("anthropic", client=client, media_loader=MediaSnapshots(media._engine, media._root))
-        events = await compaction.cross(compaction.make_agent(adapter, store=store, selection=sel))
+        events = await compaction.cross(compaction.make_agent(adapter, store=store, selection=_image_route()))
     assert events[-1].reason == "completed" and "<context-checkpoint-request>" in json.dumps(seen[0])
     assert not list(_pictures(seen[0]))
 

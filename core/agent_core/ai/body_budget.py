@@ -14,7 +14,7 @@ from core.agent_core.messages import AssistantMessage, ImageBlock, TextBlock, To
 
 
 def _protected(messages, inputs):
-    """Keep this Turn's question across tool calls, and the last image Read across text-only tools."""
+    """Keep this Turn's question, and the last image Read of unfinished work across text tools."""
     remaining = Counter(inputs)
     protected = set()
     found_read = False
@@ -22,7 +22,8 @@ def _protected(messages, inputs):
     for i in reversed(range(len(messages))):
         message = messages[i]
         if isinstance(message, AssistantMessage):
-            if found_read:
+            # End the Read search at an answer, not at a tool call. Still look for active inputs.
+            if found_read or (message.stop_reason == "stop" and not message.tool_calls):
                 past_read = True
         elif isinstance(message, UserMessage):
             # Match from the end: a reused token must not protect the old occurrence instead of the new one.
@@ -82,9 +83,9 @@ class BodyBudget:
             return messages
         protected = _protected(messages, self.inputs)
         prefix = hashlib.sha256(self.base.encode())
-        omitted = self._load(loader, identity)
-        if self.chat:
-            omitted = omitted | self.chat._load(loader, identity)
+        own = self._load(loader, identity)
+        omitted = own | self.chat._load(loader, identity) if self.chat else own
+        live = set()
         result = list(messages)
         for i, message in enumerate(messages[:boundary]):
             if isinstance(message, AssistantMessage) or not any(isinstance(b, ImageBlock) for b in message.content):
@@ -105,14 +106,19 @@ class BodyBudget:
                     continue
                 token = block.media_token.encode()
                 prefix.update(len(token).to_bytes(8, 'big') + token)
+                key = prefix.hexdigest()
+                if key in own:
+                    live.add(key)
                 if has_text and i not in protected:
-                    key = prefix.hexdigest()
                     if key in omitted:
                         drop.add(j)
                     else:
                         self.candidates.append((block.media_token, key))
             if drop:
                 result[i] = replace(message, content=tuple(b for j, b in enumerate(message.content) if j not in drop))
+        # Bound the next accepted write by this history, not the Session's lifetime. A shorter
+        # side projection cannot retire the chat's cuts. Keep even temporarily protected matches.
+        self.omitted = live
         return tuple(result)
 
     def measured(self, loaded):

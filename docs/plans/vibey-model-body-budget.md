@@ -16,10 +16,13 @@ not an estimate or the full history from which it selected a delta.
   step. A fold already replaces the prefix. Never edit an image on a fitting
   wire merely to reduce the upload. Keep side work separate from chat.
 - Protect every input of the active Turn through intervening tool calls, plus
-  the last image-bearing Read batch even after a later text-only tool. A side
-  request inherits chat omissions read-only; further cuts are its own. Record
-  only the hashes of omitted occurrences, not a moving ordinal. A local refusal
-  must not mark inputs sent or erase an earlier physical attempt.
+  the last image-bearing Read batch of unfinished work even after a text-only
+  tool. A completed answer ends Read protection. A side request inherits chat
+  omissions read-only; further cuts are its own. In the next accepted cut save
+  only occurrence hashes still in this history, not a lifetime list or moving
+  ordinal. There is no omission notice: a Read keeps the path in its call and
+  its ordinary result text. A local refusal must not mark inputs sent or erase
+  an earlier physical attempt. Never retry a closing-only request.
 - No new prompt, setting or transcript shape. A size refusal is not evidence
   against an image or Source. Never spend the image recovery budget, replay
   output, or send an oversize fallback.

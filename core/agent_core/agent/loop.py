@@ -1331,7 +1331,8 @@ class Agent:
                     # Local planning is not a paid refusal. The larger ordinary fit and an upstream
                     # with a smaller ceiling may each need relief even after a local cut.
                     batch = False
-                    if (isinstance(terminal, ProviderError) and terminal.kind == "overflow" and trial and trial.body
+                    if (not self.closed and isinstance(terminal, ProviderError) and terminal.kind == "overflow"
+                            and trial and trial.body
                             and (terminal.oversized_bytes or terminal.status == 413) and not terminal.silence_exhausted
                             and not streamed and (terminal.partial is None or not terminal.partial.content)):
                         stage = (bool(terminal.oversized_bytes), trial.ordinary)
