@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session
 from storage.models import agent_messages, agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
@@ -62,8 +62,11 @@ def every_session(conn: Connection) -> bool:
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
-    """The one question about speaking that still tells a partner from any other Session. It goes out with its key."""
-    return not is_bot_session_id(session_id) and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION})
+    """The one question about speaking that still tells a partner from any other Session. It goes out with its key.
+
+    The name alone does not tell: ``ses_vibey`` can be an ordinary chat of the Agent vibey. Only such names ask the catalog.
+    """
+    return not is_bot_session(conn, session_id) and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION})
 
 
 def in_web_chat(conn, session_id) -> bool:

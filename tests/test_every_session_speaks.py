@@ -56,6 +56,25 @@ async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_n
 
 
 @pytest.mark.asyncio
+async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
+    """``ses_vibey`` on the owner's Mac is an ordinary chat of the Agent vibey: no partner has that name."""
+    from tests.test_vibey_agent import _insert_session
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+        turn_speech.set_every_session(conn, False)
+        assert turn_speech.snapshot(conn, 'ses_vibey', 'vibey') == '{}' != turn_speech.snapshot(conn, 'ses_main', 'vibey')
+    for sid, speaks in (('ses_vibey', False), ('ses_main', True)):
+        send(owner, sid, 'What is left?')
+        tid = await begin(engine, wakes[-1], tid=f"turn_{sid}")
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid) is speaks
+            assert bool(room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])) is speaks
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
