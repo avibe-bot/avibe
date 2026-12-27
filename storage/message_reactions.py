@@ -38,10 +38,13 @@ def held(conn: Connection, message_id: str, who: str) -> dict:
 
 
 def write(conn: Connection, chat: str, message_id: str, who: str, entry: dict, at: str) -> None:
-    """In a transaction that holds the write lock. An entry that says nothing is dropped."""
+    """In a transaction that holds the write lock. An entry that says nothing is dropped.
+
+    One whose telling has gone out stays: while that still waits, a change of his mind takes it back unheard.
+    """
     everyone = _read(conn, message_id)
     everyone.pop(who, None)
-    if any(entry.get(key) for key in ("emoji", "heard", "owed")):
+    if any(entry.get(key) for key in ("emoji", "heard", "owed", "delivery")):
         everyone[who] = entry
     if not everyone:
         conn.execute(runtime_records.delete().where(runtime_records.c.id == _KEY + message_id))

@@ -122,6 +122,81 @@ async def test_taken_back_after_the_partner_heard_it_says_so(talk, here, clock, 
         f'The user took ✅ back from your message {said["number"]}: "The page is green."')
 
 
+@pytest.mark.parametrize("again, line", [
+    ("✅", None),
+    ("❤️", 'The user put ❤️ on your message {n}: "The page is green."'),
+])
+async def test_taking_back_that_still_waits_is_itself_taken_back_unheard(talk, here, clock, teller, again, line):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    _react(owner, here, said["id"], "✅")
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_heard"))
+    _react(owner, here, said["id"], None)
+    clock(6)
+    await teller()
+    waits, number = wakes[-1], len(wakes)
+    _react(owner, here, said["id"], again)
+    clock(6)
+    await teller()
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, waits["id"])["state"] == "retired"
+    assert [(await asyncio.to_thread(_read, engine, [each]))[-1] for each in wakes[number:]] == ([line.format(n=said["number"])] if line else [])
+    assert [each["emoji"] for each in _on(owner, here, said["id"])] == [again]
+
+
+async def test_a_turn_that_read_only_an_emoji_owes_no_answer(talk, here, clock, teller):  # noqa: F811
+    from core.message_dispatcher import turn_owes_direct_reply
+    from modules.im import MessageContext
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    _react(owner, here, said["id"], "👍")
+    clock(6)
+    await teller()
+    context = MessageContext(user_id="person", channel_id=wakes[-1]["session_id"], platform="avibe")
+    turn = await begin(engine, wakes[-1], "turn_hears")
+    assert not await turn_owes_direct_reply(context, engine, turn)
+    assert end(engine, turn)
+    _say(owner, here, "And now?", "words")
+    assert await turn_owes_direct_reply(context, engine, await begin(engine, wakes[-1], "turn_words"))
+
+
+async def test_an_ended_topic_takes_his_emoji_and_stays_ended_and_an_archived_project_takes_none(talk, clock, teller, vibe, tmp_path):  # noqa: F811
+    from storage import projects_service
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path), display_name="Tea")
+    room = owner("POST", "/api/sessions", payload={"partner": "main", "project_id": project["id"]}).get_json()["id"]
+    said = await _spoken(engine, owner, wakes, room)
+    his = next(row for row in page(owner, room)["messages"] if row["author"] == "user")
+    assert owner("DELETE", f"/api/sessions/{room}").status_code == 200
+    assert _react(owner, room, said["id"], "✅").status_code == 200
+    clock(6)
+    await teller()
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-1].startswith("The user put ✅ on your message")
+    assert owner("GET", f"/api/sessions/{room}").get_json()["status"] == "archived"
+    turn = await begin(engine, wakes[-1], "turn_after")
+    refused = await vibe("send", "--react", "👍", f"{room}/{his['number']}")
+    assert refused.startswith(f"No emoji put there: {room} was ended by the user on ") and f"`vibe topic restore {room}`" in refused
+    assert end(engine, turn)
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project["id"])
+    assert _react(owner, room, said["id"], None).status_code == 403
+    assert [each["emoji"] for each in _on(owner, room, said["id"])] == ["✅"] and _on(owner, room, his["id"]) == []
+
+
+async def test_a_request_that_names_no_emoji_takes_none_back(talk):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, PERSON)
+    _react(owner, PERSON, said["id"], "👍")
+    for payload in ({}, {"revision": 1}, ["👍"]):
+        assert owner("PUT", f"/api/sessions/{PERSON}/messages/{said['id']}/reaction", payload=payload).status_code == 400
+    assert [each["emoji"] for each in _on(owner, PERSON, said["id"])] == ["👍"]
+
+
 async def test_an_emoji_is_never_put_on_words_he_has_not_seen(talk, here, clock, teller):  # noqa: F811
     engine, owner, wakes = talk
     _say(owner, here, "How far are you?", "ask")

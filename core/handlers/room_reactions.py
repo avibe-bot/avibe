@@ -15,7 +15,8 @@ from storage import message_deliveries, messages_service, message_reactions
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.rooms import person_of, place
-from vibe.authorization import InstanceAuthorizationError
+from storage.topic_list import put_away, put_away_for
+from vibe.authorization import InstanceAuthorizationError, default_authorization_context
 
 
 def _locked(conn, bot_sid: str, ref: str, emoji: str) -> dict:
@@ -33,6 +34,9 @@ def _locked(conn, bot_sid: str, ref: str, emoji: str) -> dict:
     chat = bot_sid if address.name == handle else address.name
     if not address.answers or (chat != bot_sid and person_of(conn, chat) != bot_sid):
         return _refused("not_his")
+    if chat != bot_sid and put_away(conn, [chat]):
+        facts = put_away_for(conn, default_authorization_context(), [chat])
+        return _refused("room_archived", **(facts[0] if facts else {"address": chat}))
     turn = message_deliveries.active_turn(conn, bot_sid)
     if not turn or turn["state"] != "active":
         return _refused("not_running")
@@ -72,7 +76,8 @@ def room_reaction(args, invocation) -> dict:
         try:
             with engine.connect() as conn:
                 row = messages_service.get_message(conn, mid)
-            bus.publish("message.updated", row)
+            if row:
+                bus.publish("message.updated", row)
         except Exception:
             logging.getLogger(__name__).warning("Could not show a reaction yet", exc_info=True)
     return result

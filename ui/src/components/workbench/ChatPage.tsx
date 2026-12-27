@@ -58,7 +58,7 @@ import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
 import { sameQuote } from '../../lib/draftWithQuote';
 import { nativeHapticImpact } from '../../lib/native';
-import { afterMyTap } from '../../lib/reactions';
+import { ReactionTaps } from '../../lib/reactions';
 import { quoteToSend, sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { DraftQuote } from './MessageQuote';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
@@ -1578,6 +1578,7 @@ export const ChatPage: React.FC = () => {
   // before a render is in what that render shows unless it was dropped.
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
+  const reactionTapsRef = useRef(new ReactionTaps());
   // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
   // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
   const liveRevisionsRef = useRef(new Map<string, number>());
@@ -3002,7 +3003,8 @@ export const ChatPage: React.FC = () => {
         }
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
-        setMessages((current) => applyMessageUpdateById(current, msg));
+        const row = reactionTapsRef.current.incoming(msg);
+        setMessages((current) => applyMessageUpdateById(current, row));
         // A read that began before the row was taken away may still land with it. And a sign on a message this
         // page does not hold yet (the answer to its send is on the way) is read with it.
         if (msg.removed || (msg.seen_at && !held && !historicalWindowRef.current)) void cb.reconcile({ force: true });
@@ -4955,26 +4957,20 @@ export const ChatPage: React.FC = () => {
   const handleToggleActivityCard = useCallback(() => setActivityCardExpanded((v) => !v), []);
   const handleEnableActivity = useCallback(() => setAgentActivityVisibility(true), [setAgentActivityVisibility]);
   const handleDisableActivity = useCallback(() => setAgentActivityVisibility(false), [setAgentActivityVisibility]);
-  // The emoji stands there with the tap. A later tap on the same message is the one that counts, also when an
-  // earlier answer comes after it.
-  const reactionTapRef = useRef(new Map<string, number>());
   const reactToMessage = useCallback((message: WorkbenchMessage, emoji: string) => {
     if (!sessionId) return;
     const sid = sessionId;
-    const tap = (reactionTapRef.current.get(message.id) ?? 0) + 1;
-    reactionTapRef.current.set(message.id, tap);
-    const { mine, reactions } = afterMyTap(message, emoji);
-    const show = (next: WorkbenchMessage['reactions']) => {
-      if (sessionIdRef.current !== sid || reactionTapRef.current.get(message.id) !== tap) return;
-      setMessages((rows) => rows.map((row) => (row.id === message.id ? { ...row, reactions: next } : row)));
-    };
-    show(reactions);
     void nativeHapticImpact('light');
-    api.reactToMessage(sid, message.id, mine, revisionOf(message)).then((saved) => show(saved.reactions), (error) => {
-      show(message.reactions);
-      if (sessionIdRef.current !== sid) return;
-      if (error?.message !== 'message_changed') showToast(t('chat.react.failed'), 'error');
-      else showToast(t('chat.react.changed'));
+    reactionTapsRef.current.put(message, emoji, {
+      send: (mine) => api.reactToMessage(sid, message.id, mine, revisionOf(message)).then((saved) => saved.reactions),
+      show: (reactions) => {
+        if (sessionIdRef.current === sid) setMessages((rows) => rows.map((row) => (row.id === message.id ? { ...row, reactions } : row)));
+      },
+      failed: (error) => {
+        if (sessionIdRef.current !== sid) return;
+        if ((error as Error).message !== 'message_changed') showToast(t('chat.react.failed'), 'error');
+        else showToast(t('chat.react.changed'));
+      },
     });
   }, [api, sessionId, showToast, t]);
   const handleComposerSend = useCallback(

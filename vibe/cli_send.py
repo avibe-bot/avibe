@@ -738,8 +738,11 @@ def _react(args: argparse.Namespace) -> int:
     if payload.get("ok"):
         print(f"{payload['emoji']} is on {ref}. Nobody was notified." if payload.get("changed") else f"{payload['emoji']} is on {ref} already.")
         return 0
-    sentence = _NOT_REACTED.get(code) or _UNCHANGED.get(code) or str(payload.get("error") or code or "the request failed.")
-    return _error(f"{refused}: " + sentence.format_map({**payload, "ref": _safe(ref)}))
+    sentence = _NOT_REACTED.get(code) or _UNCHANGED.get(code)
+    if sentence is None:
+        return _error(f"{refused}: " + str(payload.get("error") or code or "the request failed."))
+    facts = {**payload, "address": name}
+    return _error(f"{refused}: " + sentence.format(ref=_safe(ref), archived=archived_fact(facts), back=way_back(facts)))
 
 
 def _change(args: argparse.Namespace) -> int:

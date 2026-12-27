@@ -15459,16 +15459,20 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person.
 
     Whoever may write in the chat may do it. It stands there at once; the partner is told a little later.
+    On a message of an ended topic too, which it does not bring back.
     """
     from core import reactions
     from core.reaction_emojis import known
     from storage import message_reactions, messages_service
     from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
     from storage.background import run_update_event_transaction
+    from storage.topic_list import put_away
     from vibe.sse_broker import broker
 
-    payload = request.json or {}
-    wished, seen = payload.get("emoji"), payload.get("revision")
+    payload = request.json
+    if not isinstance(payload, dict) or "emoji" not in payload:
+        return jsonify({"error": "emoji is required"}), 400
+    wished, seen = payload["emoji"], payload.get("revision")
     emoji = known(wished) if wished is not None else None
     if wished is not None and emoji is None:
         return _coded_error_response("unknown_emoji", "This emoji cannot be put on a message.", 400)
@@ -15485,6 +15489,8 @@ async def sessions_message_reaction(session_id: str, message_id: str):
         web_push_user_key, author_id = _web_push_user_key(), _workbench_author_id()
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
+            if archived and any(topic["project_archived"] for topic in put_away(conn, [session_id])):
+                raise PermissionError("session is archived")
             target = reactions.target(conn, session_id, message_id)
             if not target:
                 return None

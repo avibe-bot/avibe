@@ -769,7 +769,7 @@ describe('the message he quotes', () => {
     expect(mocks.withdrawUnsent).toHaveBeenCalledTimes(since === undefined ? 1 : 0);
   });
 
-  it('wears his emoji with the tap, and the last tap counts whatever answer comes last', async () => {
+  it('wears his emoji with the tap, and the last tap is the last one sent', async () => {
     vi.useFakeTimers();
     const answers: Array<[string | null, (value: Response) => void]> = [];
     serve({ react: (emoji) => new Promise((resolve) => { answers.push([emoji, resolve]); }) });
@@ -785,16 +785,23 @@ describe('the message he quotes', () => {
     await settle(700);
     tap(heart);
     expect(worn()).toEqual([heart]);
+    // The second waits for the first: side by side the instance could save them the other way round.
+    expect(answers.map(([emoji]) => emoji)).toEqual([thumb]);
+    await act(async () => {
+      answers[0][1](Response.json({ reactions: [{ emoji: thumb, by: 'user', mine: true }] }));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(worn()).toEqual([heart]);
     expect(answers.map(([emoji]) => emoji)).toEqual([thumb, heart]);
     await act(async () => {
       answers[1][1](Response.json({ reactions: [{ emoji: heart, by: 'user', mine: true }] }));
-      answers[0][1](Response.json({ reactions: [{ emoji: thumb, by: 'user', mine: true }] }));
       await vi.advanceTimersByTimeAsync(10);
     });
     expect(worn()).toEqual([heart]);
     await settle(700);
     tap(heart);
     expect(worn()).toEqual([]);
+    await settle(10);
     expect(answers[2][0]).toBeNull();
     // Refused: what stood there stands there again.
     await act(async () => {
