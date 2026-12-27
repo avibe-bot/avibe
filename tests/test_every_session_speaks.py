@@ -34,6 +34,16 @@ def rows(engine, sid):
             "SELECT id, author, type, content_text AS text, scope_id FROM messages WHERE session_id=? ORDER BY created_at, id", (sid,)).mappings()]
 
 
+def _react(engine, sid, ref):
+    """``vibe send --react 👍 REF``, as the Session ``sid``."""
+    from types import SimpleNamespace
+
+    from core.handlers.room_reactions import room_reaction
+
+    return room_reaction(SimpleNamespace(emoji='👍', ref=ref),
+                         SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
+
+
 @pytest.mark.asyncio
 async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_nobody(chat):
     engine, owner, wakes, sid = chat
@@ -58,6 +68,7 @@ async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_n
 @pytest.mark.asyncio
 async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
     """``ses_vibey`` on the owner's Mac is an ordinary chat of the Agent vibey: no partner has that name."""
+    from tests.test_room_revisions import _call
     from tests.test_vibey_agent import _insert_session
 
     engine, owner, wakes, _ = chat
@@ -72,6 +83,8 @@ async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
         with engine.connect() as conn:
             assert turn_speech.marked(conn, tid) is speaks
             assert bool(room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])) is speaks
+        if not speaks:  # Nor can it change a message or put an emoji on one.
+            assert _call(engine, 'vibey/1', 'Changed', session=sid)['code'] == 'not_partner' and _react(engine, sid, 'vibey/1')['code'] == 'no_numbers'
 
 
 @pytest.mark.asyncio
@@ -158,6 +171,67 @@ async def test_an_answer_to_its_full_id_whose_receipt_is_lost_is_sent_once(chat,
     asked.clear()
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     assert await say('ses_main') == 1 and len(asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_chat(chat, monkeypatch):
+    """The comment names no address, only the command that answers it in place. What the Session says besides goes to its chat."""
+    import asyncio
+
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_quotes_both_ways import _read
+    from vibe import cli, ui_server
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes, sid = chat
+    assert owner('POST', f'/api/show-pages/{sid}/ensure', payload={}).status_code == 200
+    pages = ShowSessionEventStore()
+    try:
+        await ui_server._run_show_event_dispatch(pages.append(sid, {'type': 'human.annotation.created', 'annotation': {
+            'intent': 'question', 'comment': 'Why this part?', 'dispatch': True,
+            'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}, reserve_dispatch=True))
+        wake = wakes.pop()
+        tid = await begin(engine, wake)
+        with engine.connect() as conn:
+            assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
+        lines = await asyncio.to_thread(_read, engine, [wake], tid)
+        assert lines[0].startswith('[Input: in Project "Work" (') and sid not in lines[0], lines[0]
+        [command] = [line.split(' --message-file')[0].split()[1:] for line in lines if ' show reply ' in line]
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+        assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
+        await step(engine, tid, 'a', address=sid, words='I changed two parts.', person=sid)
+        assert [mark['body'] for mark in pages.active_marks(sid)] == ['Because'] and end(engine, tid, text='Answered.')
+    finally:
+        pages.close()
+    said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [(row['author'], row['text']) for row in said] == [
+        ('user', 'Why this part?'), ('agent', 'Because'), ('agent', 'I changed two parts.')]
+
+
+@pytest.mark.asyncio
+async def test_there_it_changes_a_message_and_puts_an_emoji_by_its_own_id_too(chat, monkeypatch):
+    """The command line and the service take both of its names. A partner's full id stays a letter to itself."""
+    from tests.test_room_revisions import _call
+    from tests.test_vibey_agent import _insert_session
+    from vibe.cli_send import _is_own_room
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+    for sid, name, own in (('ses_vibey', 'vibey', True), ('ses_main', 'main', False)):
+        send(owner, sid, 'What is left?')
+        tid = await begin(engine, wakes[-1], tid=f'turn_{sid}')
+        with engine.connect() as conn:
+            asked = room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])
+        _, word = await step(engine, tid, 'a', address=sid if own else name, words='Two things', person=sid)
+        said = word.ref.partition('/')[2]
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        assert _is_own_room(name) and _is_own_room(sid) is own
+        assert _react(engine, sid, f'{sid}/{asked}')['changed'] is own
+        assert _call(engine, f'{sid}/{said}', 'Three things', session=sid)['changed'] is own
+        assert _call(engine, f'{name}/{said}', 'Four things', session=sid)['changed']
 
 
 @pytest.mark.asyncio
@@ -402,6 +476,129 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
         assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
 
 
+@pytest.mark.asyncio
+async def test_it_can_put_an_emoji_on_his_message(chat):
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'Good work')
+    tid = await begin(engine, wakes[-1])
+    his = rows(engine, sid)[0]['id']
+    with engine.connect() as conn:
+        number = room_numbers.number_for(conn, sid, his)
+
+    await step(engine, tid, 'a', person=sid)
+    assert _react(engine, sid, f'{sid}/{number}')['changed'] and _react(engine, sid, f'sesk8m4q2p7x/{number}')['code'] == 'not_his'
+    [message] = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [each['emoji'] for each in message['reactions']] == ['👍']
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    assert _react(engine, sid, f'{sid}/{number}')['code'] == 'no_numbers'
+
+
+@pytest.mark.parametrize('agent', [None, 'agt_first'])
+@pytest.mark.asyncio
+async def test_what_it_said_is_its_own_to_change_whatever_agent_it_has(chat, agent):
+    """Product, 2026-12-27: a message belongs to the Session that sent it. A partner's words go the same road."""
+    from tests.test_room_revisions import _call
+
+    engine, owner, wakes, sid = chat
+
+    def shown():
+        return [(row['text'], row.get('withdrawn')) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'] if row['author'] == 'agent']
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET agent_id=?, agent_name=NULL WHERE id=?', (agent, sid))
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    _, one = await step(engine, tid, 'a', address=sid, words='Two things', person=sid)
+    _, two = await step(engine, tid, 'b', address=sid, words='And a third', person=sid)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_second' WHERE id=?", (sid,))
+    # Both words since his last one, by their numbers. The chat keeps both of what each said.
+    assert _call(engine, one.ref, 'Three things', session=sid)['changed'] and _call(engine, two.ref, session=sid)['withdrawn']
+    assert shown() == [('Three things', False), ('', True)]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_revisions WHERE author_session_id=?", (sid,)).scalar() == 4
+    # Not another Session's, and not any more once he has written below it.
+    assert _call(engine, one.ref, 'Mine', session='sesk8m4q2p7x')['code'] == 'not_partner'
+    send(owner, sid, 'Three?', key='two')
+    await hear(engine, tid, wakes[-1])
+    assert _call(engine, one.ref, 'Four things', session=sid)['code'] in ('frozen', 'superseded')
+    assert shown()[0] == ('Three things', False)
+
+
+@pytest.mark.asyncio
+async def test_a_word_he_had_read_rings_again_there_and_he_hears_that_it_is_newer(chat, monkeypatch):
+    """As at a partner: read and changed is unread again, at the end, with a ring; unread and changed stays where it is."""
+    import asyncio
+
+    from core import revision_events, web_push_notifications as push
+    from tests.test_quotes_both_ways import _read
+    from tests.test_room_revisions import _call
+
+    engine, owner, wakes, sid = chat
+    waits, rang, told = [], [], []
+    monkeypatch.setattr(push, 'WEB_PUSH_NOTIFICATION_DELAY_SECONDS', 0)
+    monkeypatch.setattr(push, 'ring_again', lambda *what: waits.append(what))
+    monkeypatch.setattr(push, 'new_words', lambda *what: None)
+    monkeypatch.setattr(push, '_send_to_enabled_subscriptions', lambda payload, **_: rang.append((payload['message_id'], payload['body'])))
+    monkeypatch.setattr(revision_events, '_emit', lambda *what: told.append(what))
+
+    def shown():
+        return [row['text'] for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'] if row['author'] == 'agent']
+
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    _, one = await step(engine, tid, 'a', address=sid, words='One', person=sid)
+    assert owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).status_code == 200
+    _, two = await step(engine, tid, 'b', address=sid, words='Two', person=sid)
+    assert _call(engine, one.ref, 'One, corrected', session=sid)['unread'] and 'unread' not in _call(engine, two.ref, 'Two, corrected', session=sid)
+    assert shown() == ['One, corrected', 'Two, corrected'] and [what[1:] for what in waits] == [(sid, one.message_id)]
+    # Its Project counts one unread more.
+    scope = rows(engine, sid)[0]['scope_id']
+    assert scope and [data for name, data in told if name == 'inbox.unread.changed'] == [{'session_id': sid, 'scope_id': scope, 'delta': 1}]
+    push._ring_again(*waits[0], lambda: True)
+    assert [each for each in rang if 'corrected' in each[1]] == [(one.message_id, 'One, corrected')] and shown() == ['Two, corrected', 'One, corrected']
+    # His page showed the first one as it was before.
+    answer = owner('POST', f'/api/sessions/{sid}/messages', payload={'text': 'All right', 'metadata': {
+        'client_message_id': 'all', 'held_revisions': [{'message_id': one.message_id, 'revision': 1}]}})
+    assert answer.status_code in (200, 202)
+    lines = [line for line in await asyncio.to_thread(_read, engine, wakes[-1:]) if 'revision' in line]
+    assert len(lines) == 1 and f'revision 1 of your message {one.number} ("One"). Revision 2 is newer.' in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_only_what_it_sent_is_its_own_to_change_and_nothing_once_the_chat_is_archived(chat):
+    """A final message is shown where somebody waits for it on the command line, or by another backend: that has been read."""
+    from storage import message_revisions, messages_service
+
+    engine, owner, wakes, sid = chat
+
+    def heads():
+        with engine.connect() as conn:
+            return conn.exec_driver_sql('SELECT message_id, state FROM message_revision_heads WHERE session_id=?', (sid,)).all()
+
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    send(owner, sid, 'What is left?')
+    shows_its_final = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+        assert not turn_speech.marked(conn, shows_its_final)
+        for turn in ({'turn_id': shows_its_final}, {}):
+            row = messages_service.append(conn, session_id=sid, scope_id=rows(engine, sid)[0]['scope_id'], platform='avibe', author='agent',
+                                          source='agent', message_type='result', text='Two things', metadata=turn, content={})
+            message_revisions.pending(conn, row)
+            assert message_revisions.receipt(conn, row, final=True, committed=False, files=False, secrets=False) is None
+    assert heads() == [] and end(engine, shows_its_final)
+    send(owner, sid, 'And now?', key='two')
+    _, word = await step(engine, await begin(engine, wakes[-1], tid='turn_sends'), 'a', address=sid, words='One thing', person=sid)
+    assert heads() == [(word.message_id, 'live')]
+    with engine.begin() as conn:
+        assert message_revisions.author_session(conn, sid) == sid
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (sid,))
+        assert message_revisions.author_session(conn, sid) is None
+
+
 def test_the_internal_door(chat):
     from types import SimpleNamespace
 
@@ -421,21 +618,26 @@ def test_the_internal_door(chat):
 
 def test_its_prompt_says_how_to_speak_and_names_no_session():
     """Thousands of Sessions share this prompt and its cache; one id in it would part them."""
-    from core.speaking_texts import T03_SESSION_SECTION
+    from core.speaking_texts import speaking_section
     from core.system_prompt_injection import BotPromptInfo
     from core.system_prompt_injection import build_system_prompt_blocks
 
     def text(**facts):
         return '\n\n'.join(block.text for block in build_system_prompt_blocks(backend='vibey', folder_blocks=[], **facts))
 
-    spoken, before = text(speaks_by_send=True), text()
-    assert T03_SESSION_SECTION in spoken and '<silent>' not in spoken and '<silent>' in before
-    assert spoken.partition(T03_SESSION_SECTION)[0] == before.partition('## Silent replies')[0]
+    spoken, before, own_words = text(speaks_by_send=True), text(), speaking_section(None)
+    assert own_words in spoken and '<silent>' not in spoken and '<silent>' in before
+    assert spoken.partition(own_words)[0] == before.partition('## Silent replies')[0]
+    # Changing a message hangs on the switch of topics, so nobody reads of it where the command would refuse.
+    changing = ' `vibe send --edit sesabc1234567/50434` changes any of yours since the user last wrote; one they have read notifies again.\n`vibe send --react 👍 sesabc1234567/50433` puts'
+    assert changing in text(speaks_by_send=True, topics=True) and '--edit' not in spoken and '--react' not in spoken
+    assert text(topics=True) == before
     # A fork of a partner is that partner in every other section, and speaks in its own chat.
     partner = BotPromptInfo(**{**dict.fromkeys(BotPromptInfo.__dataclass_fields__, ''), 'handle': 'product', 'session_id': 'ses_product'})
     for where, own in (('ses_product', True), ('sesfork000001', False)):
         said = text(speaks_by_send=True, topics=True, bot=partner, context=_context(where))
-        assert ('vibe send product/' in said) is own and (T03_SESSION_SECTION in said) is not own and ('vibe topic' in said) is own
+        assert ('vibe send product/' in said) is own and (own_words in said) is not own and ('vibe topic' in said) is own
+        assert (changing in said) is not own
     # With the slip its status line comes from there, so nothing asks it to keep one by command.
     agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
     assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)

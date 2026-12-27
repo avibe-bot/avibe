@@ -20,7 +20,7 @@ def number_for(conn: Connection, room_session_id: str, message_id: str) -> int |
         WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
 
 
-def _web(row) -> bool:
+def of_web_chat(row) -> bool:
     """A message of a Web chat. A partner's has no Project, any other Session's may have one."""
     return row.get('platform', 'avibe') == 'avibe' and str(row.get('scope_id') or 'avibe::').startswith('avibe::')
 
@@ -28,7 +28,7 @@ def _web(row) -> bool:
 def record(conn: Connection, row: dict) -> None:
     """Called only after winning the Message insert or a visibility transition."""
     sid = row.get('session_id')
-    if not sid or not _web(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
+    if not sid or not of_web_chat(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
         return
     try:
         with optional_step(conn):
@@ -93,7 +93,7 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
         room = sid or row.get('session_id')
         # Find supplies the room explicitly and filters before dropping type.
         eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
-        if eligible and room and _web(row):
+        if eligible and room and of_web_chat(row):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:
         return

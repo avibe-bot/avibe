@@ -331,27 +331,7 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
 
 
 def _is_own_room_target(target_name: str, speech_call: str) -> bool:
-    if not speech_call or not target_name:
-        return False
-    from core.caller_context import caller_context_from_env
-    from storage.agent_session_rows import is_bot_session, is_partner_topic
-    from storage.db import get_cached_sqlite_engine
-    from storage.rooms import spoken_in
-
-    if is_partner_topic(target_name):
-        return True
-    caller = caller_context_from_env()
-    if caller is None or spoken_in(caller.session_id, target_name) is not None:
-        return caller is not None
-    if target_name != caller.session_id:
-        return False
-    # Its own full id, in the partners' namespace: a letter of a partner to itself, or the chat of an ordinary Session
-    # that is only called so, as the service tells them apart. Only what is said in a chat may be sent a second time.
-    try:
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return not is_bot_session(conn, target_name)
-    except Exception:
-        return False
+    return bool(speech_call and target_name and _is_own_room(target_name))
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
@@ -669,7 +649,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
 
 #: Why a message to the user stays as it is, for ``--edit`` and ``--withdraw`` alike.
 _UNCHANGED = {
-    "not_partner": "only a Bot can change what it said to the user.",
+    "not_partner": "only the Session that sent it with `vibe send` can change it.",
     "not_owner": "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.",
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
@@ -692,25 +672,29 @@ _SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "un
 
 
 def _is_own_room(name: str) -> bool:
-    from core.bots import bot_handle_for_session_id
+    """A guess before the service decides: a topic, or the chat this Session has with the user."""
     from core.caller_context import caller_context_from_env
     from storage.agent_session_rows import is_partner_topic
+    from storage.rooms import as_called, spoken_in
 
     caller = caller_context_from_env()
-    return is_partner_topic(name) or bool(caller and name == bot_handle_for_session_id(caller.session_id))
+    sid = caller.session_id if caller else None
+    if is_partner_topic(name) or spoken_in(sid, name):
+        return True
+    if not sid or name != sid:
+        return False
+    try:
+        from storage.db import get_cached_sqlite_engine
 
-
-def _is_own_session(name: str) -> bool:
-    from core.bots import bot_handle_for_session_id
-    from core.caller_context import caller_context_from_env
-
-    caller = caller_context_from_env()
-    return bool(caller and name == caller.session_id and not bot_handle_for_session_id(name))
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bool(spoken_in(sid, as_called(conn, sid, name)))
+    except Exception:
+        return False
 
 
 #: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.
 _NOT_REACTED = {
-    "not_partner": "only a Bot can put an emoji on a message of the user.",
+    "not_partner": "only the Session the user wrote it to can put an emoji on it.",
     "not_his": "{ref} is not a message of the user in a topic of yours.",
     "no_numbers": "messages of this chat have no numbers yet.",
     "eyes": "👀 says that you have seen it, and the page shows that by itself, so there is nothing to send.",
@@ -728,8 +712,6 @@ def _react(args: argparse.Namespace) -> int:
     if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen:
         return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
     own_room = _is_own_room(name)
-    if not own_room and _is_own_session(name):
-        return _error(f"{refused}: " + _NOT_REACTED["no_numbers"])
     if not number:
         return _error(f"{refused}: say which message, as in {_safe(name) or 'product'}/50433.")
     if not own_room:

@@ -627,7 +627,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("code, sentence, anew", [
-    ("not_partner", "only a Bot can change what it said to the user.", False),
+    ("not_partner", "only the Session that sent it with `vibe send` can change it.", False),
     ("not_owner", "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.", False),
     ("not_running", "it can be done only while a Turn of yours is running.", False),
     ("stopped", "this Turn was stopped.", False),
