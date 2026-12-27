@@ -131,13 +131,13 @@ async def test_a_refusal_goes_on_to_the_next_form_and_is_told_as_one(there, publ
 async def test_a_word_goes_where_its_turn_came_from_or_nowhere(there, published):  # noqa: F811
     """He writes into this chat on the page: the answer stands on the page, and not before everybody in the room."""
     tid, _ = begin(there, platform='avibe')
-    assert (await ask(there, asks(SID)))['ok'] and there.app.sent == []
+    assert (await ask(there, asks(SID)))['ok'] and [channel for channel, _, _ in there.app.routes] == [SID]  # The page, not C1.
     assert kept(there) == [('result', 'Two things', True)]
     with there.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT platform FROM messages WHERE session_id=? AND author='agent'", (SID,)).scalar() == 'avibe'
     for live in (None, SimpleNamespace(logical_turn_id='another', context=_context('telegram', SID, turn_id='another', delivery_id=''))):
         there.h.controller.session_turns.in_flight = {SID: live} if live else {}
-        assert (await ask(there, asks(SID)))['code'] == 'room_no_live_turn' and there.app.sent == [] and len(kept(there)) == 1
+        assert (await ask(there, asks(SID)))['code'] == 'room_no_live_turn' and len(there.app.sent) == 1 and len(kept(there)) == 1
 
 
 @pytest.mark.asyncio
