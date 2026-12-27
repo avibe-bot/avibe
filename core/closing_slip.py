@@ -136,7 +136,7 @@ def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, 
     raw = conn.execute(sql(
         f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
         "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
-        " OR context_seq = (SELECT max(context_seq) FROM messages WHERE session_id = :sid)) "  # The last may be cut in its first key.
+        " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
         "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
     slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
     return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)

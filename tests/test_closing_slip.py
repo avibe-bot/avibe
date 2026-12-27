@@ -304,8 +304,11 @@ async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatc
     assert told('msg_1') == told() == []
 
 
-async def test_a_slip_cut_in_its_first_key_is_told_too(engine, slip, tmp_path):  # noqa: F811
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"doi'))]], session_id=SID)
+@pytest.mark.parametrize('scripts', [
+    [[Done(assistant('{"doi'))]], [[Done(assistant('Sent.\n{"doi'))], [Done(assistant('{}'))]], [[Done(assistant('Sent.\n{"doi'))], [ProviderError('server', 'refused', False)]],
+])
+async def test_a_slip_cut_in_its_first_key_is_told_too(engine, slip, tmp_path, scripts):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', scripts, session_id=SID)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     with engine.connect() as conn:
         assert closing_slip.untold(conn, SID, None) == ['Your last slip was not read: it is not valid JSON.']

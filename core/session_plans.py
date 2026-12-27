@@ -171,8 +171,8 @@ def _answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> lis
         "SELECT a.number FROM json_each(:waiting) w CROSS JOIN agent_messages a ON a.number = w.value AND a.held_state = 'room' "
         "CROSS JOIN json_each(:ids) d CROSS JOIN message_deliveries m ON m.id = d.value AND coalesce(m.room_id, m.session_id) = a.receiver_session_id "
         # The time of an input often has whole seconds only.
-        "WHERE CASE WHEN instr(m.submitted_at, '.') THEN julianday(m.submitted_at) >= julianday(a.created_at) "
-        " ELSE strftime('%s', m.submitted_at) >= strftime('%s', a.created_at) END "
+        "WHERE CASE WHEN instr(m.submitted_at, '.') THEN rtrim(substr(m.submitted_at, 1, 26), 'Z') >= rtrim(substr(a.created_at, 1, 26), 'Z') "
+        " ELSE substr(m.submitted_at, 1, 19) >= substr(a.created_at, 1, 19) END "
         "AND coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user'"), values).scalars())
     return [plan for plan in waiting if plan["after"] in found]
 
@@ -242,12 +242,12 @@ def held_until(conn: Connection, session_id: str, now: datetime) -> datetime | N
 def put_off(conn: Connection, session_id: str, task_id: str, now: datetime | None = None) -> bool:
     """Whether a plan that is due comes later, decided in the transaction that would queue it.
 
-    It waits while the answer it wants is on its way to a Turn, which then takes it over, but not for one that has not moved
-    for a day; and it waits behind its likes.
+    It waits while the answer it wants is on its way to a Turn, which then takes it over; and it waits behind its likes. An
+    answer that has not moved for a day, however old it is, waits for a person and holds nothing. Its claim moves it.
     """
     now = now or datetime.now(timezone.utc)
     coming = conn.execute(sql(
-        "SELECT id FROM message_deliveries WHERE session_id = :sid AND state IN (SELECT value FROM json_each(:states)) AND submitted_at >= :since"),
+        "SELECT id FROM message_deliveries WHERE session_id = :sid AND state IN (SELECT value FROM json_each(:states)) AND updated_at >= :since"),
         {"sid": session_id, "since": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"), "states": json.dumps([state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"])}).scalars().all()
     if any(plan["id"] == task_id for plan in _answered(conn, session_id, coming)):
         until, clock = now + timedelta(minutes=1), None

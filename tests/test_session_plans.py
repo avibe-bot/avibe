@@ -165,7 +165,7 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
         conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-26T23:59:00Z' WHERE id = ?", (wakes[1]['id'],))
     assert answered(wakes[1]['id']) == []  # He had said that before he was asked.
     with engine.begin() as conn:
-        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00.100000Z' WHERE id = ?", (wakes[1]['id'],))
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00.399999Z' WHERE id = ?", (wakes[1]['id'],))
     assert answered(wakes[1]['id']) == []  # In the same second, where more is known.
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00Z' WHERE id = ?", (wakes[1]['id'],))
@@ -286,7 +286,7 @@ def test_the_answer_is_found_from_the_input_on(write):
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
 
 
-@pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])
+@pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])  # Days since it moved.
 def test_the_clock_waits_while_the_answer_is_on_its_way(write, state, days):
     """Else both would bring the plan: the input that is being prepared, and the Task that is due. One that is stuck stops nothing."""
     answer = _waits(write)
@@ -296,7 +296,7 @@ def test_the_clock_waits_while_the_answer_is_on_its_way(write, state, days):
         conn.exec_driver_sql('PRAGMA ignore_check_constraints=ON')
         columns = conn.exec_driver_sql('PRAGMA table_info(message_deliveries)').all()
         row = {column[1]: ('{}' if 'json' in column[1] else 0 if 'INT' in column[2].upper() else 'x') for column in columns if column[3] and column[4] is None}
-        row.update(id='dlv_answer', session_id=SID, state=state, submitted_at=f'{NOW - timedelta(days=days):%Y-%m-%dT%H:%M:%SZ}')
+        row.update(id='dlv_answer', session_id=SID, state=state, submitted_at='2026-12-01T00:00:00Z', updated_at=f'{NOW - timedelta(days=days):%Y-%m-%dT%H:%M:%SZ}')
         conn.exec_driver_sql(f"INSERT INTO message_deliveries ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
         due = plans.put_off(conn, SID, ask['id'], NOW)
     later = write.standing()['ask']
@@ -482,6 +482,41 @@ def test_his_message_never_hangs_on_a_plan(write, talk, monkeypatch, fault):  # 
     with engine.connect() as conn:
         assert message_deliveries.get_delivery(conn, wakes[0]['id'])['state'] == 'accepted' and message_deliveries.get_turn(conn, tid)['state'] == 'active'
     assert write.standing()['ask']['message'] == 'Then order it'
+
+
+def test_an_old_answer_on_its_way_and_the_clock_never_share_a_plan(write, talk):  # noqa: F811
+    """His answer lay for days until he pressed Retry. Between its preparation and its acceptance the plan is due."""
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import accept, start
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, SID, True)
+        turn_speech.set_slip(conn, True)
+    here = create(owner, 'main')
+    with engine.begin() as conn:
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-01-01T00:00:00Z')", (SID, here)).lastrowid
+    assert write(ask={'after': f'{here}/{said}', 'message': 'Then order it'}) == []
+    send(owner, here, 'Yes, the blue one')
+    answer, plan = wakes[0]['id'], write.standing()['ask']['id']
+
+    def due():
+        with engine.begin() as conn:
+            return not plans.put_off(conn, SID, plan)
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-01-02T00:00:00Z', updated_at = '2026-01-02T00:00:00Z' WHERE id = ?", (answer,))
+        lies = message_deliveries.get_delivery(conn, answer)
+    assert due()  # It lies there and waits for him: the plan comes by itself.
+    tid = start(engine, [lies])
+    with engine.connect() as conn:
+        [words] = plans.before(conn, SID, [answer])
+    assert 'Then order it' in words and not due()
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+        message = message_deliveries.get_delivery(conn, answer)['message_id']
+        assert plans.before(conn, SID, [answer], message_id=message, accepted_by=tid) == [words]
+    assert write.standing() == {}
 
 
 def test_a_brake_that_fails_lets_the_plan_come(partner_run, monkeypatch):
