@@ -8,6 +8,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 
+from tests.test_ui_session_stream import isolated_state  # noqa: F401
 from vibe.event_websocket import stream_event_response
 from vibe.ui_compat import TEST_REMOTE_ADDR_HEADER
 
@@ -206,12 +207,11 @@ def test_real_event_endpoints_require_exact_origin(monkeypatch, tmp_path, path):
         assert error.value.code == 1008
 
 
-def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, tmp_path):
+def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, isolated_state):  # noqa: F811
     from vibe import ui_server
     from vibe.sse_broker import broker
     from vibe.ui_compat import request
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     observed = []
 
     def observe():
@@ -229,7 +229,7 @@ def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, tmp_path
         assert "event: connected" in socket.receive_text()
         assert broker.subscriber_count() == before + 1
         assert "bridge.status" in socket.receive_text()
-        broker.publish("inbox.session.updated", {"rows": ["first", {"note": "\udc82\ud83d\ude00"}, "last"]})
+        broker.publish("inbox.session.updated", {"session_id": "ses_words", "rows": ["first", {"note": "\udc82\ud83d\ude00"}, "last"]})
         assert '"rows":["first",{"note":"�😀"},"last"]' in socket.receive_text()
     assert observed == [("GET", "/api/events", "cursor", None)]
     assert broker.subscriber_count() == before
