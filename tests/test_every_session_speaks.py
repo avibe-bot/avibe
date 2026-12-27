@@ -255,6 +255,15 @@ async def test_what_he_hears_of_one_answer(chat):
         assert [row['text'] for row in shown] == ['Two things.'] and messages_service.unread_counts_by_session(conn)[sid] == 1
 
 
+def test_a_run_from_no_session_is_one_whose_asker_has_no_address(tmp_path):
+    """So terminal_bench reads its final text as before: it takes the Session out of the environment, and ``cli`` is not reached."""
+    from scripts.terminal_bench import runner
+    from vibe.cli_agent import _agent_run_source_from_caller
+
+    assert _agent_run_source_from_caller(None)[:2] == ('cli', None)
+    assert 'result_text' in Path(runner.__file__).read_text(encoding='utf-8')  # What it reads; once it does not, this can go.
+
+
 @pytest.mark.asyncio
 async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
     """An empty result must not look as if nothing had been answered. Who asked has the letter; the Run names it."""
