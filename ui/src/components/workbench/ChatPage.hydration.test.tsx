@@ -3220,7 +3220,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
   });
 
-  it('goes to a quoted message, twice too, in a chat that a notification opened', async () => {
+  it.each(['once it stands there', 'in the very moment it appears'])('goes to a quoted message, twice too, in a chat that a notification opened: tapped %s', async (when) => {
     const reached: string[] = [];
     Element.prototype.scrollIntoView = function reach(this: Element) {
       reached.push(this.closest('[data-message-id]')?.getAttribute('data-message-id') ?? '');
@@ -3237,6 +3237,14 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     mocks.api.listSessionMessages.mockResolvedValue({ messages: inOrder, next_before_id: null, next_after_id: null });
     // The real address bar: the page reads it, and a notification's mark stays in it after the first jump.
     window.history.replaceState(null, '', '/chat/session-new?msg=msg-answer&from=notification');
+    // Before the page has cleared the notification's message out of the address.
+    const appears = new MutationObserver(() => {
+      const quote = screen.queryByRole('button', { name: 'Which picture?' });
+      if (!quote) return;
+      appears.disconnect();
+      fireEvent.click(quote);
+    });
+    if (when === 'in the very moment it appears') appears.observe(document.body, { childList: true, subtree: true });
     render(
       <BrowserRouter>
         <Routes>
@@ -3244,7 +3252,8 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
         </Routes>
       </BrowserRouter>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Which picture?' }));
+    const quote = await screen.findByRole('button', { name: 'Which picture?' });
+    if (when === 'once it stands there') fireEvent.click(quote);
     await screen.findByText('And the headings.');
     await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(1));
     expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', { aroundId: 'msg-asked', cache: false });
