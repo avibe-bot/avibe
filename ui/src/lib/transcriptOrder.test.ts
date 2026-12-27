@@ -366,6 +366,14 @@ describe('the place of a changed message', () => {
   it.each(roads)('is not undone by a copy from before the move: %s', (_, put) => {
     expect(ids(put([two, three, after], [before, two, three]))).toEqual(['two', 'three', 'one']);
   });
+  it('is taken from above what is loaded, but not into a window without the end, nor when it only changed its words', () => {
+    expect(ids(applyMessageUpdate([two, three], after, false))).toEqual(['two', 'three', 'one']);
+    expect(ids(applyMessageUpdate([two, three], after, true))).toEqual(['two', 'three']);
+    for (const other of [before, { ...after, withdrawn: true }, { ...after, type: 'toolcall' }, { ...after, delivered_at: '2026-12-27T01:01:30.000000Z' }]) {
+      expect(ids(applyMessageUpdate([two, three], other as WorkbenchMessage, false))).toEqual(['two', 'three']);
+    }
+    expect(applyMessageUpdate([], after, false)).toEqual([]);
+  });
   it('is no matter of a message of the person', () => {
     const his = said('his', 1, { author: 'user', type: 'user', revision: undefined, delivered_at: '2026-12-27T01:09:00.000000Z' } as Partial<WorkbenchMessage>);
     expect(ids(mergeById([two, his], [{ ...his, delivered_at: null }]))).toEqual(['two', 'his']);

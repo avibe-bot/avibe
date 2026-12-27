@@ -303,6 +303,8 @@ function drainSeenRevisionsBatches(
 
 const INLINE_MEDIA_IMAGE_RE = /!\[[^\]]*\]\((\/api\/media\/[^)\s]+)\)/g;
 const EMPTY_IMAGE_URLS: readonly string[] = [];
+/** When a row came to where it stands. */
+const placeOf = (row: WorkbenchMessage | undefined) => row?.delivered_at || row?.created_at || '';
 const messageImageUrlsCache = new WeakMap<WorkbenchMessage, readonly string[]>();
 
 function extractMessageImageUrls(m: WorkbenchMessage): readonly string[] {
@@ -4482,19 +4484,19 @@ export const ChatPage: React.FC = () => {
     const held = arrivedRef.current;
     if (!canChat || !sessionId || !conversationInFront || held?.sessionId !== sessionId) {
       arrivedRef.current = conversationInFront
-        ? { sessionId, shown: new Map(messages.map((row) => [row.id, revisionOf(row) ?? 0])), newest: messages.at(-1)?.created_at ?? '' }
+        ? { sessionId, shown: new Map(messages.map((row) => [row.id, revisionOf(row) ?? 0])), newest: placeOf(messages.at(-1)) }
         : null;
       return;
     }
     // One that says something else now is as new: it may be unread again.
     const fresh = messages.filter((row) => {
       const had = held.shown.get(row.id);
-      return had === undefined ? row.created_at > held.newest : (revisionOf(row) ?? 0) > had;
+      return had === undefined ? placeOf(row) > held.newest : (revisionOf(row) ?? 0) > had;
     });
     for (const row of messages) held.shown.set(row.id, revisionOf(row) ?? 0);
     // Only what has just come: not an older page, nor what a read fills in. Which of them would ring, the server knows.
     const unseen = fresh.filter((row) => row.author === 'agent' && !row.read_at);
-    held.newest = messages.at(-1)?.created_at ?? held.newest;
+    held.newest = placeOf(messages.at(-1)) || held.newest;
     if (unseen.length === 0 || isWindowInUse()) return;
     void api.markSessionRead(sessionId, undefined, {
       markRead: false, onScreen: unseen.slice(-20).map((row) => row.id), handleError: false,

@@ -177,6 +177,21 @@ async def test_what_is_changed_while_it_waits_to_ring_rings_with_the_last_words(
     assert clocked.rang() == [("Change 3", False), ("Change 5", True)]
 
 
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_a_second_change_that_overtakes_the_first_does_not_take_its_ring(talk, here, clocked, monkeypatch, order):  # noqa: F811
+    """Two commands run side by side: both have changed it before the first one tells of it."""
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, clocked)
+    publish, later = revision_events.publish, []
+    monkeypatch.setattr(revision_events, "publish", lambda *what, **how: later.append((what, how)))
+    assert _call(engine, _ref(first, here), "Change 1")["unread"] and "unread" not in _call(engine, _ref(first, here), "Change 2")
+    monkeypatch.setattr(revision_events, "publish", publish)
+    for n in order:
+        publish(*later[n][0], **later[n][1])
+    await asyncio.sleep(1)
+    assert clocked.rang() == [("Change 2", False)] and _texts(owner, here)[-1] == "Change 2"
+
+
 @pytest.mark.parametrize("reads", [True, False])
 async def test_one_that_stands_before_him_does_not_jump_away(talk, here, clocked, reads):  # noqa: F811
     """The chat is open and he does not touch it: the page says so, and the push waits for a sign of life."""

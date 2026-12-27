@@ -30,6 +30,14 @@ def _emit(topic, data):
         log.warning('Revision notification unavailable: %s', topic)
 
 
+def _became_unread(engine, sid, mid, still):
+    if still:
+        from core.web_push_notifications import ring_again
+
+        _emit('inbox.unread.changed', {'session_id': sid, 'scope_id': None, 'delta': 1})
+        ring_again(engine, sid, mid)
+
+
 def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consumed_unread=False, unread=False, words=False):
     """Re-read after commit; a rolled-back savepoint/deleted source must not announce a change."""
     try:
@@ -42,6 +50,8 @@ def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consume
                 return
             content = messages_service._parse_json_dict(record['content_json'])
             if revision is not None and content.get('revision') != revision:
+                # A later change tells of the words. That this one made it unread nobody else tells.
+                _became_unread(engine, sid, mid, unread and not record['read_at'])
                 return
             row = messages_service.get_message(conn, mid, session_id=sid)
             if not row or row['metadata'].get('delivery_suppressed'):
@@ -53,10 +63,7 @@ def publish(engine, sid, mid, *, revision=None, new=False, preview=True, consume
         if consumed_unread and record['read_at'] and content.get('withdrawn'):
             _emit('inbox.unread.changed', {'session_id': sid, 'scope_id': None, 'delta': -1})
         if unread and not record['read_at']:
-            from core.web_push_notifications import ring_again
-
-            _emit('inbox.unread.changed', {'session_id': sid, 'scope_id': None, 'delta': 1})
-            ring_again(engine, sid, mid)
+            _became_unread(engine, sid, mid, True)
         elif words and not record['read_at']:
             from core.web_push_notifications import new_words
 

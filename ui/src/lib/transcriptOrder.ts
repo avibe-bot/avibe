@@ -1,5 +1,5 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
-import { isContextReturnedNotice, isConversationResetNotice } from './chatMessageTypes';
+import { isContextReturnedNotice, isConversationResetNotice, isTranscriptMessage } from './chatMessageTypes';
 import {
   applyMessageUpdateById,
   mergeReadRow,
@@ -64,10 +64,15 @@ export const byCreatedThenId = (a: WorkbenchMessage, b: WorkbenchMessage): numbe
 };
 
 /**
- * A changed row, at the place it has now: a partner's message that was read and says something else goes to the end.
- * A window that does not hold the end (`endHidden`) loses it.
+ * A changed row, at the place it has now: a partner's message that was read and says something else goes to the end,
+ * also from above what is loaded. A window that does not hold the end (`endHidden`) loses it.
  */
 export const applyMessageUpdate = (current: WorkbenchMessage[], incoming: WorkbenchMessage, endHidden: boolean): WorkbenchMessage[] => {
+  if (!current.some((row) => row.id === incoming.id)) {
+    const comes = !endHidden && incoming.author === 'agent' && Boolean(incoming.delivered_at) && !incoming.removed && !incoming.withdrawn
+      && isTranscriptMessage(incoming) && current.length > 0 && byCreatedThenId(incoming, current[0]) > 0;
+    return comes ? insertMessageOrdered(current, incoming) : current;
+  }
   const next = applyMessageUpdateById(current, incoming);
   if (next === current) return current;
   const place = (rows: WorkbenchMessage[]) => rows.find((row) => row.id === incoming.id)?.delivered_at ?? null;
