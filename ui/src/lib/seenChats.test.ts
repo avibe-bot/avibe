@@ -1,0 +1,55 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { renderHook } from '@testing-library/react';
+
+import type { WorkbenchMessage } from '../context/ApiContext';
+import { seenChats, useSeenChat } from './seenChats';
+
+const at = (second: number) => `2026-12-27T08:00:${String(second).padStart(2, '0')}.000000Z`;
+const his = (second: number, over: Partial<WorkbenchMessage> = {}) => (
+  { id: 'his', session_id: 'chat', author: 'user', type: 'user', source: 'user', created_at: at(0), seen_at: at(second), content: {}, metadata: {}, ...over } as WorkbenchMessage
+);
+const its = (second: number, type = 'result') => (
+  { id: `its${second}`, session_id: 'chat', author: 'agent', type, source: 'agent', created_at: at(second), content: {}, metadata: {} } as WorkbenchMessage
+);
+const stands = (chat = 'chat') => renderHook(() => useSeenChat(chat)).result.current;
+const emoji = { reactions: [{ emoji: '👍', by: 'agent' as const }] };
+
+describe('the chats whose eyes stand', () => {
+  afterEach(() => {
+    seenChats.clear();
+    vi.useRealTimers();
+  });
+
+  it.each<[string, WorkbenchMessage[], boolean]>([
+    ['read', [his(1)], true],
+    ['sent and not read', [his(1, { seen_at: undefined })], false],
+    ['answered', [his(1), its(2)], false],
+    ['answered to an older message, while this one was on its way', [its(1), his(2)], true],
+    ['a notice about the Turn', [his(1), its(2, 'notify')], true],
+    ['its Turn over', [his(1), his(1, { seen_over: true })], false],
+    ['over, and an older copy after it', [his(1, { seen_over: true }), his(1)], false],
+    ['put back by a Stop and read anew', [his(1, { seen_over: true }), his(3)], true],
+    ['given an emoji', [his(1), his(1, emoji)], false],
+    ['given an emoji that was taken back', [his(1), his(1, emoji), his(1)], true],
+    ['answered, and an emoji taken back after that', [his(1), its(2), his(1, emoji), his(1)], false],
+  ])('%s', (_, events, standing) => {
+    for (const event of events) seenChats.hear(event);
+    expect(stands()).toBe(standing);
+    expect(stands('another')).toBe(false);
+  });
+
+  it('takes the whole map of a read, but not over what an event said after it was asked for', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    seenChats.read({ chat: at(1), other: at(1) }, 10_000);
+    expect([stands(), stands('other')]).toEqual([true, true]);
+    vi.setSystemTime(12_000);
+    seenChats.hear(its(2));
+    seenChats.read({ chat: at(1) }, 11_000); // Asked for before the answer came.
+    expect([stands(), stands('other')]).toEqual([false, false]);
+    seenChats.read({ chat: at(5) }, 13_000);
+    expect(stands()).toBe(true);
+    seenChats.read(undefined, 14_000); // An instance that does not tell.
+    expect(stands()).toBe(true);
+  });
+});

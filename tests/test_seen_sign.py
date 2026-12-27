@@ -10,7 +10,7 @@ from core import seen
 from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock, text
 from core.inbox_events import bus
-from storage import message_deliveries as store, messages_service, seen_messages
+from storage import message_deliveries as store, message_reactions, messages_service, seen_messages
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -177,7 +177,7 @@ async def test_where_nothing_came_of_it_the_eyes_are_over_when_the_turn_ends(cha
     assert not ends("ses_somebody_else")
     assert {(row["text"], row["seen_over"]) for row in ends()} == {("main", True), ("thumbs up", True)}
     assert (_signed(engine, ANA), _signed(engine, topic), _signed(engine, other)) == (["main"], ["thumbs up"], ["how far?"])
-    assert _over(engine, topic) == ["thumbs up"] and not _over(engine, other)
+    assert _over(engine, topic) == ["thumbs up"] and _over(engine, other) == ["how far?"]  # Over as well, and nothing to tell.
     assert not ends()  # Once.
 
     # His next message has the eyes again. What a Stop put back goes out anew, and has them again too.
@@ -218,8 +218,40 @@ async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, answers):
     await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
     with engine.begin() as conn:
         messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words")
+    assert bool(ends()) is not answers and _over(engine, topic) == ["topic one"]
+
+
+async def test_the_lists_are_told_where_the_eyes_stand_and_nobody_more_than_may_read(chats, ends, management_http):  # noqa: F811
+    """The same as an open chat shows, one map beside the unread counts."""
+    engine, topic = chats  # noqa: F811
+    answered, liked, unread = open_topic(ANA), open_topic(ANA), open_topic(ANA)
+    with engine.begin() as conn:
+        rows = [wait_here(conn, chat, words) for chat, words in (
+            (ANA, "main"), (topic, "waits"), (answered, "how far?"), (liked, "thanks"), (unread, "not sent yet"))]
+    turn = await begin(engine, rows[0])
+    for row in rows[1:]:
+        await hear(engine, turn, row)
+    now = messages_service.canonical_message_timestamp(datetime.now(timezone.utc).isoformat())
+    for row in rows[:4]:
+        await seen.inputs_went_out(engine, ANA, [row["id"]], now)
+    await step(engine, turn, "answers", address=answered, words="Half way")
+    with engine.begin() as conn:
+        message_reactions.write(conn, liked, seen_messages._held(conn, liked)["message_id"], message_reactions.AGENT, {"emoji": "👍", "at": now}, now)
+
+    def told(**reader):
+        with engine.connect() as conn:
+            return messages_service.seen_by_session(conn, topics=True, **reader)
+
+    assert told() == {ANA: now, topic: now} == management_http()("GET", "/api/inbox").get_json()["seen_by_session"]
+    assert told(hidden_session_ids=[ANA]) == {topic: now}
+    assert told(scope_ids=[]) == {topic: now}  # Who reads the topics alone.
+    with engine.connect() as conn:
+        assert messages_service.seen_by_session(conn, topics=False, scope_ids=[]) == {}
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (topic,))
+    assert told() == {ANA: now}
     ends()
-    assert _over(engine, topic) == ([] if answers else ["topic one"])
+    assert told() == {}
 
 
 async def test_after_a_crash_nothing_is_known_and_the_eyes_stay(chats, ends):
@@ -248,7 +280,7 @@ def test_reading_and_moving_the_pointer_use_keys(chats):
             # A message that is gone by now gets no sign, and leaves none behind.
             assert not seen_messages.went_out(conn, ANA, "msg_a", AT)
             seen_messages._hold(conn, ANA, {"message_id": "msg_b", "at": AT}, AT)
-            assert seen_messages.over(conn, ANA, "msg_b", AT)
+            assert seen_messages.standing(conn) == {ANA: AT} and seen_messages.over(conn, ANA, "msg_b", AT)
             seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
     finally:
         event.remove(engine, "before_cursor_execute", note)

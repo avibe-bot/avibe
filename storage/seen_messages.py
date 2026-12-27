@@ -1,15 +1,15 @@
 """Seen: the last message of a chat that went out to the model.
 
 One pointer per chat, which only moves forward. It says nothing more: not that an Agent works on the message, not
-that it will answer. A backend that cannot tell the moment for certain sets none. Once the Turn is over and nothing
-came of it in the chat, the pointer is ``over``: he need not wait for more, and the eyes go.
+that it will answer. A backend that cannot tell the moment for certain sets none. Once the Turn is over, so is the
+pointer: where nothing came of the message he need not wait for more, and the eyes go.
 """
 from __future__ import annotations
 
 from collections.abc import Sequence
 import json
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from storage.models import message_deliveries, messages, runtime_records
@@ -57,25 +57,37 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
     return True
 
 
-def unanswered(conn: Connection, chat: str, message_id: str) -> dict | None:
-    """The pointer, where it stands on this message and the partner has said nothing in the chat since."""
+def over(conn: Connection, chat: str, message_id: str, now: str) -> bool:
+    """The Turn that took this message in has ended, and the pointer says so. Whether nothing came of it."""
+    pointer = _held(conn, chat)
+    if not pointer or pointer["message_id"] != message_id or pointer.get("over"):
+        return False
+    _hold(conn, chat, {**pointer, "over": True}, now)
+    return not _answered(conn, chat, pointer["at"])
+
+
+def standing(conn: Connection) -> dict[str, str]:
+    """The chats whose eyes stand now, and since when: read, and neither answered nor given an emoji, by a Turn that still
+    runs. The same as the page finds in an open chat. Few pointers are open at a time, so few are looked into."""
+    from storage.message_reactions import AGENT, held
+
+    r = runtime_records.c
+    opened = conn.execute(select(r.record_key, r.payload_json).where(
+        r.record_type == "seen", func.json_extract(r.payload_json, "$.over").is_(None))).all()
+    pointers = [(chat, json.loads(raw)) for chat, raw in opened]
+    return {chat: pointer["at"] for chat, pointer in pointers
+            if not held(conn, pointer["message_id"], AGENT).get("emoji") and not _answered(conn, chat, pointer["at"])}
+
+
+def _answered(conn: Connection, chat: str, at: str) -> bool:
+    """Whether the partner has said something in the chat since."""
     from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 
     # A notice about the Turn is written as the Agent's too. It is no answer, and the page does not take it for one.
     words = [each for each in TRANSCRIPT_TYPES if spec_for(each)["render"] in ("agent", "muted")]
-    pointer = _held(conn, chat)
-    if not pointer or pointer["message_id"] != message_id or pointer.get("over"):
-        return None
     m = messages.c
-    said = select(m.id).where(m.session_id == chat, m.created_at >= pointer["at"], m.author == "agent", m.type.in_(words))
-    return pointer if conn.scalar(said.limit(1)) is None else None
-
-
-def over(conn: Connection, chat: str, message_id: str, now: str) -> bool:
-    """The Turn that took this message in has ended, and nothing came of it."""
-    if pointer := unanswered(conn, chat, message_id):
-        _hold(conn, chat, {**pointer, "over": True}, now)
-    return bool(pointer)
+    said = select(m.id).where(m.session_id == chat, m.created_at >= at, m.author == "agent", m.type.in_(words))
+    return conn.scalar(said.limit(1)) is not None
 
 
 def _held(conn: Connection, chat: str) -> dict | None:
@@ -93,7 +105,7 @@ def _hold(conn: Connection, chat: str, pointer: dict, at: str) -> None:
 
 
 def attach(conn: Connection, rows: list[dict]) -> None:
-    """``seen_at`` on the message its chat points at, and ``seen_over`` once nothing came of it. For rows the reader may already see."""
+    """``seen_at`` on the message its chat points at, and ``seen_over`` once that Turn has ended. For rows the reader may already see."""
     chats = {_KEY + row["session_id"] for row in rows if row.get("session_id") and row.get("author") == "user"}
     if not chats:
         return
