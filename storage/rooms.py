@@ -77,6 +77,19 @@ def address_of(session_id: str) -> str:
     return session_id.removeprefix(BOT_SESSION_ID_PREFIX) if is_bot_session_id(session_id) else session_id
 
 
+def spoken_in(session_id: str | None, address: str) -> str | None:
+    """WHO MAY SPEAK WHERE: a Session speaks to a person only in its own topic, a partner also in its further ones.
+
+    The room an address of this Session names, or None: then it names somebody else, whom words reach as a letter.
+    Whose a further topic is, ``person_of`` tells.
+    """
+    if not session_id:
+        return None
+    if address == address_of(session_id):
+        return session_id
+    return address if is_bot_session_id(session_id) and is_partner_topic(address) else None
+
+
 def open_topic(conn: Connection, person: str | None, topic: object) -> str | None:
     """A topic of this partner that stands in the list: its own, neither it nor its Project put away, topics on."""
     from storage import project_access_service, topic_list_setting

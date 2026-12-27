@@ -382,7 +382,7 @@ def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
     return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
 
 
-def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str, topics: bool, slip: bool) -> RenderedPromptBlock:
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool) -> RenderedPromptBlock:
     from core.speaking_texts import speaking_section
 
     updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip), block.text, count=1)
@@ -422,6 +422,10 @@ def build_system_prompt_blocks(
 
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
+    # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
+    here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
+    speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
+    topics = topics and speaks_as is not None
     skills = None
     if skill_candidates is not None:
         from core.managed_skills import select_skills
@@ -458,8 +462,8 @@ def build_system_prompt_blocks(
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     capabilities_block = render_prompt_block("base-capabilities-body")
-    if speaks_by_send and bot is not None:
-        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle, topics, slip)
+    if speaks_by_send:
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, speaks_as, topics, slip)
     blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
@@ -478,7 +482,7 @@ def build_system_prompt_blocks(
                 enabled_agents_rows=agent_rows,
                 own_work="" if bot is not None else _OWN_WORK,
             )
-            if slip and bot is not None:
+            if slip:
                 block = _without_own_status(block)
             blocks.append(_with_topic_mentions(block) if topics else block)
         if bot is not None and projects is not None:

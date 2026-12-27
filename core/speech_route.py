@@ -77,16 +77,16 @@ def _whose(engine, topic) -> str | None:
 
 def send_room(controller, request) -> dict | None:
     """Return None only for ordinary Agent Run admission. No room failure falls through."""
-    from core.bots import bot_handle_for_session_id
     from core.caller_context import caller_context_from_env
     from core.send_address import AddressError, room_address
+    from storage import rooms
     from storage.agent_session_rows import is_partner_topic
     from storage.db import get_cached_sqlite_engine
 
     args = request.arguments
     caller = caller_context_from_env(request.caller_env)
     sid = caller.session_id if caller else None
-    handle = bot_handle_for_session_id(sid)
+    handle = rooms.address_of(sid) if sid else None
     raw = args['address']
     name, _, suffix = raw.strip().partition('/')
     token = args.get('speech_call')
@@ -96,8 +96,8 @@ def send_room(controller, request) -> dict | None:
     engine = get_cached_sqlite_engine()
     if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
-    if not handle or not (name == handle or is_partner_topic(name)):
-        return None
+    if not rooms.spoken_in(sid, name):
+        return None  # Another Session, or nobody: a letter.
     if not token:
         with engine.connect() as conn:
             return _denial(conn, sid, handle)

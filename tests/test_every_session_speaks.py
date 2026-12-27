@@ -1,0 +1,452 @@
+"""A Session that is no partner speaks with ``vibe send`` too, in its own chat, by its own id.
+
+Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
+key holds these Sessions back; with it off nothing about them is different.
+"""
+from pathlib import Path
+
+import pytest
+
+from storage import message_deliveries as store, projects_service, room_numbers, rooms, topic_list_setting, turn_speech
+from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_bot_prompts import _ROSTER, _context
+from tests.two_rooms import begin, hear, step
+
+
+@pytest.fixture
+def chat(talk, tmp_path):  # noqa: F811
+    """An ordinary Session of a Project, and the switch that lets it speak."""
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path), 'Work')
+    made = owner('POST', '/api/sessions', payload={'agent_backend': 'vibey', 'project_id': project['id']})
+    assert made.status_code in (200, 201), made.text
+    sid = made.get_json()['id']
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+    return engine, owner, wakes, sid
+
+
+def rows(engine, sid):
+    with engine.connect() as conn:
+        return [dict(row) for row in conn.exec_driver_sql(
+            "SELECT id, author, type, content_text AS text, scope_id FROM messages WHERE session_id=? ORDER BY created_at, id", (sid,)).mappings()]
+
+
+@pytest.mark.asyncio
+async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_nobody(chat):
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[0])
+    with engine.connect() as conn:
+        assert turn_speech.marked(conn, tid)
+        asked = room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])
+    assert asked
+    _, word = await step(engine, tid, 'a', address=sid, words='Two things.\n\n---\n[Go on] | [Stop]', number=asked, person=sid)
+    assert word.ref == f'{sid}/{word.number}' and word.answers == asked
+    assert end(engine, tid, text='Answered.')
+    said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [(row['author'], row['text']) for row in said] == [('user', 'What is left?'), ('agent', 'Two things.')]
+    assert said[1]['type'] == 'result' and said[1]['number'] == word.number and said[1]['content']['quick_replies'] == ['Go on', 'Stop']
+    # It stands in its Project like every message of this chat, and is unread there.
+    question, answer = (next(row for row in rows(engine, sid) if row['text'] == text) for text in ('What is left?', 'Two things.'))
+    assert answer['scope_id'] == question['scope_id'] and answer['scope_id'].startswith('avibe::project::')
+    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
+    from core.speech import RoomRefused
+
+    engine, owner, wakes, sid = chat
+    topic = create(owner, 'main')
+    assert rooms.spoken_in(sid, sid) == sid and rooms.spoken_in('ses_main', 'main') == 'ses_main'
+    assert rooms.spoken_in('ses_main', topic) == topic
+    for other in ('main', topic, 'sesk8m4q2p7x', 'ses_main'):
+        assert rooms.spoken_in(sid, other) is None
+    assert rooms.spoken_in('ses_main', sid) is None and rooms.spoken_in(None, sid) is None
+    send(owner, sid, 'Say it elsewhere')
+    tid = await begin(engine, wakes[0])
+    for n, other in enumerate(('main', topic)):
+        with pytest.raises(RoomRefused, match='room_not_found'):
+            await step(engine, tid, f'x{n}', address=other, words='Not mine to say', person=sid)
+    assert 'Not mine to say' not in str(rows(engine, 'ses_main') + rows(engine, topic))
+
+
+@pytest.mark.asyncio
+async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
+    engine, owner, wakes, sid = chat
+
+    async def turn(name):
+        send(owner, sid, name, key=name)
+        delivery = wakes[-1]
+        tid = await begin(engine, delivery, f'turn_{name}')
+        with engine.connect() as conn:
+            message_id = store.get_delivery(conn, delivery['id'])['message_id']
+            return tid, message_id, turn_speech.first_input(conn, message_id)
+
+    def switch(on):
+        with engine.begin() as conn:
+            turn_speech.set_every_session(conn, on)
+
+    switch(False)
+    tid, _, told = await turn('before')
+    with engine.begin() as conn:
+        assert not told and not turn_speech.marked(conn, tid)
+        from storage import messages_service
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
+    assert end(engine, tid)
+    switch(True)
+    tid, _, told = await turn('first')
+    assert told
+    # Who joins the same Turn does not hear it again.
+    send(owner, sid, 'joins', key='joins')
+    await hear(engine, tid, wakes[-1])
+    with engine.connect() as conn:
+        assert not turn_speech.first_input(conn, store.get_delivery(conn, wakes[-1]['id'])['message_id'])
+    assert end(engine, tid)
+    tid, _, told = await turn('second')
+    assert not told and end(engine, tid)
+    # Nobody hears it twice, also not when the key was off in between.
+    switch(False)
+    tid, _, told = await turn('off')
+    assert not told and end(engine, tid)
+    switch(True)
+    tid, _, told = await turn('on')
+    assert not told and end(engine, tid)
+
+
+@pytest.mark.parametrize('how', ['refused', 'stopped'])
+@pytest.mark.asyncio
+async def test_a_turn_that_never_began_does_not_take_the_news_along(chat, how):
+    from storage import messages_service
+
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
+    send(owner, sid, 'One', key='one')
+    lost = start(engine, [wakes[-1]], 'turn_lost')
+    with engine.begin() as conn:
+        assert turn_speech.marked(conn, lost)
+        store.terminalize_turn(conn, lost, outcome='not_written' if how == 'refused' else 'canceled', settled_by='test', evidence_kind='test', evidence={})
+    for key, told in (('two', True), ('three', False)):
+        send(owner, sid, key, key=key)
+        tid = await begin(engine, wakes[-1], f'turn_{key}')
+        with engine.connect() as conn:
+            assert turn_speech.first_input(conn, store.get_delivery(conn, wakes[-1]['id'])['message_id']) is told
+        assert end(engine, tid)
+
+
+@pytest.mark.asyncio
+async def test_a_fork_is_told_what_its_source_was_not(chat):
+    import json
+
+    from storage import messages_service
+
+    engine, owner, wakes, sid = chat
+
+    def fork(name, source, upto):
+        """``upto``: the last place in the memory of its source that it took along."""
+        with engine.begin() as conn:
+            row = dict(conn.exec_driver_sql('SELECT * FROM agent_sessions WHERE id=?', (sid,)).mappings().one())
+            row.update(id=name, session_anchor=name, native_session_id=name,
+                       metadata_json=json.dumps({'fork_source_session_id': source, 'fork_source_context_seq': upto}))
+            conn.exec_driver_sql(f"INSERT INTO agent_sessions ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+        return name
+
+    def pending(session):
+        with engine.connect() as conn:
+            return json.loads(turn_speech.snapshot(conn, session, 'vibey')).get('pending')
+
+    assert pending(sid) is None  # A new chat has nothing to unlearn, nor has its fork.
+    new = fork('sesfork0', sid, 0)
+    assert pending(new) is None
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent', context_seq=1)
+    assert pending(new) is None  # It left before that.
+    early = fork('sesfork1', sid, 1)
+    assert pending(early) and pending(fork('sesfork2', early, 1))
+    send(owner, sid, 'Now by send')
+    tid = await begin(engine, wakes[-1])
+    with engine.connect() as conn:
+        heard = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text='Now by send'", (sid,)).scalar()
+    # What the source heard counts for a fork only where the fork took it along: one that left while that Turn still ran
+    # did not, whenever it was made.
+    assert pending(early) and pending(fork('sesfork3', sid, heard - 1))
+    late = fork('sesfork4', sid, heard)
+    assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
+    assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
+    # A word that was sent is no final message that was shown.
+    await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
+    assert pending(new) is None
+
+
+@pytest.mark.asyncio
+async def test_a_word_stands_under_the_agent_that_said_it(chat, monkeypatch):
+    """The Agent of a chat can be changed while a Turn runs: what that Turn still says is not the new one's."""
+    from functools import partialmethod
+
+    from tests import two_rooms
+
+    # The loop writes under the Agent it was asked with.
+    monkeypatch.setattr(two_rooms.SQLiteTranscriptStore, 'append_response', partialmethod(two_rooms.SQLiteTranscriptStore.append_response, agent_name='first'))
+    engine, owner, wakes, sid = chat
+    agents = [{'id': f'agt_{name}', 'name': name, 'normalized_name': name, 'backend': 'vibey', 'enabled': 1, 'source': 'test', 'metadata_json': '{}',
+               'created_at': 'n', 'updated_at': 'n'} for name in ('first', 'second')]
+    with engine.begin() as conn:
+        for agent in agents:
+            conn.exec_driver_sql(f"INSERT INTO agents ({','.join(agent)}) VALUES ({','.join('?' * len(agent))})", tuple(agent.values()))
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_first', agent_name='first' WHERE id=?", (sid,))
+    send(owner, sid, 'Who are you?')
+    tid = await begin(engine, wakes[-1])
+
+    async def says(name, words):
+        await step(engine, tid, name, address=sid, words=words, person=sid)
+        with engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT json_extract(metadata_json,'$.author_agent_id') FROM messages WHERE session_id=? AND content_text=?", (sid, words)).scalar()
+
+    assert await says('a', 'One') == 'agt_first'
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_id='agt_second', agent_name='second' WHERE id=?", (sid,))
+    assert await says('b', 'Two') == 'agt_first'
+
+
+@pytest.mark.parametrize('held', ['key', 'topics', 'chat app', 'backend'])
+def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        if held == 'key':
+            turn_speech.set_every_session(conn, False)
+        elif held == 'topics':
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        elif held == 'chat app':
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
+        assert turn_speech.snapshot(conn, sid, 'codex' if held == 'backend' else 'vibey') == '{}'
+    if held in ('key', 'topics'):
+        send(owner, sid, 'As before')
+        tid = start(engine, wakes)
+        with engine.connect() as conn:
+            assert not turn_speech.marked(conn, tid)
+            assert conn.exec_driver_sql("SELECT count(*) FROM agent_messages WHERE receiver_session_id=?", (sid,)).scalar() == 0
+
+
+@pytest.mark.parametrize('off', ['every', 'topics'])
+@pytest.mark.asyncio
+async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now(chat, off):
+    """Its final message is shown to nobody any more, so what it sends must not be refused."""
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?', key='one')
+    tid = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        if off == 'every':
+            turn_speech.set_every_session(conn, False)
+        else:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        assert not turn_speech.every_session(conn) and turn_speech.marked(conn, tid)
+    _, word = await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
+    assert word.number and word.ref == f'{sid}/{word.number}'
+    assert end(engine, tid, text='Answered.')
+    send(owner, sid, 'And now?', key='two')
+    after = await begin(engine, wakes[-1], 'turn_after')
+    assert [(row['author'], row['text']) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']] == [
+        ('user', 'What is left?'), ('agent', 'Two things.'), ('user', 'And now?')]
+    with engine.connect() as conn:  # The next one is a Turn as before, and what is said there has no number.
+        assert not turn_speech.marked(conn, after)
+        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
+
+
+def test_the_internal_door(chat):
+    from types import SimpleNamespace
+
+    from vibe import cli
+
+    engine = chat[0]
+
+    def door(*words):
+        args = cli.build_parser().parse_args(['bot', 'speaking', '+every', *words])
+        answer = cli._bot_speaking_operation(args, SimpleNamespace(caller_env={}, stores=SimpleNamespace(session_engine=engine)))
+        return answer['enabled'], answer['changed']
+
+    assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door('on') == (True, True)
+    with engine.connect() as conn:
+        assert turn_speech.every_session(conn) and not turn_speech.slip_enabled(conn)
+
+
+def test_its_prompt_says_how_to_speak_and_names_no_session():
+    """Thousands of Sessions share this prompt and its cache; one id in it would part them."""
+    from core.speaking_texts import T03_SESSION_SECTION
+    from core.system_prompt_injection import BotPromptInfo
+    from core.system_prompt_injection import build_system_prompt_blocks
+
+    def text(**facts):
+        return '\n\n'.join(block.text for block in build_system_prompt_blocks(backend='vibey', folder_blocks=[], **facts))
+
+    spoken, before = text(speaks_by_send=True), text()
+    assert T03_SESSION_SECTION in spoken and '<silent>' not in spoken and '<silent>' in before
+    assert spoken.partition(T03_SESSION_SECTION)[0] == before.partition('## Silent replies')[0]
+    # A fork of a partner is that partner in every other section, and speaks in its own chat.
+    partner = BotPromptInfo(**{**dict.fromkeys(BotPromptInfo.__dataclass_fields__, ''), 'handle': 'product', 'session_id': 'ses_product'})
+    for where, own in (('ses_product', True), ('sesfork000001', False)):
+        said = text(speaks_by_send=True, topics=True, bot=partner, context=_context(where))
+        assert ('vibe send product/' in said) is own and (T03_SESSION_SECTION in said) is not own and ('vibe topic' in said) is own
+    # With the slip its status line comes from there, so nothing asks it to keep one by command.
+    agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
+    assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)
+    assert '"after": "sesabc1234567/50434"' in text(**agents, slip=True) and '{' + 'handle' not in text(**agents, slip=True)
+
+
+@pytest.mark.parametrize('asked,reached', [
+    (dict(source_kind='agent', source_actor='sesk8m4q2p7x'), True), (dict(source_kind='scheduler'), True), (dict(source_kind='watch'), True), (dict(source_kind='callback', source_actor='sesk8m4q2p7x'), True),
+    (dict(source_kind='cli'), False), (dict(source_kind='agent'), False), (dict(source_kind='hook'), False), (dict(source_kind=None), False),
+    (dict(source_kind='scheduler', post_to='channel'), False), (dict(source_kind='watch', deliver_key='slack::channel::C1'), False),
+])
+@pytest.mark.asyncio
+async def test_only_where_everybody_who_waits_can_be_reached(chat, asked, reached):
+    """A script on the command line reads the final message and has no address. Its Turn answers as today, and it joins none that shows none."""
+    engine, owner, wakes, sid = chat
+
+    def run(delivery):
+        row = dict(id=f'run_{delivery}', run_type='agent_run', status='queued', session_id=sid, delivery_id=delivery, created_at='n', updated_at='n', metadata_json='{}', **asked)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"INSERT INTO agent_runs ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+
+    send(owner, sid, 'His word', key='his')
+    tid = await begin(engine, wakes[-1])
+    send(owner, sid, 'Beside it', key='beside')
+    run(wakes[-1]['id'])
+    with engine.connect() as conn:
+        assert turn_speech.marked(conn, tid) and turn_speech.may_join(conn, tid, [wakes[-1]['id']]) is reached
+        assert turn_speech.may_join(conn, 'no such turn', [wakes[-1]['id']])
+    assert end(engine, tid)
+    # Together with a word of his the Turn is the script's too.
+    send(owner, sid, 'And one more', key='more')
+    second = start(engine, wakes[-2:], 'turn_second')
+    with engine.connect() as conn:
+        assert turn_speech.marked(conn, second) is reached
+
+
+@pytest.mark.asyncio
+async def test_who_is_near_does_not_speak_in_its_chat(chat, tmp_path):
+    """A Session of another Project, a fork of this one, and a command it left behind when its Turn had ended."""
+    from core.speech import RoomRefused
+
+    engine, owner, wakes, sid = chat
+    (tmp_path / 'other').mkdir()
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path / 'other'), 'Other')
+    neighbour = owner('POST', '/api/sessions', payload={'agent_backend': 'vibey', 'project_id': project['id']}).get_json()['id']
+    for other in (neighbour, 'sesafork0001'):
+        assert rooms.spoken_in(other, sid) is None and rooms.spoken_in(sid, other) is None and rooms.spoken_in(other, other) == other
+    send(owner, neighbour, 'Tell the other one', key='near')
+    turn = await begin(engine, wakes[-1], 'turn_near')
+    with pytest.raises(RoomRefused, match='room_not_found'):
+        await step(engine, turn, 'x', address=sid, words='From next door', person=neighbour)
+    send(owner, sid, 'Start it and tell me', key='own')
+    turn = await begin(engine, wakes[-1], 'turn_own')
+    await step(engine, turn, 'a', address=sid, words='Started', person=sid)
+    assert end(engine, turn)
+    with pytest.raises(RoomRefused, match='room_no_live_turn'):
+        await step(engine, turn, 'late', address=sid, words='It is done', person=sid)
+    assert [row['text'] for row in rows(engine, sid) if row['author'] == 'agent' and row['text']] == ['Started']
+
+
+@pytest.mark.asyncio
+async def test_what_he_hears_of_one_answer(chat):
+    """One unread for one answer, whatever the final message says."""
+    from storage import messages_service
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?')
+    turn = await begin(engine, wakes[-1])
+    await step(engine, turn, 'a', address=sid, words='Two things.', person=sid)
+    assert end(engine, turn, text='Two things are left, as I said.')
+    with engine.connect() as conn:
+        shown = [row for row in rows(engine, sid) if row['author'] == 'agent' and row['type'] in messages_service.TRANSCRIPT_TYPES]
+        assert [row['text'] for row in shown] == ['Two things.'] and messages_service.unread_counts_by_session(conn)[sid] == 1
+
+
+def test_a_run_from_no_session_is_one_whose_asker_has_no_address(tmp_path):
+    """So terminal_bench reads its final text as before: it takes the Session out of the environment, and ``cli`` is not reached."""
+    from scripts.terminal_bench import runner
+    from vibe.cli_agent import _agent_run_source_from_caller
+
+    assert _agent_run_source_from_caller(None)[:2] == ('cli', None)
+    assert 'result_text' in Path(runner.__file__).read_text(encoding='utf-8')  # What it reads; once it does not, this can go.
+
+
+@pytest.mark.asyncio
+async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
+    """An empty result must not look as if nothing had been answered. Who asked has the letter; the Run names it."""
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe import cli
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'Do it', key='one')
+    tid = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        for number, (receiver, turn) in enumerate((('sesk8m4q2p7x', tid), ('sesother12345', tid), ('sesk8m4q2p7x', 'another')), 501):
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
+                                 "VALUES (?, ?, ?, 'now', 0, 'n', ?)", (number, sid, receiver, turn))
+    run = dict(id='run_1', run_type='agent_run', status='succeeded', session_id=sid, source_kind='agent', source_actor='sesk8m4q2p7x',
+               delivery_id=wakes[-1]['id'], metadata={'turn_id': tid}, result_text='')
+    assert end(engine, tid)
+    store_ = SQLiteBackgroundTaskStore(Path(engine.url.database))
+    try:
+        shown = cli._cli_run_result_payload(store_, run)
+        assert shown['answered_with'] == [f'{sid}/501'] and 'vibe send' in shown['note'] and 'result_text' not in shown
+        assert 'note' not in cli._cli_run_result_payload(store_, {**run, 'status': 'failed', 'error': 'x'})
+        assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
+    finally:
+        store_.close()
+
+
+@pytest.mark.parametrize('every', [False, True])
+@pytest.mark.asyncio
+async def test_who_asked_is_told_and_who_may_read_reads(chat, management_http, every):  # noqa: F811
+    """A Member asks in a chat of a Project, a viewer watches: both roads of the answer reach the same people."""
+    from core.message_mirror import persist_agent_message
+    from core.web_push_notifications import _metadata_user_keys, _web_push_owner_metadata_for_message
+
+    engine, owner, wakes, sid = chat
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, every)
+    send(owner, sid, 'The owner asks first', key='first')
+    first = await begin(engine, wakes[-1], 'turn_first')
+    end(engine, first)
+    member, viewer = management_http('member'), management_http('viewer')
+    send(member, sid, 'What is left?', key='member')
+    turn = await begin(engine, wakes[-1])
+    if every:
+        await step(engine, turn, 'a', address=sid, words='Two things.', person=sid)
+    else:
+        persist_agent_message(_context_of(engine, sid, turn), 'result', 'Two things.', native_message_id=turn)
+    end(engine, turn, text='Two things.')
+    answer, = [row for row in rows(engine, sid) if row['author'] == 'agent' and row['text']]
+    with engine.connect() as conn:
+        room, told = _web_push_owner_metadata_for_message(conn, answer['id'])
+    assert room == sid and _metadata_user_keys(told) == _metadata_user_keys(_metadata(engine, wakes[-1]['id'])) != []
+    for reader in (owner, member, viewer):
+        said = reader('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+        assert [row['text'] for row in said] == ['The owner asks first', 'What is left?', 'Two things.']
+        assert [row['text'] for row in said if row['type'] == 'result'] == ['Two things.']
+    # Watching is no asking: what a viewer says is refused as before, on either road.
+    assert viewer('POST', f'/api/sessions/{sid}/messages', payload={'text': 'Me too'}).status_code == 403
+
+
+def _metadata(engine, message_id):
+    import json
+
+    with engine.connect() as conn:
+        return json.loads(conn.exec_driver_sql('SELECT metadata_json FROM messages WHERE id=?', (message_id,)).scalar())
+
+
+def _context_of(engine, sid, turn):
+    from modules.im import MessageContext
+
+    with engine.connect() as conn:
+        scope = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (sid,)).scalar()
+    project = scope.rpartition('::')[2]
+    return MessageContext(user_id='local', channel_id=project, platform='avibe', platform_specific={
+        'agent_session_id': sid, 'workbench_session_id': sid, 'turn_token': turn})

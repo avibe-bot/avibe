@@ -4094,9 +4094,7 @@ class SessionTurnManager:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
             target_sid = receiver_session_id or str(leader["session_id"])
-            from storage.agent_session_rows import is_bot_session_id
-
-            if leader_turn_id and is_bot_session_id(target_sid):
+            if leader_turn_id:
                 try:
                     from storage import turn_speech
 

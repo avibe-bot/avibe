@@ -1536,7 +1536,7 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
     note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
-    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"  # "+every": all Sessions that are no partner.
     print(f"{handle}: {what} is {state}{word}{note}.")
     return 0
 
@@ -4699,7 +4699,26 @@ def _cli_run_result_payload(
     payload = _run_payload(safe_run, brief=brief)
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
+    if privacy is TurnResultPrivacy.QUIET and not brief:
+        # Without a word an empty result looks as if nothing had been answered.
+        payload["note"] = "This Session answers with vibe send. Its Runs have no result."
+        if letters := _letters_of_run(store, run):
+            payload["answered_with"] = letters
     return payload
+
+
+def _letters_of_run(store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict) -> list[str]:
+    """The letters the Turn of this Run wrote to the Session that had started it, by their addresses."""
+    from core.send_address import sender_address
+
+    metadata, asker = run.get("metadata"), run.get("source_actor")
+    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not turn_id or not asker or run.get("source_kind") != "agent":
+        return []
+    with (getattr(store, "sqlite_backend", None) or store).engine.connect() as conn:
+        numbers = conn.exec_driver_sql(
+            "SELECT number FROM agent_messages WHERE sender_turn_id = ? AND receiver_session_id = ? ORDER BY number", (turn_id, asker)).scalars().all()
+        return [f"{sender_address(conn, str(run['session_id']))}/{number}" for number in numbers]
 
 
 def _filter_cli_run_output_ledger(
@@ -19708,13 +19727,17 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
-    if args.handle == '+slip':
-        # Internal, for all partners at once: the final message is a slip for the system (``core.closing_slip``).
+    if args.handle in ('+slip', '+every'):
+        # Internal, for all at once: the final message is a slip for the system (``core.closing_slip``), and every Session
+        # speaks as the partners do.
+        read, write = ((turn_speech.slip_enabled, turn_speech.set_slip) if args.handle == '+slip'
+                       else (turn_speech.every_session, turn_speech.set_every_session))
         with invocation.stores.session_engine.begin() as conn:
-            old = enabled = turn_speech.slip_enabled(conn)
+            old = enabled = read(conn)
             if args.value is not None:
                 sessions.reserve_write_lock(conn)
-                turn_speech.set_slip(conn, enabled := args.value == 'on')
+                write(conn, args.value == 'on')
+                enabled = read(conn)
         return dict(ok=True, enabled=enabled, changed=enabled != old, running=False)
     sid = bot_session_id(args.handle)
     with invocation.stores.session_engine.begin() as conn:
