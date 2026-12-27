@@ -1,18 +1,26 @@
 // One letter as it was written: who, to whom, when, what is known about it, and the text.
+// Its head reads as a row of the list reads (the writer's face, writer → reader, the time), with the writer's
+// address once under the name; what is known about the sender is one line under it, gold when it is a warning;
+// what can be done about the letter stands under that, before the words; then the words, framed as theirs.
 // Security: subject (optional, no subject is normal) and body are plain text inside a framed
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Paperclip } from 'lucide-react';
+import { ArrowRight, Paperclip, ShieldCheck, TriangleAlert } from 'lucide-react';
 
 import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
 import { formatBytes } from '@/lib/formatBytes';
 import { cn } from '@/lib/utils';
 
-import { sanitizeDisplayText } from './friendsModel';
+import { monogramInitial, sanitizeDisplayText } from './friendsModel';
 
 export interface LetterPaperProps {
   /** The writer's address. */
   address: string;
+  /** What the reader calls the writer, when that is more than the address. A stranger's name is its own claim. */
+  name?: string | null;
+  /** The writer's face: a partner's avatar for a letter of ours. Without it, the writer's initial. */
+  face?: ReactNode;
   onOpenAddress?: () => void;
   time?: string | null;
   /** Whom it was written to, as the reader calls them. */
@@ -28,9 +36,11 @@ export interface LetterPaperProps {
   more: number;
   moreLabel?: string;
   onOpenMore?: () => void;
+  /** What can be done about this letter: one place, under its head, on every page. */
+  actions?: ReactNode;
 }
 
-export function LetterPaper({ address, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore }: LetterPaperProps) {
+export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
   const { t } = useTranslation();
   const cleanSubject = sanitizeDisplayText(subject).trim();
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
@@ -64,41 +74,59 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
       ? t('contacts.mailFriends.paper.missingMore', { files: named, count: attachments.moreMissing })
       : named;
 
+  const called = name && name.trim() && name.trim() !== address ? name.trim() : null;
+  const writer = called ? (
+    <bdi>{called}</bdi>
+  ) : (
+    <bdi className="break-all font-mono">{address}</bdi>
+  );
+  const FactsIcon = warning ? TriangleAlert : ShieldCheck;
+
   return (
     <>
-      <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          {onOpenAddress ? (
-            <button
-              type="button"
-              onClick={onOpenAddress}
-              className="min-w-0 break-all text-left font-mono text-base font-semibold text-foreground md:text-sm underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {address}
-            </button>
-          ) : (
-            <span className="min-w-0 break-all font-mono text-base font-semibold text-foreground md:text-sm">{address}</span>
-          )}
-          {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
+      <div className="flex items-start gap-3">
+        {face ?? (
+          <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted">
+            {monogramInitial(called ?? address)}
+          </span>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 text-base font-semibold leading-snug text-foreground">
+              {onOpenAddress ? (
+                <button
+                  type="button"
+                  onClick={onOpenAddress}
+                  className="text-left underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {writer}
+                </button>
+              ) : (
+                writer
+              )}
+              <span className="font-normal text-muted">
+                <ArrowRight aria-label={t('contacts.mail.to')} className="mx-1.5 inline size-3.5 align-baseline" />
+                <bdi>{to}</bdi>
+              </span>
+            </span>
+            {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
+          </div>
+          {called ? <bdi className="break-all font-mono text-xs text-muted">{address}</bdi> : null}
         </div>
-        <span className="text-sm text-muted md:text-xs">{t('contacts.mailFriends.quiet.letter.writtenTo', { partner: to })}</span>
       </div>
 
-      <p
-        className={cn(
-          'rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed',
-          warning ? 'text-gold-ink' : 'text-muted',
-        )}
-      >
-        {facts}
+      <p data-letter-facts="" className={cn('flex items-start gap-2 text-xs leading-relaxed', warning ? 'text-gold-ink' : 'text-muted')}>
+        <FactsIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+        <span>{facts}</span>
       </p>
+
+      {actions ?? null}
 
       <article
         data-quiet-letter-frame=""
         aria-label={authorLabel}
         className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0"
       >
-        <span className="text-xs text-muted">{authorLabel}</span>
         {cleanSubject ? (
           <h3 className="break-words text-base font-semibold leading-snug text-foreground">
             <bdi>{cleanSubject}</bdi>

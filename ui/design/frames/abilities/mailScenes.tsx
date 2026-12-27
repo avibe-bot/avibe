@@ -1,9 +1,6 @@
 // Scenes for `mail.design.tsx`: 「邮件」, the list of letters behind 通讯录, on made-up letters that look like a
 // working week: friends' Avibes beside ordinary mail, what our partners sent, a stranger, a code mail, an advert.
-import type { ReactNode } from 'react';
-import { useTranslation } from 'react-i18next';
-
-import { LetterPaper } from '@/components/workbench/contacts/LetterPaper';
+import { ExchangedLetterView } from '@/components/workbench/contacts/ExchangedLetterView';
 import { LettersListView, type LetterRow, type LettersListViewProps, type LettersTab } from '@/components/workbench/contacts/LettersListView';
 import type { BotAvatar } from '@/lib/bots';
 
@@ -110,33 +107,32 @@ function useList(which: MailCase, open: boolean): { props: LettersListViewProps;
   };
 }
 
-/** The open letter as the page shows it today, on the same made-up letter the row stands for. */
-function Opened({ row }: { row: LetterRow }) {
-  const { t } = useTranslation();
-  const other = row.who.name ?? row.who.address;
-  const paper: ReactNode = (
-    <LetterPaper
-      address={row.mine ? `${row.partner.bot}@my-avibe` : row.who.address}
-      time="3 小时前"
-      to={row.mine ? other : row.partner.name}
-      facts={row.who.kind === 'person' ? t('contacts.mailFriends.exchanged.fromOutside', { domain: row.who.address.split('@').pop() ?? '' }) : t('contacts.mailFriends.exchanged.fromFriend')}
-      subject={row.title}
-      text={`${row.first}\n\n另外两处小改动我也标出来了，都在批注里。你看完以后回我一句就行，不用逐条答。`}
-      attachments={row.files > 0 ? { files: [{ name: '服务协议-修订稿-v3.docx', size: 482_113 }, { name: '批注对照表.pdf', size: 1_204_877 }], missing: [], moreMissing: 0, cut: false } : undefined}
-      more={0}
+const AVATARS: Record<string, BotAvatar> = { main: MAIN.avatar, pm: PM.avatar, cso: CSO.avatar };
+const NAMES: Record<string, string> = { main: MAIN.name, pm: PM.name, cso: CSO.name };
+
+/** The open letter: the shipped view, reading the letter the frame's fixtures answer with (`mail.design.tsx`). */
+function Opened({ phone }: { phone: boolean }) {
+  return (
+    <ExchangedLetterView
+      friendId="frd_chen"
+      bot="pm"
+      now={DESIGN_NOW}
+      resolveBotName={(handle) => NAMES[handle] ?? ''}
+      resolveBotAvatar={(handle) => AVATARS[handle] ?? null}
+      backLabel="邮件"
+      onBack={phone ? noop : undefined}
     />
   );
-  return <div className="flex w-full flex-col gap-4">{paper}</div>;
 }
 
 /** 「邮件」 on a phone: the list, or the letter that was opened from it. */
 export function MailPhoneScene({ which, open = false }: { which: MailCase; open?: boolean }) {
   const { props, opened } = useList(which, open);
-  return <LettersListView {...props} detail={opened ? <Opened row={opened} /> : null} />;
+  return <LettersListView {...props} detail={opened ? <Opened phone /> : null} />;
 }
 
 /** 「邮件」 in the window: the list on the left and the open letter on the right. */
 export function MailDeskScene({ which, open = true }: { which: MailCase; open?: boolean }) {
   const { props, opened } = useList(which, open);
-  return <DesktopScreen page={<LettersListView {...props} detail={opened ? <Opened row={opened} /> : null} />} />;
+  return <DesktopScreen page={<LettersListView {...props} detail={opened ? <Opened phone={false} /> : null} />} />;
 }

@@ -4,9 +4,9 @@
 // Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`),
 // preserves loaded content on a failed retry, and re-reads the letter after `changed` or no answer
 // on 「交给」 to report truthfully whether it is still waiting or already gone.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft } from 'lucide-react';
+import { Ban, ChevronLeft, Forward, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { LETTERS_POST_DEADLINE_MS } from '@/components/workbench/letters/lettersWire';
@@ -363,12 +363,124 @@ export function QuietLetterView({
     }
   };
 
+  // What can be done about this letter stands in one place, under its head. The act he comes for is a plain
+  // button; the rare one (拉黑) is a quiet one at the row's end. What each does is said under the row.
+  const fate = <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>;
+  let actions: ReactNode = null;
+  let foot: ReactNode = fate;
+  if (box === 'strangers' && (outside?.known || letter.address === NO_SENDER)) {
+    // Somebody he knows, somebody posing as him, or nobody: neither to be added nor to be blocked from here.
+    foot = (
+      <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
+        {outside?.known ? <p>{t('contacts.mailFriends.strangers.askElsewhere')}</p> : null}
+        <p>{autoDeleteLine}</p>
+      </div>
+    );
+  } else if (box === 'strangers') {
+    actions = (
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {outside ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className={CARD_BUTTON}
+              disabled={!onAddPerson || blocking}
+              onClick={() => void decide('add', onAddPerson && (() => onAddPerson(letter.address)))}
+            >
+              <UserPlus aria-hidden="true" />
+              {t('contacts.mailFriends.strangers.addOutside')}
+            </Button>
+          ) : (
+            <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={!onAddFriend} onClick={() => onAddFriend?.(letter.address)}>
+              <UserPlus aria-hidden="true" />
+              {t('contacts.mailFriends.strangers.add')}
+            </Button>
+          )}
+          {mayBlock ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className={cn('ml-auto text-muted', CARD_BUTTON)}
+              disabled={!onBlockStranger || blocking}
+              onClick={() => void decide('block', onBlockStranger && (() => onBlockStranger(letter.id)))}
+            >
+              <Ban aria-hidden="true" />
+              {t('contacts.mailFriends.strangers.block')}
+            </Button>
+          ) : null}
+        </div>
+        {actionError ? (
+          <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
+        ) : null}
+        <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
+          {outside && !onAddPerson ? null : (
+            <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
+          )}
+          {mayBlock ? <p>{t('contacts.mailFriends.strangers.blockHint')}</p> : null}
+        </div>
+      </div>
+    );
+  } else if (isHandedOver) {
+    foot = null;
+    actions = (
+      <div
+        role="status"
+        className="flex flex-col gap-2.5 rounded-xl border border-mint/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
+      >
+        <p>{t('contacts.mailFriends.quiet.letter.handedOver', { partner: partnerLabel })}</p>
+        {onOpenQuietBox ? (
+          <Button type="button" variant="secondary" size="xs" className="self-start" onClick={onOpenQuietBox}>
+            {t('contacts.mailFriends.quiet.letter.backToQuiet')}
+          </Button>
+        ) : null}
+      </div>
+    );
+  } else if (onHandOver && letter.to.bot) {
+    foot = isLetterGone ? null : fate;
+    actions = (
+      <div className="flex flex-col gap-2">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          className={cn('self-start', CARD_BUTTON)}
+          disabled={isHandingOver || partnerRemoved || isLetterGone}
+          onClick={() => void handleHandOver()}
+        >
+          <Forward aria-hidden="true" />
+          {isHandingOver
+            ? t('contacts.mailFriends.quiet.letter.handingOver')
+            : t(
+                isJudgedJunk(letter.reason)
+                  ? 'contacts.mailFriends.quiet.letter.notJunkHandOver'
+                  : 'contacts.mailFriends.quiet.letter.handOver',
+                { partner: partnerLabel },
+              )}
+        </Button>
+        {partnerRemoved ? (
+          <p role="status" className="px-1 text-xs leading-relaxed text-muted">
+            {t('contacts.mailFriends.quiet.letter.noPartner', { partner: partnerLabel })}
+          </p>
+        ) : null}
+        {actionError ? (
+          <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+            {actionError}
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="flex w-full flex-col gap-4">
       {backButton}
 
       <LetterPaper
         address={letter.address}
+        name={senderName}
         onOpenAddress={onOpenSender ? () => onOpenSender(letter.address) : undefined}
         time={rel}
         to={partnerLabel}
@@ -379,105 +491,10 @@ export function QuietLetterView({
         attachments={outside}
         more={letter.more}
         onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
+        actions={actions}
       />
 
-      {box === 'strangers' && (outside?.known || letter.address === NO_SENDER) ? (
-        // Somebody he knows, somebody posing as him, or nobody: neither to be added nor to be blocked from here.
-        <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
-          {outside?.known ? <p>{t('contacts.mailFriends.strangers.askElsewhere')}</p> : null}
-          <p>{autoDeleteLine}</p>
-        </div>
-      ) : box === 'strangers' ? (
-        <div className="flex flex-col gap-2 pt-1">
-          <div className={cn('grid gap-2', mayBlock && 'grid-cols-2')}>
-            {outside ? (
-              <Button
-                type="button"
-                variant="secondary"
-                className={CARD_BUTTON}
-                disabled={!onAddPerson || blocking}
-                onClick={() => void decide('add', onAddPerson && (() => onAddPerson(letter.address)))}
-              >
-                {t('contacts.mailFriends.strangers.addOutside')}
-              </Button>
-            ) : (
-              <Button type="button" variant="secondary" className={CARD_BUTTON} disabled={!onAddFriend} onClick={() => onAddFriend?.(letter.address)}>
-                {t('contacts.mailFriends.strangers.add')}
-              </Button>
-            )}
-            {mayBlock ? (
-              <Button
-                type="button"
-                variant="secondary"
-                className={CARD_BUTTON}
-                disabled={!onBlockStranger || blocking}
-                onClick={() => void decide('block', onBlockStranger && (() => onBlockStranger(letter.id)))}
-              >
-                {t('contacts.mailFriends.strangers.block')}
-              </Button>
-            ) : null}
-          </div>
-          {actionError ? (
-            <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
-          ) : null}
-          <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
-            {outside && !onAddPerson ? null : (
-              <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
-            )}
-            {mayBlock ? <p>{t('contacts.mailFriends.strangers.blockHint')}</p> : null}
-            <p>{autoDeleteLine}</p>
-          </div>
-        </div>
-      ) : isHandedOver ? (
-        <div
-          role="status"
-          className="flex flex-col gap-2.5 rounded-xl border border-mint/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
-        >
-          <p>{t('contacts.mailFriends.quiet.letter.handedOver', { partner: partnerLabel })}</p>
-          {onOpenQuietBox ? (
-            <Button type="button" variant="secondary" size="xs" className="self-start" onClick={onOpenQuietBox}>
-              {t('contacts.mailFriends.quiet.letter.backToQuiet')}
-            </Button>
-          ) : null}
-        </div>
-      ) : onHandOver && letter.to.bot ? (
-        <div className="flex flex-col gap-2 pt-1">
-          <Button
-            type="button"
-            variant="secondary"
-            className={cn('w-full', CARD_BUTTON)}
-            disabled={isHandingOver || partnerRemoved || isLetterGone}
-            onClick={() => void handleHandOver()}
-          >
-            {isHandingOver
-              ? t('contacts.mailFriends.quiet.letter.handingOver')
-              : t(
-                  isJudgedJunk(letter.reason)
-                    ? 'contacts.mailFriends.quiet.letter.notJunkHandOver'
-                    : 'contacts.mailFriends.quiet.letter.handOver',
-                  { partner: partnerLabel },
-                )}
-          </Button>
-
-          {partnerRemoved ? (
-            <p role="status" className="px-1 text-xs leading-relaxed text-muted">
-              {t('contacts.mailFriends.quiet.letter.noPartner', { partner: partnerLabel })}
-            </p>
-          ) : null}
-
-          {actionError ? (
-            <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
-              {actionError}
-            </p>
-          ) : null}
-
-          {!isLetterGone ? (
-            <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>
-          ) : null}
-        </div>
-      ) : (
-        <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>
-      )}
+      {foot}
     </div>
   );
 }

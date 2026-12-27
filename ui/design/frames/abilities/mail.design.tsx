@@ -1,6 +1,7 @@
 // 「邮件」: the one list of letters behind 通讯录, and a letter opened from it (ui/design: abilities/mail/*).
 // The shipped `LettersListView` on made-up letters: every case a row and the list can be in, phone and window.
 import { frames, type FrameSpec } from '../../frame';
+import { DESIGN_NOW } from '../../shell/clock';
 import { bot, type WorkbenchFixtures } from '../../shell/fixtures';
 import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
@@ -12,8 +13,34 @@ const shellBots = [
   bot('pm', '产品经理', '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 }),
   bot('cso', '首席安全官', '依赖与权限的安全审计', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
 ];
+/** What `/api/mail/friends/read` answers for the letter the frames open: ordinary mail with two files, to a partner. */
+const openedLetter = {
+  '/api/mail/friends/read?id=frd_chen&bot=pm': {
+    id: 'ltr_3',
+    mine: false,
+    partner: { bot: 'pm', name: '产品经理' },
+    friend: { address: 'chen@hengxin-law.example', name: '陈律师' },
+    address: 'chen@hengxin-law.example',
+    at: new Date(DESIGN_NOW - 3 * 60 * 60_000).toISOString(),
+    state: null,
+    reason: null,
+    uncertain: false,
+    subject: '服务协议修订稿（第三版）',
+    text: '附件是修订稿和批注对照表，第 4.2 条的责任上限按上次电话里说的改了。\n\n另外两处小改动我也标出来了，都在批注里。你看完以后回我一句就行，不用逐条答。',
+    older: null,
+    more: 0,
+    proof: 'domain',
+    cut: false,
+    files: [
+      { name: '服务协议-修订稿-v3.docx', size: 482_113 },
+      { name: '批注对照表.pdf', size: 1_204_877 },
+    ],
+    missing: [],
+    more_missing: 0,
+  },
+};
 const fixtures: WorkbenchFixtures = workbenchFixtures(
-  { ...(teamFixtures.api as Record<string, unknown>), '/api/config': { ...settingsConfig, language: undefined } },
+  { ...(teamFixtures.api as Record<string, unknown>), '/api/config': { ...settingsConfig, language: undefined }, ...openedLetter },
   { ...teamFixtures, bots: shellBots, botStatus: {}, unreadBySession: {}, inboxSessions: [] },
 );
 const ROUTE = '/contacts';
