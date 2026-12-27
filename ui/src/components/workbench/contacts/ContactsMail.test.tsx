@@ -360,7 +360,9 @@ describe('addresses of 「邮件」', () => {
 
   it.each([
     ['?view=quiet', '/contacts?view=mail&tab=junk'],
-    ['?view=quiet&sender=b1', '/contacts?view=mail&tab=junk&friend=b1'],
+    ['?view=quiet&sender=0f8e-b1', '/contacts?view=mail&tab=junk&friend=0f8e-b1'],
+    ['?view=quiet&sender=01MAWRYT', '/contacts?view=mail&tab=junk&like=01MAWRYT'],
+    ['?view=strangers&sender=01MAWRYT', '/contacts?view=mail&tab=strangers&like=01MAWRYT'],
     ['?view=strangers', '/contacts?view=mail&tab=strangers'],
     ['?letter=L&sender=b1', '/contacts?view=mail&tab=junk&letter=L'],
     ['?stranger=L&sender=L&fromOlder=1', '/contacts?view=mail&tab=strangers&stranger=L'],
