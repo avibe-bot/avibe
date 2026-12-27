@@ -256,17 +256,26 @@ def check_lookup(req, label):
     index, = [i for i, m in enumerate(messages) if m['role'] == 'user' and isinstance(m['content'], list)
               and any(b.get('tool_use_id') == 'read_pair' for b in m['content'])]
     block = messages[index]['content'][-1]
-    assert block['type'] == 'tool_result' and block['cache_control']['type'] == 'ephemeral'
+    assert block['type'] == 'tool_result'
+    # Cache writes and lookups need not mark the very same block. Verify the
+    # original write, the replay prefix and the next marked lookup independently.
+    blocks = [block]
+    for message in messages[index+1:]:
+        content = message['content']
+        blocks.extend(content if isinstance(content, list) else [{}])
+    points = [n for n, item in enumerate(blocks) if item.get('cache_control', {}).get('type') == 'ephemeral']
+    log('Read and later markers', label, len(blocks), points)
     assert len(list(images(messages[:index+1]))) == 2
     parts = [req['model'], req['tools'], req['system'], messages[:index+1]]
     fingerprints = [digest(json.dumps(unmarked(part), ensure_ascii=False, separators=(',', ':'),
                                       sort_keys=True).encode()) for part in parts]
     if label == 'pair':
+        assert points == [0]
         lab.lookup = fingerprints
     else:
         matched = [a == b for a, b in zip(lab.lookup, fingerprints)]
         log('cacheable prefix model tools system messages', matched)
-        assert all(matched)
+        lab.prefix_ok = all(matched) and bool(points) and points[0] < 20
 
 
 class Model(BaseHTTPRequestHandler):
@@ -477,6 +486,7 @@ def walk():
         original(2)
     with service(new, 'cold'):
         assert send(a, 'replay')[-1][1] == pair
+        check(lab.prefix_ok, 'cold-prefix')
         original(0)
         assert send(b, 'cold')[-1][1] == pics
         reread = send(b, 'again', read=2)
