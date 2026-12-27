@@ -103,6 +103,11 @@ describe('what a message answers', () => {
     expect(page.quoting()).toEqual(['right below']);
   });
 
+  it('shows a name where the words mention somebody', () => {
+    open([his('one', 1), its('below', 2, 'one', { answers: undefined, text: 'Ask @<bot:main> first', shown: 'Ask @Vibey first' })]);
+    expect(document.querySelector('[data-message-quote]')?.textContent).toBe('Ask @Vibey first');
+  });
+
   it('shows none for an answer directly below its question, though a hidden row lies between the two', () => {
     const hidden = row('task', 2, { author: 'harness', type: 'harness', source: 'harness' });
     const rows = [his('one', 1), hidden, its('answer', 3, 'one')];

@@ -13,7 +13,7 @@ function useWords(quote: Quoted | null) {
   if (!quote) return null;
   if (quote.state !== 'ok') return t('chat.quote.withdrawn');
   if (quote.kind === 'image') return t('chat.quote.picture');
-  return quote.kind === 'file' ? quote.name || t('chat.quote.file') : quote.text;
+  return quote.kind === 'file' ? quote.name || t('chat.quote.file') : quote.shown ?? quote.text;
 }
 
 /** What his next message will quote, above the box, as a picture he attached stands there. */

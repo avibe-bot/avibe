@@ -303,6 +303,8 @@ export type MessageQuote = {
   at: string;
   state: 'ok' | 'withdrawn';
   text?: string;
+  /** The same with names where `text` has mentions, as this reader may see them. Absent without any. */
+  shown?: string;
   kind?: 'image' | 'file';
   name?: string | null;
   /** The words are a sentence somebody picked, not the message by its first line. */
@@ -318,7 +320,7 @@ export type MessageQuote = {
 };
 
 /** `lines` lines from `line` on, counted from 0, of the text that quotes. */
-export type QuotedSentence = { line: number; lines: number; text: string; message_id: string };
+export type QuotedSentence = { line: number; lines: number; text: string; shown?: string; message_id: string };
 
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {

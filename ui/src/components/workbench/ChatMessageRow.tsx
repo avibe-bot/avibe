@@ -618,11 +618,11 @@ const MessageRowInner = memo(function MessageRowInner({
   const quoteNode = quoted ? (
     <MessageQuote
       quote={quoted}
-      onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id, quoted.picked ? quoted.text : undefined) : undefined}
+      onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id, quoted.picked ? quoted.shown ?? quoted.text : undefined) : undefined}
     />
   ) : null;
   const openSentence = useCallback(
-    (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.text),
+    (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.shown ?? sentence.text),
     [message.id, onOpenQuote],
   );
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (

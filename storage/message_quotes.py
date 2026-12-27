@@ -319,7 +319,20 @@ def project(conn, rows, context=None, *, editable=False):
                         row['quote']['answers'] = True
                         if sentences := _sentences(conn, key[0], row, source):
                             row['quote']['sentences'] = sentences
+                    if context is not None:
+                        _name(conn, row['quote'], context)
     return rows
+
+
+def _name(conn, quote, context):
+    """What a person reads of a mention: the name it has for this reader. The words themselves keep whom it means."""
+    from core.mention_resolution import render_plain_mentions_in_conn
+
+    for each in (quote, *quote.get('sentences', ())):
+        text = each.get('text')
+        shown = render_plain_mentions_in_conn(conn, text, authorization_context=context) if text else text
+        if shown != text:
+            each['shown'] = shown
 
 
 def saved(conn, pairs, context=None):

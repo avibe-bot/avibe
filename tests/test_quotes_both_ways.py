@@ -238,6 +238,21 @@ def test_a_mention_is_found_however_it_is_spelled(said, picked, found):
     assert (span and shown[span[0]:sum(span)]) == found
 
 
+async def test_a_person_reads_the_name_and_the_partner_whom_it_means(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, "Then ask @<bot:main> about it. It knows #<sesunknown12345>.")
+    picked = "ask @<bot:main> about it"
+    row = _say(owner, here, "When?", "when", {"message_id": said["id"], "text": picked})
+    with engine.connect() as conn:
+        ref = message_quotes.capture(conn, here, {"message_id": said["id"], "text": picked})
+        assert message_quotes.heard(conn, here, {message_quotes.KEY: ref}) == "> " + picked
+    assert (row["quote"]["text"], row["quote"]["shown"]) == (picked, "ask @Vibey about it")
+    # Nobody's name where there is none to know, and nothing extra where there is no mention.
+    whole = _say(owner, here, "And?", "and", {"message_id": said["id"]})["quote"]
+    assert whole["shown"] == "Then ask @Vibey about it. It knows #<sesunknown12345>."
+    assert "shown" not in _say(owner, here, "So?", "so", {"message_id": said["id"], "text": "It knows"})["quote"]
+
+
 async def test_an_answer_full_of_quotes_reads_each_message_once(talk, here, monkeypatch):  # noqa: F811
     engine, owner, wakes = talk
     mine, _ = await _answer(engine, owner, wakes, here, "\n\n".join(f"> not his {at}" for at in range(30)), asked=("One", "Two", "Three"))

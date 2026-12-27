@@ -1,6 +1,7 @@
 // Pointing at a message of the chat: what a quote of it says, and which lines of an answer are one.
 import type { MessageQuote, QuotedSentence, WorkbenchMessage } from '../context/ApiContext';
 import type { EditedText, TextEdit } from './citations';
+import { formatMentionsPlainText, type MentionReference } from './mentions';
 import { markdownToPlainText } from './messageExcerpt';
 
 const words = (text: string) => text.replace(/\s+/g, ' ').trim();
@@ -19,6 +20,7 @@ export function quoteOf(message: WorkbenchMessage, picked: string | null = null)
   const line = words(markdownToPlainText((message.text ?? '').trim().split('\n', 1)[0]));
   const text = picked ? words(picked) : line;
   const [file] = (Array.isArray(message.content?.attachments) ? message.content.attachments : []) as { kind?: string; name?: string }[];
+  const shown = formatMentionsPlainText(text, (message.content as { references?: MentionReference[] } | null)?.references);
   return {
     message_id: message.id,
     number: null,
@@ -27,6 +29,7 @@ export function quoteOf(message: WorkbenchMessage, picked: string | null = null)
     at: message.created_at,
     state: 'ok',
     text,
+    ...(shown === text ? {} : { shown }),
     ...(picked ? { picked: true, selection: text } : { selection: null, ...(plain !== line ? { more: true } : {}) }),
     ...(!text && file ? (file.kind === 'image' ? { kind: 'image' as const } : { kind: 'file' as const, name: file.name ?? null }) : {}),
   };
