@@ -365,12 +365,12 @@ async def test_a_word_he_had_read_rings_again_there_and_he_hears_that_it_is_newe
     from tests.test_room_revisions import _call
 
     engine, owner, wakes, sid = chat
-    waits, rang = [], []
+    waits, rang, told = [], [], []
     monkeypatch.setattr(push, 'WEB_PUSH_NOTIFICATION_DELAY_SECONDS', 0)
     monkeypatch.setattr(push, 'ring_again', lambda *what: waits.append(what))
     monkeypatch.setattr(push, 'new_words', lambda *what: None)
     monkeypatch.setattr(push, '_send_to_enabled_subscriptions', lambda payload, **_: rang.append((payload['message_id'], payload['body'])))
-    monkeypatch.setattr(revision_events, '_emit', lambda *_: None)
+    monkeypatch.setattr(revision_events, '_emit', lambda *what: told.append(what))
 
     def shown():
         return [row['text'] for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'] if row['author'] == 'agent']
@@ -382,14 +382,50 @@ async def test_a_word_he_had_read_rings_again_there_and_he_hears_that_it_is_newe
     _, two = await step(engine, tid, 'b', address=sid, words='Two', person=sid)
     assert _call(engine, one.ref, 'One, corrected', session=sid)['unread'] and 'unread' not in _call(engine, two.ref, 'Two, corrected', session=sid)
     assert shown() == ['One, corrected', 'Two, corrected'] and [what[1:] for what in waits] == [(sid, one.message_id)]
+    # Its Project counts one unread more.
+    scope = rows(engine, sid)[0]['scope_id']
+    assert scope and [data for name, data in told if name == 'inbox.unread.changed'] == [{'session_id': sid, 'scope_id': scope, 'delta': 1}]
     push._ring_again(*waits[0], lambda: True)
     assert rang == [(one.message_id, 'One, corrected')] and shown() == ['Two, corrected', 'One, corrected']
     # His page showed the first one as it was before.
     answer = owner('POST', f'/api/sessions/{sid}/messages', payload={'text': 'All right', 'metadata': {
         'client_message_id': 'all', 'held_revisions': [{'message_id': one.message_id, 'revision': 1}]}})
     assert answer.status_code in (200, 202)
-    told = [line for line in await asyncio.to_thread(_read, engine, wakes[-1:]) if 'revision' in line]
-    assert len(told) == 1 and f'revision 1 of your message {one.number} ("One"). Revision 2 is newer.' in told[0]
+    lines = [line for line in await asyncio.to_thread(_read, engine, wakes[-1:]) if 'revision' in line]
+    assert len(lines) == 1 and f'revision 1 of your message {one.number} ("One"). Revision 2 is newer.' in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_only_what_it_sent_is_its_own_to_change_and_nothing_once_the_chat_is_archived(chat):
+    """A final message is shown where somebody waits for it on the command line, or by another backend: that has been read."""
+    from storage import message_revisions, messages_service
+
+    engine, owner, wakes, sid = chat
+
+    def heads():
+        with engine.connect() as conn:
+            return conn.exec_driver_sql('SELECT message_id, state FROM message_revision_heads WHERE session_id=?', (sid,)).all()
+
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    send(owner, sid, 'What is left?')
+    shows_its_final = await begin(engine, wakes[-1])
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+        assert not turn_speech.marked(conn, shows_its_final)
+        for turn in ({'turn_id': shows_its_final}, {}):
+            row = messages_service.append(conn, session_id=sid, scope_id=rows(engine, sid)[0]['scope_id'], platform='avibe', author='agent',
+                                          source='agent', message_type='result', text='Two things', metadata=turn, content={})
+            message_revisions.pending(conn, row)
+            assert message_revisions.receipt(conn, row, final=True, committed=False, files=False, secrets=False) is None
+    assert heads() == [] and end(engine, shows_its_final)
+    send(owner, sid, 'And now?', key='two')
+    _, word = await step(engine, await begin(engine, wakes[-1], tid='turn_sends'), 'a', address=sid, words='One thing', person=sid)
+    assert heads() == [(word.message_id, 'live')]
+    with engine.begin() as conn:
+        assert message_revisions.author_session(conn, sid) == sid
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (sid,))
+        assert message_revisions.author_session(conn, sid) is None
 
 
 def test_the_internal_door(chat):

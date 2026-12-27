@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_partner_topic
+from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.context_boundary import latest
 
 from storage import topic_list_setting, turn_speech
@@ -41,12 +41,13 @@ def writer_generation(conn: Connection) -> str | None:
 def author_session(conn: Connection, sid: str) -> str | None:
     """The Session whose words stand in this chat as its own: they are its to change, whatever Agent it had when it said
     them (Product, 2026-12-27). None where nothing may be changed."""
-    if is_partner_topic(sid):
-        from storage.rooms import person_of
+    from storage.rooms import person_of
 
-        active = conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=? AND status='active'", (sid,)).first()
-        return person_of(conn, sid) if active else None
-    return sid if not turn_speech.held_back(conn, sid) and turn_speech.in_web_chat(conn, sid) else None
+    topic = is_partner_topic(sid)
+    if (not topic and (turn_speech.held_back(conn, sid) or not turn_speech.in_web_chat(conn, sid))
+            or not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=? AND status='active'", (sid,)).first()):
+        return None
+    return person_of(conn, sid) if topic else sid
 
 
 def rollback_guard(conn: Connection):
@@ -270,7 +271,7 @@ def pending(conn: Connection, row: dict) -> None:
 
     sid = row['session_id']
     if (not of_web_chat(row) or row['author'] != 'agent' or row['source'] != 'agent' or row['type'] not in ('result', 'error')
-            or turn_speech.held_back(conn, sid)):
+            or not is_bot_session(conn, sid)):
         return
     with optional(conn, invalidate=sid):
         generation = writer_generation(conn)
@@ -298,9 +299,16 @@ def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
     return None
 
 
+def _was_sent(conn: Connection, row: dict) -> bool:
+    """A partner may change its final messages too. Any other Session only what it sent: who asked on the command line has
+    read its final message already, and an Agent of another backend has no way to change one."""
+    sid, turn = row['session_id'], row['metadata'].get('turn_id')
+    return is_partner_topic(sid) or is_bot_session(conn, sid) or bool(isinstance(turn, str) and turn_speech.marked(conn, turn))
+
+
 def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
-    if turn_speech.held_back(conn, sid):
+    if turn_speech.held_back(conn, sid) or not _was_sent(conn, row):
         return None
     with optional(conn, invalidate=sid):
         return _receipt(conn, row, **facts)
