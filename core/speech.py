@@ -157,14 +157,11 @@ async def send_out(controller, engine, row) -> bool:
     context = controller.session_turns._delivery_context(row['session_id'])
     context.platform_specific.update(turn_token=row['metadata']['turn_id'], speaks_by_send=True)
     try:
-        sent = await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
+        await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
             completes_turn=False, completes_run=False, persisted_row_id=row['id'], idempotency_key=row['id']))
     except Exception:
         logging.getLogger(__name__).warning('A word could not be carried to %s', row['platform'], exc_info=True)
-        sent = None
-    if sent:
-        return True
-    with engine.connect() as conn:
+    with engine.connect() as conn:  # What came back from there says which output it was, not that it was sent.
         return is_out(conn, row['id'])
 
 
