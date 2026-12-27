@@ -644,10 +644,10 @@ def test_the_change_time_an_edit_compares_moves_with_every_write(tmp_path):
 
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows file metadata")
-@pytest.mark.parametrize("tool", ["write", "edit"])
+@pytest.mark.parametrize("tool", ["write", "edit", "project-editor"])
 async def test_a_written_file_keeps_its_named_streams_and_encryption(tmp_path, make_ctx, tool):
     """A downloaded file keeps its Mark of the Web, and a file encrypted on its own stays encrypted."""
-    target = tmp_path / "f.txt"
+    target = tmp_path / ("AGENTS.md" if tool == "project-editor" else "f.txt")
     target.write_bytes(b"old\n")
     zone = "[ZoneTransfer]\r\nZoneId=3\r\n"
     with open(f"{target}:Zone.Identifier", "w", encoding="ascii", newline="") as stream:
@@ -655,14 +655,96 @@ async def test_a_written_file_keeps_its_named_streams_and_encryption(tmp_path, m
     subprocess.run(["cipher", "/e", str(target)], capture_output=True, check=True)
     assert os.stat(target).st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED
 
-    result = await _replace_with(tool, make_ctx, "f.txt")
+    if tool == "project-editor":
+        from vibe.project_agents_md import save_agents_md
 
-    assert not result.is_error, result_text(result)
-    assert target.read_bytes() == b"new\n"
+        before = (_icacls(target), target.stat().st_ino)
+        save_agents_md(tmp_path, "new\n", symlink=False)
+        assert (_icacls(target), target.stat().st_ino) == before
+        assert target.read_bytes() == b"new\r\n"
+    else:
+        result = await _replace_with(tool, make_ctx, "f.txt")
+        assert not result.is_error, result_text(result)
+        assert target.read_bytes() == b"new\n"
     with open(f"{target}:Zone.Identifier", encoding="ascii", newline="") as stream:
         assert stream.read() == zone
     assert os.stat(target).st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED
-    assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+@pytest.mark.parametrize('sync_number', [1, 2] if WINDOWS else [1])
+async def test_a_slow_flush_is_not_a_silent_folder(tmp_path, make_ctx, monkeypatch, sync_number):
+    """A healthy disk can take longer than one read deadline draining queued writes."""
+    from core.folder_health import folder_silence
+
+    target = tmp_path / 'f.txt'
+    target.write_bytes(b'old\n')
+    real_sync, calls = os.fsync, []
+    observed = []
+
+    def slow_sync(fd):
+        calls.append(fd)
+        if len(calls) == sync_number:
+            time.sleep(4)
+            observed.append(folder_silence(tmp_path))
+        real_sync(fd)
+
+    monkeypatch.setattr(os, 'fsync', slow_sync)
+    result = await _replace_with('edit', make_ctx, 'f.txt')
+    assert not result.is_error, result_text(result)
+    assert observed == [None]
+    assert target.read_bytes() == b'new\n'
+
+
+@pytest.mark.parametrize('case', ['slow', 'expired', 'failed'])
+async def test_rewrite_closes_once_inside_the_last_flush(tmp_path, monkeypatch, case):
+    """The Windows target close itself can take seconds after the last bytes landed."""
+    from core.folder_health import folder_silence
+
+    target = tmp_path.resolve() / 'note'
+    target.write_bytes(b'old')
+    mutation = paths_module.Mutation(str(target.parent))
+    if not WINDOWS:
+        # Exercise the in-place Windows algorithm with a real local fd too.
+        monkeypatch.setattr(write_module.windows_files, 'open_for_rewriting', lambda p: os.open(p, os.O_RDWR))
+    if case == 'expired':
+        monkeypatch.setattr(paths_module, '_FLUSH_SECONDS', .4)
+    close = os.close
+    release, closed = threading.Event(), threading.Event()
+    calls = []
+
+    def delayed(fd):
+        if not mutation.publishing or threading.current_thread().name != 'folder-read':
+            return close(fd)
+        calls.append(fd)
+        if case != 'failed':
+            release.wait(4)
+        close(fd)
+        closed.set()
+        if case == 'failed':
+            raise OSError(errno.EIO, 'close failed')
+
+    def operation():
+        yield
+        write_module._rewrite(str(target), str(target), None, b'new', mutation)
+
+    monkeypatch.setattr(os, 'close', delayed)
+    try:
+        result = mutation.run(str(target), target.name, operation)
+        if case == 'failed':
+            with pytest.raises(OSError, match='close failed'):
+                await result
+        elif case == 'expired':
+            outcome = await result
+            assert outcome.is_error and result_text(outcome).count('It is not known whether') == 1
+            assert not closed.is_set()
+        else:
+            assert await result is None
+            assert closed.is_set() and folder_silence(target.parent) is None
+    finally:
+        release.set()
+        assert await asyncio.to_thread(closed.wait, 2)
+    assert len(calls) == 1 and target.read_bytes() == b'new'
 
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows file sharing")

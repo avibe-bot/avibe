@@ -1133,6 +1133,42 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
     expect(rows[1].amounts).toEqual([{ currency: 'USD', amount: 4, empty: false }]);
   });
 
+  it('names an account that was never read, says why without a figure, and puts it last', () => {
+    const unread = (id: string, host: string, reasons: string[]): BalanceAccount => ({
+      id, kind: 'relay', host, display_name: null, state: 'error', fetched_at: null, balances: [],
+      error_key: `models.balance.error.${reasons[0]}`,
+      sources: reasons.map((reason, index) => ({
+        source_id: `${id}_${index}`, display_name: `Key ${index}`, vendor: 'openai', state: 'error' as const,
+        error_key: `models.balance.error.${reason}`, fetched_at: null, basis: null, limits: [], expires_at: null,
+        expiry_known: false, currency: null, today_spend: null, month_spend: null,
+      })),
+    });
+    const read: BalanceAccount = {
+      id: 'bal_read', kind: 'relay', host: 'b.example.com', display_name: null, state: 'ok', error_key: null,
+      fetched_at: localIso(0, 17, 55), sources: [],
+      balances: [{
+        currency: 'USD', amount: 4, topped_up: null, granted: null, daily_fall: null, days_left: null,
+        state: 'ok', fetched_at: localIso(0, 17, 55), source_ids: ['s'],
+      }],
+    };
+    const rows = deriveBalanceRows({
+      refresh_interval_seconds: 300, unsupported: [], pending: [],
+      accounts: [
+        unread('bal_slow', 'a.example.com', ['unavailable', 'unavailable']),
+        unread('bal_one_refused', 'c.example.com', ['refused', 'unavailable']),
+        unread('bal_refused', 'd.example.com', ['refused']),
+        read,
+      ],
+    }, NOW);
+    expect(rows.map((row) => [row.id, row.host, row.amounts.length, row.unreadKey])).toEqual([
+      ['bal_read', 'b.example.com', 1, null],
+      ['bal_slow', 'a.example.com', 0, 'models.balance.error.unavailable'],
+      // Its other key was not refused, so the relay as a whole is only unread.
+      ['bal_one_refused', 'c.example.com', 0, 'models.balance.error.unavailable'],
+      ['bal_refused', 'd.example.com', 0, 'models.balance.error.refused'],
+    ]);
+  });
+
   it('hides days on a two-wallet relay and uses only the first balance days on a two-currency direct provider', () => {
     const twoWalletRelay: BalanceAccount = {
       id: 'bal_relay_two',

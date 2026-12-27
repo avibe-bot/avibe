@@ -345,10 +345,18 @@ class BashTool:
         except ToolInputError as exc:
             return error_result(str(exc))
         def check_directory():
-            return os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
+            exists, accessible = os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
+            env = ctx.env
+            if exists and accessible and ctx.defer_command_path:
+                # Reusing a prompt during writeback skipped the PATH check.
+                # Do it under this same folder deadline, before any launch.
+                from core.agent_path import prepend_managed_tools_to_path
+                env = dict(ctx.env)
+                prepend_managed_tools_to_path(env, base_env=ctx.env, working_dir=ctx.cwd)
+            return exists, accessible, env
 
         try:
-            exists, accessible = await read_folder(ctx.cwd, check_directory)
+            exists, accessible, env = await read_folder(ctx.cwd, check_directory)
         except FolderTimeout as exc:
             return folder_error(exc, folder_words.NOT_STARTED)
         if not exists:
@@ -369,7 +377,7 @@ class BashTool:
             job_id = await self._jobs.start(
                 command,
                 cwd=ctx.cwd,
-                env=ctx.env,
+                env=env,
                 timeout_s=timeout,
                 call=ctx.call,
             )

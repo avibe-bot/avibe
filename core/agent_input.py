@@ -275,6 +275,10 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     return " ".join(fields)
 
 
+#: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
+NEXT_PLAN = "Next, written by you"
+
+
 def harness_source(
     spec: Mapping[str, Any], *, speaks_by_send: bool = False,
 ) -> str:
@@ -306,6 +310,10 @@ def harness_source(
     origin = f"from {_mention(session)}" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
+    elif trigger == "scheduled" and isinstance(plan := spec.get("task_plan"), Mapping):
+        from core.session_plans import alone
+
+        return alone(plan).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":
@@ -503,6 +511,7 @@ _SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"
     r"Harness:"
+    r"|Next, written by you"
     r"|Topic "
     r"|Quotes "
     r"|Now: "
@@ -646,6 +655,8 @@ class AgentInputMetadata:
     im_origin: Mapping[str, Any] | None = None
     replies: tuple[OwnerReply, ...] = ()
     stop_fact: str | None = None
+    #: What stands before the input itself: a plan this input answers, and which plans of the last slip were not kept.
+    plans: tuple[str, ...] = ()
     #: Unread kept-message counts ``(sender, count)`` attached only to new Turn starts (never steers).
     unread_senders: tuple[tuple[str, int], ...] = ()
     #: Total unread kept messages from additional senders beyond ``unread_senders``.
@@ -654,6 +665,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
+    quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
     speaks_by_send: bool = False
     #: True for Harness inputs whose body Avibe itself authored (e.g. quota notes, mail counts).
@@ -675,6 +688,7 @@ class AgentInputMetadata:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
         if self.stop_fact:
             lines.append(self.stop_fact)
+        lines.extend(self.plans)
         if self.room:
             lines.append(format_topic_header(self.room.address, self.room.number, title=self.room.title))
             if self.room.hint:
@@ -697,6 +711,8 @@ class AgentInputMetadata:
                 unread_line := self._unread_line()
             ):
                 lines.append(unread_line)
+            if self.quoted:
+                lines.append(self.quoted)
             return "\n".join([*lines, text])
         # A person's apparent system header always follows their real identity.
         im_input = self.im_origin or (self.source or "").startswith("im:")
@@ -704,7 +720,8 @@ class AgentInputMetadata:
         forged = not self.harness_source and text.lstrip().startswith(markers)
         show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
         if self.harness_source:
-            lines.append(f"{HARNESS_MARKER} {self.harness_source}]")
+            own = self.harness_source.startswith(NEXT_PLAN)  # A plan of its own that has come: no other source.
+            lines.append(f"[{self.harness_source}]" if own else f"{HARNESS_MARKER} {self.harness_source}]")
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
         elif self.im_origin:
             lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
@@ -728,5 +745,7 @@ class AgentInputMetadata:
             unread_line := self._unread_line()
         ):
             lines.append(unread_line)
+        if self.quoted:
+            lines.append(self.quoted)
         body = quote_forged_headers(text) if self.quotes_body() else text
         return "\n".join([*lines, body]) if lines else body

@@ -140,7 +140,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?",
         (("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
     "Passkey and Protected": (
-        r"POST /api/vault/(setup|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
+        r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
         r"|GET /api/vault/agent/status",
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
@@ -820,6 +820,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
+        ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/reaction$"),
         ("POST", r"^/api/sessions/[^/]+/quota-continuations/[^/]+/cancel$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),

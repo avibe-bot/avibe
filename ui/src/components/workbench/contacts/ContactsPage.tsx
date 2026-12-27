@@ -56,6 +56,7 @@ import { PartnerAddressesReadOnly } from './PartnerAddressesReadOnly';
 import { PartnerCardView } from './PartnerCardView';
 import { QuietBoxView } from './QuietBoxView';
 import { QuietLetterView } from './QuietLetterView';
+import { CardWaitRow } from '../waits/CardWaitRow';
 import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
@@ -785,10 +786,10 @@ export function ContactsPage({
   });
   const quietRow = showQuietRow ? boxRow('quiet', quietState) : null;
   // Where this Avibe takes no strangers' letters, its server says so and the row is not there.
+  // Null until it has: nothing is claimed about who may write before that.
+  const strangersWrite = strangersState.loaded ? lettersEnabled && strangersState.available : null;
   const strangersRow =
-    lettersEnabled &&
-    strangersState.loaded &&
-    strangersState.available &&
+    strangersWrite &&
     (strangersState.count > 0 ||
       (openMailboxState.loaded && openMailboxState.available && openMailboxState.hasOpen))
       ? boxRow('strangers', strangersState)
@@ -962,6 +963,7 @@ export function ContactsPage({
         onBack={!isDesktop && detailOpen ? handleBackToList : undefined}
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
+        renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
         onSelectDealingFriend={(friendId) =>
           openFriendsDetail({ kind: 'exchanged', id: friendId, bot: effectiveHandle, at: null })
@@ -974,6 +976,7 @@ export function ContactsPage({
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
+        strangersWrite={strangersWrite}
         loaded={friendsState.loaded}
         loading={friendsFirstLoadPending}
         error={friendsState.loadError ? t('contacts.mailFriends.requests.loadFailed') : null}
@@ -1153,6 +1156,7 @@ export function ContactsPage({
           pending={friendsState.isPending(targetId)}
           loading={friendsFirstLoadPending}
           unreadError={friendsUnreadError}
+          strangersWrite={strangersWrite}
           now={now}
           resolveBotName={resolveBotName}
           onWithdraw={handleWithdrawSent}

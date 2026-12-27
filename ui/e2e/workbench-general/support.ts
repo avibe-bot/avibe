@@ -178,7 +178,7 @@ export async function open(
   await page.addInitScript((value) => {
     window.localStorage.setItem('i18nextLng', value);
   }, lang);
-  const query = options.theme ? `?theme=${options.theme}` : '';
+  const query = options.theme ? `${path.includes('?') ? '&' : '?'}theme=${options.theme}` : '';
   await page.goto(`${path}${query}`);
 }
 

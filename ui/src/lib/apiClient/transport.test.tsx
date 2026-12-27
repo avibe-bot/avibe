@@ -401,6 +401,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'prepareVaultBitcoinAddressTypes',
   'previewSkillSource',
   'probeShowPageAccess',
+  'reactToMessage',
   'readModelHubAgentCatalogForModelPicker',
   'readOpencodeOptionsForModelPicker',
   'readTopicList',

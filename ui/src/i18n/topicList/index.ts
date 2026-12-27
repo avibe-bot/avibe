@@ -12,8 +12,6 @@ export const TOPIC_LIST_ONLY_KEYS = [
   'errors.move_project_archived',
   'errors.move_failed',
   'errors.move_refused',
-  'topics.summary.image',
-  'topics.summary.imageNamed',
 ] as const;
 
 /** Lazy loaders per app language — downloaded only when the switch is on. */

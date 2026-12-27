@@ -4019,6 +4019,20 @@ class SessionTurnManager:
             has_attachments=bool(specs),
         )
 
+    @staticmethod
+    def _plan_lines(conn, session_id, deliveries) -> tuple[str, ...]:
+        """What stands before an input: once what of the last slip was not kept, and a plan it answers. Only a look."""
+        from core import closing_slip, session_plans
+
+        ids = [str(row["id"]) for row in deliveries]
+        message, turn = (deliveries[0]["message_id"], deliveries[0]["turn_id"]) if deliveries[0]["state"] == "accepted" else (None, None)
+        try:
+            told = closing_slip.untold(conn, session_id, message)
+            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, message_id=message, accepted_by=turn))
+        except Exception:
+            logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
+            return ()
+
     def _hydrate_delivery_batch_context(
         self,
         context: "MessageContext",
@@ -4033,13 +4047,18 @@ class SessionTurnManager:
             first, *payloads = ({**payload, "source": "user"} for payload in (first, *payloads))
         # One merged user input can own several independent witnesses. Supply
         # them before native dispatch; the accepted Message keeps the same order.
-        from storage import revision_replies
+        from storage import message_quotes, revision_replies
 
         # Never consume reply facts supplied by an input surface. Resolve only
         # the host's admission ids, including a merged non-leader after restart.
         members = (first.get('metadata') or {}).get(revision_replies.FACTS) if deliveries[0].get('message_id') else (
             revision_replies.member_keys(deliveries))
         context.platform_specific.pop('owner_reply_facts', None)
+        context.platform_specific.pop('quoted_words', None)
+        if first.get('source') == 'user' and first.get('platform') == 'avibe' and message_quotes.KEY in (first.get('content') or {}):
+            with self._sqlite_engine().connect() as conn:
+                context.platform_specific['quoted_words'] = message_quotes.heard(
+                    conn, room_of(deliveries[0]), first['content'])
         if isinstance(members, list) and members and first.get('source') == 'user' and first.get('platform') == 'avibe':
             with self._sqlite_engine().connect() as conn:
                 context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(
@@ -4062,7 +4081,8 @@ class SessionTurnManager:
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         room_input = None
-        speaks_by_send = False
+        plan_lines = ()
+        speaks_by_send = slip = False
         with self._sqlite_engine().connect() as conn:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
@@ -4073,7 +4093,8 @@ class SessionTurnManager:
                 try:
                     from storage import turn_speech
 
-                    speaks_by_send = turn_speech.marked(conn, leader_turn_id)
+                    speech = turn_speech.facts(conn, leader_turn_id)
+                    speaks_by_send, slip = speech.get("speaks_by_send") is True, speech.get("slip") is True
                 except Exception:
                     logger.warning("Could not read speaks_by_send mark for Turn=%s", leader_turn_id, exc_info=True)
                     speaks_by_send = False
@@ -4081,6 +4102,8 @@ class SessionTurnManager:
                 from core.agent_input import resolve_room_input
 
                 room_input = resolve_room_input(conn, target_sid, leader, first)
+                if slip:
+                    plan_lines = self._plan_lines(conn, target_sid, deliveries)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
@@ -4122,6 +4145,9 @@ class SessionTurnManager:
                 harness_hints.insert(0, carry_line)
         context.files = file_attachments_from_specs(specs)
         context.platform_specific.pop("room_input", None)
+        context.platform_specific.pop("plan_lines", None)
+        if plan_lines:
+            context.platform_specific["plan_lines"] = plan_lines
         context.platform_specific.pop("speaks_by_send", None)
         context.platform_specific.pop("system_authored_input", None)
         if speaks_by_send:
@@ -16112,6 +16138,13 @@ class SessionTurnManager:
         await self._join_session_terminal(session_id)
         with self._sqlite_engine().connect() as conn:
             head = delivery_store.ordering_head(conn, session_id)
+        if head is not None and expected_delivery_id not in (None, head["id"]):
+            def behind() -> None:
+                with run_update_event_transaction(self._sqlite_engine()) as conn:
+                    reserve_write_lock(conn)
+                    delivery_store.behind_emojis(conn, session_id, expected_delivery_id)
+
+            await self._run_off_loop(behind)
         if head is None:
             return {"ok": True, "session_id": session_id, "status": "empty"}
         result = await self.deliver(

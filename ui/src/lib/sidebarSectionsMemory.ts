@@ -2,7 +2,7 @@
 // a reload or a new window keeps the layout they chose. A layout preference of
 // this browser, not of the account: it is never sent to the server.
 //
-// Storage conventions mirror agentsViewMemory: versioned `avibe.*` key,
+// Storage conventions mirror settingsMenuPlacement: versioned `avibe.*` key,
 // injectable storage for tests, best-effort try/catch so private mode or
 // blocked storage degrades to the default rather than throwing.
 import { useCallback, useState } from 'react';

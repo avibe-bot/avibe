@@ -42,7 +42,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, revision_display, room_numbers, seen_messages
+from storage import assistant_history, context_visibility, message_quotes, message_reactions, revision_display, room_numbers, seen_messages
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -507,6 +507,7 @@ def _attach_transcript_identity(
     )
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
+    message_reactions.attach(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
 
 
@@ -830,6 +831,7 @@ def search_messages(
         .where(*access)
         .cte("eligible")
     )
+    from storage import message_search_words
     from storage.message_search_index import probe_candidates
 
     index_attempt = False
@@ -912,6 +914,10 @@ def search_messages(
                 index_attempt = True
                 return run_sql_query(indexed_source)
             index_attempt = False
+            # A rare word that the index cannot find, such as one of two letters: read the words, not whole messages.
+            # SQLite ends a pattern at a NUL, and then it can match an empty message, which has no words.
+            if "\x00" not in like_pattern and (having := message_search_words.messages_with(conn, like_pattern)) is not None:
+                return run_sql_query(having)
             with try_read_index(_SEARCH_TYPE_INDEX):
                 return exhaustive_search(f"INDEXED BY {_SEARCH_TYPE_INDEX}")
             return exhaustive_search("")
@@ -1423,6 +1429,7 @@ def get_message(
     room_numbers.attach(conn, [row])
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
+    message_reactions.attach(conn, [row], authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -2807,9 +2814,11 @@ def list_inbox_sessions(
             fields = ('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at', 'preview_meta')
             row = dict(row, **dict(zip(fields, previous)))
         preview = row["preview_text"]
+        raw_body = row['preview_json'] or ''
+        body = _parse_json_dict(raw_body) if not preview or '"result_footer"' in raw_body or '"revision"' in raw_body else {}
         coordinates = {}
-        if row['preview_type'] == 'result' and '"revision"' in (row['preview_json'] or ''):
-            coordinates = revisions.take(_parse_json_dict(row['preview_json']), row['session_id'], 'result')
+        if row['preview_type'] == 'result' and '"revision"' in raw_body:
+            coordinates = revisions.take(body, row['session_id'], 'result')
         if row["preview_type"] == NOTIFY_TYPE:
             from storage import quota_notices
 
@@ -2817,11 +2826,10 @@ def list_inbox_sessions(
             live = quota_notices.display_wait(conn, sid, timed=False)
             if live is not None:
                 preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
-        if not preview and row["preview_json"]:
-            try:
-                preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
-            except json.JSONDecodeError:
-                preview = ""
+        preview = preview or body.get("text") or ""
+        # Keep the full preview intact. An event needs only the footer boundary,
+        # not the message body or any stored reference labels, for re-projection.
+        words = _strip_find_result_footer(preview, body) if isinstance(preview, str) else preview
         unread = unread_by_session.get(row["session_id"], 0) if unread_by_session is not None else row["unread_count"]
         partner = None
         backend = row['agent_backend']
@@ -2842,7 +2850,9 @@ def list_inbox_sessions(
                 "partner": partner,
                 "agent_backend": backend,
                 **({'message_id': row['preview_id'], **coordinates} if coordinates else {}),
-                "preview_text": preview or "",
+                "preview_message_id": row["preview_id"],
+                "preview_text": preview,
+                **({"_summary_end": len(words)} if words != preview else {}),
                 "preview_at": row["preview_at"],
                 "unread_count": unread,
                 "unread": unread > 0,
@@ -2850,12 +2860,13 @@ def list_inbox_sessions(
             }
         )
 
-    if resolve_mentions or authorization_context is not None:
-        from core.mention_resolution import enrich_inbox_previews_in_conn
+    from core.mention_resolution import enrich_inbox_previews_in_conn
 
-        enrich_inbox_previews_in_conn(
-            conn, sessions, authorization_context=authorization_context
-        )
+    reader = resolve_mentions or authorization_context is not None
+    enrich_inbox_previews_in_conn(conn if reader else None, sessions, authorization_context=authorization_context)
+    if reader:
+        for card in sessions:
+            card.pop("_summary_end", None)
 
     next_cursor = None
     if has_more:

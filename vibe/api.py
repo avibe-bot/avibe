@@ -6005,6 +6005,23 @@ def get_vault_audit(*, secret_name: Optional[str] = None, limit: int = 100) -> d
     return {"ok": True, "events": events}
 
 
+def record_vault_passkey_diagnostic(payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    try:
+        record = vault_service.validate_passkey_unlock_diagnostic(payload)
+    except ValueError as exc:
+        raise VaultApiError("invalid passkey diagnostic payload", code="invalid_request", status=400) from exc
+    engine = _vault_engine()
+    with engine.begin() as conn:
+        vault_service.record_passkey_unlock_diagnostic(conn, record, user_context=user_context)
+    return {"ok": True}
+
+
 def get_vault_requests(
     *,
     status: Optional[str] = "pending",
@@ -8265,7 +8282,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
     expanded = Path(binary).expanduser() if binary else None
     explicit = bool(binary) and (os.path.isabs(binary) or os.sep in binary or (os.altsep and os.altsep in binary))
     if explicit and expanded is not None:
-        if expanded.is_file():
+        if os.path.isfile(expanded):
             return backend, str(expanded.absolute())
         if backend is not None:
             return backend, None
@@ -8278,7 +8295,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
             include_npm_global=True,
             candidate_paths=_candidate_cli_paths,
         )
-        path = next((str(p.absolute()) for p in candidates if p.is_file()), None)
+        path = next((str(p.absolute()) for p in candidates if os.path.isfile(p)), None)
     return backend, path
 
 
@@ -19724,7 +19741,12 @@ def _skills_error_message(exc, context, project_id):
 
 
 async def _skills_guarded(call, *, user_context=None, project_id=None):
-    askill = resolve_cli_path("askill")
+    from core.folder_health import read_folder
+
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service
@@ -19982,17 +20004,21 @@ async def upload_skill_zip(
         shutil.rmtree(workdir, ignore_errors=True)
         return {"ok": False, "error": {"code": "bad_zip", "message": f"could not extract archive: {exc}"}}
 
-    preview = await _skills_guarded(
-        lambda askill, svc: svc.preview_source(
-            askill,
-            unpack,
-            project_dir=project_dir,
-            project_id=project_id,
+    try:
+        preview = await _skills_guarded(
+            lambda askill, svc: svc.preview_source(
+                askill,
+                unpack,
+                project_dir=project_dir,
+                project_id=project_id,
+                user_context=context,
+            ),
             user_context=context,
-        ),
-        user_context=context,
-        project_id=project_id,
-    )
+            project_id=project_id,
+        )
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
     if preview.get("ok"):
         preview["dir"] = unpack
     else:

@@ -46,7 +46,7 @@ Dispatch inputs name how to report. A silent dispatched Turn sends one read rece
 `--no-reply` on `vibe send` tags `[No reply needed. ...]`: opens no receipt, closes a reverse pair, keeps delivery.
 
 ### Tasks and Watches
-Use `--at` only for real clock constraints (such as a user-chosen time, explicit low-traffic window, or timeout check)—never to guess when upstream work or a shared resource will finish (have the upstream Session hand off on completion, or use a `Watch`).
+Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).
 
 `vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot (not an explicit pause); check `enabled` and `next_run_at`. Tasks/Watches default to this Session; use named cron weekdays (`mon-fri`). Failures route to `--session-id` or the creator. Failed Bot, self-bound Task/Watch, and report Runs notify the Owner (deduped 10 min per Session; recurring commands report on 2nd matching failure, one-shots on 1st; `--on-failure agent` reports all, `none` records only).
 

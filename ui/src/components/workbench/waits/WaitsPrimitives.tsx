@@ -101,23 +101,26 @@ export function WaitRowItem({
   commandLabel,
   selected = false,
   onSelect,
+  actions,
 }: {
   row: WaitRowViewModel;
   kindLabel: string;
   commandLabel?: string;
   selected?: boolean;
   onSelect: (kind: 'task' | 'watch', id: string) => void;
+  /** What stands on the row under the pointer, on the computer. */
+  actions?: ReactNode;
 }) {
   const Icon = row.kind === 'task' ? Clock : Eye;
-  return (
+  const item = (
     <button
       type="button"
       onClick={() => onSelect(row.kind, row.id)}
       aria-current={selected ? 'true' : undefined}
       data-wait-row={row.key}
       className={cn(
-        'flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
-        selected ? 'session-row-selected' : 'hover:bg-foreground/[0.03]',
+        'flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+        !actions && (selected ? 'session-row-selected' : 'hover:bg-foreground/[0.03]'),
       )}
     >
       <Icon aria-label={kindLabel} className="size-5 shrink-0 text-muted" />
@@ -140,5 +143,12 @@ export function WaitRowItem({
         <BotAvatar avatar={row.owner.bot.avatar} name={row.owner.label} size={24} inList />
       ) : null}
     </button>
+  );
+  if (!actions) return item;
+  return (
+    <div className={cn('group/row flex items-center transition-colors md:pr-3.5', selected ? 'session-row-selected' : 'hover:bg-foreground/[0.03]')}>
+      {item}
+      {actions}
+    </div>
   );
 }

@@ -16,11 +16,25 @@ T02_IM_REPLY_RULE = (
     "(visible to everyone in that room)."
 )
 
+_FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
+
+#: In place of that sentence where the final message is a slip for the system (``core.closing_slip``), behind the section.
+CLOSING_SLIP = (
+    "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else. "
+    "Every key is optional; left out means unchanged.\n"
+    '{{"doing": "what you have in hand, one line",\n'
+    ' "did": "what this Turn did",\n'
+    ' "next": {{"voice fix": {{"at": "2026-12-27T10:00+08:00", "after": "{handle}/50434", "message": "what you tell yourself then"}}}}}}\n'
+    "next holds your plans by name: name one again to change it, null drops it, the others stay. "
+    "Each message comes back to you as an input, at that time or when that message is answered, whichever is first. "
+    "A plan needs one of the two."
+)
+
 #: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
     "You speak only with `vibe send`, in any room, whenever you have something to say. "
-    "Nobody sees your final message: an answer you write there is lost. "
+    + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
     "your words\n"
@@ -34,7 +48,7 @@ T03_TOPICS_SECTION = (
     "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
     "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
     "You speak only with `vibe send`, in any topic, whenever you have something to say. "
-    "Nobody sees your final message: an answer you write there is lost. "
+    + _FINAL_IS_LOST +
     "The first line of an input names its topic; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
     "your words\n"
@@ -42,9 +56,13 @@ T03_TOPICS_SECTION = (
     "An input without a topic: speak in the one it concerns, else in `{handle}`.\n"
     "The command prints your message's number. `vibe send --edit {handle}/50434` changes it until the user writes below it "
     "and notifies nobody, so a result is a new message.\n"
+    "`vibe send --react 👍 {handle}/50433` puts an emoji on a message where a word would say no more; it notifies nobody.\n"
     "`vibe topic new --title 'short title'` opens a topic with its first words (on stdin), `vibe topic` lists yours, "
     "`vibe topic read ADDRESS` reads one back."
 )
+
+#: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
+UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
@@ -64,9 +82,26 @@ T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
 T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![caption]({uri}) in the words you send."
 
 
-def speaking_section(handle: str, *, topics: bool = False) -> str:
+def speaking_section(handle: str, *, topics: bool = False, slip: bool = False) -> str:
     """Render Row 3 with the partner's own handle in the example."""
-    return (T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION).format(handle=str(handle or "").strip())
+    section = T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
+    if slip:
+        section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
+    return section.format(handle=str(handle or "").strip())
+
+
+def asks_for_a_slip(system: str) -> bool:
+    """Whether a Session reads the slip's words in this very Turn: a prompt it still has cached may be older than a switch."""
+    return CLOSING_SLIP.partition("\n")[0] in system
+
+
+def unheard_line(address: str) -> str:
+    return UNHEARD_LINE.format(command=f"vibe send {address}")
+
+
+def unheard_line_im(room: str) -> str:
+    """The same for a person in a chat app, whom only ``reply`` reaches (``T02_IM_REPLY_RULE``)."""
+    return UNHEARD_LINE.format(command=f"reply with room={room}")
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:

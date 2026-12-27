@@ -393,6 +393,16 @@ def test_preview_bound_to_the_avibe_not_the_mailbox_and_add_reuses_only_a_recent
     assert _api(homes, "One", "edit", id=sent["id"], name="")["name"] is None
 
 
+def test_no_letters_at_avibe_bot_is_not_an_avibe_nobody_has(homes):
+    _two(homes)
+    server = homes.relay
+    server.override["lookup"] = 404, {"error": "not_found"}  # Off there, or not for this Avibe or version.
+    for action in ("find", "add"):
+        assert _api(homes, "One", action, 503, address="bob@two") == {"error": "later"}
+    server.override["lookup"] = 404, {"error": "no_mailbox"}
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "unknown_avibe"}
+
+
 def test_owner_preview_budget_cannot_spend_a_letter_bucket_and_rejects_non_boolean_claim(homes, monkeypatch):
     from vibe import mail_friends
 

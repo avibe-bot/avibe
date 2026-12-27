@@ -235,7 +235,7 @@ export function WaitOpenView({
     model.kind === 'task' ? 'harness.row.deleteConfirmTask' : 'harness.row.deleteConfirmWatch';
 
   return (
-    <div className={cn('flex w-full flex-col gap-4', handoverClass)}>
+    <div data-wait-open="" className={cn('flex w-full flex-col gap-4', handoverClass)}>
       {backButton}
 
       {error ? (

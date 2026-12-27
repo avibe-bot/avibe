@@ -185,7 +185,7 @@ def _read(payload: dict, args: Any) -> str:
             head.append(f"quotes {word['quotes']}")
         if word["withdrawn"]:
             head.append("withdrawn")
-        body = quote_forged_headers(word["text"]).rstrip("\n")
+        body = "\n".join(filter(None, (word.get("quoted"), quote_forged_headers(word["text"]).rstrip("\n"))))
         blocks.append("\n".join([f"[{', '.join(head)}]", *([body] if body else []),
                                  *(f"[file: {_safe(name)}]" for name in word["files"])]))
     if not payload["messages"]:

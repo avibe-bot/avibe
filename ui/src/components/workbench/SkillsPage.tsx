@@ -4,7 +4,7 @@ import { Compass, Download, Info, Loader2, Lock, Plus, RefreshCw, Terminal, Wand
 import clsx from 'clsx';
 import { useSearchParams } from 'react-router-dom';
 
-import { useApi } from '../../context/ApiContext';
+import { ApiError, useApi } from '../../context/ApiContext';
 import type { SkillBrief, SkillCheckItem, SkillScope, WorkbenchProject } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
@@ -92,16 +92,18 @@ export const SkillsPage: React.FC = () => {
   }, [api]);
 
   const listReq = useRef(0);
+  const loadedTargetRef = useRef<string | null>(null);
+  const [loadedTarget, setLoadedTarget] = useState<string | null>(null);
+  const target = scope === 'global' ? 'global' : `project:${projectId ?? ''}`;
+  const setTargetLoaded = useCallback((value: string | null) => { loadedTargetRef.current = value; setLoadedTarget(value); }, []);
   const refresh = useCallback(async () => {
     // Global tab → just global skills. Project tab → list everything for the
     // project (cwd) so we can split project-local vs inherited-from-global.
-    if (scope === 'project' && !projectId) {
-      setSkills([]);
-      return;
-    }
+    if (scope === 'project' && !projectId) { setSkills([]); setTargetLoaded(null); return; }
     // Token guard: a slower list for a previous project/scope must not land
     // after a faster one for the current selection and replace its rows.
     const reqId = (listReq.current += 1);
+    if (loadedTargetRef.current !== target) { setSkills([]); setSelectedKey(null); setTargetLoaded(null); }
     setLoading(true);
     setError(null);
     setNotInstalled(false);
@@ -114,19 +116,22 @@ export const SkillsPage: React.FC = () => {
       if (res.ok) {
         setSkills(res.skills ?? []);
         setProjectNoFolder(Boolean(res.project_no_folder));
+        setTargetLoaded(target);
       } else if (res.error?.code === 'askill_not_found') {
         setNotInstalled(true);
         setSkills([]);
+        setTargetLoaded(null);
       } else {
         setError(res.error?.message ?? 'Failed to list skills');
         setSkills([]);
+        setTargetLoaded(null);
       }
     } catch (err) {
       if (reqId === listReq.current) setError(errorMessage(err) ?? String(err));
     } finally {
       if (reqId === listReq.current) setLoading(false);
     }
-  }, [api, scope, projectId]);
+  }, [api, scope, projectId, target, setTargetLoaded]);
 
   useEffect(() => {
     refresh();
@@ -137,7 +142,7 @@ export const SkillsPage: React.FC = () => {
   // Fetch update status (askill check) once the list loads so rows can show an
   // "update available" badge. Best-effort; failures just clear it.
   useEffect(() => {
-    if (!canManage || notInstalled || (scope === 'project' && !projectId)) {
+    if (!canManage || notInstalled || loading || error || loadedTarget !== target || skills.length === 0 || (scope === 'project' && !projectId)) {
       setCheckMap({});
       return;
     }
@@ -164,7 +169,7 @@ export const SkillsPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, scope, projectId, skills, notInstalled, canManage]);
+  }, [api, scope, projectId, target, loadedTarget, skills, loading, error, notInstalled, canManage]);
 
   const matches = useCallback(
     (skill: SkillBrief) => {
@@ -204,13 +209,14 @@ export const SkillsPage: React.FC = () => {
       const res = await api.removeSkill(selected.name, { scope: selected.scope, projectId: projectArg });
       if (res.ok) {
         showToast(t('skills.removeSuccess', { name: selected.name }), 'success');
+        setSkills((prev) => prev.filter((s) => skillKey(s) !== skillKey(selected)));
         select(null);
         await refresh();
       } else {
         showToast(res.error?.message ?? selected.name, 'error');
       }
     } catch (err) {
-      showToast(errorMessage(err) ?? String(err), 'error');
+      if (!(err instanceof ApiError)) showToast(errorMessage(err) ?? String(err), 'error');
     }
   };
 
@@ -227,7 +233,7 @@ export const SkillsPage: React.FC = () => {
         showToast(res.error?.message ?? selected.name, 'error');
       }
     } catch (err) {
-      showToast(errorMessage(err) ?? String(err), 'error');
+      if (!(err instanceof ApiError)) showToast(errorMessage(err) ?? String(err), 'error');
     } finally {
       setUpdating(false);
     }
@@ -393,7 +399,7 @@ export const SkillsPage: React.FC = () => {
             {installingAskill ? t('skills.installing') : t('skills.installAskill')}
           </Button> : null}
         </div>
-      ) : (
+      ) : (error || loading) && skills.length === 0 ? null : (
         // `minmax(0,1fr)` (not bare `1fr`) lets the list column shrink below its
         // content's intrinsic width; otherwise a long row keeps the column from
         // shrinking and pushes the fixed detail card past the viewport edge. The
@@ -467,6 +473,7 @@ export const SkillsPage: React.FC = () => {
           projectName={addDialogProjectId ? activeProject?.display_name : undefined}
           onClose={() => setShowAdd(false)}
           onInstalled={afterDialog}
+          onPartialInstall={refresh}
         />
       ) : null}
       {projectCanManage && showBrowse ? (

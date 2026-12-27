@@ -116,7 +116,7 @@ test.describe('sidebar resizing', () => {
     const denied = await serveProduct(page);
     await page.setViewportSize(DESKTOP);
     await open(page, '/agents', { theme });
-    const agents = page.getByRole('link', { name: 'Agents', exact: true });
+    const agents = page.getByRole('link', { name: 'Intelligence', exact: true });
     await expect(agents).toBeVisible();
     const agentsBorder = await agents.evaluate((element) => getComputedStyle(element).borderRightColor);
     await open(page, '/', { theme });
