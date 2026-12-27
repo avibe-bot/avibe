@@ -177,6 +177,25 @@ async def test_a_part_of_it_that_is_there_is_no_refusal(there, published, monkey
     assert (await ask(there, asks(SID)))['code'] == 'room_not_confirmed' and given[:2] == ['One.', 'Two.']
 
 
+@pytest.mark.asyncio
+async def test_what_never_left_is_not_out_and_stands_where_it_would_have_gone(there, published, monkeypatch):  # noqa: F811
+    tid, _ = begin(there)
+    there.h.controller.session_turns.in_flight[SID].context.platform_specific['suppress_delivery'] = True
+    request = asks(SID)
+    for _ in range(2):  # Kept here alone: it has its display, and nobody there has read it.
+        assert (await ask(there, request))['code'] == 'room_not_confirmed' and there.app.sent == []
+    context = there.h.controller.session_turns.in_flight[SID].context
+    context.platform = 'avibe'
+
+    async def dies(*_, **__):
+        raise RuntimeError('the service dies here')
+
+    monkeypatch.setattr(there.h.controller, 'emit_agent_message', dies)
+    assert not (await ask(there, asks(SID, message='On the page')))['ok']
+    with there.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT platform FROM messages WHERE content_text='On the page'").scalar() == 'avibe'
+
+
 def test_one_in_the_background_has_nobody_there(there):
     with there.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (SID,))
