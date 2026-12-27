@@ -359,3 +359,57 @@ def test_who_can_take_new_words_without_a_sound(endpoint, newest, takes):
 
     endpoint = f"{web_push.NATIVE_PUSH_RELAY_ORIGIN}/api/push/apns/{'A' * 43}" if endpoint == "relay" else endpoint
     assert web_push.takes_quiet_words({"endpoint": endpoint}, newest) is takes
+
+
+def _shows(owner, room):
+    """What the page sends along for what it shows (``heldRevisionMetadata`` in ui/src/lib/messageRevision.ts)."""
+    rows = page(owner, room)["messages"]
+    since = rows[max((at for at, row in enumerate(rows) if row["author"] == "user"), default=-1) + 1:]
+    newest = next((row for row in reversed(rows) if row["author"] == "agent"), None)
+    held = [{"message_id": row["id"], "revision": row["revision"]} for row in since if row["author"] == "agent" and row.get("revision")]
+    return {"held_revision": next((each for each in held if each["message_id"] == newest["id"]), None),
+            "held_revisions": [each for each in held if each["message_id"] != newest["id"]]}
+
+
+@pytest.mark.parametrize("answered", [True, False], ids=["the one he answers", "one above it"])
+@pytest.mark.parametrize("changes, shown, k", [
+    ((), 1, None),  # Never changed.
+    (("a",), 2, None),  # He has the newest.
+    (("a",), 1, 2),  # An older one, also when it changed in the second he sent.
+    (("a", "b", "c"), 1, 4),  # Three times while he was away: one line, of the newest.
+    (("a", "b", "c"), 4, None),
+    ((None,), 1, 2),  # Taken back, and he still had the words.
+    ((None,), 2, None),  # Taken back, and he saw that.
+    (("a",), None, None),  # An App that does not say what it shows.
+    (("a",), 7, None),  # Or says what never was.
+])
+@pytest.mark.parametrize("how", ["typed", "spoken"])
+async def test_the_line_comes_only_when_his_device_showed_an_older_one(talk, here, rung, answered, changes, shown, k, how):  # noqa: F811
+    """Decided by the numbers and never by a time. And it is said once: the next message brings no line."""
+    engine, owner, wakes = talk
+    rows = await _said(talk, here, rung)
+    row = rows[-1 if answered else 0]
+    shows = _shows(owner, here)
+    for words in changes:
+        assert _call(engine, _ref(row, here), *filter(None, (words,)))["ok"]
+    for each in [shows["held_revision"], *shows["held_revisions"]]:
+        if each["message_id"] == row["id"]:
+            each["revision"] = shown
+    if shown is None:
+        shows = {}
+    assert end(engine, "turn_said")
+
+    async def told(key, sent):
+        """He sends, and the partner takes it. The lines about versions it reads."""
+        assert owner("POST", f"/api/sessions/{here}/messages", payload={"text": "All right", "metadata": {
+            "client_message_id": key, **({"input": "voice"} if how == "spoken" else {}), **sent}}).status_code in (200, 202)
+        lines = await asyncio.to_thread(_read, engine, [wakes[-1]])
+        await begin(engine, wakes[-1], f"turn_{key}")
+        assert end(engine, f"turn_{key}")
+        return [line for line in lines if "evision" in line]
+
+    first = await told("first", shows)
+    assert len(first) == (1 if k else 0), first
+    if k:
+        assert f"revision {shown} of your message {row['number']} " in first[0] and f"evision {k}" in first[0] or f"(revision {k})" in first[0]
+    assert await told("second", _shows(owner, here)) == []
