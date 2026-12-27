@@ -798,7 +798,7 @@ class EngineStateStore:
                     raise EngineStateError("duplicate source binding")
                 seen.add(source_id)
                 credential_ref = str(binding.credential_ref)
-                credential = self.credential_metadata(credential_ref)
+                credential = self.read_credential_metadata(credential_ref)
                 protocol = str(binding.protocol)
                 if protocol not in _PROTOCOLS:
                     raise EngineStateError("unsupported source protocol")
@@ -998,6 +998,18 @@ class EngineStateStore:
         if payload is None:
             raise EngineStateError("credential is unavailable")
         return payload
+
+    def read_credential_metadata(self, credential_ref: str) -> dict[str, Any]:
+        """Read one credential record for runtime use, naming unreadable custody as storage."""
+        try:
+            return self.credential_metadata(credential_ref)
+        except (EngineStateError, OSError) as exc:
+            code = (
+                "credential_missing"
+                if isinstance(exc, FileNotFoundError) or str(exc) == "credential is unavailable"
+                else "credential_damaged"
+            )
+            self._raise_credential_read_failure(code, exc)
 
     def credential_metadata_if_present(
         self,
@@ -1303,11 +1315,7 @@ class EngineStateStore:
         values, pending = {}, {}
         items = []
         for ref in dict.fromkeys(refs):
-            try:
-                payload = self.credential_metadata(ref)
-            except EngineStateError as exc:
-                code = "credential_missing" if str(exc) == "credential is unavailable" else "credential_damaged"
-                self._raise_credential_read_failure(code, exc)
+            payload = self.read_credential_metadata(ref)
             if payload["kind"] != "api_key":
                 continue
             identity = _sealed_identity(ref, payload)

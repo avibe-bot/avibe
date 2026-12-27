@@ -512,7 +512,7 @@ def test_read_api_key_reports_custody_read_failure_with_real_cause(
 
 
 def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_log(
-    custody, caplog,
+    custody, monkeypatch, caplog,
 ):
     missing_ref = custody.store_api_key("sk-fixture-missing-envelope")
     [missing_envelope] = _envelopes().glob("*")
@@ -537,6 +537,26 @@ def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_lo
     assert "error=JSONDecodeError" in caplog.text
     assert "sk-fixture-damaged-envelope" not in caplog.text
     assert str(damaged_envelope) not in caplog.text
+
+    permission_ref = custody.store_api_key("sk-fixture-permission-envelope")
+    permission_record = _record(custody, permission_ref)
+    original_lstat = Path.lstat
+
+    def deny_metadata(self):
+        if self == permission_record:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", deny_metadata)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as denied:
+            custody.read_api_key(permission_ref)
+    assert denied.value.reason == "credential_unreadable"
+    assert "code=credential_damaged" in caplog.text
+    assert "error=PermissionError" in caplog.text
+    assert "sk-fixture-permission-envelope" not in caplog.text
+    assert str(permission_record) not in caplog.text
 
 
 async def _create_damaged_anthropic_source(service, store, custody):
@@ -782,3 +802,165 @@ def test_local_oauth_failure_reports_engine_down_and_logs_class_and_code_without
     assert "class=RuntimeError code=unclassified" in caplog.text
     assert "sk-oauth-secret-should-not-be-logged" not in caplog.text
     assert "/private/path" not in caplog.text
+
+@pytest.mark.parametrize(
+    ("damage", "code"),
+    [("missing", "credential_missing"), ("corrupt", "credential_damaged")],
+)
+def test_sync_sources_reports_missing_or_damaged_metadata_as_unreadable_credential(
+    custody, caplog, damage, code,
+):
+    from tests.test_model_hub_runtime import _binding
+
+    secret = "sk-fixture-sync-metadata"
+    ref = custody.store_api_key(
+        secret, vendor="custom", protocol="openai_chat", base_url="https://api.example.test/v1",
+    )
+    metadata_path = _record(custody, ref)
+    if damage == "missing":
+        metadata_path.unlink()
+    else:
+        metadata_path.write_text("{not-json")
+
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as error:
+            custody.sync_sources([_binding(ref)])
+
+    assert error.value.reason == "credential_unreadable"
+    assert f"code={code}" in caplog.text
+    assert secret not in caplog.text
+    assert str(metadata_path) not in caplog.text
+    assert custody.list_sources() == []
+
+
+def test_observe_source_reports_missing_metadata_as_unreadable_credential(
+    custody, tmp_path, caplog,
+):
+    from tests.test_model_hub_runtime import _binding, _fixture_supervisor
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+
+    supervisor, store = _fixture_supervisor(tmp_path / "real")
+    secret = "sk-fixture-observe"
+    ref = store.store_api_key(
+        secret, vendor="custom", protocol="openai_chat", base_url="https://api.example.test/v1",
+    )
+    store.sync_sources([_binding(ref)])
+    metadata_path = _record(store, ref)
+    metadata_path.unlink()
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(EngineCredentialStorageError) as error:
+                asyncio.run(adapter.observe_source(
+                    "custom", "https://api.example.test/v1", ref, ("openai_chat",),
+                ))
+        assert error.value.reason == "credential_unreadable"
+        assert "code=credential_missing" in caplog.text
+        assert secret not in caplog.text
+        assert str(metadata_path) not in caplog.text
+        assert supervisor._process is None
+    finally:
+        supervisor.stop()
+
+
+@pytest.mark.reap_processes
+def test_real_stopped_supervisor_lazy_start_keeps_unreadable_credential_error(
+    custody, tmp_path, caplog,
+):
+    from tests.test_model_hub_runtime import _binding, _fixture_supervisor
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+
+    supervisor, store = _fixture_supervisor(tmp_path / "real")
+    secret = "sk-fixture-lazy-start"
+    ref = store.store_api_key(
+        secret, vendor="custom", protocol="openai_chat", base_url="https://api.example.test/v1",
+    )
+    store.sync_sources([_binding(ref)])
+    metadata_path = _record(store, ref)
+    metadata_path.unlink()
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(EngineCredentialStorageError) as error:
+                asyncio.run(adapter.gateway_token())
+        assert error.value.reason == "credential_unreadable"
+        assert "code=credential_missing" in caplog.text
+        assert supervisor._process is None
+        assert secret not in caplog.text
+        assert str(metadata_path) not in caplog.text
+    finally:
+        supervisor.stop()
+
+
+def test_lifecycle_lazy_start_does_not_wrap_credential_read_failure_as_engine_unavailable(
+    tmp_path,
+):
+    from tests.test_model_hub_runtime import _fixture_supervisor
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    supervisor, store = _fixture_supervisor(tmp_path / "real")
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    failure = EngineCredentialStorageError("credential_unreadable", "credential is unavailable")
+
+    class Lifecycle:
+        starting = False
+
+        def __init__(self, error):
+            self.error = error
+
+        def ensure_running(self):
+            raise self.error
+
+    supervisor.lifecycle = Lifecycle(failure)
+    with pytest.raises(EngineCredentialStorageError) as raised:
+        asyncio.run(adapter.gateway_token())
+    assert raised.value is failure
+
+    supervisor.lifecycle = Lifecycle(RuntimeError("unexpected start failure"))
+    with pytest.raises(EngineUnavailableError):
+        asyncio.run(adapter.gateway_token())
+
+
+@pytest.mark.reap_processes
+def test_running_engine_reload_keeps_previous_projection_when_key_is_unreadable(
+    custody, tmp_path, caplog,
+):
+    from tests.test_model_hub_runtime import _binding, _fixture_supervisor, _key_routes
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.client import EngineClient
+
+    supervisor, store = _fixture_supervisor(tmp_path / "real")
+    old_secret = "old-secret"
+    old_ref = store.store_api_key(
+        old_secret, vendor="custom", protocol="openai_chat", base_url="https://api.example.test/v1",
+    )
+    store.sync_sources([_binding(old_ref)])
+    connection = supervisor.ensure_running()
+    process = supervisor._process
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        prefix = store.get_source("src_fixture123").prefix
+        envelopes = list(_envelopes().glob(f"{old_ref}.*"))
+        assert envelopes
+        for envelope in envelopes:
+            envelope.unlink()
+        replacement_ref = store.store_api_key(
+            "new-secret", vendor="custom", protocol="openai_chat",
+            base_url="https://api.example.test/v1",
+        )
+        previous = store.list_sources()
+        with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+            with pytest.raises(EngineCredentialStorageError) as error:
+                asyncio.run(adapter.sync_sources([
+                    _binding(old_ref),
+                    _binding(replacement_ref, source_id="src_second123", model_ids=("model-b",)),
+                ]))
+        assert error.value.reason == "credential_unreadable"
+        assert "code=credential_missing" in caplog.text
+        assert store.list_sources() == previous
+        assert supervisor._process is process
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a")
+        assert old_secret not in caplog.text
+    finally:
+        supervisor.stop()

@@ -478,18 +478,11 @@ class _OwnedGatewayRequest:
     done: asyncio.Future[None]
 
 
-_LOCAL_CREDENTIAL_DETAIL_KEYS = frozenset({
-    "modelHub.errors.credential_storage_keychain",
-    "modelHub.errors.credential_storage_unavailable",
-    "modelHub.errors.credential_storage_unreadable",
-    "modelHub.errors.avault_authorization_required",
-    "modelHub.errors.outside_gui_session",
-    "modelHub.errors.stale_login_session",
-})
+_UNREADABLE_CREDENTIAL_DETAIL_KEY = "modelHub.errors.credential_storage_unreadable"
 
 
 def _local_credential_message_key(error: "ModelHubError") -> str | None:
-    if error.code == "credential_storage_unavailable" and error.detail in _LOCAL_CREDENTIAL_DETAIL_KEYS:
+    if error.code == "credential_storage_unavailable" and error.detail == _UNREADABLE_CREDENTIAL_DETAIL_KEY:
         return error.detail
     return None
 
