@@ -103,7 +103,7 @@ with engine.begin() as conn:
     if not main_agent_id:
         raise RuntimeError("main bot agent_id not found")
     projects = projects_service.list_projects(conn)
-    smoke_scope_id = projects[0]["id"] if projects else None
+    smoke_scope_id = projects[0]["scope_id"] if projects else None
 
     # Seed partner topic with 1 user + 1 agent message, marked read so vibe topic starts clean.
     partner_topic = sessions.create_partner_topic(
