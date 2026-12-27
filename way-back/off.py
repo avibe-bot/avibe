@@ -43,7 +43,7 @@ if sys.argv[1] == "compare":
             if None not in (before[1], after[1]) and before[1] > after[1]:
                 print(f"    {which}, by the clock otherwise than in the memory: {before} / {after}")
         print(f"    {which}, around the receipt by the clock: " + " | ".join(
-            str(row) for n, row in enumerate(side["clock"]) if any("[The dispatched Turn ended" in near[4] for near in side["clock"][max(0, n - 2):n + 3])))
+            str(row) for n, row in enumerate(side["clock"]) if any("[The dispatched Turn ended" in (near[4] or "") for near in side["clock"][max(0, n - 2):n + 3])))
     for name in old["pages"]:
         must(old["pages"][name] == new["pages"][name], f"the page reads the same: {name}" + ("" if old["pages"][name] == new["pages"][name] else f"\n    old {json.dumps(old['pages'][name])[:900]}\n    new {json.dumps(new['pages'][name])[:900]}"))
     must(old["numbers"] == new["numbers"] == 0, f"no message of an ordinary chat has a number: {old['numbers']}, {new['numbers']}")
@@ -187,7 +187,7 @@ def main():
             "turns": "SELECT session_id, state, terminal_outcome, start_receipt_outcome, settled_by FROM session_turns WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
             "runs": "SELECT session_id, run_type, status, source_kind, result_text FROM agent_runs WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY (SELECT key FROM json_each(?) WHERE value=session_id), created_at",
         }.items()},
-        "clock": [list(row) for row in rows("SELECT created_at, context_seq, author, type, substr(content_text, 1, 40) FROM messages WHERE session_id=? ORDER BY created_at, rowid", chat)],
+        "clock": [list(row) for row in rows("SELECT created_at, context_seq, author, type, substr(coalesce(content_text, ''), 1, 40) FROM messages WHERE session_id=? ORDER BY created_at, rowid", chat)],
         "numbers": rows("SELECT count(*) FROM agent_messages WHERE room_message_id IS NOT NULL AND receiver_session_id IN (SELECT value FROM json_each(?))", ids)[0][0],
         "run": plain(run.stdout + run.stderr),
         "key": subprocess.run([f"{NEW}/bin/vibe", "bot", "speaking", "+every"], env=env(NEW), cwd=WORK, capture_output=True, text=True, timeout=60).stdout,
