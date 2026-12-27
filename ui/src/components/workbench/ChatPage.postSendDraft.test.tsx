@@ -555,6 +555,7 @@ describe('the message he quotes', () => {
         puts.push(body);
         const target = body.quote as { message_id: string; text: string | null } | null;
         const quote = target && { message_id: target.message_id, number: 9, author: 'agent', author_name: null, at: REPORT.created_at, state: 'ok', text: target.text ?? 'All seven are in.', selection: target.text };
+        if (quote?.text === 'Login slow') Object.assign(quote, { text: 'Login | slow', selection: 'Login | slow' });
         return Response.json({ ok: true, draft: { text: body.text, updated_at: `rev-${puts.length}`, ...(quote ? { quote } : {}) } });
       }
       if (path.endsWith('/draft')) return Response.json({ text: '', updated_at: 'rev-clear' });
@@ -737,6 +738,7 @@ describe('the message he quotes', () => {
 
   it.each([
     ['goes again with it', 'things are open', undefined, null],
+    ['goes again with it, though the instance tells the words more exactly', 'Login slow', undefined, null],
     ['stays with the other sentence he has picked since', 'things are open', 'seven are in', 'seven are in'],
     ['stays when he has put the quote away since', 'things are open', null, null],
     ['stays with the sentence he has picked since, where it had none', null, 'seven are in', 'seven are in'],
@@ -754,7 +756,7 @@ describe('the message he quotes', () => {
     }));
     await mountChat();
     await settle(2_000);
-    expect(above()).toBe(sent);
+    expect(above()).toBe(sent === 'Login slow' ? 'Login | slow' : sent);
     if (since !== undefined) act(() => sessionDraftQuotes.set(SESSION, since === null ? null : sentence(since)));
     had = [REPORT, { ...REPORT, id: 'mine', author: 'user', type: 'user', source: 'user', text: 'Which ones?', metadata: { client_message_id: 'lost' }, created_at: '2026-12-03T01:00:00Z' }];
     act(() => void window.dispatchEvent(new Event('online')));

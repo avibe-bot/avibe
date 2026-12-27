@@ -126,7 +126,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       }
       // The instance finds the quoted words itself. What it holds then counts, also when it holds none.
       if (res.ok && hasServerDraft && sameQuote(sessionDraftQuotes.target(sessionId), quote)) {
-        sessionDraftQuotes.read(sessionId, server.text, payloadJson.draft.quote);
+        sessionDraftQuotes.saved(sessionId, server.text, payloadJson.draft.quote);
       }
       return res.ok
         ? { ok: true, ...(hasServerDraft ? { server } : {}) }

@@ -2223,7 +2223,8 @@ export const ChatPage: React.FC = () => {
   type RestorePass = {
     sessionId: string;
     /** Restored here, until the conversation shows them or the page moves on. */
-    sends: Map<string, UnacknowledgedSend>;
+    /** What stands in the box again, and which choice of a quote stood with it then. */
+    sends: Map<string, { send: UnacknowledgedSend; choice: number | null }>;
     running: boolean;
     /** The composer refused one (busy sending, voice owns the draft), or the page
      *  moved on meanwhile: try again shortly, or on the next change. */
@@ -2267,7 +2268,7 @@ export const ChatPage: React.FC = () => {
     if (!composerRef.current) return;
     if (pass?.sessionId === sessionId) {
       for (const clientId of pass.streamed) held.add(clientId);
-      for (const [clientId, send] of pass.sends) {
+      for (const [clientId, { send, choice }] of pass.sends) {
         if (!held.has(clientId)) continue;
         // Voice owning the draft, say: look again once it is free.
         if (!composerRef.current.canRestoreUnsent()) {
@@ -2283,7 +2284,7 @@ export const ChatPage: React.FC = () => {
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
         // With another quote it is another message by now, and all of it stays.
-        const asSent = sameQuote(sessionDraftQuotes.target(sessionId), send.quote ? quoteToSend(send.quote) : null);
+        const asSent = choice === sessionDraftQuotes.choice(sessionId);
         if (asSent && composerRef.current.withdrawUnsent(send) && send.quote) setDraftQuote(null);
       }
       if (!pass.retry || pass.running) return;
@@ -2384,7 +2385,8 @@ export const ChatPage: React.FC = () => {
             return false;
           }
           if (stored.quote && !sessionDraftQuotes.get(sessionId)) setDraftQuote(stored.quote);
-          current.sends.set(stored.clientId, stored);
+          const itsQuote = sameQuote(sessionDraftQuotes.target(sessionId), stored.quote ? quoteToSend(stored.quote) : null);
+          current.sends.set(stored.clientId, { send: stored, choice: itsQuote ? sessionDraftQuotes.choice(sessionId) : null });
           return true;
         });
       } catch {
