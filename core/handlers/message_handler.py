@@ -1752,7 +1752,7 @@ class MessageHandler(BaseHandler):
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
                                       speaks_by_send=spec.get('speaks_by_send') is True,
-                                      plans=tuple(spec.get('plan_lines') or ()),
+                                      plans=tuple(spec.get('plan_lines') or ()), place=spec.get('topic_place'),
                                       system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
@@ -1769,7 +1769,7 @@ class MessageHandler(BaseHandler):
             room=spec.get("room_input"),
             plans=tuple(spec.get("plan_lines") or ()),
             ticked=tuple(spec.get("ticked_lines") or ()),
-            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"),
+            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"), place=spec.get("topic_place"),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )
 
