@@ -30,7 +30,7 @@ If the last text still has words and they reached nobody, they come back to the 
 Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
 person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
 was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
-the person of this Turn spoke last.
+the person of this Turn spoke last; for a chat app the command is `reply` with its room.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
 wait for a quota. The loop asks each request once that has only the line to answer (`Agent.closed`). The answer in which the
@@ -52,8 +52,8 @@ same reader of times, the same rights, judged again when it starts. It comes bac
   says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
   in which a Turn accepts it ends the Task and binds the words to the accepted message, which still has them when a
   restart reads it again. A fault in that step is undone and logged, and the input is accepted all the same. A steer that
-  is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way the clock waits, for a
-  day at most. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
+  is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way the clock waits. An
+  answer that has not moved for a day waits for a person and holds nothing. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
 - A plan carries the Turn that wrote it: one that ends again after a restart sets nothing twice.
 - A plan from the Turn of somebody with less rights than the owner is not told in another person's Turn. When its answer
   comes, it comes too, as its own Task with its own rights (`the answer came`).

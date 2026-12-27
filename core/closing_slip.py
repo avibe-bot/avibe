@@ -175,27 +175,37 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
 
 
-def asked_at(conn: Connection, session_id: str, turn_id: str) -> str:
-    """Where the person of this Turn spoke last, as ``vibe send`` takes it; else the Session's own main chat."""
+def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
+    """The last input of this Turn that a person said. A chat app's is kept as a Harness input that names its room."""
+    return conn.execute(sql(
+        "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
+        "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
+        "AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
+        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+
+
+def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
+    """With the command that reaches the person where he spoke last; else the Session's own main chat."""
     from core.agent_input import resolve_room_input
+    from core.speaking_texts import unheard_line, unheard_line_im
     from storage import rooms
 
-    heard = conn.execute(sql(
-        "SELECT d.* FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
-        "AND m.author = 'user' ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+    if heard and heard["im_room"]:
+        return unheard_line_im(heard["im_room"])
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
-    return f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id)
+    return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 
 
-def bring_back(conn: Connection, session_id: str, turn_id: str, *, person: bool) -> tuple[str, str] | None:
+def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, str] | None:
     """The line for words that are lost, kept as an input of this very Turn: its row and its text. None when they are not.
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    from core.speaking_texts import unheard_line
     from storage import messages_service
+    from storage.session_delegations import turn_took_person_input
 
-    if not reached_nobody(conn, turn_id, person=person):
+    heard = _heard_last(conn, turn_id)
+    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id)):
         return None
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(
@@ -203,7 +213,7 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, *, person: bool)
         {"turn": turn_id, "net": NET}).first()
     if left:
         return left[0], left[1]
-    line = unheard_line(asked_at(conn, session_id, turn_id))
+    line = _line(conn, session_id, heard)
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)

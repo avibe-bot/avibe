@@ -278,12 +278,16 @@ def test_the_answer_is_found_from_the_input_on(write):
     try:
         answer.look('dlv_answer')
         answer.accept('dlv_answer')
+        assert write(turn='turn_now', gone=None) == []
     finally:
         event.remove(write.engine, 'before_cursor_execute', listen)
     with write.engine.connect() as conn:
         steps = [row[3] for statement, parameters in seen if statement.startswith(('SELECT', 'UPDATE')) for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
     assert steps and not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d ', 'SCAN w ', 'SCAN json_each'))], steps
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
+    # Nor through all the Tasks it ever had: only those that stand, and those written since a Turn began.
+    assert not [step for step in steps if 'run_definitions' in step and not any(bound in step for bound in (
+        '(session_id=? AND enabled=? AND deleted_at=? AND retired_at', '(updated_at>?)', '(id=?)'))], steps
 
 
 @pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])  # Days since it moved.
@@ -311,6 +315,7 @@ def test_a_turn_that_ends_again_after_a_restart_sets_nothing_twice(write):
     """Also when its plan has come meanwhile: the name alone would set it a second time."""
     number = _letter(write.engine, SID, 'sesk8m4q2p7x')
     plan = {'after': f'sesk8m4q2p7x/{number}', 'message': 'Read it'}
+    _turn_row(write.engine, 'turn_a', NOW - timedelta(minutes=5))
     assert write(turn='turn_a', ask=plan) == []
     with write.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE run_definitions SET enabled = 0, retired_at = 'now'")  # A week later the clock took it.

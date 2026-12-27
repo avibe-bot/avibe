@@ -1492,19 +1492,17 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
-    def _bring_back(self, context: Any, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
+    def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
         from storage.agent_transcript import render_text
-        from storage.session_delegations import turn_took_person_input
 
         try:
             if not closing_slip.read(render_text(message)).prose:
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                person = bool((context.platform_specific or {}).get("bot_im_origins")) or turn_took_person_input(conn, turn_id)
-                return closing_slip.bring_back(conn, session_id, turn_id, person=person)
+                return closing_slip.bring_back(conn, session_id, turn_id)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", turn_id, exc_info=True)
             return None
@@ -1535,7 +1533,7 @@ class VibeyAgent(BaseAgent):
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
             if run is None or not run.slip or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
                 return None
-            line = await asyncio.to_thread(self._bring_back, request.context, session_id, run.turn_id, message)
+            line = await asyncio.to_thread(self._bring_back, session_id, run.turn_id, message)
             if line is None:
                 return None
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))

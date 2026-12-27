@@ -62,7 +62,7 @@ T03_TOPICS_SECTION = (
 )
 
 #: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
-UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: vibe send {address}]"
+UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
@@ -96,7 +96,12 @@ def asks_for_a_slip(system: str) -> bool:
 
 
 def unheard_line(address: str) -> str:
-    return UNHEARD_LINE.format(address=address)
+    return UNHEARD_LINE.format(command=f"vibe send {address}")
+
+
+def unheard_line_im(room: str) -> str:
+    """The same for a person in a chat app, whom only ``reply`` reaches (``T02_IM_REPLY_RULE``)."""
+    return UNHEARD_LINE.format(command=f"reply with room={room}")
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:

@@ -123,9 +123,12 @@ def keep(engine: Any, session_id: str, turn_id: str, plans: Mapping[str, Any], *
     """
     now = now or datetime.now(timezone.utc)
     told = []
-    with engine.connect() as conn:  # A Turn that ends again after a restart finds what it has done, whatever became of it.
+    with engine.connect() as conn:
+        # A Turn that ends again after a restart finds what it has done, whatever became of it. Only what was written
+        # since it began is looked at, by the index on that time (the plus keeps the one on the Session out).
         done = set(conn.execute(sql(
-            f"SELECT json_extract(metadata_json, '$.{PLAN}.name') FROM run_definitions WHERE session_id = :sid "
+            f"SELECT json_extract(metadata_json, '$.{PLAN}.name') FROM run_definitions "
+            "WHERE updated_at >= (SELECT created_at FROM session_turns WHERE id = :turn) AND +session_id = :sid "
             f"AND json_extract(metadata_json, '$.{PLAN}.turn') = :turn"), {"sid": session_id, "turn": turn_id}).scalars())
     for name, plan in islice(plans.items(), 2 * MOST):
         if name in done:

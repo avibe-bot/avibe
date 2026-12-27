@@ -381,6 +381,23 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
     assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
 
 
+@pytest.mark.parametrize('replied', [False, True])
+async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, replied):  # noqa: F811
+    """His words come as a Harness input that names its room, and only ``reply`` reaches him."""
+    origin = {'platform': 'telegram', 'room': 'telegram::-100123', 'sender_id': '7', 'role': 'admin'}
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
+    request = harness.request('What is it?', author='harness', author_name='im_input', metadata={'scheduled_provenance': {'platform_specific': {'im_origin': origin}}})
+    if replied:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('msg_r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                (SID, json.dumps({'turn_id': _turn(request.context), 'im_send_c1': json.dumps({'ok': True, 'room': origin['room']})})))
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == (1 if replied else 2)
+    if not replied:
+        assert _inputs(harness)[-1] == '[Nobody reads the final message. To say this to the user: reply with room=telegram::-100123]'
+
+
 @pytest.mark.parametrize('stopped', [False, True])
 @pytest.mark.parametrize('died', ['the line was asked for', 'a command had answered it', 'the final was there', 'refusal', 'length', 'safety'])
 async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp_path, published, monkeypatch, died, stopped):  # noqa: F811
