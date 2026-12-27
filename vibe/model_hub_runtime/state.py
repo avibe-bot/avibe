@@ -1319,11 +1319,11 @@ class EngineStateStore:
     ) -> NoReturn:
         fields = [
             f"cred={credential_ref}",
-            f"code={code}",
             f"error={error_label or (type(error).__name__ if error is not None else 'unknown')}",
         ]
         if error is not None and (detail := local_error_detail(error)):
             fields.append(f"os={detail}")
+        fields.append(f"code={code}")
         logger.warning("Model Hub credential could not be read %s", " ".join(fields))
         raise EngineCredentialStorageError("credential_unreadable", "credential is unavailable") from None
 

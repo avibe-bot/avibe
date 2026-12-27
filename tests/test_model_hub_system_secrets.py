@@ -528,6 +528,17 @@ def test_missing_or_damaged_envelope_is_unreadable_credential_without_path_in_lo
     assert "sk-fixture-missing-envelope" not in caplog.text
     assert str(missing_envelope) not in caplog.text
     assert str(missing_envelope) not in "".join(traceback.format_exception(error.value))
+    from vibe.logging_config import RedactingFormatter
+
+    rendered = "\n".join(
+        RedactingFormatter().format(record)
+        for record in caplog.records
+        if record.name == "vibe.model_hub_runtime.state"
+    )
+    assert f"cred={missing_ref}" in rendered
+    assert "error=EngineStateError" in rendered
+    assert "code=credential_missing" in rendered
+    assert str(missing_envelope) not in rendered
 
     damaged_ref = custody.store_api_key("sk-fixture-damaged-envelope")
     [damaged_envelope] = _envelopes().glob("*")
