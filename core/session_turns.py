@@ -4052,6 +4052,57 @@ class SessionTurnManager:
             logger.warning("Could not read where Session=%s stands", leader["session_id"], exc_info=True)
             return None
 
+    @staticmethod
+    def _sender_authorization_context(payload: Mapping[str, Any]):
+        from storage import resource_access_service
+        from vibe.authorization import instance_owner_context
+
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else None
+        if metadata and resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY in metadata:
+            try:
+                return resource_access_service.resource_user_context_from_metadata(metadata)
+            except resource_access_service.ResourceAccessError:
+                return None
+        if payload.get("author_id") == "local":
+            return instance_owner_context()
+        return None
+
+    @classmethod
+    def _input_mentions(
+        cls,
+        conn: Connection,
+        deliveries: list[dict[str, Any]],
+        payloads: list[dict[str, Any]],
+        receiver_session_id: str,
+    ) -> tuple[Any, ...]:
+        from core.mention_resolution import resolve_input_mentions
+
+        seen: set[str] = set()
+        entries: list[Any] = []
+        try:
+            for row, payload in zip(deliveries, payloads):
+                if payload.get("source") != "user" or payload.get("platform") != "avibe":
+                    continue
+                text = str(payload.get("text") or row.get("dispatch_text") or "")
+                if "#<" not in text:
+                    continue
+                sender = cls._sender_authorization_context(payload)
+                if sender is None:
+                    continue
+                for entry in resolve_input_mentions(
+                    conn,
+                    text,
+                    authorization_context=sender,
+                    receiver_session_id=receiver_session_id,
+                ):
+                    if entry.address not in seen:
+                        seen.add(entry.address)
+                        entries.append(entry)
+        except Exception:
+            logger.warning("Could not resolve input mentions for Session=%s", receiver_session_id, exc_info=True)
+            return ()
+        return tuple(entries)
+
     def _hydrate_delivery_batch_context(
         self,
         context: "MessageContext",
@@ -4075,6 +4126,7 @@ class SessionTurnManager:
         context.platform_specific.pop('owner_reply_facts', None)
         context.platform_specific.pop('quoted_words', None)
         context.platform_specific.pop('quotes', None)
+        context.platform_specific.pop('input_mentions', None)
         context.platform_specific.pop('ticked_lines', None)
         if first.get('source') == 'user' and first.get('platform') == 'avibe':
             context.platform_specific['ticked_lines'] = (first.get('metadata') or {}).get(message_reactions.TICKED)
@@ -4129,6 +4181,8 @@ class SessionTurnManager:
                 if slip:
                     plan_lines = self._plan_lines(conn, target_sid, deliveries)
             context.platform_specific["topic_place"] = self._topic_place(conn, leader)
+            if first.get("source") == "user" and first.get("platform") == "avibe":
+                context.platform_specific["input_mentions"] = self._input_mentions(conn, deliveries, payloads, target_sid)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
