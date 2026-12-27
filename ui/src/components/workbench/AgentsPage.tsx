@@ -30,7 +30,7 @@ import type {
 } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { enqueuePartnerRoutePatch, hostPartnerRouteWrites, readAfterPartnerRouteWrite, type PartnerQueueHost } from './partnerRouteWrites';
+import { enqueuePartnerRoutePatch, hostPartnerRouteWrites, readAfterPartnerRouteWrite } from './partnerRouteWrites';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
@@ -64,7 +64,6 @@ import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useFastModelsKnown, useRememberedFastModel } from '../../lib/modelLabelMemory';
-import { patchLocalStoreSessionRoute } from '../../lib/localStore';
 import { FastToggle, FastUnconfirmedNote } from './FastToggle';
 import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
@@ -101,9 +100,8 @@ type SelectedMutationBatch = {
   operations: SelectedMutationOperation[];
 };
 
-const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
-  (botAgents ? botAgents.has(agent.name) : Boolean(agent.bot))
-  && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
+const isPartnerRoutePatch = (agent: VibeAgentFull, patch: VibeAgentUpdatePayload): boolean =>
+  Boolean(agent.bot) && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
 
 type SelectedMutationResult = { ok: true; agent?: VibeAgentFull | null } | { ok: false; error: unknown };
 
@@ -277,12 +275,7 @@ const errorCodeOf = (error: unknown): string | null => {
   return typeof code === 'string' ? code : null;
 };
 
-export interface AgentsPageProps {
-  /** True under `/agents?tab=definitions` (Agent 模板): hides partners because they live on 智能. */
-  hidePartners?: boolean;
-}
-
-export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) => {
+export const AgentsPage: React.FC = () => {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
@@ -292,10 +285,6 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
-    limit: botLimit,
-    mainBot,
-    displayName: botDisplayName,
-    openProfile: openBotProfile,
   } = useBots();
   const {
     capabilities,
@@ -503,14 +492,6 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       }
     }
     setSelected(agent);
-    if (agent?.bot?.handle) {
-      patchLocalStoreSessionRoute(`ses_${agent.bot.handle}`, {
-        agent_name: agent.name,
-        model: agent.model,
-        reasoning_effort: agent.reasoning_effort,
-        speed: agent.speed ?? null,
-      });
-    }
     if (agent && coordinator.desiredName === agent.name && coordinator.desiredOpenDetail) {
       setDetailOpen(true);
     }
@@ -1114,7 +1095,6 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     const coordinator = selectedCoordinatorRef.current;
     const identity = coordinator.desiredName;
     if (!identity || coordinator.mutations.has(identity)) return;
-    if (readAfterPartnerRouteWrite(identity)) return;
     if (edgeEpoch !== undefined && catchUpEpochRef.current !== edgeEpoch) return;
     if (
       edgeEpoch !== undefined &&
@@ -1188,6 +1168,18 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     };
   }, [agents, agentsSurfaceActive]);
 
+  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
+  // never listed as an Agent. The live Bot list decides once it has answered, so a
+  // Bot added or removed since the Agent rows were read moves its Agent at once.
+  const botAgents = useMemo(
+    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
+    [liveBots, botsListed, canManageBots],
+  );
+  const listedAgents = useMemo(
+    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
+    [agents, botAgents],
+  );
+
   // Auto-select the default agent on first load so the detail panel has
   // something to show — eliminates the empty "select an agent" state
   // that confused users on first visit.
@@ -1199,9 +1191,9 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       selected ||
       coordinator.accepted ||
       coordinator.desiredName ||
-      agents.length === 0
+      listedAgents.length === 0
     ) return;
-    const available = agents.filter((agent) => !coordinator.retired.has(agent.name) && !(hidePartners && agent.bot));
+    const available = listedAgents.filter((agent) => !coordinator.retired.has(agent.name));
     // A contextual caller's ``?agent=`` is an explicit destination; the default
     // is only a fallback for an empty detail panel, so it must not spend a read
     // on an Agent the param is about to supersede.
@@ -1209,7 +1201,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     const target = (defaultName && available.find((a) => a.name === defaultName)) || available[0];
     if (target) void selectAgent(target.name, false, true);
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, [defaultName, agents, agentParam]);
+  }, [defaultName, listedAgents, agentParam]);
 
 
   // If the selection clears (agent deleted, or a refresh dropped it) drop the
@@ -1329,9 +1321,9 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     const next = new URLSearchParams(searchParams);
     next.delete('agent');
     // The name alone held this page open (`AgentsRoute`): a bare `/agents` is 智能.
-    if (hidePartners && !next.has('tab')) next.set('tab', 'definitions');
+    if (!next.has('tab')) next.set('tab', 'definitions');
     setSearchParams(next, { replace: true });
-  }, [hidePartners, searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams]);
 
   const selectAgent = useCallback(
     async (name: string, openDetail = false, auto = false) => {
@@ -1360,10 +1352,10 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       return;
     }
     if (appliedAgentParamRef.current === agentParam) return;
-    if (!agents.some((agent) => agent.name === agentParam)) return;
+    if (!listedAgents.some((agent) => agent.name === agentParam)) return;
     appliedAgentParamRef.current = agentParam;
     void selectAgent(agentParam, true);
-  }, [agentParam, agents, selectAgent]);
+  }, [agentParam, listedAgents, selectAgent]);
 
   const dismissSelected = useCallback(() => {
     clearAgentParam();
@@ -1375,20 +1367,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     setDetailOpen(false);
   }, [beginSelectedIntent, clearAgentParam, commitSelected]);
 
-  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
-  // never listed as an Agent. The live Bot list decides once it has answered, so a
-  // Bot added or removed since the Agent rows were read moves its Agent at once.
-  const botAgents = useMemo(
-    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
-    [liveBots, botsListed, canManageBots],
-  );
-  const listedAgents = useMemo(
-    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
-    [agents, botAgents],
-  );
-
-  // Text search and the backend filter apply to both sections. Bots all run on
-  // Vibey, so a filter for another backend leaves none.
+  // Text search and the backend filter apply to the Agent templates list.
   const query = search.trim().toLowerCase();
   const filteredAgents = useMemo(
     () =>
@@ -1404,13 +1383,6 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
       }),
     [listedAgents, query, backendFilter],
   );
-  const filteredBots = useMemo(() => {
-    if (backendFilter !== 'all' && backendFilter !== 'vibey') return [];
-    if (!query) return liveBots;
-    return liveBots.filter((bot) =>
-      [botDisplayName(bot), bot.role, bot.handle].some((text) => text.toLowerCase().includes(query)),
-    );
-  }, [liveBots, botDisplayName, query, backendFilter]);
 
   const onCreated = (agent: VibeAgentFull) => {
     beginSelectedIntent(agent.name);
@@ -1419,44 +1391,8 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
     void refreshOnboarding();
   };
 
-
-  useLayoutEffect(() => {
-    // Without the partners this page has none of their writes to show: one still out belongs to the page before.
-    if (hidePartners) return undefined;
-    const host: PartnerQueueHost = {
-      beginMutation: (name: string) => {
-        const coordinator = selectedCoordinatorRef.current;
-        const seq = ++coordinator.nextMutationVersion;
-        mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
-        beginResourceError('mutation');
-        advanceSelectedRead(coordinator, name);
-        definitionsVersionRef.current.invalidate();
-        return seq;
-      },
-      onCommitted: (name: string, agent: VibeAgentFull) => {
-        const coordinator = selectedCoordinatorRef.current;
-        if (coordinator.desiredName === name && !coordinator.retired.has(name)) {
-          commitSelected(agent);
-        }
-      },
-      onError: (_name: string, error: unknown, seq: number) => {
-        publishMutationError(error, seq);
-      },
-      onBurstDone: (name: string, shouldReconcile: boolean) => {
-        void refreshRef.current();
-        if (shouldReconcile && selectedCoordinatorRef.current.desiredName === name) {
-          void reconcileSelected();
-        }
-      },
-    };
-    return hostPartnerRouteWrites(host);
-  }, [beginResourceError, commitSelected, hidePartners, publishMutationError, reconcileSelected]);
-
   const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!selected) return undefined;
-    if (isPartnerRoutePatch(selected, botAgents, patch)) {
-      return enqueuePartnerRoutePatch(api, selected.name, patch);
-    }
     const name = selected.name;
     const operation = beginSelectedMutation(name);
     let mutationSettled = false;
@@ -1625,12 +1561,7 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) 
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        bots={!hidePartners && canManageBots ? filteredBots : null}
-        botCount={hidePartners ? 0 : liveBots.length}
-        botLimit={!hidePartners && canManageBots ? botLimit : null}
-        mainBot={mainBot}
         agentCount={listedAgents.length}
-        onAddBot={() => openBotProfile({ kind: 'create' })}
         agents={filteredAgents}
         defaultAgentName={defaultName}
         withoutModel={withoutModel}
@@ -1734,12 +1665,12 @@ export const PartnerAgentDetail: React.FC<{
     },
     onCommitted: (name, next) => { if (name === agentName) committed(next); },
     onError: (name, value) => { if (name === agentName) fail('write', value); },
-    onBurstDone: (name) => { if (name === agentName) void read(); },
+    onBurstDone: (name, shouldReconcile) => { if (shouldReconcile && name === agentName) void read(); },
   }), [agentName, committed, fail, read]);
 
   const onChange = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!agent) return undefined;
-    if (isPartnerRoutePatch(agent, null, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
+    if (isPartnerRoutePatch(agent, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
     const seq = ++seqRef.current;
     setError(null);
     try {

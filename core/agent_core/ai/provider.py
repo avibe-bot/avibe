@@ -188,6 +188,8 @@ class ModelRequest:
     """Resolved by the loop from ``ModelCapabilities``; an unknown capability counts as False."""
     speaks_by_send: bool = False
     thread_observation: ThreadObservation | None = field(default=None, compare=False, repr=False)
+    # Fires when a physical send starts, never during preparation or local byte relief.
+    on_upload: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
     # One receipt per completed adapter POST, including completed pause_turn subrequests.
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
     # Per gateway POST (including failures), independent of successful-upload accounting.
@@ -268,6 +270,8 @@ class ProviderError:
     #: A definite pre-output refusal of the plain thread fallback; the Turn
     #: may try untouched queued inputs, never replay this failed request.
     pending_input_retry: bool = False
+    # Local rejection before upload, distinct from an HTTP status the provider sent.
+    oversized_bytes: int = 0
 
 
 class UnsupportedResume(ProviderError):

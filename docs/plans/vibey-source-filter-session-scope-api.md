@@ -23,7 +23,7 @@ this changes which Vibey Turns enable the overlay, not what a hook may change.
   config save may drop the policy; upgrading again then leaves selected filtering off. All/on retains the
   released global behavior. Other hosted-tool fields retain their existing compatibility rules.
 
-## Owner-only HTTP API
+## Member-floor HTTP API
 
 The existing `GET /api/settings/experimental/source-filter` retains `dir`, `hooks` and `enabled`. It adds
 `scope`, `session_ids`, `selected_sessions`, `selected_count` and `eligible_count`. The selected entries follow
@@ -63,12 +63,12 @@ Each entry has `id`, nullable `title`, `backend`, `agent_name`, `scope_id`, `sco
 - `selectable`: current eligibility, not whether the entry is selected or the switch is on;
 - `inactive_reason`: null, `archived`, `unsupported_backend` or `unavailable`.
 
-Discovery/status are Owner-only, including for organization members. They expose no messages, workdirs or
-credentials. The generic config HTTP projection also removes both policy and legacy shadow below Owner,
+Discovery/status require Member or Owner (`can_manage_instance`); Viewers are refused. They expose no messages, workdirs or
+credentials. The generic config HTTP projection also removes both policy and legacy shadow below Member,
 without changing the persistence serializer or unrelated-save preservation. The existing native UI dispatch
 and CSRF boundary are unchanged; the controller is reached through
-the existing Model Hub RPC client. Runtime eligibility is an internal boolean predicate, not an Owner-only read:
-member-owned Turns must still obey the instance owner's chosen policy.
+the existing Model Hub RPC client. Runtime eligibility is an internal boolean predicate, not a Member-only read:
+member-owned Turns must still obey the instance's chosen policy.
 
 ## Turn boundary
 

@@ -4247,8 +4247,10 @@ export const ChatPage: React.FC = () => {
     // Clear only ``msg`` (preserve any other query params) so a re-render /
     // visibility gap-recovery can't re-fire the jump. Read the live URL so we
     // don't need the reactive ``searchParams`` in this effect's deps.
+    // Only this message: he may have tapped another one meanwhile.
     const clearParam = () => {
       const next = new URLSearchParams(window.location.search);
+      if (next.get('msg') !== targetMsg) return;
       next.delete('msg');
       setSearchParams(next, { replace: true });
     };
@@ -5278,7 +5280,7 @@ export const ChatPage: React.FC = () => {
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
   const canUseRestorePoints = Boolean(
-    capabilities.is_instance_owner
+    capabilities.can_manage_instance
     && !readerProvisional
     && restorePointsStatus.enabled
     && agentBackend === 'vibey'
@@ -5286,7 +5288,7 @@ export const ChatPage: React.FC = () => {
     && session,
   );
   const canUseContextRewrite = Boolean(
-    capabilities.is_instance_owner
+    capabilities.can_manage_instance
     && !readerProvisional
     && contextRewriteEnabled
     && agentBackend === 'vibey'
@@ -5463,7 +5465,7 @@ export const ChatPage: React.FC = () => {
         )}
         <ToolRewriteProvider
           bootstrapConfig={cachedBootstrapConfig}
-          isOwner={Boolean(capabilities.is_instance_owner && !readerProvisional)}
+          isOwner={Boolean(capabilities.can_manage_instance && !readerProvisional)}
           sessionId={sessionId ?? null}
         >
           <Transcript

@@ -116,6 +116,7 @@ from storage.models import (
     scopes,
     session_digests,
     session_turns,
+    state_meta,
 )
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
@@ -243,6 +244,14 @@ class _TurnOrigin:
     agent_name: Optional[str]
     backend: Optional[str]
     topic_start: bool = False
+
+
+def _work_id(session_id: str) -> str:
+    return f"checkpoint_work:{session_id}"
+
+
+def discard_checkpoint_work(conn: Connection, session_id: str) -> None:
+    conn.execute(state_meta.delete().where(state_meta.c.key == _work_id(session_id)))
 
 
 class SQLiteTranscriptStore:
@@ -598,7 +607,13 @@ class SQLiteTranscriptStore:
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             from storage import turn_speech
 
-            hidden = (final or superseded) and turn_speech.marked(conn, origin.turn_id)
+            spoken = turn_speech.facts(conn, origin.turn_id)
+            hidden = (final or superseded) and spoken.get("speaks_by_send") is True
+            shown = display_text
+            if spoken.get("slip") is True and shown and not hidden:
+                from core.closing_slip import read
+
+                shown = read(shown).prose  # A slip beside a command is for the system too, not a step.
             kind = 'assistant' if private or hidden else resolved_type
             row = messages_service.append(
                 conn,
@@ -613,7 +628,7 @@ class SQLiteTranscriptStore:
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
                 read_on_insert=kind == "assistant",
-                text='' if hidden else display_text,
+                text='' if hidden else shown,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
@@ -744,6 +759,27 @@ class SQLiteTranscriptStore:
             return [self._append_event(conn, session_id, kind, data, None, agent_name, turn_id) for kind, data in rows]
 
         return await self._write(session_id, work)
+
+    async def checkpoint_work(self, session_id: str) -> str | None:
+        """Unpublished steps belong to this Session only, never to a fork or a context snapshot."""
+        def read():
+            with self._engine.connect() as conn:
+                # Unlike runtime_records, state_meta is private to the service even on rollback.
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _work_id(session_id)))
+
+        return await asyncio.to_thread(read)
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None:
+        """A single replacement, joined on cancellation just like a transcript commit."""
+        def write(conn: Connection):
+            if data is None:
+                discard_checkpoint_work(conn, session_id)
+                return
+            values = dict(value_json=data, updated_at=utc_now_iso_z())
+            stmt = sqlite_insert(state_meta).values(key=_work_id(session_id), **values)
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+        await self._write(session_id, write)
 
     async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
         """Commit a silent C-9 drop and its display-only divider in one write."""
@@ -908,6 +944,7 @@ class SQLiteTranscriptStore:
         )
         if kind == "compaction":
             _record_digest(conn, session_id, row["id"], row["created_at"], payload)
+            discard_checkpoint_work(conn, session_id)
         return ContextEntry(
             session_id, seq, kind, row["id"], message=message, payload=payload, created_at=_epoch(row["created_at"])
         )
@@ -1459,8 +1496,9 @@ class CommittedResponse:
     agent_name: Optional[str] = None
 
 
-def last_response(conn: Connection, session_id: str) -> Optional[CommittedResponse]:
+def last_response(conn: Connection, session_id: str, *, before: Optional[int] = None) -> Optional[CommittedResponse]:
     """The last model response the Session's own rows committed, by one bounded index read."""
+    place = messages.c.context_seq
     row = conn.execute(
         select(
             messages.c.id,
@@ -1473,7 +1511,7 @@ def last_response(conn: Connection, session_id: str) -> Optional[CommittedRespon
         )
         .where(
             messages.c.session_id == session_id,
-            messages.c.context_seq.is_not(None),
+            place.is_not(None) if before is None else place < before,
             messages.c.type.in_(RESPONSE_TYPES),
         )
         .order_by(messages.c.context_seq.desc())
@@ -1516,15 +1554,24 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
     steer is what follows it. Every read is bounded by the Session's context tail or by
     the Turn's own Deliveries.
     """
+    from core.closing_slip import came_back
+
+    def ends(response: Optional[CommittedResponse]) -> bool:
+        return bool(
+            response is not None
+            and response.turn_id == turn_id
+            and not response.has_tool_calls
+            and response.stop_reason not in _UNFINISHED_STOP_REASONS
+            # Released versions committed a reply pending input superseded as ``output``.
+            and response.message_type != "output"
+        )
+
     response = last_response(conn, session_id)
-    if (
-        response is None
-        or response.turn_id != turn_id
-        or response.has_tool_calls
-        or response.stop_reason in _UNFINISHED_STOP_REASONS
-        # Released versions committed a reply pending input superseded as ``output``.
-        or response.message_type == "output"
-    ):
+    # The line for words that nobody was told is no work. Where nothing came of it, the answer they stood in is the final.
+    line = came_back(conn, session_id, turn_id)
+    if line is not None and not (ends(response) and response.stop_reason in ("stop", "tool_use")):
+        response = last_response(conn, session_id, before=line)
+    if not ends(response):
         return None
     later_input = conn.execute(
         select(messages.c.id)
@@ -1535,7 +1582,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         )
         .limit(1)
     ).first()
-    if later_input is not None:
+    if later_input is not None and line is None:
         return None
     unconsumed = conn.execute(
         text(

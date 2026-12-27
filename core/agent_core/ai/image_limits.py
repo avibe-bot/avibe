@@ -105,19 +105,53 @@ def fit_image(raw: bytes, mime_type: str, jpeg_deadline: float | None = None) ->
     return fitted
 
 
-def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str) -> bool:
+def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
+    """Optional model-only rendition before the first send. Never replace fit_image's replay result."""
+    if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
+        return None
+    try:
+        # Reading EXIF can decode the PNG. Keep that within the same peak-memory bound as fit_image.
+        with _DOWNSCALE_LOCK, Image.open(io.BytesIO(raw)) as source:
+            if not _can_optimize_png(source, raw, "image/png", model_copy=True):
+                return None
+            if source.getexif().get(ExifTags.Base.Orientation) not in (None, 1):
+                return None
+        baseline = fit_image(raw, "image/png")
+        if baseline.data is None:
+            return None
+        # Use exactly the pixels the existing provider fit chose, including its resize and alpha handling.
+        with _DOWNSCALE_LOCK:
+            fitted = base64.b64decode(baseline.data)
+            with Image.open(io.BytesIO(fitted)) as image:
+                mode = "RGBA" if image.has_transparency_data else "RGB"
+                with image.convert(mode) as pixels:
+                    out = io.BytesIO()
+                    pixels.save(out, "WEBP", quality=90, method=4, exact=True, icc_profile=_icc_profile(image) or b"")
+        data = out.getvalue()
+        if len(data) <= len(fitted) * 9 // 10:
+            return data, baseline.note
+    except (*_IMAGE_DECODE_ERRORS, KeyError):
+        pass
+    return None
+
+
+def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str, *, model_copy: bool = False) -> bool:
     if mime_type != "image/png" or image.format != "PNG":
         return False
     if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
-        return False
-    if _png_bit_depth(raw) == 16:
         return False
     if getattr(image, "n_frames", 1) > 1:
         return False
     if image.mode not in _LOSSLESS_WEBP_MODES:
         return False
     width, height = image.size
-    return width * height <= MAX_DECODE_PIXELS
+    if width * height > MAX_DECODE_PIXELS:
+        return False
+    if _png_bit_depth(raw) == 16:
+        # Some desktop screenshots are opaque RGBA16. Only a new lossy model copy may use
+        # their 8-bit display pixels. Never claim a lossless fit for them or change old replay.
+        return model_copy and image.mode == "RGBA" and image.getextrema()[3] == (255, 255)
+    return True
 
 
 def _png_bit_depth(raw: bytes) -> Optional[int]:

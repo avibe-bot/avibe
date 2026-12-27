@@ -6040,12 +6040,9 @@ def _filter_client_config(result, authorization_context):
     from vibe import api
 
     if authorization_context is None or authorization_context.can_manage_instance:
-        if authorization_context is None or not authorization_context.is_instance_owner:
+        if not manages(authorization_context):
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
-            # Members can manage ordinary config, but this Owner-only policy
-            # names private Sessions. Redact only the HTTP projection: saves
-            # must still use the complete persistence serializer.
             web_search = result["model_hub"].get("hosted_tools", {}).get("web_search", {})
             web_search.pop("source_filter_policy", None)
             web_search.pop("source_filter", None)
@@ -6291,7 +6288,7 @@ async def topic_list_setting_route(starlette_request: FastAPIRequest):
         from vibe.sse_broker import broker
 
         context = _request_authorization_context()
-        if not context or not context.is_instance_owner:
+        if not manages(context):
             return jsonify({"code": "not_owner"}), 403
         try:
             if request.method == "GET":
@@ -6318,7 +6315,7 @@ async def session_whiteboard_setting(starlette_request: FastAPIRequest):
         from vibe import internal_client
 
         authority = getattr(g, "authorization_context", None)
-        if not authority or not authority.is_instance_owner:
+        if not manages(authority):
             return jsonify({"ok": False, "code": "not_owner"}), 403
         if request.method == "PUT":
             try:
@@ -6348,7 +6345,7 @@ async def context_rewrite_api(starlette_request: FastAPIRequest):
 
         refuse = functools.partial(_editor_refusal, setting=_EDIT_SETTING)
         authority = getattr(g, "authorization_context", None)
-        if not authority or not authority.is_instance_owner:
+        if not manages(authority):
             return refuse("not_owner")
         try:
             if request.path == _EDIT_SETTING and request.method == "PUT":
@@ -6395,7 +6392,7 @@ async def restore_points_api(starlette_request: FastAPIRequest):
 
         refuse = functools.partial(_editor_refusal, setting=_POINT_SETTING)
         authority = getattr(g, "authorization_context", None)
-        if not authority or not authority.is_instance_owner:
+        if not manages(authority):
             return refuse("not_owner")
         try:
             params = starlette_request.path_params
@@ -6811,7 +6808,7 @@ async def platform_accounts_get(starlette_request: FastAPIRequest):
         from vibe import internal_client
 
         context = _request_authorization_context()
-        if context is None or not context.is_instance_owner:
+        if not manages(context):
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
         try:
             result = await internal_client.connected_accounts()
@@ -9667,9 +9664,9 @@ def remote_access_direct_release():
 
 
 def _remote_status_for_viewer(payload: dict) -> dict:
-    """Only the Owner sees the instance opt-in; rendezvous and stream path are separate."""
+    """Only managers see the instance opt-in; rendezvous and stream path are separate."""
     context = _request_authorization_context()
-    return payload if context and context.is_instance_owner else {k: v for k, v in payload.items() if k != "direct"}
+    return payload if manages(context) else {k: v for k, v in payload.items() if k != "direct"}
 
 
 @app.route("/api/remote-access/status", methods=["GET"])
@@ -12032,7 +12029,7 @@ async def thread_settings_delete(starlette_request: FastAPIRequest):
 def _im_verification_response(payload: dict, result: dict):
     # The verifier uses the stored credential iff no token was supplied.
     context = _request_authorization_context()
-    if result.get("ok") and not payload.get("bot_token") and not (context and context.is_instance_owner):
+    if result.get("ok") and not payload.get("bot_token") and not manages(context):
         return jsonify({"ok": True})
     return jsonify(result)
 
@@ -13501,7 +13498,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         )
         restore_points_payload = None
         context_rewrite_payload = None
-        if authorization_context and authorization_context.is_instance_owner:
+        if manages(authorization_context):
             try:
                 from core.handlers.restore_points import return_available
                 from storage import restore_points as restore_points_store

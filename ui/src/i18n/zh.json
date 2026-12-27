@@ -4042,7 +4042,7 @@
           "emptyEditText": "修改或新增的消息内容不能为空。"
         },
         "errors": {
-          "notOwner": "只有实例拥有者可以使用上下文改写。请用拥有者账号登录。",
+          "notOwner": "当前角色无法使用上下文改写。",
           "featureOff": "上下文改写尚未开启，请先在「设置 › 实验性」中打开。",
           "notFound": "找不到这个会话，它可能已被删除。请回到会话列表重新选择。",
           "notVibey": "只有 Vibey 会话支持上下文改写。请选一个 Vibey 会话。",
@@ -5315,33 +5315,6 @@
       "navUnreadAndRequests": "收件箱，{{count}} 条未读，{{requests}}",
       "navQuiet": "收件箱：有未读，通知已关闭"
     },
-    "modules": {
-      "inbox": {
-        "eyebrow": "收件箱",
-        "title": "收件箱",
-        "description": "跨项目汇聚所有 Avibe 会话的通知。"
-      },
-      "agents": {
-        "eyebrow": "Agents",
-        "title": "Agents",
-        "description": "全局 Avibe Agent 注册表 —— Claude / OpenCode / Codex 各自的变体,开会话时可选。"
-      },
-      "skills": {
-        "eyebrow": "Skills",
-        "title": "Skills",
-        "description": "在 askill CLI 之上管理 Agent Skills(全局 + 项目级)。"
-      },
-      "harness": {
-        "eyebrow": "Harness",
-        "title": "Harness",
-        "description": "后台任务、watch、webhook,以及三者的运行历史。创建走和 Agent 对话。"
-      },
-      "vaults": {
-        "eyebrow": "Vaults",
-        "title": "Vaults",
-        "description": "secrets 和 API key,Agent 可以直接写进 ENV / .env,不用你复制粘贴。"
-      }
-    },
     "notifications": {
       "title": "通知",
       "description": "推送到开启了通知的设备，并计入应用角标。",
@@ -5876,11 +5849,11 @@
     "requireBindEnabledByBot": "绑定伙伴时已打开，可以关",
     "placeGroup": "这个群",
     "placeTopic": "这个话题",
-    "botSentenceBoundMention": "绑定用户在{{place}}里 @ {{bot}}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
-    "botSentenceBoundAll": "绑定用户在{{place}}里说的话，都进{{bot}}的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
-    "botSentenceAnyoneMention": "{{place}}里任何人 @ {{bot}}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
-    "botSentenceAnyoneAll": "{{place}}里任何人说的话，都进{{bot}}的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
-    "botSentenceDmAdmin": "{{user}} 的私聊会进{{bot}}的同一个对话；这位管理员会被当作你本人。",
+    "botSentenceBoundMention": "绑定用户在{{place}}里 @ {{bot}}的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
+    "botSentenceBoundAll": "绑定用户在{{place}}里说的话，都进{{bot}}的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
+    "botSentenceAnyoneMention": "{{place}}里任何人 @ {{bot}}的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
+    "botSentenceAnyoneAll": "{{place}}里任何人说的话，都进{{bot}}的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。",
+    "botSentenceDmAdmin": "{{user}} 的私聊会进{{bot}}的同一个对话；这位管理员会被当作所有者。",
     "botSentenceDmMember": "{{user}} 的私聊会进{{bot}}的同一个对话；它知道对方不是你，帮到什么程度由它判断。请你教它该如何行事。",
     "requireMention": "需要 @提及",
     "requireBind": "仅绑定用户",
@@ -6248,7 +6221,6 @@
   "agents": {
     "title": "Agents",
     "subtitle": "{{count}} 个 Agent",
-    "subtitleWithBots": "{{bots}} 个伙伴 · {{agents}} 个 Agent",
     "remoteReadOnly": "只读",
     "remoteReadOnlyHint": "远程模式下此资源为只读。",
     "tabs": {
@@ -6279,17 +6251,9 @@
       }
     },
     "running": {
-      "empty": "当前没有正在运行的 Agent。",
-      "unreachableTitle": "运行时不可达",
-      "unreachableBody": "Avibe 控制器无响应，请启动服务后重试。",
       "stateActive": "运行中",
       "stateIdle": "空闲",
       "stateOrphan": "孤儿进程",
-      "orphan": "孤儿进程",
-      "busy": "忙碌 {{elapsed}}",
-      "idleElapsed": "空闲 {{elapsed}}",
-      "openChat": "打开会话",
-      "agentInitiated": "agent 发起",
       "endActive": "停止",
       "endIdle": "断开",
       "endOrphan": "杀进程",
@@ -6404,14 +6368,12 @@
         "openChat": "打开会话 · 查看 Chat 记录",
         "toForeground": "移到前台",
         "toBackground": "隐藏",
-        "cancelRun": "取消 Run",
         "movedForeground": "已移到前台",
         "movedBackground": "已移到后台",
         "visibilityChangeFailed": "没有改成，再试一次。",
         "endGone": "该会话已不在运行。"
       }
     },
-    "showDisabled": "显示已禁用",
     "statusDisabled": "已停用",
     "newAgent": "新建 Agent",
     "import": "导入",
@@ -6421,15 +6383,11 @@
     "importNoneFound": "磁盘上没有找到可导入的 {{backend}} Agent。",
     "renameSuccess": "Agent 已重命名",
     "searchPlaceholder": "搜索 Agent…",
-    "searchPlaceholderWithBots": "搜索伙伴或 Agent…",
     "backendFilterLabel": "Backend:",
     "backendAll": "全部",
     "noConfig": "未配置模型或系统提示词",
     "empty": "还没有 Agent。先创建一个,再开始对话。",
     "noSearchMatch": "没有匹配的 Agent。",
-    "noSearchMatchWithBots": "没有匹配的伙伴或 Agent。",
-    "selectPrompt": "选择一个 Agent 查看配置。",
-    "makeDefault": "设为默认",
     "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从「Agent 模板」里消失，但已有会话和自动化仍会使用已保存的配置。",
     "detail": {
       "enabled": "已启用",
@@ -6468,12 +6426,10 @@
       "description": "描述",
       "descriptionPlaceholder": "这个 Agent 用来做什么…",
       "model": "模型",
-      "modelPlaceholder": "例如 claude-sonnet-4-6",
       "effort": "推理强度",
       "effortRefused": "当前没有供应商支持 {{effort}}，Agent 未创建。请确认推理强度后重新创建。",
       "effortUnconfirmed": "模型网关暂时无法确认推理强度，Agent 未创建。请重试。",
       "systemPrompt": "系统提示词",
-      "systemPromptHint": "可选",
       "systemPromptPlaceholder": "可选。会拼接到使用本 Agent 的每一段对话前。",
       "submit": "创建 Agent"
     }
@@ -6794,7 +6750,6 @@
     "sectionHint": "· {{hint}}"
   },
   "harness": {
-    "title": "Harness",
     "subtitle": "定时、等待，和每一次运行的记录。",
     "create": "创建",
     "searchPlaceholder": "搜索…",
@@ -6803,7 +6758,6 @@
       "all": "全部",
       "active": "进行中",
       "waiting": "在等",
-      "running": "在跑",
       "paused": "已暂停",
       "finished": "已结束"
     },
@@ -6837,16 +6791,8 @@
       "description": "在会话底部显示进行中的后台任务。",
       "readOnlyHint": "该横幅是实例共享设置，当前角色无法修改。"
     },
-    "sessionFilter": {
-      "chip": "仅看:本会话 {{id}}",
-      "clear": "移除会话筛选"
-    },
-    "selectPrompt": "选择左侧条目查看完整配置。",
-    "emptyTasks": "暂无定时任务。让 Agent 帮你创建一个。",
-    "emptyWatches": "没有正在运行的 Watch。让 Agent 帮你开启一个。",
     "emptyRuns": "暂无运行记录。任务或 Watch 触发后会出现在这里。",
     "noTaskMatches": "当前视图没有匹配的任务。请清除筛选或搜索。",
-    "noWatchMatches": "当前视图没有匹配的 Watch。请清除筛选或搜索。",
     "noRunMatches": "当前视图没有匹配的运行记录。请清除筛选或搜索。",
     "unknownSchedule": "未知计划",
     "pageLabel": "第 {{page}} 页",
@@ -6867,7 +6813,6 @@
       "followUp": "跟进消息",
       "runtime": "运行时",
       "eventProcessing": "事件处理",
-      "lastError": "上次错误",
       "pauseReason": "暂停原因",
       "type": "类型",
       "triggeredBy": "触发来源",
@@ -7322,7 +7267,7 @@
         "archived": "已归档的会话为只读，不能保存、修改或回到存档点。请新建一个会话。",
         "not_found": "找不到这个存档点，可能已被删除。请刷新列表。",
         "not_vibey": "存档点目前仅支持 Vibey 会话。请换用 Vibey 会话。",
-        "not_owner": "只有实例所有者可以使用存档点。请用所有者身份登录，或联系所有者。",
+        "not_owner": "当前角色无法使用存档点。",
         "invalid_payload": "名称不能为空，长度不超过 160 个字符，且不能包含控制字符。"
       }
     },
@@ -7393,7 +7338,7 @@
     },
     "collapse": "收起",
     "harnessGroup": {
-      "count": "{{count}} 条 Harness 消息",
+      "count": "{{count}} 条后台消息",
       "latest": "最新",
       "expand": "展开",
       "collapseCount": "收起这 {{count}} 条"
@@ -9026,10 +8971,9 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
-      "memberDoes": "可以发起对话、管理这个 Avibe，也能让 Agent 在运行 Avibe 的电脑上执行命令。那台电脑上你能打开的文件，对方都能让 Agent 打开。",
+      "memberDoes": "能做的和你一样：看所有项目、展示页面，还有你和伙伴说过的每一句话，让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员、解绑或转让这台 Avibe。",
       "reads": {
-        "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。",
-        "member": "对方能读到你和每位伙伴的主对话、所有 Show Page、所有项目，以及不在项目里的对话，包括以前的内容。"
+        "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。"
       },
       "narrowTitle": "确认减少访问权限",
       "narrowBody": "更改主体或降低其角色会移除现有访问权限。请确认此策略更改后再保存。",
@@ -9743,7 +9687,7 @@
       "not_generated": "未生成"
     },
     "stateMissing": "{{state}}：{{names}}",
-    "pendingApprovalHint": "该服务器定义在项目仓库中。Owner 批准前，它的工具不可用。",
+    "pendingApprovalHint": "该服务器定义在项目仓库中。批准前，它的工具不可用。",
     "needsConfigHint": "设置这些变量以完成配置：{{names}}",
     "notGeneratedHint": "当前定义尚未生成工具。点击刷新以连接并生成。",
     "approve": "批准",

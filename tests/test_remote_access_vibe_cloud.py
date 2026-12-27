@@ -361,8 +361,6 @@ def test_ra_tq_032_remote_status_keeps_page_fields_and_drops_host_internals(monk
     remote_body = remote_response.get_json()
     owner_fields = {"pending_pairing"} if role == "owner" else set()
     expected = set(ui_server._REMOTE_ACCESS_STATUS_PUBLIC_FIELDS) | owner_fields
-    if role != "owner":
-        expected.remove("direct")
     assert set(remote_body) == expected
     if role == "owner":
         assert remote_body["pending_pairing"] is None

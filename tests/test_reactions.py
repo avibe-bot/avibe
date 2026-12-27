@@ -565,3 +565,23 @@ def test_the_partner_is_told_of_it_in_one_sentence():
     section = speaking_section("product", topics=True)
     assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody." in section
     assert "--react" not in speaking_section("product")
+
+
+@pytest.mark.parametrize("what,lost", [("👍", False), ("A word", True)])
+async def test_a_turn_begun_by_an_emoji_owes_him_no_word(talk, clock, teller, what, lost):  # noqa: F811
+    """The partner tells another Session, and closes in prose. Only where he had said something is that lost on him."""
+    from core import closing_slip
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, PERSON)
+    if lost:
+        _say(owner, PERSON, what, "word")
+    else:
+        _react(owner, PERSON, said["id"], what)
+        clock(6)
+        await teller()
+    turn = await begin(engine, wakes[-1], "turn_after")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
+                             "VALUES (?, 'sesk8m4q2p7x', 'now', 0, '2026-12-27T00:00:00Z', ?)", (PERSON, turn))
+        assert (closing_slip.bring_back(conn, PERSON, turn) is not None) is lost

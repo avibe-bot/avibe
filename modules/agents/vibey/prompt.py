@@ -146,7 +146,9 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "instructions")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "plans", "instructions")
+#: Fields of several lines. ``plans`` is told only to a Session whose final message is a slip (``core.closing_slip``).
+ENVIRONMENT_LISTS = ("watches", "plans")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 
@@ -195,7 +197,7 @@ def displayed_environment(fields: Mapping[str, EnvironmentValue]) -> dict[str, s
 
 
 def _shown(name: str, value: EnvironmentValue) -> str:
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return escape(str(value)) if name in ("cwd", "instructions") else display(str(value))
     # Bounded on every input, and so in every checkpoint: the first ones, then how many more (tools.md section 8).
     listed = [display(line) for line in value[:_WATCHES_LISTED]]
@@ -206,7 +208,7 @@ def _shown(name: str, value: EnvironmentValue) -> str:
 
 def _whole(name: str, value: EnvironmentValue) -> bool:
     """Whether the model reads all of the value: escaping is injective, so only a cut can hide a change."""
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return _shown(name, value) == escape(str(value))
     return all(display(line) == escape(line) for line in value[:_WATCHES_LISTED])
 

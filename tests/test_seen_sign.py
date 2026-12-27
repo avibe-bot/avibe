@@ -1,19 +1,22 @@
 """Seen: the sign on the last message of a chat that went out to the model, and on nothing else."""
 
 import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from core import seen
 from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock, text
+from core.inbox_events import bus
 from storage import message_deliveries as store, messages_service, seen_messages
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_stop_keeps_unread import _settle, _steer
 from tests.test_vibey_agent import _Harness, _turn, engine, published, session  # noqa: F401
-from tests.two_rooms import begin, hear, open_topic, wait_here
+from tests.two_rooms import begin, hear, open_topic, step, wait_here
 
 ANA = "ses_main"
 AT = "2026-12-26T12:00:00.000000Z"
@@ -23,6 +26,12 @@ def _signed(engine, chat):  # noqa: F811
     with engine.connect() as conn:
         page = messages_service.list_session_messages(conn, session_id=chat, limit=50)["messages"]
     return [row["text"] for row in page if row.get("seen_at")]
+
+
+def _over(engine, chat):  # noqa: F811
+    with engine.connect() as conn:
+        page = messages_service.list_session_messages(conn, session_id=chat, limit=50)["messages"]
+    return [row["text"] for row in page if row.get("seen_over")]
 
 
 async def _until(check):
@@ -128,13 +137,99 @@ async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
         await hear(engine, turn, row)
     ids = [row["id"] for row in rows]
 
-    await seen.inputs_went_out(engine, ids[:2], AT)
+    await seen.inputs_went_out(engine, ANA, ids[:2], AT)
     assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic one"])
-    await seen.inputs_went_out(engine, ids[2:], AT)
+    await seen.inputs_went_out(engine, ANA, ids[2:], AT)
     assert (_signed(engine, ANA), _signed(engine, topic)) == (["main one"], ["topic two"])
     # An older one that goes out once more (a retry after a restart) does not take the sign back.
-    await seen.inputs_went_out(engine, ids[1:2], AT)
+    await seen.inputs_went_out(engine, ANA, ids[1:2], AT)
     assert _signed(engine, topic) == ["topic two"]
+
+
+@pytest.fixture
+def ends(chats, monkeypatch):
+    """A Turn of this Agent ends, as every backend says it. The rows the pages are told of."""
+    monkeypatch.setattr(seen, "_taken", {})
+    monkeypatch.setattr(seen, "Thread", lambda target, args, **_: SimpleNamespace(start=lambda: target(*args)))
+
+    def end(session_id=ANA):
+        told = []
+        sub = bus.subscribe_callback(lambda name, row: told.append(row) if name == "message.updated" else None)
+        bus.publish("turn.end", {"session_id": session_id, "turn_id": "any"})
+        bus.unsubscribe(sub)
+        return told
+    return end
+
+
+async def test_where_nothing_came_of_it_the_eyes_are_over_when_the_turn_ends(chats, ends):
+    """MESSAGE-DELIVERY-347: He writes in three chats, the partner answers in one. The others need not wait for more."""
+    engine, topic = chats  # noqa: F811
+    other = open_topic(ANA)
+    with engine.begin() as conn:
+        rows = [wait_here(conn, chat, words) for chat, words in ((ANA, "main"), (topic, "first"), (topic, "thumbs up"), (other, "how far?"))]
+    turn = await begin(engine, rows[0])
+    for row in rows[1:]:
+        await hear(engine, turn, row)
+    now = datetime.now(timezone.utc).isoformat()
+    for row in rows:
+        await seen.inputs_went_out(engine, ANA, [row["id"]], now)
+    await step(engine, turn, "answers", address=other, words="Half way")
+    assert not ends("ses_somebody_else")
+    assert {(row["text"], row["seen_over"]) for row in ends()} == {("main", True), ("thumbs up", True)}
+    assert (_signed(engine, ANA), _signed(engine, topic), _signed(engine, other)) == (["main"], ["thumbs up"], ["how far?"])
+    assert _over(engine, topic) == ["thumbs up"] and not _over(engine, other)
+    assert not ends()  # Once.
+
+    # His next message has the eyes again. What a Stop put back goes out anew, and has them again too.
+    with engine.begin() as conn:
+        more = wait_here(conn, topic, "and now?")
+    await hear(engine, turn, more)
+    for _ in range(2):
+        await seen.inputs_went_out(engine, ANA, [more["id"]], now)
+        assert _signed(engine, topic) == ["and now?"] and not _over(engine, topic)
+        assert [row["text"] for row in ends()] == ["and now?"] == _over(engine, topic)
+
+
+async def test_a_turn_that_ended_leaves_alone_what_the_next_one_has_sent_again(chats, ends, monkeypatch):
+    """A Stop put it back, and it goes out anew before the look at the Turn before is done."""
+    engine, topic = chats  # noqa: F811
+    late = []
+    monkeypatch.setattr(seen, "Thread", lambda target, args, **_: SimpleNamespace(start=lambda: late.append(lambda: target(*args))))
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "topic one")
+    await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    ends()
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    late.pop()()
+    assert _signed(engine, topic) == ["topic one"] and not _over(engine, topic)
+    ends()
+    late.pop()()
+    assert _over(engine, topic) == ["topic one"]
+
+
+@pytest.mark.parametrize("kind, answers", [("result", True), ("output", True), ("interim", True), ("notify", False), ("error", False)])
+async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, answers):
+    """It is written as the Agent's, and the page draws it as a small line and not as its words (``chatRowKind``)."""
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "topic one")
+    await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words")
+    ends()
+    assert _over(engine, topic) == ([] if answers else ["topic one"])
+
+
+async def test_after_a_crash_nothing_is_known_and_the_eyes_stay(chats, ends):
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "topic one")
+    await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    seen._taken.clear()  # As a new process begins.
+    assert not ends() and _signed(engine, topic) == ["topic one"] and not _over(engine, topic)
 
 
 def test_reading_and_moving_the_pointer_use_keys(chats):
@@ -152,6 +247,8 @@ def test_reading_and_moving_the_pointer_use_keys(chats):
             seen_messages.said(conn, ["msg_a", "msg_b~carry"])
             # A message that is gone by now gets no sign, and leaves none behind.
             assert not seen_messages.went_out(conn, ANA, "msg_a", AT)
+            seen_messages._hold(conn, ANA, {"message_id": "msg_b", "at": AT}, AT)
+            assert seen_messages.over(conn, ANA, "msg_b", AT)
             seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
     finally:
         event.remove(engine, "before_cursor_execute", note)

@@ -1,7 +1,8 @@
 """Seen: the last message of a chat that went out to the model.
 
 One pointer per chat, which only moves forward. It says nothing more: not that an Agent works on the message, not
-that it will answer. A backend that cannot tell the moment for certain sets none.
+that it will answer. A backend that cannot tell the moment for certain sets none. Once the Turn is over and nothing
+came of it in the chat, the pointer is ``over``: he need not wait for more, and the eyes go.
 """
 from __future__ import annotations
 
@@ -44,29 +45,62 @@ def _place():
 
 
 def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
-    """Point at this message, unless the chat already points at it or at a later one."""
-    r = runtime_records.c
-    saved = conn.scalar(select(r.payload_json).where(r.id == _KEY + chat))
-    held = json.loads(saved)["message_id"] if saved else message_id
+    """Point at this message, unless the chat already points at it or at a later one. What a Stop put back goes out anew."""
+    pointer = _held(conn, chat)
+    held = pointer["message_id"] if pointer else message_id
     places = {row.id: (row.place, row.id) for row in conn.execute(
         select(messages.c.id, _place()).where(messages.c.id.in_([held, message_id])))}
-    if message_id not in places or saved and held in places and places[held] >= places[message_id]:
+    if message_id not in places or pointer and held in places and (
+            places[held] > places[message_id] or held == message_id and not pointer.get("over")):
         return False
+    _hold(conn, chat, {"message_id": message_id, "at": at}, at)
+    return True
+
+
+def unanswered(conn: Connection, chat: str, message_id: str) -> dict | None:
+    """The pointer, where it stands on this message and the partner has said nothing in the chat since."""
+    from storage.messages_service import TRANSCRIPT_TYPES, spec_for
+
+    # A notice about the Turn is written as the Agent's too. It is no answer, and the page does not take it for one.
+    words = [each for each in TRANSCRIPT_TYPES if spec_for(each)["render"] in ("agent", "muted")]
+    pointer = _held(conn, chat)
+    if not pointer or pointer["message_id"] != message_id or pointer.get("over"):
+        return None
+    m = messages.c
+    said = select(m.id).where(m.session_id == chat, m.created_at >= pointer["at"], m.author == "agent", m.type.in_(words))
+    return pointer if conn.scalar(said.limit(1)) is None else None
+
+
+def over(conn: Connection, chat: str, message_id: str, now: str) -> bool:
+    """The Turn that took this message in has ended, and nothing came of it."""
+    if pointer := unanswered(conn, chat, message_id):
+        _hold(conn, chat, {**pointer, "over": True}, now)
+    return bool(pointer)
+
+
+def _held(conn: Connection, chat: str) -> dict | None:
+    r = runtime_records.c
+    saved = conn.scalar(select(r.payload_json).where(r.id == _KEY + chat))
+    return json.loads(saved) if saved else None
+
+
+def _hold(conn: Connection, chat: str, pointer: dict, at: str) -> None:
     conn.exec_driver_sql(
         """INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at)
            VALUES (?, 'seen', ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
            payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
-        (_KEY + chat, chat, json.dumps({"message_id": message_id, "at": at}), at, at))
-    return True
+        (_KEY + chat, chat, json.dumps(pointer), at, at))
 
 
 def attach(conn: Connection, rows: list[dict]) -> None:
-    """``seen_at`` on the message its chat points at. For rows the reader may already see."""
+    """``seen_at`` on the message its chat points at, and ``seen_over`` once nothing came of it. For rows the reader may already see."""
     chats = {_KEY + row["session_id"] for row in rows if row.get("session_id") and row.get("author") == "user"}
     if not chats:
         return
     r = runtime_records.c
-    seen = {held["message_id"]: held["at"] for held in map(json.loads, conn.scalars(select(r.payload_json).where(r.id.in_(chats))))}
+    seen = {held["message_id"]: held for held in map(json.loads, conn.scalars(select(r.payload_json).where(r.id.in_(chats))))}
     for row in rows:
         if row.get("id") in seen:
-            row["seen_at"] = seen[row["id"]]
+            row["seen_at"] = seen[row["id"]]["at"]
+            if seen[row["id"]].get("over"):
+                row["seen_over"] = True

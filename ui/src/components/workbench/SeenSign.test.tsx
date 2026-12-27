@@ -10,6 +10,7 @@ import zh from '../../i18n/zh.json';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
+import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
 import { mergeById } from '../../lib/transcriptOrder';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 
@@ -155,6 +156,34 @@ describe('the sign on the last message that went out to the model', () => {
     expect(page.travelling()).toBe(0);
   });
 
+  it('blinks once and goes when the Turn ended and nothing came of the message', () => {
+    const over = { ...his('one', 1, 2), seen_over: true };
+    const page = open([his('one', 1, 2)]);
+    page.show([over]);
+    expect(page.signed()).toEqual([]);
+    expect(page.travelling()).toBe(1);
+    // The next one has the eyes again, whatever became of the one before.
+    page.show([over, his('two', 3, 4)]);
+    expect(page.signed()).toEqual(['two']);
+  });
+
+  it('goes the same way after a working bubble had taken it in', () => {
+    const page = open([his('one', 1, 2)]);
+    page.show([his('one', 1, 2)], { working: true });
+    page.show([his('one', 1, 2)], { working: false });
+    page.show([{ ...his('one', 1, 2), seen_over: true }], { working: false });
+    expect(page.signed()).toEqual([]);
+    expect(page.travelling()).toBe(1);
+  });
+
+  it('is not there when he comes back later, and nothing flies from it into words that come then', () => {
+    const over = { ...his('one', 1, 2), seen_over: true };
+    const page = open([over]);
+    expect([page.signed(), page.travelling()]).toEqual([[], 0]);
+    page.show([over, its('late', 9)]);
+    expect([page.signed(), page.travelling()]).toEqual([[], 0]);
+  });
+
   it('has no sign in a window of older messages, where the answer may be missing', () => {
     const page = open([his('one', 1, 2)], { needsLatestReload: true });
     expect(page.signed()).toEqual([]);
@@ -187,5 +216,19 @@ describe('the sign on the last message that went out to the model', () => {
 
   it('is found by a read when the page missed the event', () => {
     expect(mergeById([his('one', 1)], [his('one', 1, 2)])[0].seen_at).toBe(at(2));
+  });
+
+  it.each<[string, (held: WorkbenchMessage[], next: WorkbenchMessage) => WorkbenchMessage[]]>([
+    ['a read', (held, next) => mergeById(held, [next])],
+    ['an event', (held, next) => applyMessageUpdateById(held, next)],
+    ['a window swapped in', (held, next) => fenceWindowAgainstHeld(held, [next])],
+  ])('keeps of two copies the later one, whatever brings the other (%s): over stays over, until it goes out anew', (_, land) => {
+    const over = { ...his('one', 1, 2), seen_over: true };
+    const state = (first: WorkbenchMessage, ...copies: WorkbenchMessage[]) => copies.reduce(land, [first])[0];
+    expect(state(his('one', 1, 2), over)).toMatchObject({ seen_at: at(2), seen_over: true });
+    expect(state(over, his('one', 1, 2))).toMatchObject({ seen_at: at(2), seen_over: true });
+    expect(state(over, his('one', 1))).toMatchObject({ seen_at: at(2), seen_over: true });
+    expect(state(over, his('one', 1, 7)).seen_over).toBeUndefined();
+    expect(state(his('one', 1, 7), over)).toMatchObject({ seen_at: at(7) });
   });
 });

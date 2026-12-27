@@ -1806,7 +1806,9 @@ class ModelHubTurnGateway:
                     outcome,
                     error_code=settlement.decision.error_code,
                     thread_receipt=execution.thread_receipt,
-                    status_override=settlement.decision.downstream_status,
+                    status_override=(413 if execution.vibey_stream and outcome.http_status == 413
+                                     and settlement.decision.error_code == "upstream_request_invalid"
+                                     else settlement.decision.downstream_status),
                     rendered=rendered,
                 )
                 response.headers.update(origin_headers)

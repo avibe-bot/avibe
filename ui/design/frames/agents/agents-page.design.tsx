@@ -1,5 +1,4 @@
-// The Agents page, Definitions tab, rendered whole: the Bots, then the Agents, with the selected one's panel beside
-// them (the states of the approved design are in bots-redesign.design.tsx).
+// The Agents templates page, Definitions tab, rendered whole with the selected template's panel beside it.
 import { AgentsPage } from '@/components/workbench/AgentsPage';
 
 import { frames } from '../../frame';
@@ -17,16 +16,6 @@ const designFrames = frames([
     status: 'shipped',
     route: '/agents?tab=definitions&agent=reviewer',
     fixtures: workbenchFixtures(agentsApi('reviewer')),
-    render: consolePage(page),
-  },
-  {
-    name: 'main-bot',
-    title: 'Agents · 选中主伙伴',
-    width: 1192,
-    height: 1320,
-    status: 'shipped',
-    route: '/agents?tab=definitions&agent=main',
-    fixtures: workbenchFixtures(agentsApi('main')),
     render: consolePage(page),
   },
   {

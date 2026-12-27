@@ -265,7 +265,7 @@ describe('EditorApp session restore across silent folders', () => {
     });
 
     await screen.findByTestId('file-preview');
-    expect(previewState.mounts).toBe(1);
+    await waitFor(() => expect(previewState.mounts).toBe(1)); // It is counted just after it is drawn.
 
     // First retry still fails to load content: tab must remain retryable.
     fireEvent.click(screen.getByRole('button', { name: 'photo.png' }));

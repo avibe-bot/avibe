@@ -2222,15 +2222,42 @@ def test_personal_remote_session_slides_without_interactive_reauthorization(
     )
 
 
-def test_organization_remote_session_recovers_and_revokes_without_oauth(
+@pytest.mark.parametrize("kind", ["organization", "personal"])
+def test_remote_session_recovers_and_revokes_without_oauth(
     monkeypatch,
     tmp_path,
+    kind,
 ):
     """Scenario: AUTH-SETUP-403."""
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_remote_session_authorization_config("organization")
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", lambda *a, **kw: None)
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    config = _save_remote_session_authorization_config(kind)
     mode = {"value": "unavailable", "revision": 2}
+
+    def claims(revision):
+        grant = {
+            "vibe_instance_id": "inst_123",
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "organization_group",
+            "vibe_instance_authorization_revision": revision,
+        }
+        if kind == "personal":
+            grant["vibe_instance_access_source"] = "email"
+            grant["vibe_instance_role"] = "member" if revision == 1 else "viewer"
+        else:
+            grant.update({
+                "vibe_organization_id": "org-1",
+                "vibe_organization_member_id": "member-1",
+                "vibe_organization_role": "member",
+                "vibe_group_ids": ["group-1"],
+                "vibe_membership_version": f"v{revision}",
+            })
+        return grant
 
     def device_request(_config, method, suffix, payload=None, *, timeout=8.0):
         assert (method, suffix, timeout) == ("POST", "authorization-context", 8.0)
@@ -2241,16 +2268,8 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         return {
             "sub": payload["sub"],
             "email": payload["email"],
-            "instance_kind": "organization",
-            "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "editor",
-            "vibe_instance_access_source": "organization_group",
-            "vibe_instance_authorization_revision": mode["revision"],
-            "vibe_organization_id": "org-1",
-            "vibe_organization_member_id": "member-1",
-            "vibe_organization_role": "member",
-            "vibe_group_ids": ["group-1"],
-            "vibe_membership_version": f"v{mode['revision']}",
+            "instance_kind": kind,
+            **claims(mode["revision"]),
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", device_request)
@@ -2258,17 +2277,7 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         config,
         "member@example.com",
         "member-1",
-        session_claims={
-            "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "editor",
-            "vibe_instance_access_source": "organization_group",
-            "vibe_instance_authorization_revision": 1,
-            "vibe_organization_id": "org-1",
-            "vibe_organization_member_id": "member-1",
-            "vibe_organization_role": "member",
-            "vibe_group_ids": ["group-1"],
-            "vibe_membership_version": "v1",
-        },
+        session_claims=claims(1),
     )
     client = app.test_client()
     client.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
@@ -2276,12 +2285,14 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
     runner = ScenarioRunner(harness)
 
     def enter_control_plane_grace(current):
-        now = int(time.time())
+        nonlocal now
+        now += 3600  # The last matching check, not sign-in, starts grace.
         assert remote_access_authorization_service.mark_matching_revision_checked(
             instance_id="inst_123",
             authorization_revision=1,
             checked_at=now,
         ) == 1
+        now += 6 * 3600
         remote_access._replace_authorization_revision(current.config, 2)
         session = current.client.get(
             "/api/session",
@@ -2289,6 +2300,19 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         ).get_json()
         assert session["authenticated"] is True
         assert session["authorization_state"] == "current"
+        assert session["authorization_policy"] == session["instance_kind"] == kind
+        assert session["instance_role"] == "member"
+
+    def expire_during_backoff(current):
+        nonlocal now
+        now += 1
+        protected = current.client.get("/api/config", base_url="https://alex.avibe.bot")
+        assert protected.status_code == 503
+        assert protected.get_json()["error"] == "remote_access_authorization_unavailable"
+        session = current.client.get("/api/session", base_url="https://alex.avibe.bot").get_json()
+        assert session["authenticated"] is True
+        assert session["authorization_state"] == "unavailable"
+        assert session["instance_kind"] == kind
 
     def recover_silently(current):
         remote_access._AUTHORIZATION_REFRESH_FAILURES.clear()
@@ -2299,8 +2323,9 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         ).get_json()
         assert session["authenticated"] is True
         assert session["authorization_state"] == "current"
-        # Legacy wire "editor" claims normalize to "member".
-        assert session["instance_role"] == "member"
+        assert session["authorization_policy"] == session["instance_kind"] == kind
+        # The guest was downgraded; the Organization's legacy "editor" still means member.
+        assert session["instance_role"] == ("viewer" if kind == "personal" else "member")
 
     def enforce_confirmed_revocation(current):
         mode.update(value="revoked", revision=3)
@@ -2321,13 +2346,14 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
     asyncio.run(
         runner.run(
             ScenarioStep("enter_control_plane_grace", enter_control_plane_grace),
+            ScenarioStep("expire_during_backoff", expire_during_backoff),
             ScenarioStep("recover_silently", recover_silently),
             ScenarioStep("enforce_confirmed_revocation", enforce_confirmed_revocation),
         )
     )
     ScenarioExpect.step_history(
         runner,
-        ["enter_control_plane_grace", "recover_silently", "enforce_confirmed_revocation"],
+        ["enter_control_plane_grace", "expire_during_backoff", "recover_silently", "enforce_confirmed_revocation"],
     )
 
 
