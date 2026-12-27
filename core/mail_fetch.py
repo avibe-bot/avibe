@@ -104,7 +104,8 @@ class LargeFiles:
         exchange.large_files = self
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
-        if occupied or cursor or not self._ready():
+        # There is one item, always the same, so a cursor says nothing: after a piece the next one is due at once.
+        if occupied or not self._ready():
             return [], False
         with self.engine.connect() as conn:
             if not mail_names.outside_released(conn) or not conn.scalar(self._due(work.c.slot)):

@@ -17,6 +17,7 @@ from core import mail, mail_fetch, mail_files, mail_outside, mail_quiet
 from core.mail_exchange import State
 from core.mail_outside import parse_outside, parse_piece
 from core.mail_relay import Failure, RelayError
+from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
 from tests.mail_relay_double import uid
 from tests.test_mail_exchange import homes as homes
@@ -135,6 +136,24 @@ def test_from_somebody_he_knows_they_come_by_themselves_after_the_letter_has_wok
     assert sorted(p.name for p in (mail_files.root() / row.id).iterdir()) == ["IMG_1.jpg", "b.jpg"]
     if os.name != "nt":
         assert all(p.stat().st_mode & 0o777 == 0o600 for p in (mail_files.root() / row.id).iterdir())
+
+
+@pytest.mark.asyncio
+async def test_the_service_fetches_one_piece_after_the_other_without_being_called_again(homes, post, large, lane):  # noqa: F811
+    _contact(homes, "li@acme.example")
+    row = large(("IMG_1.jpg", _data(3500)), ("b.jpg", _data(1000, 2)))
+    lane.run(0)
+    supervisor = lane.work.supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    supervisor.register(RuntimeWorkLane.MAIL_FILES, lane)
+    try:
+        await supervisor.activate()
+        for _ in range(200):
+            if not await asyncio.to_thread(_works, homes):
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        await supervisor.stop()
+    assert homes.relay.calls["strangers/piece"] == 5 and [f["name"] for f in _facts(homes, row.id)["files"]] == ["IMG_1.jpg", "b.jpg"]
 
 
 @pytest.mark.parametrize("head", [{}, {"proof": "failed"}, {"spam": "fail"}, {"name": "nobody"}])
