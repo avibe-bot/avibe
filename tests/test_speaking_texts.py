@@ -208,9 +208,15 @@ def test_a_partner_reads_of_topics_only_where_they_are_on():
                                             projects=[], speaks_by_send=True, **switches)
         return "\n".join(block.text for block in blocks)
 
-    off, on = read(), read(topics=True)
+    off, on = read(), read(topics=True, names_topics=True)
     assert "## Speaking\n" in off and "vibe topic" not in off and "a topic" not in off
     assert "## Topics\n" in on and "## Speaking" not in on and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in on
+    # What a topic is called reads every Session, on every backend: it can name one to the user (Product, 2026-12-28).
+    for backend in ("vibey", "claude", "codex"):
+        said = ["\n".join(block.text for block in build_system_prompt_blocks(
+            backend=backend, context=_context(), enabled_agents=_roster(), names_topics=named)) for named in (False, True)]
+        assert "a topic" not in said[0] and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in said[1]
+        assert "vibe topic" not in said[1]
     # Every command it names is one the parser takes.
     parser = cli.build_parser()
     commands = re.findall(r"`vibe ((?:send|topic)[^`]*)`", speaking_texts.speaking_section("product", topics=True))

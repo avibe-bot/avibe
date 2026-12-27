@@ -58,6 +58,7 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 
 from .base import BaseHandler
@@ -1963,6 +1964,7 @@ class SessionHandler(BaseHandler):
             context=context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
+            names_topics=topics_have_names(),
             **await native_prompt_folder(working_path, managed_skill_project_base(context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",

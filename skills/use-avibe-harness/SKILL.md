@@ -15,6 +15,7 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Bot | Standing member with one permanent Session and its own memory |
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
+| Topic | One room of a Bot with the user (`top...`), sharing its memory |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
 | Watch | Waiter that fires when an external condition becomes true |
 | Run | One execution: status, result, or error |
@@ -30,6 +31,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
 | See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
+| List, read, open, or manage a Bot's topics | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `archive`, `restore`); `vibe send top...` writes in one |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
