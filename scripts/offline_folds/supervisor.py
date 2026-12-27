@@ -33,7 +33,10 @@ async def supervise(work, budget, allowed, idle):
             await asyncio.wait((task,), timeout=min(.25, max(0, budget.left())))
         budget.check()
         completed = not task.cancelled() and task.result() is True and allowed() is True
-    except Exception:
+    except Exception as exc:
+        import traceback
+        from pathlib import Path
+        print('PROOF stop', type(exc).__name__, [(Path(f.filename).name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)[-8:]], flush=True)
         completed = False
     finally:
         # Latch synchronously before requesting cancellation. A late handler may
