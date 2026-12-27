@@ -599,7 +599,7 @@ def save_draft(conn, sid, stamp, value, previous, inside=None):
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
         elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
-                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, 
+                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text,
                                                          **{key: said for key, said in (('source', source), ('nth', nth), ('revision', held)) if said is not None})
                                                     for mid, text, source, nth, held in targets(inside)]) else {})}:
             conn.exec_driver_sql('''INSERT INTO runtime_records(id,record_type,record_key,payload_json,created_at,updated_at)
