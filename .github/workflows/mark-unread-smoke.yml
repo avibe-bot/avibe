@@ -1,0 +1,76 @@
+name: Mark Unread Real-Service Smoke (#6687 + #6689)
+
+on:
+  push:
+    branches:
+      - 'scratch/mark-unread-smoke*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mark-unread-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  mark-unread-smoke:
+    name: mark-unread-smoke (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python runtime dependencies
+        run: |
+          uv sync --python 3.12 --locked --no-install-project --group dev
+
+      - name: Install UI dependencies and build real ui/dist
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Mark Unread real-service verification (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          started=$SECONDS
+          npx playwright test --config=playwright.mark-unread-smoke.config.ts --project=${{ matrix.browser }}
+          echo "CI_MARK_UNREAD engine=${{ matrix.browser }} seconds=$((SECONDS - started))"
+
+      - name: Upload Mark Unread screenshots and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mark-unread-smoke-${{ matrix.browser }}
+          path: ui/e2e/.artifacts/mark-unread-smoke/${{ matrix.browser }}/**
+          if-no-files-found: ignore
+          retention-days: 7
