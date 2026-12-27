@@ -136,8 +136,7 @@ own. A Session has none of these; a Bot has all three.
   <address>/<number> <<'MSG_END'` when the work is done, when you need a decision,
   or when a problem changes the plan; not for progress.``; a sender-Session's own dispatched
   work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
-  Session or Bot and changes the line to
-  `no reply needed` in its line; it opens no
+  Session or Bot and puts `no reply needed` in the letter's line; it opens no
   delegation and sends no read receipt. It rejects `--sync` and new/forked
   Sessions. Ordinary and no-reply Deliveries do not share a merged input batch,
   so each keeps its own reply-policy hint; they may join the same running Turn.
