@@ -1,0 +1,81 @@
+name: Installed memory walk
+on:
+  push:
+    branches: ['scratch/memory-installed-after-rc30']
+permissions:
+  contents: read
+env:
+  CANDIDATE_SHA: '6b7bd4764d201122328207adcb154bb614d46c71'
+  OLD_WHEEL: 'avibe_os-3.2.15rc30-py3-none-any.whl'
+  OLD_SHA256: 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a'
+jobs:
+  memory:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
+    runs-on: macos-26
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate-src
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.1'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Verify candidate and build installed assets
+        working-directory: candidate-src
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD 'HEAD^{tree}'
+          (cd ui && npm ci && npm run build)
+          python -m pip install build
+      - name: Prepare packaged manifest
+        working-directory: candidate-src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/prepare_local_show_runtime_manifest.py
+      - name: Build local candidate only, no publication
+        working-directory: candidate-src
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: '3.2.15rc31'
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: '3.2.15rc31'
+        run: python -m build --wheel --outdir "$RUNNER_TEMP/candidate"
+      - name: Install and exercise both versions outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --output "$OLD_WHEEL" "https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc30/$OLD_WHEEL"
+          echo "$OLD_SHA256  $OLD_WHEEL" | shasum -a 256 -c -
+          shasum -a 256 candidate/*.whl
+          for side in old new; do
+            wheel="$OLD_WHEEL"
+            if [[ "$side" == new ]]; then wheel=candidate/avibe_os-3.2.15rc31-py3-none-any.whl; fi
+            uv venv --python "$(command -v python3)" "$side"
+            py="$RUNNER_TEMP/$side/bin/python"
+            uv pip install --python "$py" --only-binary=:all: "$wheel"
+            "$py" -I - <<'PY'
+          import importlib.metadata, sys, vibe, core, storage
+          from pathlib import Path
+          print(importlib.metadata.version('avibe-os'))
+          for package in (vibe, core, storage):
+              assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix))
+          assert (Path(vibe.__file__).parent/'ui/dist/index.html').is_file()
+          PY
+          done
+          python3 -I "$GITHUB_WORKSPACE/scripts/memory_walk.py" "$RUNNER_TEMP/old/bin/python" "$RUNNER_TEMP/new/bin/python"
