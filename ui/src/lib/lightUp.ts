@@ -1,6 +1,6 @@
 // The quoted words light up once where they stand (ui/design: chat/quote).
-/** A face in a mention is drawn, also when it is a letter or an emoji. */
-const NOT_THE_WORDS = '[data-message-quote], [data-seen-sign], [data-message-beside], .bot-avatar';
+/** What stands on or beside the bubble. A face in a mention is drawn, also when it is a letter or an emoji. */
+const NOT_THE_WORDS = '[data-message-quote], [data-message-marks], [data-message-beside], .bot-avatar';
 const ONCE = { duration: 1800, easing: 'ease-out', fill: 'forwards' } as const;
 
 /** Where `words` stand in what the bubble shows. Spaces do not count: a line break here is a space there. Nor does the

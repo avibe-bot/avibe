@@ -742,6 +742,20 @@ def _fifo_candidates(
         yield from ordinary
 
 
+def behind_emojis(conn: Connection, session_id: str, delivery_id: str) -> None:
+    """Emojis that wait go behind this row: the page shows none of them, and offers to send this one now."""
+    wanted = get_delivery(conn, delivery_id)
+    if not wanted or wanted["session_id"] != session_id or wanted["state"] != "queued":
+        return
+    # Whole seconds: within the same one the older id would stay ahead. And one with priority always would.
+    behind = (_utc_instant(wanted["submitted_at"]) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    c = message_deliveries.c
+    for row in conn.execute(select(c.id, c.version, c.snapshot_json).where(c.session_id == session_id, c.state == "queued")).mappings().all():
+        if _json_object(_json_object(row["snapshot_json"]).get("metadata_json")).get("reaction") is True:
+            cas_delivery(conn, row["id"], expected_version=int(row["version"]), expected_states=("queued",),
+                         values={"submitted_at": behind, "priority": wanted["priority"]})
+
+
 def ordering_head(
     conn: Connection,
     session_id: str,
@@ -857,6 +871,8 @@ def list_queued(
         if row["state"] == "reserved" and not is_web_composer_input(row):
             continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+        if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
+            continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
         if payload is not None:
             result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
     return result

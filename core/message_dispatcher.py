@@ -125,6 +125,7 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                 if (
                     payload["author"] == "user"
                     and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
+                    and (payload.get("metadata") or {}).get("reaction") is not True  # An emoji of his owes no answer.
                     and payload["text"].strip()
                 ):
                     if is_bot_session(conn, delivery["session_id"]):

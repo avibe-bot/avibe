@@ -60,6 +60,16 @@ def _display(row, body, *, old=False):
     return shown, attachments
 
 
+def source(conn, sid, mid):
+    """A message of this chat that can be pointed at, or None."""
+    return _sources(conn, {(sid, mid)}).get((sid, mid))
+
+
+def shown(row):
+    """Its words as the page shows them."""
+    return _display(row, json.loads(row['content_json'] or '{}'))[0]
+
+
 def _fold(text):
     return ' '.join(text.split())
 
