@@ -105,6 +105,7 @@ def test_a_title_comes_again_when_it_is_out_of_sight_or_another_one():
     old = f'[Topic {TOPIC}/6 "话题列表", {TIME}, browser]'
     assert named("话题列表") == named("话题列表", f'[Topic top2ts8xnyaj9/6 "话题列表", {TIME}]') == f'[Topic {TOPIC}/7 "话题列表", {TIME}]'
     assert named("话题列表", old) == named("话题列表", old, f"[Topic {TOPIC}/7, {TIME}]") == f"[Topic {TOPIC}/7, {TIME}]"
+    assert named("话题列表", old[:-1] + ', quotes all of 9 "一句话"]') == f"[Topic {TOPIC}/7, {TIME}]"
     assert named("新标题", old) == f'[Topic {TOPIC}/7 "新标题", {TIME}]'
     # Named back: the last title it read is the other one.
     assert named("话题列表", old, f'[Topic {TOPIC}/7 "新标题", {TIME}]') == f'[Topic {TOPIC}/7 "话题列表", {TIME}]'

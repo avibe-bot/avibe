@@ -575,7 +575,7 @@ def format_topic_header(address: str, number: int | None = None, *, title: str |
 
 def title_in_sight(lines: Collection[str], address: str, title: str) -> bool:
     """Whether one of these header lines still says what a topic is called now."""
-    named = re.compile(rf'\[Topic {re.escape(address)}(?:/[1-9][0-9]*)? "(.*)"(?:, [^"]*)?\]')
+    named = re.compile(rf'\[Topic {re.escape(address)}(?:/[1-9][0-9]*)? "([^"]*)"(?:, .*)?\]')
     last = next((found[1] for line in reversed(list(lines)) if (found := named.fullmatch(line))), None)
     return last is not None and last == im_name(title)
 
