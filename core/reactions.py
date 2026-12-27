@@ -3,10 +3,12 @@
 For some seconds it is still his: changed or taken back meanwhile, the partner hears the last state or nothing.
 Then it becomes an input like any other word of his, on the same road, that no page shows and that owes no answer.
 What one person puts in one chat in quick succession is told in one input: a list answered by taps wakes nobody four times.
-What he writes meanwhile takes it along, ahead of his words.
+What he writes in the chat meanwhile takes it along: the lines stand above his words, in the one input (``along``). There
+it can still be changed while his message waits, and if he takes that back it is owed again.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -24,6 +26,8 @@ from storage.rooms import Place, heard_id, place
 #: select and read the next point takes a hand about twenty seconds (measured on a phone, 2026-12-27).
 HOLD_SECONDS = (5.0, 30.0)
 TOGETHER_SECONDS = (30.0, 90.0)
+#: How often to look what has become of the words it went with.
+LOOK_SECONDS = 30.0
 #: Marks the input, so that no list of waiting messages shows it as one of his.
 INPUT = "reaction"
 
@@ -50,6 +54,15 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
     if entry.get("emoji") == emoji:
         return False
     entry.update(emoji=emoji, at=canonical_message_timestamp(now.isoformat()))
+    believed = _arrived(conn, now, who, entry)
+    if (ride := entry.get("rides")) and deliveries.words_of_his(conn, ride["on"]) != "away":
+        # Above words of his that nobody has begun with: there it says so now, or nothing.
+        ride["emoji"] = emoji
+        if emoji == entry.get("heard"):
+            entry["rides"] = None
+        reactions.write(conn, chat, message_id, who, entry, entry["at"])
+        _retell(conn, chat, ride["on"])
+        return True
     if entry.get("delivery") and where.person and deliveries.retire_not_written(
             conn, where.person, entry["delivery"], reason="reaction_changed"):
         # It was still waiting: the partner never heard of it, nor of what stood in the same input. That is told anew.
@@ -60,11 +73,60 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
                 other["owed"] = _owed(now, speaker, key) if speaker else None
                 reactions.write(conn, chat, mid, key, other, other["at"])
         entry["heard"], entry["delivery"] = entry.pop("before", None), None
+        believed = entry["heard"]
     first, entry["owed"] = (entry.get("owed") or {}).get("since"), None
-    if speaker is not None and where.person and emoji != entry.get("heard"):
+    if speaker is not None and where.person and emoji != believed:
         entry["owed"] = _owed(now, speaker, who, first)
     reactions.write(conn, chat, message_id, who, entry, entry["at"])
     return True
+
+
+def _arrived(conn: Connection, now: datetime, key: str, entry: dict) -> str | None:
+    """Where it went with words of his: read with them, or owed again. What the partner believes, or will once they are read."""
+    if ride := entry.get("rides"):
+        became = deliveries.words_of_his(conn, ride["on"])
+        if became == "read":
+            entry.update(heard=ride["emoji"], rides=None)
+        elif became == "back":
+            entry.update(rides=None, owed=_owed(now, ride["speaker"], key) if entry.get("emoji") != entry.get("heard") else None)
+        elif became == "away":
+            return ride["emoji"]
+    return entry.get("heard")
+
+
+def _retell(conn: Connection, chat: str, delivery_id: str) -> None:
+    """The lines above this message of his, as things stand now."""
+    riding = [(message_id, entry) for _, message_id, _, entry in reactions.owed(conn, chat) if (entry.get("rides") or {}).get("on") == delivery_id]
+    lines = [_about(conn, chat, row, entry, entry["rides"]["emoji"]) for message_id, entry in sorted(riding, key=lambda one: one[1]["at"])
+             if (row := target(conn, chat, message_id))]
+    deliveries.tell_above(conn, delivery_id, lines)
+
+
+def along(conn: Connection, chat: str, who: str) -> tuple[list[str], Callable[[str], None]]:
+    """``who`` writes in this chat: the lines about what he still owes there, to stand above his words, and what binds them
+    to his message once it is admitted. Also what stood above one that was never sent."""
+    now, lines, goes, left = _now(), [], [], set()
+    for _, message_id, key, entry in sorted(reactions.owed(conn, chat), key=lambda one: one[3]["at"]):
+        if reactions.whose(key) != who:
+            continue
+        _arrived(conn, now, key, entry)
+        ride, row = entry.get("rides"), target(conn, chat, message_id)
+        if row and (entry.get("owed") or ride and deliveries.words_of_his(conn, ride["on"]) == "unsent"):
+            lines.append(_about(conn, chat, row, entry, entry.get("emoji")))
+            goes.append((message_id, key, entry, (ride or entry["owed"])["speaker"]))
+            left |= {ride["on"]} if ride else set()
+
+    def bind(delivery_id: str) -> None:
+        for message_id, key, entry, speaker in goes:
+            entry.update(owed=None, rides={"on": delivery_id, "emoji": entry.get("emoji"), "speaker": speaker})
+            reactions.write(conn, chat, message_id, key, entry, entry["at"])
+        for each in left:
+            _retell(conn, chat, each)
+    return lines, bind
+
+
+def _about(conn: Connection, chat: str, row: dict, entry: dict, emoji: str | None) -> str:
+    return line(conn, chat, row, emoji, entry.get("heard"), entry if "text" in entry else None)
 
 
 def _owed(now: datetime, speaker: dict, key: str, since: str | None = None) -> dict:
@@ -112,47 +174,51 @@ def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str 
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 
 
-def _waiting(conn: Connection, writes: tuple[str, str] | None = None) -> list[tuple[datetime, str, list[tuple[str, str, dict]]]]:
-    """(when, chat, entries) of what each person still owes to be told in each chat: once the last of it is no longer his,
-    or now, where he ``writes`` (chat, who)."""
+def _waiting(conn: Connection) -> list[tuple[datetime, str, list[tuple[str, str, dict]]]]:
+    """(when, chat, entries) of what each person still owes to be told in each chat: once the last of it is no longer his."""
     groups: dict[tuple[str, str], list] = {}
     for chat, message_id, key, entry in reactions.owed(conn):
-        groups.setdefault((chat, reactions.whose(key)), []).append((message_id, key, entry))
+        if not entry.get("rides"):
+            groups.setdefault((chat, reactions.whose(key)), []).append((message_id, key, entry))
     out = []
-    for (chat, who), entries in groups.items():
-        if writes:
-            if (chat, who) == writes:
-                out.append((_now(), chat, sorted(entries, key=lambda one: one[2]["at"])))
-            continue
+    for (chat, _), entries in groups.items():
         dues = [datetime.fromisoformat(entry["owed"]["due"]) for *_, entry in entries]
         since = [datetime.fromisoformat(entry["owed"].get("since") or entry["owed"]["due"]) for *_, entry in entries]
-        out.append((min(max(dues), min(since) + timedelta(seconds=TOGETHER_SECONDS[any(reactions.is_on_words(key) for _, key, _ in entries)])), chat, sorted(entries, key=lambda one: one[2]["at"])))
+        most = timedelta(seconds=TOGETHER_SECONDS[any(reactions.is_on_words(key) for _, key, _ in entries)])
+        out.append((min(max(dues), min(since) + most), chat, sorted(entries, key=lambda one: one[2]["at"])))
     return out
 
 
+def _riding(conn: Connection) -> list[tuple[str, str, str, dict]]:
+    return [each for each in reactions.owed(conn) if each[3].get("rides")]
+
+
 def next_due(conn: Connection) -> float | None:
-    """Seconds until the next is due, not above zero when one is; None when nothing is owed."""
-    now = _now()
-    return min(((when - now).total_seconds() for when, *_ in _waiting(conn)), default=None)
+    """Seconds until there is something to do, not above zero when there is; None when nothing is owed."""
+    now, riding = _now(), _riding(conn)
+    if any(deliveries.words_of_his(conn, entry["rides"]["on"]) in ("read", "back") for *_, entry in riding):
+        return 0.0
+    return min([(when - now).total_seconds() for when, *_ in _waiting(conn)] + [LOOK_SECONDS] * bool(riding), default=None)
 
 
-def tell_due(conn: Connection, writes: tuple[str, str] | None = None) -> tuple[list[dict], float | None]:
-    """Turn what is due into inputs, or what this person still owes in this chat, for he ``writes`` there. Returns their
-    Deliveries, and the seconds until the next is due."""
-    told, wait, waiting = [], None, _waiting(conn, writes)
+def tell_due(conn: Connection) -> tuple[list[dict], float | None]:
+    """Turn what is due into inputs. Returns their Deliveries, and the seconds until the next is due."""
     now = _now()
-    for when, chat, entries in waiting:
-        left = (when - now).total_seconds()
-        if left > 0:
-            wait = left if wait is None else min(wait, left)
+    for chat, message_id, key, entry in _riding(conn):
+        _arrived(conn, now, key, entry)
+        if not entry.get("rides"):
+            reactions.write(conn, chat, message_id, key, entry, entry["at"])
+    told: list[dict] = []
+    for when, chat, entries in _waiting(conn):
+        if when > now:
             continue
         where, lines, heard = place(conn, chat), [], []
         for message_id, key, entry in entries:
             speaker = entry.pop("owed")["speaker"]
             row = target(conn, chat, message_id)
             if row and where.person:
+                lines.append(_about(conn, chat, row, entry, entry.get("emoji")))
                 entry["before"] = entry.get("heard")
-                lines.append(line(conn, chat, row, entry.get("emoji"), entry["before"], entry if "text" in entry else None))
                 heard.append((message_id, key, entry))
         if lines:
             delivery = _admit(conn, where, chat, "\n".join(lines), speaker)
@@ -163,7 +229,7 @@ def tell_due(conn: Connection, writes: tuple[str, str] | None = None) -> tuple[l
             told.append(delivery)
         for message_id, key, entry in entries:
             reactions.write(conn, chat, message_id, key, entry, entry["at"])
-    return told, wait
+    return told, next_due(conn)
 
 
 def _admit(conn: Connection, where: Place, chat: str, text: str, speaker: dict) -> dict:

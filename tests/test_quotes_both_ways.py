@@ -36,11 +36,13 @@ def _read(engine, rows, turn=None):
 
     with engine.connect() as conn:
         rows = [store.get_delivery(conn, row["id"]) for row in rows]
+        # Once accepted, the message has the words.
+        words = [row["dispatch_text"] or conn.exec_driver_sql("SELECT content_text FROM messages WHERE id=?", (row["message_id"],)).scalar_one() for row in rows]
     context = _context("avibe", rows[0]["session_id"], turn_id=turn, delivery_id=rows[0]["id"])
     SessionTurnManager()._hydrate_delivery_batch_context(context, rows)
     facts = asyncio.run(MessageHandler.prepare_input_metadata(
         SimpleNamespace(_input_user_name=AsyncMock(return_value=None)), context, human=True))
-    return facts.render("\n".join(row["dispatch_text"] for row in rows), QUIET).splitlines()
+    return facts.render("\n".join(words), QUIET).splitlines()
 
 
 async def _spoken(engine, owner, wakes, room, words=SAID):

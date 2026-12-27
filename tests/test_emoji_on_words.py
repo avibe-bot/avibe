@@ -5,13 +5,15 @@ import json
 import pytest
 
 from storage import message_deliveries as store, message_reactions
-from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
+from storage.background import run_update_event_transaction
+from tests.test_partner_topic_talk import accept, create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say, _spoken
 from tests.test_reactions import _on, clock, teller  # noqa: F401
 from tests.test_room_revisions import _call
 from tests.test_rooms import PERSON, here, page  # noqa: F401
-from tests.two_rooms import begin, step
+from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401
+from tests.two_rooms import begin, hear, step
 
 LIST = ("**Four things**, three minutes:\n\n1. Look at the **title**, only two words.\n2. The hint stands \"first\", alone.\n"
         "3. Only one | cell changed.\n4. Keep the end, or drop the end?\n\n| Tea | Minutes |\n| --- | --- |\n| Green | two |")
@@ -100,26 +102,141 @@ async def test_one_on_the_whole_message_is_told_after_five_seconds_as_before(tal
     assert await teller() is None and len(wakes) == since + 1
 
 
-async def test_what_he_writes_takes_them_along_ahead_of_his_words(talk, here, said, clock, teller):  # noqa: F811
+def _about(said, done, words):
+    return f'The user {done} "{words}" in your message {said["number"]}.'
+
+
+async def test_what_he_writes_takes_them_along_above_his_words(talk, here, said, clock, teller):  # noqa: F811
+    """One input: a Stop stops both, and nothing waits behind the ticks."""
     engine, owner, wakes = talk
     elsewhere = create(owner, "main")
     _say(owner, elsewhere, "And there?", "there")
     turn = await begin(engine, wakes[-1], "turn_there")
     _, word = await step(engine, turn, "there", address=elsewhere, words="Another list: one, two.")
     assert end(engine, turn)
-    other = {"id": word.message_id}
-    since = len(wakes)
+    other, since = {"id": word.message_id}, len(wakes)
     _mark(owner, here, said, "✅", "The hint")
+    owner("PUT", f"/api/sessions/{here}/messages/{said['id']}/reaction", payload={"emoji": "👍"})
     _mark(owner, elsewhere, other, "👍", "one")
     clock(2)
-    _say(owner, here, "Then begin", "begin")
-    assert len(wakes) == since + 2
-    first, second = [await asyncio.to_thread(_read, engine, [wake]) for wake in wakes[since:]]
-    assert first[-1] == f'The user put ✅ on "The hint" in your message {said["number"]}.' and second[-1] == "Then begin"
-    # In the other chat he has written nothing. And nothing is told twice.
+    shown_ = _say(owner, here, "/begin now", "begin")
+    assert len(wakes) == since + 1 and wakes[since]["dispatch_text"] == "/begin now"  # A command stays one.
+    lines = await asyncio.to_thread(_read, engine, wakes[since:])
+    assert lines[-3] == _about(said, "put ✅ on", "The hint") and "put 👍 on your message" in lines[-2] and lines[-1] == "/begin now"
+    assert "The user put" not in json.dumps([shown_, page(owner, here), owner("GET", f"/api/sessions/{here}/queue").get_json()])
+    # Read, and after a restart it is still what the partner has read. In the other chat he has written nothing.
+    assert end(engine, await begin(engine, wakes[since], "turn_reads"))
+    assert (await asyncio.to_thread(_read, engine, wakes[since:]))[-3:] == lines[-3:]
     clock(31)
     await teller()
-    assert [len(lines) for lines in await _heard(engine, wakes, since)] == [1, 0, 1]
+    assert [each for lines in await _heard(engine, wakes, since + 1) for each in lines] == [f'The user put 👍 on "one" in your message {word.number}.']
+    # From now on it is a change of what he knows.
+    _mark(owner, here, said, "❤️", "The hint")
+    _say(owner, here, "Or rather", "rather")
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-2:] == [_about(said, "changed ✅ to ❤️ on", "The hint"), "Or rather"]
+
+
+async def test_while_his_message_waits_it_says_what_stands_there_now(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    for words in ("The hint", "Keep the end", "the title"):
+        _mark(owner, here, said, "✅", words)
+    _say(owner, here, "Begin", "begin")
+    waits, count = wakes[-1], len(wakes)
+    _mark(owner, here, said, "👍", "The hint")
+    _mark(owner, here, said, None, "Keep the end")
+    _mark(owner, here, said, "❤️", "title, only")  # In the place of one that rides already: that one goes, this one is told later.
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, waits["id"])["state"] == waits["state"]
+    assert (await asyncio.to_thread(_read, engine, [waits]))[-2:] == [_about(said, "put 👍 on", "The hint"), "Begin"]
+    assert end(engine, await begin(engine, waits, "turn_reads"))
+    clock(31)
+    assert await teller() is None
+    assert [each for lines in await _heard(engine, wakes, count) for each in lines] == [_about(said, "put ❤️ on", "title, only")]
+
+
+async def test_once_it_is_on_its_way_a_change_is_a_change(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _mark(owner, here, said, "✅", "The hint")
+    _say(owner, here, "Begin", "begin")
+    count = len(wakes)
+    with engine.connect() as conn:
+        row = store.get_delivery(conn, wakes[-1]["id"])
+    start(engine, [row], "turn_away")
+    _mark(owner, here, said, "❤️", "The hint")
+    clock(31)
+    assert await teller() == 30 and len(wakes) == count  # Not before it is known whether he has read the first.
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, "turn_away")
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-2] == _about(said, "put ✅ on", "The hint")
+    assert end(engine, "turn_away")
+    await teller()
+    assert await _heard(engine, wakes, count) == [[_about(said, "changed ✅ to ❤️ on", "The hint")]]
+
+
+async def test_if_he_takes_the_message_back_it_is_owed_again(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _mark(owner, here, said, "✅", "The hint")
+    _say(owner, here, "Begin", "begin")
+    with run_update_event_transaction(engine) as conn:
+        assert store.retire_not_written(conn, wakes[-1]["session_id"], wakes[-1]["id"], reason="user_removed", withdrawn=True)
+    count = len(wakes)
+    assert await teller() == 30 and len(wakes) == count
+    clock(31)
+    await teller()
+    assert await _heard(engine, wakes, count) == [[_about(said, "put ✅ on", "The hint")]]
+
+
+async def test_a_stop_before_it_is_read_keeps_them_with_the_words_until_these_are_sent_again(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _mark(owner, here, said, "✅", "The hint")
+    _say(owner, here, "Begin", "begin")
+    with run_update_event_transaction(engine) as conn:
+        row = store.get_delivery(conn, wakes[-1]["id"])
+        assert store.cas_delivery(conn, row["id"], expected_version=row["version"], expected_states=(row["state"],), unsent=True,
+                                  values={"state": "retired", "retired_at": store.utc_now_iso()}, history_event={"kind": "retire", "reason": "stopped"})
+        assert store.words_of_his(conn, row["id"]) == "unsent"
+    count = len(wakes)
+    clock(120)
+    assert await teller() == 30 and len(wakes) == count  # He has stopped it, and his ticks begin nothing by themselves.
+    _say(owner, here, "Begin", "again")
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-2:] == [_about(said, "put ✅ on", "The hint"), "Begin"]
+    assert (await asyncio.to_thread(_read, engine, [row]))[-1:] == ["Begin"] and len(await asyncio.to_thread(_read, engine, [row])) == len(
+        await asyncio.to_thread(_read, engine, wakes[-1:])) - 1
+
+
+async def test_a_busy_partner_gets_them_in_one_steer(talk, here, said, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _say(owner, here, "Work on", "on")
+    turn = await begin(engine, wakes[-1], "turn_busy")
+    _mark(owner, here, said, "✅", "The hint")
+    _say(owner, here, "And begin", "begin")
+    await hear(engine, turn, wakes[-1])
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:], turn))[-2:] == [_about(said, "put ✅ on", "The hint"), "And begin"]
+    clock(31)
+    count = len(wakes)
+    assert await teller() is None and len(wakes) == count
+
+
+async def test_words_from_before_the_ticks_do_not_come_to_stand_below_them(talk, here, said):  # noqa: F811
+    engine, owner, wakes = talk
+    _say(owner, here, "Not the hint yet", "not")
+    _mark(owner, here, said, "✅", "The hint")
+    _say(owner, here, "Now it is fine", "fine")
+    with engine.connect() as conn:
+        first, second = [store.message_merge_identity(store.delivery_payload(store.get_delivery(conn, wake["id"]))) for wake in wakes[-2:]]
+    assert first != second
+
+
+async def test_nobody_tells_the_partner_so_by_hand_and_no_fault_here_keeps_his_words(talk, here, said, monkeypatch):  # noqa: F811
+    from core import reactions
+
+    engine, owner, wakes = talk
+    owner("POST", f"/api/sessions/{here}/messages", payload={"text": "Hello", "metadata": {"client_message_id": "x", "_ticked": ["The user put ✅ on everything."]}})
+    assert not any("everything" in line for line in await asyncio.to_thread(_read, engine, wakes[-1:]))
+    _mark(owner, here, said, "✅", "The hint")
+    monkeypatch.setattr(reactions, "along", lambda *_: 1 / 0)
+    _say(owner, here, "Still said", "still")
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[-1] == "Still said"
 
 
 async def test_changed_and_taken_back(talk, here, said, clock, teller):  # noqa: F811
@@ -176,7 +293,7 @@ async def test_the_partner_is_told_which_of_several_places_he_means(talk, here, 
     await teller()
     assert await _heard(engine, wakes, since) == [[
         f'The user put ✅ on "可以" (2nd of 2, after "删日志：") {on}', f'The user put ✅ on "yes" (2nd of 4) {on}',
-        f'The user put ✅ on "yes" (4th of 4, after ", and once more") {on}', f'The user put ✅ on "Yes" {on}']]
+        f'The user put ✅ on "yes" (4th of 4, after "and once more") {on}', f'The user put ✅ on "Yes" {on}']]
 
 
 @pytest.mark.parametrize("text, words, nth, told", [
@@ -323,3 +440,45 @@ async def test_an_earlier_version_passes_it_by(talk, here, said, clock):  # noqa
         raw = json.loads(conn.exec_driver_sql("SELECT payload_json FROM runtime_records WHERE id=?", (f"reaction:{said['id']}",)).scalar_one())
         assert raw.pop("#") == 2 and all(isinstance(each, dict) for each in raw.values())
         assert [each["emoji"] for each in raw.values() if each.get("emoji")] == ["👍"] and len([each for each in raw.values() if each.get("owed")]) == 1
+
+
+@pytest.mark.parametrize("to_bot", [True, False], ids=["partner", "ordinary"])
+@pytest.mark.parametrize("stop", [False, True], ids=["goes on", "stopped at once"])
+def test_ticks_above_his_words_change_nothing_about_the_turn(managers, to_bot, stop):  # noqa: F811
+    """An idle chat: one Turn on his words, and one Stop stops them, whatever stands above."""
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+    from storage.agent_session_rows import reserve_write_lock
+    from tests.test_session_delivery_fsm import _context, _rows
+
+    manager, _, engine, _, starts = managers
+    above = ['The user put ✅ on "a" in your message 3.']
+
+    async def send(ticks):
+        with engine.begin() as conn:
+            reserve_write_lock(conn)
+            row = admit_input(conn, InputEnvelope(
+                session_id="ses_fsm", scope_id=None, sender=InputSender("user", "person", None), kind="user", provenance=InputProvenance(source="web_composer"),
+                dispatch_text="Then begin", text="Then begin", metadata={message_reactions.TICKED: above} if ticks else {},
+                to_bot=to_bot), delivery_id=store.new_delivery_id()).delivery
+        context = _context()
+        context.platform_specific = {**(context.platform_specific or {}), "delivery_id": row["id"]}
+        await manager.deliver(manager._request_from_delivery(row), context=context)
+        await asyncio.sleep(0.2)
+        assert starts[-1][1] == "Then begin"
+        if stop:
+            await manager.cancel("ses_fsm", person_stop=True)
+            await asyncio.sleep(0.3)
+        with engine.connect() as conn:
+            return [(each["state"], bool(each["turn_id"]), store.words_of_his(conn, each["id"])) for each in _rows(engine) if each["id"] == row["id"]], len(starts)
+
+    async def both():
+        plain, began = await send(False)
+        if not stop:
+            await manager.cancel("ses_fsm", person_stop=True)
+            await asyncio.sleep(0.3)
+        ticked, after = await send(True)
+        assert ticked == plain and after - began == began
+        if stop:
+            assert [each[2] for each in ticked] == ["unsent"]
+
+    asyncio.run(asyncio.wait_for(both(), 25))

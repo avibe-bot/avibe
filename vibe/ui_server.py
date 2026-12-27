@@ -15660,6 +15660,7 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata.pop('answers_message', None)
     incoming_metadata.pop('_answer_reference', None)
     incoming_metadata.pop(revision_replies.FACTS, None)
+    incoming_metadata.pop(message_reactions.TICKED, None)
     held = incoming_metadata.pop('held_revision', None)
     payload['metadata'] = incoming_metadata
     try:
@@ -15840,16 +15841,18 @@ async def sessions_messages_create(session_id: str):
 
     quota_wake = False
     reopened = None
-    ticked: list[dict] = []
 
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer, quota_wake, message_kind, reopened
 
+        from dataclasses import replace
+
         from core import reactions
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+        from storage.optional_step import StepFailed, optional_step
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
@@ -16015,12 +16018,20 @@ async def sessions_messages_create(session_id: str):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
-                # What he has just ticked and is still his goes ahead of his words, which may build on it.
-                ticked.extend(reactions.tell_due(conn, (session_id, message_reactions.person(authorization)))[0])
+                ticked, bind = [], None
+                try:
+                    with optional_step(conn):  # Nothing about an emoji keeps his words back.
+                        ticked, bind = reactions.along(conn, session_id, message_reactions.person(authorization))
+                except StepFailed:
+                    logger.warning("Could not tell of the emojis with the words", exc_info=True)
+                if ticked:
+                    envelope = replace(envelope, metadata={**(envelope.metadata or {}), message_reactions.TICKED: ticked})
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
                     admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
+                if ticked and row["id"] == delivery_id:
+                    bind(delivery_id)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)
@@ -16088,7 +16099,6 @@ async def sessions_messages_create(session_id: str):
         return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     if reopened is not None:
         _publish_restored(reopened)
-    await _reaction_teller.dispatch(ticked)  # Woken first, so read first.
     # A page knows only the shown id. The controller and the Delivery know the one it was taken under.
     taken = heard_id(session_id, str(message["id"]))
     if switched.get("session") is not None:

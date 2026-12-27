@@ -157,7 +157,7 @@ def which(text, start, end, nth, of):
     for line in filter(None, map(_fold, text.split('\n'))):
         if start <= at + len(line):
             # Without the same words before it: just these must not be taken for one another.
-            before = line[:start - at].rpartition('|')[2].rpartition(words)[2].strip()
+            before = line[:start - at].rpartition('|')[2].rpartition(words)[2].strip().lstrip(',;.，、；。 ')
             break
         at += len(line) + 1
     if len(before) > _BEFORE:
