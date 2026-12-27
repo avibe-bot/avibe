@@ -1,5 +1,7 @@
 """A message he had read says something else: it is a new message again. One he had not read only changes its words."""
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -137,115 +139,185 @@ async def test_every_word_since_his_last_may_be_changed_and_none_before(talk, he
     assert [_call(engine, _ref(row, here), "late")["code"] for row in rows] == ["frozen"] * 3
 
 
+class Waits:
+    """Each wait of the push begins as in life and is over when the test says so, however slow the machine is."""
+
+    def __init__(self):
+        self.all = []  # (thread, seconds, gate) in the order they began.
+
+    def sleep(self, seconds):
+        if seconds > 0:
+            gate = threading.Event()
+            self.all.append((threading.current_thread(), seconds, gate))
+            assert gate.wait(60)
+
+    @staticmethod
+    async def until(test):
+        for _ in range(1000):
+            if test():
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("it did not come to that")
+
+    async def begun(self, n):
+        """The nth has begun, and none after it. How long it is to be."""
+        await self.until(lambda: len(self.all) >= n)
+        assert len(self.all) == n
+        return self.all[n - 1][1]
+
+    def end(self, n):
+        self.all[n - 1][2].set()
+
+    async def over(self, n):
+        """What waited rings, or gives up, or waits again."""
+        thread, so_far = self.all[n - 1][0], len(self.all)
+        self.end(n)
+        await self.until(lambda: not thread.is_alive() or any(each[0] is thread for each in self.all[so_far:]))
+
+
 @pytest.fixture
-def clocked(monkeypatch):
-    """The real waits, only shorter: 0.4 seconds before it rings, 1.5 while it stands before somebody."""
-    sent = Mock()
-    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.4)
-    monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 1.5)
+def waits(monkeypatch):
+    """Three seconds before it rings, an hour while it stands before somebody."""
+    waits = Waits()
+    waits.sent = sent = Mock()
+    monkeypatch.setattr(push, "time", SimpleNamespace(monotonic=time.monotonic, sleep=waits.sleep))
+    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 3.0)
+    monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 3600.0)
     monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
     monkeypatch.setattr(revision_events, "_emit", lambda *_: None)
-    sent.sent = sent
-    sent.rang = lambda: [(call.args[0]["body"], bool(call.args[0].get("quiet"))) for call in sent.call_args_list]
-    yield sent
-    assert not push._changed_waiting
+    waits.rang = lambda: [(call.args[0]["body"], bool(call.args[0].get("quiet"))) for call in sent.call_args_list]
+    yield waits
+    left = [each for each in waits.all if not each[2].is_set()]
+    for *_, gate in left:
+        gate.set()
+    assert not left and not push._changed_waiting
 
 
-async def test_each_change_waits_for_itself_and_rings_once(talk, here, clocked):  # noqa: F811
-    """He reads the first change within its wait, and the partner changes it again: that one has a wait of its own."""
+@pytest.fixture
+def phone(talk, waits, monkeypatch):  # noqa: F811
+    """One device, and what arrives there: (words, silent). The push itself is the real one."""
+    from core import web_push
+    from storage import web_push_service
+
+    arrived = []
+
+    def on(endpoint="https://push.example.test/local"):
+        for name, value in (("_send_to_enabled_subscriptions", SENDS), ("may_dispatch", lambda *_: True), ("_metadata_user_keys", lambda _: ["local"])):
+            monkeypatch.setattr(push, name, value)
+        monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: arrived.append((payload["body"], bool(payload.get("quiet")))))
+        with talk[0].begin() as conn:
+            web_push_service.upsert_subscription(conn, user_key="local", payload={"endpoint": endpoint, "keys": {"p256dh": "key", "auth": "auth"}})
+        return arrived
+
+    return on
+
+
+def _before_him(owner, room, mid):
+    assert owner("POST", f"/api/sessions/{room}/mark-read", payload={"mark_read": False, "on_screen": [mid]}).status_code == 200
+
+
+async def test_each_change_waits_for_itself_and_rings_once(talk, here, waits):  # noqa: F811
+    """He reads a change within its wait, and the partner changes it again: that one has a wait of its own."""
     engine, owner, _ = talk
-    first, *_ = await _said(talk, here, clocked)
+    first, *_ = await _said(talk, here, waits)
     for n in (1, 2, 3):
         assert _call(engine, _ref(first, here), f"Change {n}")["unread"]
-        await asyncio.sleep(0.25)
-        assert clocked.rang() == []
+        assert await waits.begun(n) == 3
+        if n > 1:
+            await waits.over(n - 1)  # The wait of the change before, which he has read.
+        assert waits.rang() == []
         if n < 3:
             _open(owner, here)
-    await asyncio.sleep(0.6)
-    assert clocked.rang() == [("Change 3", False)] and _texts(owner, here)[-1] == "Change 3"
+    await waits.over(3)
+    assert waits.rang() == [("Change 3", False)] and _texts(owner, here)[-1] == "Change 3"
 
 
-async def test_what_is_changed_while_it_waits_to_ring_rings_with_the_last_words(talk, here, clocked):  # noqa: F811
+async def test_what_is_changed_while_it_waits_to_ring_rings_with_the_last_words(talk, here, waits):  # noqa: F811
     engine, owner, _ = talk
-    first, *_ = await _said(talk, here, clocked)
+    first, *_ = await _said(talk, here, waits)
     assert _call(engine, _ref(first, here), "Change 1")["unread"]
     for n in (2, 3):
         assert "unread" not in _call(engine, _ref(first, here), f"Change {n}")
-    await asyncio.sleep(1)
-    assert clocked.rang() == [("Change 3", False)]
+    await waits.begun(1)
+    await waits.over(1)
+    assert waits.rang() == [("Change 3", False)]
     for n in (4, 5):
         _call(engine, _ref(first, here), f"Change {n}")
-    await asyncio.sleep(1)
-    assert clocked.rang() == [("Change 3", False), ("Change 5", True)]
+    await waits.begun(2)
+    await waits.over(2)
+    assert waits.rang() == [("Change 3", False), ("Change 5", True)]
 
 
-async def test_each_change_that_stands_before_him_has_the_full_time(talk, here, clocked):  # noqa: F811
+async def test_each_change_that_stands_before_him_has_the_full_time(talk, here, waits):  # noqa: F811
     engine, owner, _ = talk
-    first, *_ = await _said(talk, here, clocked)
+    first, *_ = await _said(talk, here, waits)
     for n in (1, 2, 3):
         assert _call(engine, _ref(first, here), f"Change {n}")["unread"]
-        assert owner("POST", f"/api/sessions/{here}/mark-read", payload={"mark_read": False, "on_screen": [first["id"]]}).status_code == 200
-        await asyncio.sleep(1)
-        assert clocked.rang() == [], n
+        _before_him(owner, here, first["id"])
+        await waits.begun(2 * n - 1)
+        await waits.over(2 * n - 1)
+        assert await waits.begun(2 * n) > 3000
+        if n > 1:
+            await waits.over(2 * n - 2)
+        assert waits.rang() == [], n
         if n < 3:
             _open(owner, here)
-    await asyncio.sleep(0.9)
-    assert clocked.rang() == [("Change 3", False)]
+    await waits.over(6)
+    assert waits.rang() == [("Change 3", False)]
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-async def test_a_second_change_that_overtakes_the_first_does_not_take_its_ring(talk, here, clocked, monkeypatch, order):  # noqa: F811
+async def test_a_second_change_that_overtakes_the_first_does_not_take_its_ring(talk, here, waits, monkeypatch, order):  # noqa: F811
     """Two commands run side by side: both have changed it before the first one tells of it."""
     engine, owner, _ = talk
-    first, *_ = await _said(talk, here, clocked)
+    first, *_ = await _said(talk, here, waits)
     publish, later = revision_events.publish, []
     monkeypatch.setattr(revision_events, "publish", lambda *what, **how: later.append((what, how)))
     assert _call(engine, _ref(first, here), "Change 1")["unread"] and "unread" not in _call(engine, _ref(first, here), "Change 2")
     monkeypatch.setattr(revision_events, "publish", publish)
     for n in order:
         publish(*later[n][0], **later[n][1])
-    await asyncio.sleep(1)
-    assert clocked.rang() == [("Change 2", False)] and _texts(owner, here)[-1] == "Change 2"
+    begun = 1 + order[0]  # New words that come first begin a wait, and give it up to the one that rings.
+    await waits.begun(begun)
+    for n in range(1, begun + 1):
+        await waits.over(n)
+    assert waits.rang() == [("Change 2", False)] and _texts(owner, here)[-1] == "Change 2"
 
 
 @pytest.mark.parametrize("reads", [True, False])
-async def test_one_that_stands_before_him_does_not_jump_away(talk, here, clocked, reads):  # noqa: F811
+async def test_one_that_stands_before_him_does_not_jump_away(talk, here, waits, reads):  # noqa: F811
     """The chat is open and he does not touch it: the page says so, and the push waits for a sign of life."""
     engine, owner, _ = talk
-    first, *_ = await _said(talk, here, clocked)
+    first, *_ = await _said(talk, here, waits)
     assert _call(engine, _ref(first, here), "One, corrected")["unread"]
-    assert owner("POST", f"/api/sessions/{here}/mark-read", payload={"mark_read": False, "on_screen": [first["id"]]}).status_code == 200
-    await asyncio.sleep(0.9)
-    assert _texts(owner, here)[0] == "One, corrected" and clocked.rang() == []
+    _before_him(owner, here, first["id"])
+    await waits.begun(1)
+    await waits.over(1)
+    await waits.begun(2)
+    assert _texts(owner, here)[0] == "One, corrected" and waits.rang() == []
     if reads:
         _open(owner, here)
-    await asyncio.sleep(1.2)
-    assert clocked.rang() == ([] if reads else [("One, corrected", False)])
+    await waits.over(2)
+    assert waits.rang() == ([] if reads else [("One, corrected", False)])
     assert _texts(owner, here).index("One, corrected") == (0 if reads else 2)
 
 
-async def test_a_change_before_him_does_not_put_off_the_ring_of_the_first(talk, here, monkeypatch):  # noqa: F811
+async def test_a_change_before_him_does_not_put_off_the_ring_of_the_first(talk, here, waits, phone):  # noqa: F811
     """The wait counts from becoming unread. Once it has moved, words that came late in that wait do not start another."""
-    from core import web_push
-    from storage import web_push_service
-
     engine, *_ = talk
-    rang = []
-    first, *_ = await _said(talk, here, SimpleNamespace(sent=Mock()))
-    for name, value in (("WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.2), ("_ON_SCREEN_DELAY", 1.5), ("_send_to_enabled_subscriptions", SENDS),
-                        ("may_dispatch", lambda *_: True), ("_metadata_user_keys", lambda _: ["local"])):
-        monkeypatch.setattr(push, name, value)
-    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: rang.append((payload["body"], bool(payload.get("quiet")))))
-    with engine.begin() as conn:
-        web_push_service.upsert_subscription(conn, user_key="local", payload={
-            "endpoint": "https://push.example.test/local", "keys": {"p256dh": "key", "auth": "auth"}})
-    for n, pause in ((1, 1.0), (2, 1.2)):
+    first, *_ = await _said(talk, here, waits)
+    rang = phone()
+    for n in (1, 2):
         _call(engine, _ref(first, here), f"Change {n}")
         with engine.begin() as conn:
             push.record_on_screen(conn, here, "local", [first["id"]])
+        if n == 1:
+            await waits.begun(1)
+            await waits.over(1)
+        await waits.begun(2)
         assert rang == []
-        await asyncio.sleep(pause)
-    assert rang == [("Change 2", False)]
+    await waits.over(2)
+    assert rang == [("Change 2", False)] and len(waits.all) == 2
 
 
 async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_one_came(talk, here, rung):  # noqa: F811
@@ -261,59 +333,53 @@ async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_o
 
 
 @pytest.mark.parametrize("before_him", [False, True])
-async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, here, monkeypatch, before_him):  # noqa: F811
+async def test_the_ring_of_the_first_time_does_not_ring_for_a_later_one(talk, here, waits, phone, before_him):  # noqa: F811
     """He reads a new message before it rings, and the partner changes it before that wait is over."""
-    from core import web_push
-    from storage import messages_service, web_push_service
+    from storage import messages_service
 
     engine, owner, wakes = talk
-    monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.4)
-    monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 1.2)
-    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: rang.append((payload["body"], bool(payload.get("quiet")))))
-    rang = []
     _say(owner, here, "How far are you?", "ask")
     await step(engine, await begin(engine, wakes[-1], "turn_said"), "One", address=here, words="One")
     row = next(row for row in page(owner, here)["messages"] if row["author"] == "agent")
-    monkeypatch.setattr(push, "_send_to_enabled_subscriptions", SENDS)
-    monkeypatch.setattr(push, "may_dispatch", lambda *_: True)
-    monkeypatch.setattr(push, "_metadata_user_keys", lambda _: ["local"])
-    with engine.begin() as conn:
-        web_push_service.upsert_subscription(conn, user_key="local", payload={
-            "endpoint": "https://push.example.test/local", "keys": {"p256dh": "key", "auth": "auth"}})
+    rang = phone()
+    with engine.connect() as conn:
         card = messages_service.get_inbox_session(conn, here)
     first = asyncio.create_task(asyncio.to_thread(push._send_to_enabled_subscriptions, push._inbox_payload(row, card)))
-    await asyncio.sleep(0.1)
+    await waits.begun(1)
     if before_him:  # It stands before him and he does not move: that ring waits longer.
         with engine.begin() as conn:
             push.record_on_screen(conn, here, "local", [row["id"]])
-        await asyncio.sleep(0.5)
+        waits.end(1)
+        assert await waits.begun(2) > 3000
+    ring = len(waits.all)
     _open(owner, here)
     assert _call(engine, _ref(row, here), "One, corrected")["unread"]
-    assert not await first
-    await asyncio.sleep(1.5)
+    await waits.begun(ring + 1)
+    waits.end(ring)
+    assert not await first and rang == []
+    await waits.over(ring + 1)
     assert rang == [("One, corrected", False)]
 
 
 @pytest.mark.parametrize("endpoint, quiet", [("https://web.push.apple.com/made-up", 0), ("https://fcm.googleapis.com/fcm/send/made-up", 1)])
-async def test_the_record_goes_on_saying_that_it_rang(talk, here, monkeypatch, endpoint, quiet):  # noqa: F811
+async def test_the_record_goes_on_saying_that_it_rang(talk, here, waits, phone, monkeypatch, endpoint, quiet):  # noqa: F811
     """New words follow the ring, and Apple's browser cannot take them silently: that is no failed delivery."""
-    from core import web_push
-    from storage import messages_service, web_push_service
+    from storage import messages_service
 
-    engine, owner, _ = talk
-    sent = []
-    first, *_ = await _said(talk, here, SimpleNamespace(sent=Mock()), read=False)
-    for name, value in (("WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.2), ("_send_to_enabled_subscriptions", SENDS),
-                        ("may_dispatch", lambda *_: True), ("_metadata_user_keys", lambda _: ["local"]), ("_is_newest", lambda *_: True)):
-        monkeypatch.setattr(push, name, value)
-    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: sent.append(bool(payload.get("quiet"))))
-    with engine.begin() as conn:
-        web_push_service.upsert_subscription(conn, user_key="local", payload={"endpoint": endpoint, "keys": {"p256dh": "key", "auth": "auth"}})
+    engine, *_ = talk
+    first, *_ = await _said(talk, here, waits, read=False)
+    monkeypatch.setattr(push, "_is_newest", lambda *_: True)
+    sent = phone(endpoint)
+    with engine.connect() as conn:
         card = messages_service.get_inbox_session(conn, here)
-    assert await asyncio.to_thread(push._send_to_enabled_subscriptions, push._inbox_payload(first, card))
+    ring = asyncio.create_task(asyncio.to_thread(push._send_to_enabled_subscriptions, push._inbox_payload(first, card)))
+    await waits.begun(1)
+    waits.end(1)
+    assert await ring
     assert "unread" not in _call(engine, _ref(first, here), "One, corrected")
-    await asyncio.sleep(0.8)
-    assert sent == [False] + [True] * quiet
+    await waits.begun(2)
+    await waits.over(2)
+    assert [silent for _, silent in sent] == [False] + [True] * quiet
     assert {each["disposition"] for each in push.recent_delivery_dispositions("local") if each["message_id"] == first["id"]} == {"sent"}
 
 
