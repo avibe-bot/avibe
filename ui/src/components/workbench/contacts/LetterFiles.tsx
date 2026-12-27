@@ -127,7 +127,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
       {failed ? (
         <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{t('contacts.mailFriends.paper.fetchFailed')}</p>
       ) : null}
-      {days !== null && rows.some((file) => file.state === 'waits') ? (
+      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits') ? (
         <p className="text-xs leading-relaxed text-muted">
           {days > 0 ? t('contacts.mailFriends.paper.fetchUntil', { count: days }) : t('contacts.mailFriends.paper.fetchUntilToday')}
         </p>

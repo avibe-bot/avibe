@@ -95,6 +95,9 @@ describe('LetterFiles', () => {
     render(view('waits', 0.5));
     expect(screen.getByText('不到一天就取不到了。')).toBeTruthy();
     cleanup();
+    render(view('waits', -0.1));
+    expect(screen.queryByText(/取不到了/)).toBeNull();
+    cleanup();
     const { rerender } = render(view('waits'));
     await vi.advanceTimersByTimeAsync(7000);
     expect(again).not.toHaveBeenCalled();

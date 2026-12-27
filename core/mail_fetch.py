@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 KEPT = timedelta(days=6)  # Theirs goes after seven at the latest. What is offered here is still there.
 PER_DAY = 500 << 20  # What comes without anybody asking.
 _BUDGET = _WORK = dict(backend_origin="", local_instance_id="", kind="fetch")
-_SECONDS, _SLOWEST, _TRIES = 60.0, 600, 3
+_SECONDS, _SLOWEST, _LONGEST, _TRIES = 60.0, 600, 3600, 3  # avibe.bot may ask for an hour. Nothing waits longer.
 
 
 class _Bad(Exception):
@@ -113,9 +113,9 @@ class LargeFiles:
 
     @staticmethod
     def _due(*columns):
-        now = mail._now()  # Nothing is ever put off for longer than this: a later time comes from a clock that was set back.
+        now = mail._now()  # A time beyond the longest wait comes from a clock that was set back.
         return select(*columns).filter_by(**_WORK).where(
-            (work.c.due_at <= now.isoformat()) | (work.c.due_at > (now + timedelta(seconds=2 * _SLOWEST)).isoformat())).order_by(work.c.due_at).limit(1)
+            (work.c.due_at <= now.isoformat()) | (work.c.due_at > (now + timedelta(seconds=_LONGEST + 60)).isoformat())).order_by(work.c.due_at).limit(1)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         await self.exchange.supervisor.run_sync(self.step)
@@ -133,7 +133,7 @@ class LargeFiles:
                 conn.execute(work.delete().filter_by(**_WORK, slot=uid))
                 return
             facts = json.loads(raw)
-            wait = change(facts, wanted) or 0
+            wait = min(change(facts, wanted) or 0, _LONGEST)
             if facts != json.loads(raw):
                 if not facts["later"]["files"]:
                     del facts["later"]
@@ -229,8 +229,9 @@ class LargeFiles:
         places = []
 
         def keep(facts, wanted):
-            left = [i for i in facts["later"]["files"] if i["n"] != item["n"]]
-            if len(left) == len(facts["later"]["files"]):
+            waiting = (facts.get("later") or {}).get("files", [])
+            left = [i for i in waiting if i["n"] != item["n"]]
+            if len(left) == len(waiting):
                 return
             places.append(mail_files.join(uid, item["name"], path))
             facts["later"]["files"] = left

@@ -400,6 +400,8 @@ def fetch(conn, bot, *, address, number, now):
     row = conn.execute(_source(bot, True, address, number).add_columns(letters.c.outside)).first()
     if not row:
         return dict(ok=False, code="not_to_you", number=number)
+    if mail_names.open_generation(conn) is None:
+        return dict(ok=False, code="no_letters")
     facts = json.loads(row.outside) if row.outside else {}
     if ns := [item["n"] for item in mail_fetch.states(conn, row.id, facts) if item["state"] == "waits"]:
         mail_fetch.want(conn, row.id, ns, now)

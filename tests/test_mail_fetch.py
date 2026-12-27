@@ -16,6 +16,7 @@ from sqlalchemy import select
 from core import mail, mail_fetch, mail_files, mail_outside, mail_quiet
 from core.mail_exchange import State
 from core.mail_outside import parse_outside, parse_piece
+from core.mail_relay import Failure, RelayError
 from storage import models
 from tests.mail_relay_double import uid
 from tests.test_mail_exchange import homes as homes
@@ -359,13 +360,32 @@ def test_a_clock_that_was_set_back_stops_nothing(homes, post, large, lane):  # n
     assert lane.run() == 1 and "later" not in _facts(homes, row.id)
 
 
-def test_with_every_mailbox_closed_nothing_is_promised(homes, post, large, lane):  # noqa: F811
+@pytest.mark.parametrize("asked,first", [(3600, 3600), (99999, 3600), (1, 30)])
+def test_what_avibe_bot_asks_for_is_waited_and_not_asked_again_at_once(homes, post, large, lane, monkeypatch, asked, first):  # noqa: F811
+    _contact(homes, "li@acme.example")
+    row = large(("a.bin", _data(700)))
+
+    def fetched(*args):
+        raise RelayError(Failure.LIMIT, retry_after=asked)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail_fetch.LargeFiles, "_fetched", fetched)
+        assert lane.run() == 1
+        homes.relay.advance(first - 1)
+        assert lane.run() == 0
+    homes.relay.advance(1)
+    assert lane.run() == 1 and "later" not in _facts(homes, row.id)
+
+
+def test_with_every_mailbox_closed_nothing_is_promised(homes, shell, post, large, lane):  # noqa: F811
     row = large(("a.bin", _data(700)), sender="x@other.example")
     _api(homes, "Two", "fetch", id=row.id, n="0")
     with homes.use("Two").engine.begin() as conn:
         conn.execute(models.mail_names.update().values(closed_at="2026-01-01"))
     assert _states(homes, row.id) == ["waits"]
     assert _api(homes, "Two", "fetch", 409, id=row.id, n="0") == dict(error="no_own_mailbox")
+    code, said = shell("Two", "inbox", "fetch", "1")
+    assert code == 1 and said == "You have no mailbox, so no letter can come. Your user can open one on your card.\n"
 
 
 def test_a_late_file_never_takes_the_place_of_another(tmp_path, monkeypatch):
