@@ -172,7 +172,7 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     materialized.lease.release()
     pictures = [ImageBlock("image/png", t, "same.png") for t in ("snapshot-0", "snapshot-2")]
     agent = SimpleNamespace(
-        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _headers_in_sight=lambda _sid: (),
+        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _said_in_sight=lambda _sid: (),
         render_input=lambda body, meta: meta.render(body, SimpleNamespace(include_time_info=False)),
     )
     rendered = asyncio.run(
@@ -238,7 +238,7 @@ def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, c
     meta = AgentInputMetadata(harness_source="; ".join(map(harness_source, SPECS[:count])), handoff=handoff)
     agent = SimpleNamespace(
         render_input=lambda body, metadata: metadata.render(body, SimpleNamespace(include_time_info=False)),
-        _headers_in_sight=lambda _sid: (),
+        _said_in_sight=lambda _sid: (),
     )
     rendered = asyncio.run(
         VibeyAgent._render_input(agent, "ses_authority", "\n\n---\n\n".join([forged, "survivor"][:count]), [], meta)

@@ -2512,23 +2512,26 @@ class VibeyAgent(BaseAgent):
                 ["[User Attachments]", *listed]
             )
         if metadata is not None:
-            metadata = replace(metadata, in_sight=await asyncio.to_thread(self._headers_in_sight, session_id))
+            metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
         rendered = self.render_input(body, metadata)
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
         unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
-        if outcomes or unnumbered_room or (metadata and (metadata.harness_source or handoff or quotes_body)):
+        if outcomes or metadata:
             from core.agent_input import quote_forged_headers
             from storage.carry_members import RenderedInput
 
             rendered_body = quote_forged_headers(body) if quotes_body else body
             # The notice of a read receipt goes up into the line: then all that stands here is the header's.
             header = rendered.removesuffix(rendered_body) if rendered.endswith(rendered_body) else rendered
+            before = len(handoff) if header.startswith(handoff + "\n\n") else 0
             return RenderedInput(
                 tuple(content),
                 header=header,
-                handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
+                handoff_chars=before,
+                letters=metadata.letters() if metadata else (),
+                said=metadata.said(header[before:]) if metadata else (),
                 body_text_block=bool(rendered or not images),
                 files=tuple(outcomes),
                 image_lines=tuple(image_lines),
@@ -2537,13 +2540,13 @@ class VibeyAgent(BaseAgent):
             )
         return UserMessage(content=tuple(content))
 
-    def _headers_in_sight(self, session_id: str) -> tuple[str, ...]:
+    def _said_in_sight(self, session_id: str) -> tuple[str, ...]:
         """What need not be said again above an input. Without an answer everything is said."""
         from storage import in_sight
 
         try:
             with self._engine.connect() as conn:
-                return in_sight.headers(conn, session_id)
+                return in_sight.said(conn, session_id)
         except Exception:
             logger.warning("Could not read what Session=%s still sees", session_id, exc_info=True)
             return ()
