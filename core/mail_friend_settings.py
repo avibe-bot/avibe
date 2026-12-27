@@ -279,7 +279,7 @@ def validate(action, data):
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
             or (action not in ("add", "find", "letters") and not data.get("id"))
-            or (action == "letters" and (data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
+            or (action == "letters" and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
                                          or "before" in data and not all(data["before"].partition("|"))))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})

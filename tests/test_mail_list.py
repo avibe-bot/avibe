@@ -169,6 +169,20 @@ def test_a_blocked_strange_avibe_has_a_card_and_its_junk(homes):  # noqa: F811
     assert (junk["id"], junk["who"]["id"], junk["reason"]) == (row["id"], card, "blocked") and _all(homes, card=card) == _all(homes) == []
 
 
+@pytest.mark.parametrize("state", ["ended", "asked"])
+def test_the_card_of_somebody_who_is_no_friend_is_gone_and_lends_no_name(homes, state):  # noqa: F811
+    _start(homes)
+    _letter(homes)
+    friend, table = models.mail_friends, models.mail_letters
+    _write(homes, friend.update().values(state=state), table.update().values(quiet="no_name"),
+           work.insert().values(id="kept", backend_origin="", local_instance_id="", kind="quiet", slot=select(c.id).scalar_subquery(),
+                                created_at="2026", due_at="2999", payload_json="{}"))
+    for box in ("all", "junk"):
+        assert _api(homes, "Two", "letters", 409, card="entry", box=box) == {"error": "changed"}
+    row, = _all(homes, box="junk")
+    assert (row["who"]["kind"], row["who"]["id"], row["who"]["name"], row["who"]["address"]) == ("stranger", None, None, "alice@one")
+
+
 def test_pages_meet_without_a_gap_also_when_the_last_letter_shown_is_gone(homes, monkeypatch):  # noqa: F811
     _start(homes)
     for _ in range(7):  # The clock stands still for two of them, so the number decides.
@@ -215,11 +229,13 @@ def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
     event.listen(engine, "before_cursor_execute", capture)
     try:
         assert len(_api(homes, "Two", "letters")["letters"]) == 4
-        for narrowed in (dict(card="entry"), dict(bot="bob"), dict(card="entry", bot="bob"), dict(box="junk")):
+        for narrowed in (dict(), dict(bot="bob"), dict(card="entry"), dict(card="entry", bot="bob"), dict(box="junk")):
             _api(homes, "Two", "letters", **narrowed)
+            wide = "card" not in narrowed and "box" not in narrowed
+            assert not wide or not [step for sql, plan in plans if "each" in sql for step in plan if "TEMP B-TREE" in step], plans
     finally:
         event.remove(engine, "before_cursor_execute", capture)
-    assert sum("mail_letters.body" in sql for sql, _ in plans) == 5
+    assert sum("mail_letters.body" in sql for sql, _ in plans) == 6
     whole = [(sql, step) for sql, plan in plans for step in plan if step == "SCAN mail_letters"]
     assert not whole, whole
 
@@ -238,7 +254,7 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     for wrong in ("?id=entry", "?box=all&box=junk", "?session=ses_main", "?bot=main&session_id=x"):
         assert client.get(path + wrong).status_code == 403
     assert client.request("GET", path, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403
-    for wrong in ("?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
+    for wrong in ("?card=" + "x" * 257, "?before=2026|" + "x" * 256, "?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
         assert client.get(path + wrong).status_code == 422, wrong
     response = client.get(path)
     assert response.get_json() == dict(letters=[], next=None) and response.headers["Cache-Control"] == "private, no-store"
