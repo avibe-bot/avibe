@@ -419,6 +419,7 @@ async def test_a_turn_that_is_watched_again_after_a_restart_goes_on_as_it_began(
 async def test_a_script_reads_the_final_message_also_while_something_runs_in_the_background(chat, tmp_path, posts):
     """Its Turn keeps the way of the program that is at work, but a script has no address, and a Task may post elsewhere."""
     from core.message_output import terminal_turn_output
+    from core.session_turns import SessionTurnManager
     from storage.background import SQLiteBackgroundTaskStore
     from storage.models import runtime_records
     from storage.session_activities import ACTIVITY_RECORD_TYPE
@@ -440,6 +441,9 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
         store.claim_start_batch(conn, turn_id='turn_script', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
         assert accept(conn, 'turn_script') and turn_speech.marked(conn, 'turn_script')
     h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    turns = SessionTurnManager()
+    turns._engine = chat.engine
+    h.controller.session_turns.accepted_agent_run_ids_for_turn = turns.accepted_agent_run_ids_for_turn
     context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
                                      task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_of_a_letter', 'run_script'],
@@ -458,3 +462,10 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
         assert 'note' not in shown
     finally:
         runs.close()
+    # The next one its program begins by itself. Claude's context is older than the Turn, and still names that Run.
+    assert end(chat.engine, 'turn_script')
+    begin(chat, 'And then', 'turn_next')
+    context.platform_specific.update(turn_token='turn_next', delivery_id=chat.wakes[-1]['id'])
+    before = said(chat)
+    await h.controller.emit_agent_message(context, 'result', 'By itself.', output=terminal_turn_output())
+    assert said(chat) == before

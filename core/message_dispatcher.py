@@ -1486,12 +1486,12 @@ class ConsolidatedMessageDispatcher:
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
     def _who_waits_for_the_end(self, context: MessageContext) -> tuple[bool, bool]:
-        """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs: a context
-        can be older than its Turn, and one Turn can hold several of them."""
+        """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
+        in: a context can be older than its Turn and still name those of another, and one Turn can hold several."""
         from storage import turn_speech
         from storage.db import get_cached_sqlite_engine
 
-        runs = list(dict.fromkeys([*_owned_agent_run_ids(context.platform_specific or {}), *self._durable_accepted_agent_run_ids(context)]))
+        runs = self._durable_accepted_agent_run_ids(context)
         if not runs:
             return False, False
         with get_cached_sqlite_engine().connect() as conn:
