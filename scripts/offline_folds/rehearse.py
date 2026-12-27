@@ -100,7 +100,15 @@ async def run():
     assert not box.sent
     try:
         from inventory import covered
-        result = await trial.once(box, Clock(), lambda: True, 'synthetic', release=lambda: True)
+        pending_checks = 0
+        def allowed():
+            return True
+        def pending():
+            nonlocal pending_checks
+            pending_checks += 1
+            return pending_checks in (1, 3)
+        allowed.pending = pending
+        result = await trial.once(box, Clock(), allowed, 'synthetic', release=allowed)
         print('PROOF final', result, 'retired', box.retired, 'requests', box.sent, flush=True)
         assert result.complete and result.drained and result.issued == box.sent == 30
         assert len(trial._answers) == 3 and box.retired == box.completed == 334
@@ -109,7 +117,8 @@ async def run():
             assert covered(rows)
             for missing in ('inputs', 'replies', 'sent', 'acts', 'results'):
                 assert not covered([{**row, missing: 0} for row in rows])
-        print('PROOF overlap negative controls 15/15', flush=True)
+        assert pending_checks == 62
+        print('PROOF overlap negative controls 15/15; dispatch checks', pending_checks, flush=True)
     finally:
         for i, item in enumerate(trial.families):
             print('PROOF arm', i, item, flush=True)

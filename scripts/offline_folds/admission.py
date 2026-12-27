@@ -47,20 +47,24 @@ class Admission:
             self.budget.stop('no clearance')
         self.budget.check()
 
-    def _dispatch(self):
+    async def _dispatch(self):
         stamp = _STAMP.get()
-        if stamp is None or self.current is not stamp:
-            self.budget.stop('unowned')
-        self.check()
-        if stamp.cancel.cancelled is not False:
-            self.budget.stop('cancelled before send')
+        while True:
+            if stamp is None or self.current is not stamp:
+                self.budget.stop('unowned')
+            self.check()
+            if stamp.cancel.cancelled is not False:
+                self.budget.stop('cancelled before send')
+            if not self.allowed.pending():
+                return
+            await asyncio.sleep(.01)
 
     async def before_send(self, _):
         del _
         try:
-            self._dispatch()
+            await self._dispatch()
             self.budget.before()  # fsync; refuses any retry/handback under this stamp
-            self._dispatch()  # recheck cancellation as well as freshness, clocks and cap
+            await self._dispatch()  # recheck cancellation as well as freshness, clocks and cap
         except BaseException:
             self.latch()
             raise
