@@ -318,6 +318,9 @@ mod tests {
             "https://alex.avibe.bot/settings/remote-access/",
             "https://alex.avibe.bot/chat/ses_123",
             "https://alex.avibe.bot/apps/show/ses%3Aa",
+            "https://alex.avibe.bot/vaults?request_id=req_1",
+            "https://alex.avibe.bot/harness?tab=runs&run=run_1",
+            "https://alex.avibe.bot/agents?agent=cso",
         ] {
             assert!(admits(Some(&remote), true, &at(raw)), "{raw}");
         }
