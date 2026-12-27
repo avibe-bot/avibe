@@ -286,8 +286,14 @@ async def _retry_crash(engine, notice, turn, monkeypatch, case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['slow', 'landed', 'read_fault', 'canceled'])
-async def test_resume_proof_is_bounded_without_canceling_the_session_bind(episode, monkeypatch, mode):
+@pytest.mark.parametrize('mode', ['slow', 'slow_read', 'landed', 'read_fault', 'canceled'])
+async def test_resume_proof_is_bounded_without_canceling_the_session_bind(episode, monkeypatch, caplog, mode):
+    import logging
+    import time
+    from contextlib import asynccontextmanager
+    from modules.agents import claude_agent
+
+    assert claude_agent.CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS == 3.0
     engine, _ = episode
     _workbench_session(SID, project='proj_stop')
     agent = _build_agent([])
@@ -306,22 +312,69 @@ async def test_resume_proof_is_bounded_without_canceling_the_session_bind(episod
     task = asyncio.create_task(bind())
     agent.controller._pending_session_binds = {SID: task}
     agent.controller.flush_session_bind = Controller.flush_session_bind.__get__(agent.controller)
+    seen_delays: list[float | None] = []
+    trip_clock = asyncio.Event()
+    if mode == 'slow':
+        @asynccontextmanager
+        async def controllable_timeout(delay):
+            seen_delays.append(delay)
+            current = asyncio.current_task()
+            assert current is not None
+            fired = False
+
+            async def _watch():
+                nonlocal fired
+                await trip_clock.wait()
+                fired = True
+                current.cancel()
+
+            watcher = asyncio.create_task(_watch())
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                if fired:
+                    raise TimeoutError from exc
+                raise
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+        monkeypatch.setattr(claude_agent.asyncio, 'timeout', controllable_timeout)
     try:
         await entered.wait()
         if mode == 'read_fault':
             monkeypatch.setattr('storage.db.get_cached_sqlite_engine', lambda **kwargs: 1 / 0)
+        elif mode == 'slow_read':
+            from storage import db as storage_db
+
+            real_get_engine = storage_db.get_cached_sqlite_engine
+
+            def delayed_engine(**kwargs):
+                time.sleep(1.0)
+                return real_get_engine(**kwargs)
+
+            monkeypatch.setattr(storage_db, 'get_cached_sqlite_engine', delayed_engine)
+        caplog.set_level(logging.INFO, logger='modules.agents.claude_agent')
         proof = asyncio.create_task(agent._prove_claude_resume(request, client))
         await asyncio.sleep(0)
-        if mode in ('landed', 'read_fault'):
+        if mode in ('landed', 'slow_read', 'read_fault'):
             release.set()
+        if mode == 'slow':
+            await asyncio.sleep(0)
+            trip_clock.set()
         if mode == 'canceled':
             proof.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await proof
         else:
-            result = await asyncio.wait_for(proof, 2)
-            assert bool(result) == (mode == 'landed')
-            assert bool(getattr(client, '_vibe_claude_resumable', False)) == (mode == 'landed')
+            result = await asyncio.wait_for(proof, 2.5)
+            assert bool(result) == (mode in ('landed', 'slow_read'))
+            assert bool(getattr(client, '_vibe_claude_resumable', False)) == (mode in ('landed', 'slow_read'))
+            if mode == 'slow':
+                assert seen_delays == [claude_agent.CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS]
+                info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and 'timed out' in r.getMessage()]
+                assert len(info_msgs) == 1
+                assert SID not in info_msgs[0] and 'bound' not in info_msgs[0] and '/' not in info_msgs[0]
     finally:
         release.set()
         await task
