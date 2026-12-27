@@ -202,15 +202,15 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
     New words are on record with their Turn and response; that record decides, and only where it does not add up the answers
     of the commands are read. The pluses keep SQLite on the few words of these Turns, not on all that was ever said here.
     """
-    here, topics = {session_id, bot_handle_for_session_id(session_id) or session_id}, is_bot_session_id(session_id)
+    here, topics = bot_handle_for_session_id(session_id) or session_id, is_bot_session_id(session_id)
     by_response: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
-    unclear = set()  # Responses whose record of words does not tell which command said them.
+    unclear = set()  # Responses in which another command ran too: a word on record can be its, as the first of a new topic.
     for step in steps:
         if not (said := step.get("says")) or not step.get("turn_id"):
             continue
         if said.how == "more":
             unclear.add(step["response_id"])
-        elif said.to in here or topics and is_partner_topic(said.to):
+        elif said.to == here or topics and is_partner_topic(said.to):
             by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
     if not by_response:
         return set()

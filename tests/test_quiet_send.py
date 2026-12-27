@@ -41,7 +41,7 @@ def says(address, words="Two things.", more=""):
 ])
 def test_only_a_command_that_does_nothing_else_counts_as_words(command, to):
     assert said("bash", {"command": command}) == (Says("words", to) if to else Says("more"))
-    assert said("bash", {"command": "make test"}) is None
+    assert said("bash", {"command": "make test"}) == Says("more")
     assert said("read", {"command": command}) is None and said("bash", {"command": None}) is None
 
 
@@ -135,12 +135,16 @@ async def test_a_sending_that_failed_or_went_to_somebody_else_stays(chat):
     await call(engine, tid, says("main/1", "first"), says("main/99", "second"), spoken={0: "main"}, told=("Sent as main/9.", "Not sent: no."))
     # The word in the chat is that of the command that did more than say it.
     await call(engine, tid, "make && " + says("main/1", "fifth"), says("main/97", "sixth"), spoken={0: "main"}, told=("Sent as main/11.", "Not sent: no."))
+    # A new topic's first words are on record as well, and are no proof for the sending beside it.
+    await call(engine, tid, f"vibe topic new --title Tea <<'M'\nhi\nM", says("main/98", "seventh"), spoken={0: topic}, told=("Opened.", "Not sent: no."))
+    # Its own Session id is no room: that is a letter to itself.
+    await call(engine, tid, says(ME, "eighth"), told=f"Sent as {ME}/13.")
     # The word that did stand somewhere is that of the other command.
     await call(engine, tid, says("main/98", "third"), says(topic, "fourth"), spoken={1: topic}, told=("Not sent: no.", f"Sent as {topic}/10."))
     end(engine, tid)
     left = steps(engine)
-    assert len(left) == 9
-    for words, line in zip(("main/99", "better", "🦖", "product", "sesk8m4q2p7x", "second", "fifth", "sixth", "third"), left):
+    assert len(left) == 12
+    for words, line in zip(("main/99", "better", "🦖", "product", "sesk8m4q2p7x", "second", "fifth", "sixth", "Tea", "seventh", "eighth", "third"), left):
         assert words in line
 
 

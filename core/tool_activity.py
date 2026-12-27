@@ -63,16 +63,16 @@ _SAYS = re.compile(
 
 
 class Says(NamedTuple):
-    """What a command says, and where: ``words``, a ``change`` of what stands there, or ``more`` than just that."""
+    """What a command says, and where: ``words``, a ``change`` of what stands there, or ``more``, whatever else it does."""
 
     how: str
     to: str = ""
 
 
 def says(name: str, arguments: Mapping[str, Any]) -> Says | None:
-    """Whether a command does nothing but say something to somebody; None where it says nothing at all."""
+    """Whether a command does nothing but say something to somebody; None for a tool that cannot speak."""
     command = arguments.get("command") if name in ("bash", "powershell") else None
-    if not isinstance(command, str) or "vibe" not in command or "send" not in command:
+    if not isinstance(command, str):
         return None
     said = _SAYS.fullmatch(command)
     flags = f"{said['before'] or ''}{said['behind'] or ''}" if said else ""
