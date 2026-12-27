@@ -6,6 +6,7 @@ import { Check, Copy, Plus, Share2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
+import { CARD_BUTTON } from '@/components/workbench/contacts/contactsPrimitives';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { useBots } from '@/context/BotsContext';
 import { useIsMobile } from '@/lib/useIsMobile';
@@ -244,7 +245,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
             type="button"
             variant="secondary"
             size="sm"
-            className="self-start"
+            className={cn(CARD_BUTTON, 'self-start')}
             disabled={canDirectReopen && reopening}
             onClick={() => (canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
           >
@@ -367,14 +368,14 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
 
       <div className="flex items-center gap-2 pt-1">
         {primary ? (
-          <Button type="button" variant="secondary" size="sm" onClick={() => void handleSharePrimary(primaryAddress, primary.name)}>
+          <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={() => void handleSharePrimary(primaryAddress, primary.name)}>
             {copyFeedback.copiedKey === '__share__'
               ? <Check aria-hidden="true" className="size-4 text-mint-ink" />
               : <Share2 aria-hidden="true" className="size-4" />}
             <span>{copyFeedback.copiedKey === '__share__' ? t('letters.mailbox.card.addressCopied') : t('letters.mailbox.card.shareAddress')}</span>
           </Button>
         ) : null}
-        <Button type="button" variant="ghost" size="sm" className="ml-auto text-muted hover:text-foreground" onClick={() => setActiveSheet({ kind: 'close' })}>
+        <Button type="button" variant="ghost" size="sm" className={cn(CARD_BUTTON, 'ml-auto text-muted hover:text-foreground')} onClick={() => setActiveSheet({ kind: 'close' })}>
           {t('letters.mailbox.card.closeMailbox')}
         </Button>
       </div>
