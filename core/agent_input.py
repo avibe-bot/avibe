@@ -782,7 +782,7 @@ class AgentInputMetadata:
             how.extend(one.how for one in said if one.how)
             own.extend(one.line for one in said if one.line)
             if self.harness_source == RETRY_HARNESS_SOURCE:
-                pass  # A retry already carries both event times, frozen at the press.
+                time = ""  # A retry already carries both event times, frozen at the press.
             if self.harness_source.startswith(NEXT_PLAN):  # A plan of its own that has come: no other source.
                 lines.append(f"[{', '.join(filter(None, (self.harness_source, time, *waiting)))}]")
             else:
