@@ -34,8 +34,9 @@ class RenderedInput(UserMessage):
     image_lines: tuple[str, ...] = ()
     quoted_body: bool = False
     unnumbered_room_header: bool = False
-    #: The piece of the header's line that is each letter's own (``AgentInputMetadata.letters``), and what of the header need
-    #: not be said again while the model sees it (``AgentInputMetadata.said``).
+    #: What ``ComposedInput`` says of the header: its line of facts, the piece of it that is each letter's own
+    #: (``AgentInputMetadata.letters``), and what need not be said again while the model sees it.
+    line: str = ""
     letters: tuple[str, ...] = ()
     said: tuple[str, ...] = ()
 
@@ -335,22 +336,24 @@ def surviving_input(
     if handoff:
         header = header.removeprefix(handoff + "\n\n")
     transition = SPEAKING_TRANSITION_LINE in header.splitlines()
-    first = next((line for line in header.splitlines() if line.startswith("[Harness: ")), "")
     letters = render.get("letters") or []  # Older batches have none, and are rebuilt as they always were.
-    whole = f"[Harness: {joined_letters(letters)}" if len(letters) == len(ids) else None
-    if whole and first.startswith((whole + ",", whole + "]")):
+    above, below = [SPEAKING_TRANSITION_LINE] if transition else [], header.splitlines()
+    if letters and len(letters) == len(ids):
         # Each letter takes its own piece along. The rest of the line stays as it was, and so do the sentences that explain it.
-        named = f"[Harness: {joined_letters([piece for i, piece in zip(ids, letters) if i not in removed_ids])}{first[len(whole):]}"
-        kept = HOW_SENTENCES
+        line = render["line"]
+        mark, whole = line[: line.index(letters[0])], joined_letters(letters)
+        named = mark + joined_letters([piece for i, piece in zip(ids, letters) if i not in removed_ids]) + line[len(mark) + len(whole):]
+        at = len(below) - 1 - below[::-1].index(line)  # The last one: a plan above it may quote the whole line.
+        kept, above, below = HOW_SENTENCES, below[:at], below[at + 1:]  # What stood above it, a plan of its own, was not theirs.
     else:
         named, kept = f"[Harness: {label}]", hints
     lines = [
         *([handoff + "\n"] if handoff else []),
-        *([SPEAKING_TRANSITION_LINE] if transition else []),
+        *above,
         named,
         *(
             line
-            for line in header.splitlines()
+            for line in below
             if line in kept or (carry and line == f"[{carry}]") or line.startswith("[Now: ")
         ),
     ]

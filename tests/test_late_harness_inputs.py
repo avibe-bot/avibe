@@ -365,3 +365,21 @@ def test_a_batch_read_again_after_a_restart_asks_for_each_of_its_letters(manager
     with engine.connect() as conn:
         leader = delivery.get_delivery(conn, "A")
     assert _render(manager, [leader]).splitlines()[0] == before.splitlines()[0]
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+def test_a_single_letter_read_again_after_a_restart_says_what_it_said(managers, clock, quiet):
+    """Accepted and not yet read when the service went: its Delivery has let go of its words, its Message has them."""
+    manager, _, engine, _, _ = managers
+    spec = dict(task_trigger_kind="agent_run", task_execution_id="A", source_kind="agent", source_actor="sesabc1234567", no_reply=quiet)
+    with engine.begin() as conn:
+        snapshot = delivery.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author="harness", source="harness",
+            message_type="harness", text="body A", metadata={"scheduled_provenance": {"platform_specific": spec}})
+        delivery.insert_delivery(conn, delivery_id="A", session_id=SID, priority="p3", state="queued", snapshot=snapshot, dispatch_text="body A")
+    _run(engine, "A", "A", source_kind="agent", source_actor="sesabc1234567", created_at="2026-11-29T11:00:00Z")
+    row = _row(engine, "A")
+    before = _render(manager, [row]).splitlines()
+    asks = "no reply needed" if quiet else "write back when done"
+    assert before[0] == f"[Harness: agent run A from #<sesabc1234567>, written 16:45, 70 minutes late, {asks}]"
+    _accept(engine, [row])
+    assert _render(manager, [_row(engine, "A")]).splitlines()[:3] == before[:3]
