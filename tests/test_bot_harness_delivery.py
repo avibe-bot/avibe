@@ -17,7 +17,7 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from storage import message_deliveries
 from storage.models import session_delegations
-from tests.cli_control_support import send_existing
+from tests.send_existing import send_existing
 from tests.test_bot_cli import home  # noqa: F401
 from tests.test_bot_user_delivery import _start_active_turn
 from tests.test_delegation_safety_net import _finish, _notices
