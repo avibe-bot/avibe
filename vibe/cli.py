@@ -1194,10 +1194,10 @@ def cmd_debug_request_preview(args) -> int:
     from vibe.internal_client import request_preview
 
     try:
-        require_instance_role(None, "owner")
+        require_instance_role(None, "member")
         response = asyncio.run(request_preview(args.session_id, context_seq=args.context_seq))
         if response["status_code"] != 200:
-            print("Request preview failed; check Owner access, the Vibey Session and current model configuration.", file=sys.stderr)
+            print("Request preview failed; check Member access, the Vibey Session and current model configuration.", file=sys.stderr)
             return 1
         payload = response["body"]
         # An allowlist makes future IPC payload growth unable to leak diagnostic contents to stdout.
@@ -19366,7 +19366,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # authored files, and have no role contract to repair here.
     ("screenshot",): None,
     ("debug", "prompt", "export"): None,
-    ("debug", "request", "preview"): "owner",
+    ("debug", "request", "preview"): "member",
     # Runtime, configuration and retention are operational management.
     (): "member",
     ("start",): "member",
@@ -19387,11 +19387,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
-    ("remote", "direct", "on"): "owner",
-    ("remote", "direct", "off"): "owner",
+    ("remote", "direct", "on"): "member",
+    ("remote", "direct", "off"): "member",
     ("remote", "direct", "status"): "member",
     ("remote", "direct", "relay", "public-trial"): "owner",
-    ("remote", "direct", "install"): "owner",
+    ("remote", "direct", "install"): "member",
     # Launch at login writes a login item on this machine, outside the instance.
     ("autostart", "on"): "owner",
     ("autostart", "off"): "owner",
@@ -19521,20 +19521,18 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("data", "query"): "member",
     ("data", "cache"): "member",
     ("data", "skill-usage"): "member",
-    # Kept model requests hold whole prompts, tool definitions and output of every Session, as raw bytes: Owner
-    # only, listing included.
-    ("model-requests", "list"): "owner",
-    ("model-requests", "show"): "owner",
-    ("model-requests", "export"): "owner",
+    ("model-requests", "list"): "member",
+    ("model-requests", "show"): "member",
+    ("model-requests", "export"): "member",
     ("data", "retention"): "member",
     ("data", "slim"): "member",
-    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py): discovery and
-    # calls at Editor like Skills, management Owner-only. This floor is reached
-    # only if argparse ever dispatches it. ``mcp-add`` / ``mcp-discover`` are
-    # listed in ``vibe --help`` with add_help=False and also dispatched from argv.
-    ("mcp",): "owner",
-    ("mcp-add",): "owner",
-    ("mcp-discover",): "owner",
+    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py) at Member.
+    # This floor is reached only if argparse ever dispatches it. ``mcp-add`` /
+    # ``mcp-discover`` are listed in ``vibe --help`` with add_help=False and also
+    # dispatched from argv.
+    ("mcp",): "member",
+    ("mcp-add",): "member",
+    ("mcp-discover",): "member",
     ("device",): "owner",
 }
 # `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none

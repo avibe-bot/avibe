@@ -235,7 +235,7 @@ async def handle(manager, data: dict) -> dict:
     from vibe.authorization import InstanceAuthorizationError
 
     try:
-        require_preview_owner(data.get("caller"))
+        await asyncio.to_thread(require_preview_owner, data.get("caller"))
         result = await _dispatch(manager, data["session_id"], data["action"], data["payload"], data["language"])
         return {"ok": True, **result}
     except InstanceAuthorizationError:

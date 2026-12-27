@@ -44,10 +44,10 @@ def test_older_settings_writer_preserves_future_sections_and_enforces_integer_pe
                                         'rooms': {'enabled': True}}
 
 
-@pytest.mark.parametrize('role', ['owner', 'member'])
+@pytest.mark.parametrize('role', ['owner', 'member', 'viewer'])
 def test_whiteboard_api_only_owner_can_patch_rooms_without_changing_other_sections(engine, tmp_path, monkeypatch, role):
     # The storage tests cannot catch a settings route filtering out new sections, or
-    # accidentally letting a Member cross the Owner-only read or write boundary.
+    # accidentally letting a Viewer cross the read or write boundary.
     from tests.test_source_filter_log import _client
     from vibe import internal_client, ui_server
 
@@ -56,7 +56,7 @@ def test_whiteboard_api_only_owner_can_patch_rooms_without_changing_other_sectio
     monkeypatch.setattr(ui_server, '_projects_engine', lambda: engine)
     monkeypatch.setattr(internal_client, 'session_digest', lambda data: handle(controller, data))
     path = '/api/settings/experimental/session-whiteboard'
-    if role != 'owner':
+    if role == 'viewer':
         assert client.get(path, **options).status_code == 403
         assert client.put(path, json={'rooms': {'enabled': True}}, **options).status_code == 403
         return
@@ -143,8 +143,9 @@ async def test_controller_rechecks_ipc_role_for_settings(engine):
     local = {'kind': 'local'}
     member = {'kind': 'remote', 'resource_user_context': _snapshot('member')}
     viewer = {'kind': 'remote', 'resource_user_context': _snapshot('viewer')}
-    for authority in [None, {}, viewer, member]:
+    for authority in [None, {}, viewer]:
         assert (await handle(controller, {'authority': authority, 'settings': {'enabled': True}}))['code'] == 'not_owner'
+    assert (await handle(controller, {'authority': member, 'settings': {'enabled': True}}))['enabled']
     assert (await handle(controller, dict(authority=local, session_id='parent')))['code'] == 'invalid_payload'
     assert (await handle(controller, {'authority': local, 'settings': {'enabled': True}}))['enabled']
     assert (await handle(None, dict(authority=local, settings={})))['code'] == 'unavailable'

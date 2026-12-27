@@ -4,7 +4,7 @@ A Bot’s permanent Session is its conversation with the owner. An ordinary
 Session may instead return a result to a dispatcher. Do not extend eligibility
 until the recipient of that result is defined. No IM rooms or inherited history.
 
-The owner-only topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
+The Member-floor (Owner or Member) topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
 also controls prospective revision recording. Existing enabled topic settings
 without a generation use `initial`. Off to on rotates it in the same write as
 placement changes. The UI writes the setting; the controller reads it under

@@ -160,7 +160,7 @@ def source_filter_session_entries(
     authorization_context: AuthorizationContext | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve a bounded saved list in its saved order; unavailable ids stay removable."""
-    require_instance_role(authorization_context, "owner")
+    require_instance_role(authorization_context, "member")
     ids = list(dict.fromkeys(session_ids))
     found = {}
     query, _ = _settings_projection(conn)
@@ -193,7 +193,7 @@ def list_source_filter_sessions(
     authorization_context: AuthorizationContext | None = None,
 ) -> dict[str, Any]:
     """Browse active candidates; an explicit id search may find a background worker."""
-    require_instance_role(authorization_context, "owner")
+    require_instance_role(authorization_context, "member")
     query, reason = _settings_projection(conn)
     q = q.strip()
     visibility = sessions.c.visibility == "foreground"

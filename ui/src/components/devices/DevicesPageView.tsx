@@ -104,9 +104,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
   list?: 'loading' | 'unknown';
   /** A member of a shared instance sees only their own devices and nothing of the owner's. */
   viewer?: 'owner' | 'member';
-  /** The viewer is a member who may operate the instance: they keep the remote-access switch and
-   *  「优化线路」. Binding, the domain, the connection settings and other people's devices stay the
-   *  owner's. */
+  /** The viewer is a member who may operate the instance: they keep the remote-access switch,
+   *  connection settings and 「优化线路」. Binding, the domain, host LAN and other people's devices
+   *  stay the owner's. */
   operate?: boolean;
   optimize?: OptimizeState;
   /** The account the person looking is signed in as, when the page knows it. */
@@ -196,7 +196,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   selfKind?: 'desktop' | 'phone';
   /** The terminal's way of binding exists on this instance. */
   terminal?: boolean;
-  /** A member who may operate the instance: the switch and 「优化线路」, nothing of the owner's. */
+  /** A member who may operate the instance: the switch, connection settings and 「优化线路」, nothing owner-only. */
   operate?: boolean;
   optimize?: OptimizeState;
   actions: DevicesPageActions;
@@ -340,18 +340,17 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate ? on && (
+      {operate && on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
-      ) : (
-        <button
-          type="button"
-          onClick={actions.onOpenConnection}
-          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <span>{t('devices.reach.connection')}</span>
-          <ChevronRight className="size-4" />
-        </button>
       )}
+      <button
+        type="button"
+        onClick={actions.onOpenConnection}
+        className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span>{t('devices.reach.connection')}</span>
+        <ChevronRight className="size-4" />
+      </button>
     </SettingsPanel>
   );
 }

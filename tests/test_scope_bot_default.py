@@ -77,7 +77,7 @@ def test_first_configured_row_wins_even_if_disabled_or_an_agent(store):
 
 
 @pytest.mark.parametrize(
-    "context,extra", [(MEMBER, INTENT), (None, INTENT), (OWNER, {}), (OWNER, {"default_bot_on_enable": 1})]
+    "context,extra", [(None, INTENT), (OWNER, {}), (OWNER, {"default_bot_on_enable": 1})]
 )
 def test_explicit_web_owner_and_boolean_intent_required(store, context, extra):
     """PERMISSIONS-013: neither an omitted context nor a body-supplied role grants the default."""
@@ -85,6 +85,11 @@ def test_explicit_web_owner_and_boolean_intent_required(store, context, extra):
         saved = patch(ROOM, SEEDS, context=context, instance_role="owner", **extra)
     assert saved["enabled"] and saved["require_bind"] is False and saved["routing"]["bot_handle"] is None
     assert patch(ROOM, SEEDS, **INTENT) == saved
+
+
+def test_explicit_web_member_receives_default_main_bot_with_require_bind(store):
+    saved = patch(ROOM, {"enabled": True, "require_mention": False}, context=MEMBER, **INTENT)
+    assert saved["enabled"] and saved["require_bind"] is True and saved["routing"]["bot_handle"] == "main"
 
 
 @pytest.mark.parametrize(
