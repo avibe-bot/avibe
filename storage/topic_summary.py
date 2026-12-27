@@ -239,6 +239,22 @@ def first_lines(text: str) -> list[tuple[str, str]]:
     return lines
 
 
+def message_lines(words: str, kind: str, body: dict) -> list[tuple[str, str]]:
+    if words.strip():
+        return first_lines(words)
+    if kind == 'annotation':
+        return [('annotation', '')]
+    files = body.get('attachments')
+    if isinstance(files, list) and files and isinstance(files[0], dict):
+        first = files[0]
+        if first.get('kind') == 'image':
+            return [('image', '')]
+        name = first.get('name')
+        if isinstance(name, str):
+            return first_lines(name)
+    return []
+
+
 def resolve_names(conn, lines, context, *, previews=(), language=None):
     """One batch for cleaned lines and any full previews, never persisted labels."""
     from core.mention_resolution import ResolvedMentions, extract_mention_candidates, resolve_mentions_in_conn
@@ -257,13 +273,18 @@ def for_reader(lines: list[tuple[str, str]], known) -> dict[str, str] | None:
     """Resolve before cutting: a private name may disappear, or a visible one may be long."""
     from core.mention_resolution import omit_mention_markers, render_mentions_as_text
 
+    signs = None
     for kind, raw in lines:
+        if kind == 'annotation':
+            return {'text': '', 'kind': kind}
         resolved = omit_mention_markers(render_mentions_as_text(raw, known))
         if kind == "image":
             return {"text": summarize_image(resolved).text, "kind": "image"}
         if has_word_char(resolved):
             return {"text": summarize_plain_line(resolved).text}
-    return None
+        if resolved.strip() and signs is None:
+            signs = {'text': resolved.strip()}
+    return signs
 
 
 def summarize(text: str, *, cap: float = SUMMARY_CAP) -> Summary:
