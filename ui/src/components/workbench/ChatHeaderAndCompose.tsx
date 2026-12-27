@@ -65,9 +65,11 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
   /** The quote that goes with the next message. */
   above?: React.ReactNode;
+  /** Keep attachments staged client-side while a brand-new topic is still being created. */
+  stageMedia?: boolean;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -84,6 +86,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSend={onSend}
         busy={busy}
         sessionId={sessionId}
+        stageMedia={stageMedia}
         initialDraft={initialDraft}
         onDraftChange={onDraftChange}
         onSearchAgents={onSearchAgents}

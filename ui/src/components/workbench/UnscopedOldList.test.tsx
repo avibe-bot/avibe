@@ -50,8 +50,10 @@ import { readExpandedProjects, rememberExpandedProjects } from '@/lib/projectExp
 import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ProjectsPage } from './ProjectsPage';
 import { WorkbenchSidebar } from './WorkbenchSidebar';
-import { NewTopicPage } from './topics/NewTopicPage';
-import { clearNewTopicDraft, readNewTopicDraft } from './topics/newTopicDraft';
+import { ChatPage } from './ChatPage';
+import { RedirectNewTopic } from './topics/RedirectNewTopic';
+import { resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
+import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 
 const makeProject = (id: string, displayName: string): WorkbenchProject => ({
   id,
@@ -1165,14 +1167,14 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
   });
 });
 
-describe('Root-chat creation errors through real ApiProvider + WorkbenchProjectsProvider + NewTopicPage + Composer', () => {
+describe('Root-chat creation errors through real ApiProvider + WorkbenchProjectsProvider + ChatPage + Composer', () => {
   const realFetch = globalThis.fetch;
 
   beforeEach(async () => {
     vi.useRealTimers();
     tellTopicListSwitch(true);
     setLocalSnapshotPrincipal('local');
-    clearNewTopicDraft(null);
+    resetPendingTopicsForTests();
     document.cookie = 'vibe_csrf_token=test-csrf';
     await i18n.changeLanguage('zh');
   });
@@ -1180,7 +1182,7 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
   afterEach(() => {
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
-    clearNewTopicDraft(null);
+    resetPendingTopicsForTests();
     cleanup();
     vi.restoreAllMocks();
   });
@@ -1236,6 +1238,23 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
         });
       }) as typeof fetch;
 
+      const wrapProviders = (node: React.ReactNode) => (
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: 'local',
+            instanceRole: 'owner',
+            capabilities: FULL_CAPABILITIES,
+            readerPrincipal: 'local',
+            topicList: true,
+            reviseLatest: false,
+            letters: false,
+          }}
+        >
+          <UnsavedChangesProvider>{node}</UnsavedChangesProvider>
+        </InstanceAuthorizationContext.Provider>
+      );
+
       const router = createMemoryRouter(
         [
           {
@@ -1244,41 +1263,29 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
           },
           {
             path: '/topics/new',
-            element: (
-              <InstanceAuthorizationContext.Provider
-                value={{
-                  remote: false,
-                  instanceKind: 'local',
-                  instanceRole: 'owner',
-                  capabilities: FULL_CAPABILITIES,
-                  readerPrincipal: 'local',
-                  topicList: true,
-                  reviseLatest: false,
-                  letters: false,
-                }}
-              >
-                <UnsavedChangesProvider>
-                  <NewTopicPage />
-                </UnsavedChangesProvider>
-              </InstanceAuthorizationContext.Provider>
-            ),
+            element: wrapProviders(<RedirectNewTopic />),
           },
           {
             path: '/chat/:sessionId',
-            element: <div data-testid="chat-page">Chat</div>,
+            element: wrapProviders(<ChatPage />),
           },
         ],
         { initialEntries: ['/projects', '/topics/new'], initialIndex: 1 },
       );
 
+      const emptyInbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [], markSessionReadLocal: vi.fn(), seedSessionUnread: vi.fn() } as unknown as InboxState;
       render(
         <ToastProvider>
           <ApiProvider>
-            <WorkbenchProjectsProvider>
-              <BotsContext.Provider value={EMPTY_BOTS}>
-                <RouterProvider router={router} />
-              </BotsContext.Provider>
-            </WorkbenchProjectsProvider>
+            <WindowManagerProvider>
+              <WorkbenchProjectsProvider>
+                <WorkbenchInboxContext.Provider value={emptyInbox}>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <RouterProvider router={router} />
+                  </BotsContext.Provider>
+                </WorkbenchInboxContext.Provider>
+              </WorkbenchProjectsProvider>
+            </WindowManagerProvider>
           </ApiProvider>
         </ToastProvider>,
       );
@@ -1299,11 +1306,10 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
       // Server's exact sentence is shown in the page alert (not generic createFailedText).
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toContain(message);
-      expect(screen.queryByTestId('chat-page')).toBeNull();
-      // Both the user's words AND staged file remain in the real Composer.
+      // Still on the pending route (no real session created), and both the user's words AND staged file remain.
+      expect(router.state.location.pathname).toMatch(/^\/chat\/__new_/);
       expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(words);
       expect(screen.getByText(fileName)).toBeTruthy();
-      expect(readNewTopicDraft(null)).toBe(words);
     },
   );
 });

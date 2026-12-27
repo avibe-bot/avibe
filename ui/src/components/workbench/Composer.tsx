@@ -600,6 +600,8 @@ export interface ComposerHandle {
   focusInput: () => void;
   /** What stands in the box now. */
   readText: () => string;
+  /** True when the user has typed text, staged attachments, voice capture, or an in-flight send. */
+  hasUnsentContent: () => boolean;
 }
 
 /** A press on one of the box's controls is that control's, never a hold. */
@@ -2309,6 +2311,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       focusInput();
     },
     readText: () => valueRef.current,
+    hasUnsentContent: () =>
+      valueRef.current.trim().length > 0
+      || attachments.length > 0
+      || voiceDraftLocked()
+      || pendingRef.current,
   }));
 
   useLayoutEffect(() => {

@@ -238,6 +238,28 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       return payload;
     },
+    discardEmptySession: async (
+      sessionId: string,
+      options?: { keepalive?: boolean },
+    ): Promise<{ ok: boolean; deleted: boolean }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/empty`;
+      try {
+        const { res, payloadJson } = await requestJson<{ ok?: boolean; deleted?: boolean }>(
+          path,
+          { method: 'DELETE', ...(options?.keepalive ? { keepalive: true } : {}) },
+          path,
+          { handleError: false },
+        );
+        const deleted = Boolean(res.ok && payloadJson?.deleted);
+        if (deleted) {
+          drafts.clearSessionDraftCaches(sessionId);
+          void forgetLocalStoreSession(sessionId);
+        }
+        return { ok: res.ok, deleted };
+      } catch {
+        return { ok: false, deleted: false };
+      }
+    },
     restoreSession: async (sessionId: string): Promise<{ session: WorkbenchSession }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/restore`;
       const startedAt = Date.now();

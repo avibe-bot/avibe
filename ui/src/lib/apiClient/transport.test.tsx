@@ -274,6 +274,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'denyVaultRequest',
   'deriveSigningAddresses',
   'detectCli',
+  'discardEmptySession',
   'discordAuthTest',
   'discordChannels',
   'discordGuilds',

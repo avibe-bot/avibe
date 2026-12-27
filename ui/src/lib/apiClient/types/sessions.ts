@@ -144,6 +144,9 @@ export type WorkbenchSessionCreate = {
   speed?: 'fast';
   title?: string;
   metadata?: Record<string, unknown>;
+  /** Reuse a leftover untouched empty topic for this caller and place, else mark the new one empty. */
+  reuse_empty?: boolean;
+  opened_empty?: boolean;
 };
 
 export type WorkbenchSessionUpdate = {

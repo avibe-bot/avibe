@@ -6,9 +6,11 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import '@/i18n';
 import i18n from '@/i18n';
-import type { WorkbenchProject } from '@/context/ApiContext';
+import type { ApiContextType, WorkbenchProject } from '@/context/ApiContext';
+import { ApiContext } from '@/context/apiContextInstance';
 import type { Bot } from '@/lib/bots';
 import { useRef } from 'react';
+import { resetPendingTopicsForTests } from '@/lib/pendingTopicCreate';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
 
@@ -20,6 +22,14 @@ const mocks = vi.hoisted(() => ({
   mainBotUnavailable: null as string | null,
   authorize: vi.fn(() => ({ runNavigation: (go: () => void) => go() }) as { runNavigation: (go: () => void) => void } | null),
   carry: vi.fn(),
+  createSession: vi.fn(async (payload: Record<string, unknown>) => ({
+    id: payload.partner ? `top_${String(payload.partner)}` : 'ses_temp_1',
+    project_id: (payload.project_id as string | null) ?? null,
+    partner: (payload.partner as string | undefined) ?? undefined,
+    visibility: payload.partner ? 'topic' : 'foreground',
+    metadata: { opened_empty_by: 'local' },
+  })),
+  discardEmptySession: vi.fn(async () => ({ ok: true, deleted: true })),
 }));
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
@@ -59,13 +69,15 @@ function Where() {
 
 const show = (plus: React.ReactNode) =>
   render(
-    <MemoryRouter initialEntries={['/projects']}>
-      <Where />
-      <Routes>
-        <Route path="/projects" element={plus} />
-        <Route path="/topics/new" element={null} />
-      </Routes>
-    </MemoryRouter>,
+    <ApiContext.Provider value={{ createSession: mocks.createSession, discardEmptySession: mocks.discardEmptySession } as unknown as ApiContextType}>
+      <MemoryRouter initialEntries={['/projects']}>
+        <Where />
+        <Routes>
+          <Route path="/projects" element={plus} />
+          <Route path="/chat/:sessionId" element={null} />
+        </Routes>
+      </MemoryRouter>
+    </ApiContext.Provider>,
   );
 
 const where = () => screen.getByTestId('where').textContent;
@@ -88,6 +100,7 @@ function ProjectPlus() {
 describe('the plus of the one list', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    resetPendingTopicsForTests();
     mocks.capabilities = { can_chat: true, can_manage_projects: true, can_use_files: true };
     // As the server lists them: by when he last wrote to each.
     mocks.bots = [bot('main', 'Main', '2026-12-01T00:00:00Z'), bot('cso', 'Security', '2026-11-20T00:00:00Z'), bot('product', 'Product', '2026-11-08T00:00:00Z')];
@@ -105,7 +118,8 @@ describe('the plus of the one list', () => {
     expect(faces()).toEqual([expect.stringContaining('Main'), expect.stringContaining('Product'), expect.stringContaining('Security'), '临时 Agent']);
 
     fireEvent.click(face('product'));
-    expect(where()).toBe('/topics/new?with=product');
+    expect(where()).toMatch(/^\/chat\/__new_/);
+    expect(mocks.createSession).toHaveBeenCalledWith({ partner: 'product', project_id: null, reuse_empty: true });
   });
 
   it('keeps every face at its place, whoever he spoke with last', () => {
@@ -139,11 +153,12 @@ describe('the plus of the one list', () => {
     expect(document.activeElement).toBe(screen.getByLabelText('composer'));
   });
 
-  it('leads to a temporary Agent, with nobody in the address', () => {
+  it('leads to a temporary Agent, creating it immediately', () => {
     show(<TopicPlusMenu />);
     pressPlus();
     fireEvent.click(face(''));
-    expect(where()).toBe('/topics/new');
+    expect(where()).toMatch(/^\/chat\/__new_/);
+    expect(mocks.createSession).toHaveBeenCalledWith({ project_id: null, reuse_empty: true });
   });
 
   it('beside a Project says so, puts the topic there, and offers no new Project', () => {
@@ -152,7 +167,8 @@ describe('the plus of the one list', () => {
     expect(screen.getByRole('dialog', { name: '在 Avibe 里新开' })).toBeTruthy();
     expect(screen.queryByText('新项目')).toBeNull();
     fireEvent.click(face('cso'));
-    expect(where()).toBe('/topics/new?with=cso&project=proj_a');
+    expect(where()).toMatch(/^\/chat\/__new_/);
+    expect(mocks.createSession).toHaveBeenCalledWith({ partner: 'cso', project_id: 'proj_a', reuse_empty: true });
   });
 
   it('closes with a second press of the same plus', async () => {
@@ -180,7 +196,8 @@ describe('the plus of the one list', () => {
     mocks.capabilities = { can_chat: true, can_manage_projects: false, can_use_files: false };
     show(<TopicPlusMenu />);
     pressPlus();
-    expect(where()).toBe('/topics/new');
+    expect(where()).toMatch(/^\/chat\/__new_/);
+    expect(mocks.createSession).toHaveBeenCalledWith({ project_id: null, reuse_empty: true });
   });
 
   it('keeps places while the partners are not read yet, and offers no main partner that cannot answer', async () => {

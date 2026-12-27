@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 
-import type { WorkbenchProject } from '@/context/ApiContext';
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import {
@@ -562,7 +563,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
     }
   });
 
-  it('wires TopicRowMenu, TopicPlusMenu, and per-Project + -> /topics/new inside WorkbenchSidebar, and places error below loaded list', () => {
+  it('wires TopicRowMenu, TopicPlusMenu, and per-Project + -> /chat/<new> inside WorkbenchSidebar, and places error below loaded list', () => {
     const actions = makeActions();
     const legacyTree = makeLegacyTree(actions);
     const oakRows = [makeTopic('oak_0', PROJ_OAK.id, 0)];
@@ -604,14 +605,19 @@ describe('SidebarTopics (desktop sidebar)', () => {
           <WorkbenchProjectsContext.Provider value={legacyTree}>
             <WorkbenchProjectsActionsContext.Provider value={actions}>
               <TopicListContext.Provider value={topicStore}>
+                <ApiContext.Provider value={{
+                  createSession: vi.fn(async (p) => ({ id: 'ses_new_oak', project_id: p.project_id ?? null, visibility: 'foreground', metadata: { opened_empty_by: 'local' } })),
+                  discardEmptySession: vi.fn(async () => ({ ok: true, deleted: true })),
+                } as unknown as ApiContextType}>
                 <TopicUnreadContext.Provider value={unread}>
                   <MemoryRouter initialEntries={['/']}>
                     <Routes>
                       <Route path="/" element={<WorkbenchSidebar />} />
-                      <Route path="/topics/new" element={<div data-testid="new-topic-page">new-topic</div>} />
+                      <Route path="/chat/:sessionId" element={<div data-testid="new-topic-page">new-topic</div>} />
                     </Routes>
                   </MemoryRouter>
                 </TopicUnreadContext.Provider>
+                </ApiContext.Provider>
               </TopicListContext.Provider>
             </WorkbenchProjectsActionsContext.Provider>
           </WorkbenchProjectsContext.Provider>

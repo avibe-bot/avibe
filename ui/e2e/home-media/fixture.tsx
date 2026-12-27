@@ -1,6 +1,7 @@
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createHashRouter, RouterProvider, Route, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { createHashRouter, Link, RouterProvider, Route, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import { ApiProvider } from '../../src/context/ApiContext';
 import { WorkbenchProjectsProvider } from '../../src/context/WorkbenchProjectsProvider';
 import { WorkbenchInboxContext, type InboxState } from '../../src/context/WorkbenchInboxContext';
@@ -10,7 +11,9 @@ import { SettingsOverlayRouteSurface } from '../../src/components/settings/Setti
 import { RouteSurfaceActivityBoundary } from '../../src/components/RouteSurfaceActivityBoundary';
 import { NewSessionSheet } from '../../src/components/workbench/NewSessionSheet';
 import { UnsavedChangesProvider } from '../../src/context/UnsavedChangesProvider';
-import { NewTopicPage } from '../../src/components/workbench/topics/NewTopicPage';
+import { Composer, type ComposerAttachment } from '../../src/components/workbench/Composer';
+import { useNewSession } from '../../src/lib/useNewSession';
+import { useRouteSurfaceActive } from '../../src/lib/routeSurfaceActivity';
 import { settingsOverlayNavigationState } from '../../src/lib/settingsOverlay';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../src/lib/sessionInfo';
 import i18n from '../../src/i18n';
@@ -223,6 +226,71 @@ function SheetHarness() {
     <output data-testid="sheet-logical-open">{String(open)}</output>
   </>;
 }
+function UseNewSessionMediaHarness() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const surfaceActive = useRouteSurfaceActive();
+  const [pendingNav, setPendingNav] = useState<string | null>(null);
+  const sendingRef = useRef(false);
+  const initialProjectId = searchParams.get('project');
+  const ns = useNewSession({
+    active: true,
+    initialProjectId: initialProjectId || null,
+    allowNoProject: true,
+    continueAfterUnmount: true,
+    loadErrorText: t('newSession.loadError'),
+    createFailedText: t('newSession.createFailed'),
+    errorText: t,
+  });
+  useEffect(() => {
+    if (!surfaceActive || !pendingNav) return;
+    const id = pendingNav;
+    setPendingNav(null);
+    navigate(`/chat/${encodeURIComponent(id)}`, { replace: true });
+  }, [navigate, pendingNav, surfaceActive]);
+  const handleSend = useCallback(async (
+    text: string,
+    attachments: ComposerAttachment[] = [],
+    _refs?: unknown,
+    metadata?: Record<string, unknown>,
+  ) => {
+    if (!surfaceActive || sendingRef.current || ns.sending || ns.uncertainSessionId) return false;
+    sendingRef.current = true;
+    try {
+      const result = await ns.send(text, attachments, metadata);
+      if (result) {
+        setPendingNav(result.sessionId);
+        return true;
+      }
+      return false;
+    } finally {
+      sendingRef.current = false;
+    }
+  }, [ns, surfaceActive]);
+  return (
+    <div>
+      {ns.error ? (
+        <div role="alert">
+          {ns.error}
+          {ns.uncertainSessionId ? (
+            <Link to={`/chat/${encodeURIComponent(ns.uncertainSessionId)}`}>
+              {t('newSession.inspectSession')}
+            </Link>
+          ) : null}
+        </div>
+      ) : null}
+      <Composer
+        stageMedia
+        layout="stacked"
+        onSend={handleSend}
+        placeholder={t('newSession.placeholder')}
+        disabled={ns.sending || pendingNav !== null}
+        sendDisabled={!ns.loaded || Boolean(ns.uncertainSessionId)}
+      />
+    </div>
+  );
+}
 // The home's greeting reads the unread count; this fixture has none.
 const inbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [] } as unknown as InboxState;
 export function Fixture() {
@@ -230,7 +298,7 @@ export function Fixture() {
     <ToastProvider><ApiProvider><UnsavedChangesProvider><WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={inbox}>
       <main className="mx-auto min-h-dvh max-w-6xl bg-background p-4 text-foreground md:p-8">
         {params.get('surface') === 'sheet' ? <SheetHarness /> : <SettingsOverlayRouteSurface fallbackElement={<div>Missing route</div>}>
-          <Route path="/" element={<><SettingsEntry /><NewTopicPage /></>} />
+          <Route path="/" element={<><SettingsEntry /><UseNewSessionMediaHarness /></>} />
           <Route path="/chat/:sessionId" element={<Conversation />} />
           <Route path="/agents" element={<div>Agents destination</div>} />
           <Route path="/settings/general" element={<Settings />} />

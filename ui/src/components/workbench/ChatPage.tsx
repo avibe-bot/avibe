@@ -1,7 +1,7 @@
 import { useLiveActivityObservation } from '../../lib/useLiveActivityObservation';
 import { useWindowManager } from '../../context/WindowManagerContext';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -83,8 +83,22 @@ import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
 import { isMovableTopicSession } from './topics/topicMenuPolicy';
-import { newTopicAddressee, readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
-import { newTopicPath } from './topics/newTopicPath';
+import { usePartnerRoute } from './bots/usePartnerRoute';
+import { takeCarriedKeyboard } from '../../lib/softKeyboard';
+import { uploadWorkbenchAttachment } from '../../lib/workbenchUpload';
+import {
+  composerKeyForSession,
+  discardPendingTopic,
+  isPendingTopicId,
+  markPendingTopicAdopted,
+  pendingTopicVersion,
+  readPendingTopic,
+  retryPendingTopicCreate,
+  startPendingTopicCreate,
+  subscribePendingTopic,
+  takeAdoptedInitialDraft,
+  takeAdoptedSession,
+} from '../../lib/pendingTopicCreate';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -374,8 +388,13 @@ export const ChatPage: React.FC = () => {
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
   const mainChat = isBotSessionId(sessionId);
+  useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
+  const isPendingCreate = isPendingTopicId(sessionId);
+  const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
+  const pendingPartner = pendingTopic?.partner ? botForHandle(pendingTopic.partner) ?? null : null;
+  const pendingPartnerRoute = usePartnerRoute(isPendingCreate && pendingPartner ? pendingPartner.session_id : null);
   const [sessionCanChat, setSessionCanChat] = useState(false);
-  const canChat = capabilities.can_chat && sessionCanChat;
+  const canChat = capabilities.can_chat && (isPendingCreate || sessionCanChat);
   const canUseShowPages = capabilities.can_use_show_pages;
   const canCreateShowPage = canUseShowPages && canChat;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
@@ -422,8 +441,94 @@ export const ChatPage: React.FC = () => {
   // server sent (an open write is re-applied on top of it), ``applyLocal`` for
   // this document's own optimistic state. The raw setter is deliberately out of
   // scope — see ``useChatSessionRow``.
-  const { session, installFromServer: installServerSession, applyLocal: applyLocalSession } =
+  const { session: loadedSession, installFromServer: installServerSession, applyLocal: applyLocalSession } =
     useChatSessionRow<WorkbenchSession>();
+  const [pendingRouteOverride, setPendingRouteOverride] = useState<Partial<WorkbenchSession> | null>(null);
+  const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
+  const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
+  const pendingDefaultAgent = useMemo(() => {
+    if (!isPendingCreate || pendingTopic?.partner) return null;
+    const botAgents = liveBotAgentNames({ bots, listed: botsListed });
+    const selectable = agents.filter((agent) => isSelectableAgent(agent, botAgents));
+    if (defaultAgentName) {
+      const def = selectable.find((agent) => agent.name === defaultAgentName);
+      if (def) return def;
+    }
+    return selectable[0] ?? null;
+  }, [agents, bots, botsListed, defaultAgentName, isPendingCreate, pendingTopic?.partner]);
+  const optimisticPendingSession = useMemo<WorkbenchSession | null>(() => {
+    if (!isPendingCreate || !pendingTopic || !sessionId) return null;
+    const now = new Date().toISOString();
+    if (pendingTopic.partner !== null) {
+      return {
+        id: sessionId,
+        scope_id: pendingTopic.projectId ? `avibe::project::${pendingTopic.projectId}` : null,
+        project_id: pendingTopic.projectId,
+        title: null,
+        visibility: 'topic',
+        partner: pendingTopic.partner,
+        person_id: pendingPartner?.session_id ?? null,
+        agent_id: pendingPartnerRoute.agent?.id ?? null,
+        agent_name: pendingPartner?.agent_name ?? pendingPartnerRoute.agent?.name ?? null,
+        agent_backend: pendingPartnerRoute.agent?.backend ?? 'vibey',
+        agent_variant: pendingPartnerRoute.agent?.backend ?? 'vibey',
+        model: pendingPartnerRoute.session?.model ?? pendingPartnerRoute.agent?.model ?? null,
+        reasoning_effort:
+          pendingPartnerRoute.session?.reasoning_effort ?? pendingPartnerRoute.agent?.reasoning_effort ?? null,
+        speed: pendingPartnerRoute.session?.speed ?? null,
+        status: 'active',
+        pinned: false,
+        agent_status: 'idle',
+        workdir: null,
+        native_session_id: null,
+        created_at: now,
+        updated_at: now,
+        last_active_at: now,
+        metadata: { partner: pendingTopic.partner, opened_empty_by: 'pending' },
+      };
+    }
+    return {
+      id: sessionId,
+      scope_id: pendingTopic.projectId ? `avibe::project::${pendingTopic.projectId}` : null,
+      project_id: pendingTopic.projectId,
+      title: null,
+      visibility: 'foreground',
+      agent_id: pendingRouteOverride?.agent_id ?? pendingDefaultAgent?.id ?? null,
+      agent_name: pendingRouteOverride?.agent_name ?? pendingDefaultAgent?.name ?? null,
+      agent_backend: pendingRouteOverride?.agent_backend ?? pendingDefaultAgent?.backend ?? null,
+      agent_variant: pendingRouteOverride?.agent_variant ?? pendingDefaultAgent?.backend ?? null,
+      model: pendingRouteOverride?.model ?? pendingDefaultAgent?.model ?? null,
+      reasoning_effort: pendingRouteOverride?.reasoning_effort ?? pendingDefaultAgent?.reasoning_effort ?? null,
+      speed: pendingRouteOverride?.speed ?? null,
+      status: 'active',
+      pinned: false,
+      agent_status: 'idle',
+      workdir: null,
+      native_session_id: null,
+      created_at: now,
+      updated_at: now,
+      last_active_at: now,
+      metadata: { opened_empty_by: 'pending' },
+    };
+  }, [
+    isPendingCreate,
+    pendingDefaultAgent,
+    pendingPartner,
+    pendingPartnerRoute.agent,
+    pendingPartnerRoute.session,
+    pendingRouteOverride,
+    pendingTopic,
+    sessionId,
+  ]);
+  const session = isPendingCreate ? optimisticPendingSession : loadedSession;
+  const editedSessionIdRef = useRef<string | null>(null);
+  const pendingImmediateSendRef = useRef<{
+    sessionId: string;
+    text: string;
+    attachments: ComposerAttachment[];
+    references?: MentionReference[];
+    metadata?: Record<string, unknown>;
+  } | null>(null);
   const sessionRowRefreshGateRef = useRef(createSessionRowRefreshGate());
   // Archive is terminal: an archived transcript stays fully readable (search's
   // "include archived" opt-in links straight here) but every mutation is refused
@@ -654,12 +759,15 @@ export const ChatPage: React.FC = () => {
     async (text: string) => {
       if (!sessionId) return;
       if (askedPartner) {
-        // Beside this one, in the same Project. It begins only with what he sends.
-        const place = { partner: askedPartner, projectId: askedProjectId };
-        const who = newTopicAddressee(place.partner, place.projectId);
-        const begun = readNewTopicDraft(who).trimEnd();
-        writeNewTopicDraft(who, (begun ? `${begun}\n\n` : '') + quoteText(text) + ' ');
-        navigate(newTopicPath(place));
+        // Beside this one, in the same Project: create immediately and seed the quote draft.
+        const entry = startPendingTopicCreate({
+          api,
+          partner: askedPartner,
+          projectId: askedProjectId,
+          initialDraft: quoteText(text) + ' ',
+          fallbackError: t('newSession.createFailed'),
+        });
+        navigate(`/chat/${encodeURIComponent(entry.id)}`);
         return;
       }
       try {
@@ -717,8 +825,6 @@ export const ChatPage: React.FC = () => {
     else navigate('/inbox');
   }, [navigate]);
 
-  const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
-  const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
   const [moveDialogSessionId, setMoveDialogSessionId] = useState<string | null>(null);
@@ -2224,7 +2330,7 @@ export const ChatPage: React.FC = () => {
   // network cannot lose it. Cloud persistence remains debounced and serialized.
   const onDraftChange = useCallback(
     (text: string) => {
-      if (!sessionId) return;
+      if (!sessionId || isPendingTopicId(sessionId)) return;
       api.cacheSessionDraft(sessionId, text);
       // Tag the pending save with THIS session so the timer (and the
       // session-change flush) save to the right session even if the user has
@@ -2452,7 +2558,7 @@ export const ChatPage: React.FC = () => {
   // ``turn.end`` we missed while the socket was down) when the controller reports
   // idle — guarded so it can't drop a turn that's genuinely starting.
   const syncTurnState = useCallback(async (options?: { quiet?: boolean }) => {
-    if (!sessionId) return;
+    if (!sessionId || isPendingTopicId(sessionId)) return;
     const epochAtRequest = turnEpochRef.current;
     const request = ++turnStateRequestRef.current;
     try {
@@ -2543,7 +2649,7 @@ export const ChatPage: React.FC = () => {
   }, [syncTurnState]);
 
   const refresh = useCallback(async () => {
-    if (!sessionId) return;
+    if (!sessionId || isPendingTopicId(sessionId)) return;
     const requestGeneration = ++bootstrapRequestGenerationRef.current;
     const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
     const chatSnapshotRead = beginChatSnapshotBootstrap(sessionId);
@@ -2894,8 +3000,66 @@ export const ChatPage: React.FC = () => {
     }
     // Drop any pending grace-resync so it can't fire against the new session.
     clearGraceResync();
+    if (sessionId && isPendingTopicId(sessionId)) {
+      setPendingRouteOverride(null);
+      const pending = readPendingTopic(sessionId);
+      if (pending?.initialDraft) setInitialDraft(pending.initialDraft);
+      return;
+    }
+    const adoptedSession = sessionId ? takeAdoptedSession(sessionId) : null;
+    if (adoptedSession) {
+      installServerSession(adoptedSession);
+      setSessionCanChat(capabilities.can_chat);
+      setHydratedTranscriptSessionId(adoptedSession.id);
+      const adoptedDraft = takeAdoptedInitialDraft(adoptedSession.id);
+      if (adoptedDraft !== null) {
+        setInitialDraft(adoptedDraft);
+        api.cacheSessionDraft(adoptedSession.id, adoptedDraft);
+      }
+      return;
+    }
     paintKnownChatSnapshot();
-  }, [api, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+  }, [api, capabilities.can_chat, installServerSession, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+
+  // Populate the Agent catalog immediately on a cold pending temporary-Agent topic so the
+  // default model shows on frame 0 before bootstrap runs.
+  useEffect(() => {
+    if (!isPendingCreate || pendingTopic?.partner || agents.length > 0) return;
+    let cancelled = false;
+    void api.listVibeAgents().then((res) => {
+      if (cancelled) return;
+      if (Array.isArray(res?.agents)) setAgents(res.agents);
+      if (typeof res?.default_agent_name === 'string' || res?.default_agent_name === null) {
+        setDefaultAgentName(res.default_agent_name ?? null);
+      }
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [agents.length, api, isPendingCreate, pendingTopic?.partner]);
+
+  // Adopt the server-created session seamlessly without remounting Composer.
+  useEffect(() => {
+    if (!isPendingCreate || !sessionId || !pendingTopic || pendingTopic.status !== 'resolved' || !pendingTopic.session) {
+      return;
+    }
+    if (pendingTopic.adopted) return;
+    const created = pendingTopic.session;
+    const typed = composerRef.current?.readText() ?? '';
+    const draftToKeep = typed || pendingTopic.initialDraft || '';
+    if (draftToKeep.length > 0) api.cacheSessionDraft(created.id, draftToKeep);
+    const routePatch = pendingRouteOverride;
+    markPendingTopicAdopted(sessionId);
+    if (routePatch && Object.keys(routePatch).length > 0) {
+      editedSessionIdRef.current = created.id;
+      void api.updateSession(created.id, routePatch).catch(() => undefined);
+    }
+    navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+  }, [api, isPendingCreate, navigate, pendingRouteOverride, pendingTopic, sessionId]);
+
+  // Hand off a phone keyboard raised inside the `+` tap directly to the chat Composer.
+  useEffect(() => {
+    const focus = () => composerRef.current?.focusInput();
+    takeCarriedKeyboard(focus);
+  }, [location.key]);
 
   useEffect(() => clearGraceResync, [clearGraceResync]);
 
@@ -3318,6 +3482,7 @@ export const ChatPage: React.FC = () => {
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
+      editedSessionIdRef.current = sessionId;
       // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
@@ -4632,7 +4797,16 @@ export const ChatPage: React.FC = () => {
   const patch = useCallback(
     (changes: Partial<WorkbenchSession>) => {
       if (!session) return;
+      if (isPendingTopicId(session.id)) {
+        if (pendingTopic?.partner !== null && pendingPartner) {
+          pendingPartnerRoute.change(changes as Parameters<typeof pendingPartnerRoute.change>[0]);
+        } else {
+          setPendingRouteOverride((prev) => ({ ...(prev ?? {}), ...changes }));
+        }
+        return;
+      }
       const patchedId = session.id;
+      editedSessionIdRef.current = patchedId;
       // ``invalidate`` stops a row read that is ALREADY in flight from
       // re-installing the pre-patch row on top of the optimistic one.
       const gate = sessionRowRefreshGateRef.current;
@@ -4834,13 +5008,15 @@ export const ChatPage: React.FC = () => {
   // A direct session→session switch reuses this ChatPage instance. Until the
   // current row arrives, the state can still hold the previous row or be empty
   // while a newer recovery read supersedes bootstrap. Neither means not-found.
-  const viewState = chatSessionViewState({
-    routeSessionId: sessionId ?? '',
-    loadedSessionId: session?.id ?? null,
-    hydratedTranscriptSessionId,
-    failedBootstrapSessionId,
-    snapshotSessionId: chatSnapshotView?.sessionId ?? null,
-  });
+  const viewState = isPendingCreate
+    ? 'ready'
+    : chatSessionViewState({
+        routeSessionId: sessionId ?? '',
+        loadedSessionId: session?.id ?? null,
+        hydratedTranscriptSessionId,
+        failedBootstrapSessionId,
+        snapshotSessionId: chatSnapshotView?.sessionId ?? null,
+      });
   const conversationBot = answers.bot;
   // A removed partner leaves its topics to read, under the handle it had.
   const topicPartnerName = topicPartner ? (conversationBot ? botDisplayName(conversationBot) : topicPartner) : null;
@@ -4984,12 +5160,50 @@ export const ChatPage: React.FC = () => {
     });
   }, [api, sessionId, showToast, t]);
   const handleComposerSend = useCallback(
-    (
+    async (
       text: string,
       attachments: Parameters<typeof sendMessage>[1],
       references: Parameters<typeof sendMessage>[3],
       metadata: Parameters<typeof sendMessage>[2],
     ) => {
+      if (isPendingTopicId(sessionId)) {
+        const created = await retryPendingTopicCreate(sessionId, api, t('newSession.createFailed'));
+        if (!created) return false;
+        const uploadedAttachments: ComposerAttachment[] = [];
+        for (const item of attachments ?? []) {
+          if (item.status === 'ready' && item.token) {
+            uploadedAttachments.push(item);
+          } else if (item.file) {
+            try {
+              const res = await uploadWorkbenchAttachment(created.id, item.file, item.localId);
+              uploadedAttachments.push({
+                ...item,
+                status: 'ready',
+                token: res.token,
+                url: res.url,
+                kind: res.kind,
+                mime: res.mime,
+                size: res.size,
+                width: res.width,
+                height: res.height,
+              });
+            } catch {
+              return false;
+            }
+          }
+        }
+        editedSessionIdRef.current = created.id;
+        pendingImmediateSendRef.current = {
+          sessionId: created.id,
+          text,
+          attachments: uploadedAttachments,
+          references,
+          metadata,
+        };
+        markPendingTopicAdopted(sessionId);
+        navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+        return true;
+      }
       const reader = sessionDraftQuotes.reader();
       const quote = sessionId ? sessionDraftQuotes.get(sessionId) : null;
       const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
@@ -5016,8 +5230,61 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [api, sendMessage, sessionId, setDraftQuote],
+    [api, navigate, sendMessage, sessionId, setDraftQuote, t],
   );
+
+  // Flush a message submitted while the new topic was still being created once its real route mounts.
+  useEffect(() => {
+    const queued = pendingImmediateSendRef.current;
+    if (!queued || !sessionId || queued.sessionId !== sessionId || !writable) return;
+    pendingImmediateSendRef.current = null;
+    void sendMessage(queued.text, queued.attachments, queued.metadata, queued.references, { fromComposer: true });
+  }, [sendMessage, sessionId, writable]);
+
+  // Leaving an untouched empty topic silently deletes it on the server; unsent text, attachments,
+  // voice capture, quotes, messages, or any edit keep it.
+  const emptyLeaveStateRef = useRef({
+    session: null as WorkbenchSession | null,
+    messagesCount: 0,
+    working: false,
+    pendingCount: 0,
+    hasDraftQuote: false,
+  });
+  emptyLeaveStateRef.current = {
+    session,
+    messagesCount: messages.length,
+    working,
+    pendingCount: queueRows.length + undecidedSendRows.length + steerRows.length,
+    hasDraftQuote: Boolean(sessionId && sessionDraftQuotes.get(sessionId)),
+  };
+  useEffect(() => {
+    const leavingId = sessionId;
+    return () => {
+      if (!leavingId) return;
+      if (isPendingTopicId(leavingId)) {
+        const current = readPendingTopic(leavingId);
+        if (current && !current.adopted && !composerRef.current?.hasUnsentContent() && !emptyLeaveStateRef.current.hasDraftQuote) {
+          discardPendingTopic(leavingId, api);
+        }
+        return;
+      }
+      const st = emptyLeaveStateRef.current;
+      const meta = st.session?.id === leavingId ? (st.session.metadata as Record<string, unknown> | undefined) : undefined;
+      const openedEmpty = typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0;
+      if (
+        openedEmpty
+        && st.messagesCount === 0
+        && !st.working
+        && st.pendingCount === 0
+        && !st.hasDraftQuote
+        && editedSessionIdRef.current !== leavingId
+        && !composerRef.current?.hasUnsentContent()
+        && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
+      ) {
+        void api.discardEmptySession(leavingId, { keepalive: true });
+      }
+    };
+  }, [api, sessionId]);
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 
   const transcriptFind = useMemo(
@@ -5240,6 +5507,7 @@ export const ChatPage: React.FC = () => {
     running: runtimeState.foreground === 'running',
   } : { sessionId: null });
   if (!sessionId) return <ChatMissing onBack={goBack} />;
+  if (isPendingCreate && !pendingTopic) return <Navigate to="/" replace />;
   // Nothing is known of this chat yet, not even its row (opened by a link, or
   // before any list has it): a skeleton of the whole chat, never a spinner.
   if (viewState === 'loading') return <ChatPageSkeleton onBack={goBack} />;
@@ -5446,9 +5714,9 @@ export const ChatPage: React.FC = () => {
             onClose={chatFind.closeFind}
           />
         )}
-        {error && !serviceMigrating && (
+        {(error || pendingTopic?.error) && !serviceMigrating && (
           <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
-            {error}
+            {error ?? pendingTopic?.error}
           </div>
         )}
         {(serviceMigrating || offlineSessionId === sessionId) && (
@@ -5568,13 +5836,14 @@ export const ChatPage: React.FC = () => {
             onRestore={() => void archivedRestore.restore()}
           />
         ) : (writable || (closed && readOnlyReason !== null)) && <Compose
-          key={sessionId}
+          key={composerKeyForSession(sessionId)}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
           busy={shownWorking}
-          sessionId={sessionId ?? ''}
+          sessionId={isPendingCreate ? '' : (sessionId ?? '')}
+          stageMedia={isPendingCreate}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}
