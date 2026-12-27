@@ -1685,7 +1685,10 @@ def test_the_full_window_shares_room_without_raising_the_next_checkpoint_target(
         assert not review.problems() and not review.needs_cut
         assert fit_mind(mind, "[cut]", window) == (mind, [])
         request = checkpoint_request(mind=mind, window=window).content[0].text
-        assert "over its limit by about" in request and mind in request
+        assert "over its limit by about" in request
+        # Strip only the request's address column: all 7,000 tokens, including TAIL, must still be present.
+        displayed = request.rsplit(f"{MIND_CURRENT}\n", 1)[1].removesuffix("\n</context-checkpoint-request>")
+        assert re.sub(r"(?m)^@[0-9]+ ", "", displayed) == mind
         assert review_mind(mind + "x", MIND_TEMPLATE, window).problems()
     assert review_mind(mind, MIND_TEMPLATE, 191_999).problems()
     assert review_mind(mind.replace("- [ ] next", ""), mind).structure
