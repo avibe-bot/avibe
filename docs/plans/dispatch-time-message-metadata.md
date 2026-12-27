@@ -14,6 +14,7 @@ Everything Avibe says of an input stands in ONE LINE of facts above it (owner,
 ```
 [Topic top8w9dtxqmbt/6201 "Topic list", 2026-12-27 10:16 UTC+08:00, iphone_app, voice, 3 unread]
 [Harness: message from main/10555, 2026-12-27 10:16 UTC+08:00, write back when done]
+[Harness: message from main/10557, answers your 10499 "Which way?", 2026-12-27 10:18 UTC+08:00, write back if something is asked or still open]
 [Harness: message from main/10556, answers your 10498 "Next, when it suits you…", 2026-12-27 10:20 UTC+08:00, no reply needed]
 [Now: 2026-12-27 10:16 UTC+08:00, browser, from "Max" <u_123>]
 ```
@@ -25,6 +26,11 @@ that somebody chose stand in quotes, so that none can pass for a fact. A merged
 batch gives each letter its own piece (who, how late, what it asks), and the time
 once: `[Harness: message from a/1, no reply needed; message from b/2, write back when done, <time>]`.
 One that is taken back takes its piece along (`storage/carry_members.py`).
+
+A line also says in which Project the topic stands (`in Project "avibe" (/path)`)
+with its first input, and `now in Project …` or `now in no Project` with the next
+input after a move, whoever writes it, and never again: the working directory
+does not follow a move (`storage/topic_place.py`).
 
 A sentence that explains a fact (voice, unread, late, no reply needed, write back
 when done, how to name a topic) stands on a line of its own below it, and a

@@ -31,6 +31,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
+from core.agent_core.ai.wire_json import utf8
 from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
@@ -243,6 +244,11 @@ def _append_history_value(value: Any, event: dict[str, Any]) -> str:
     history = _history(value)
     history["events"].append({"at": utc_now_iso(), **event})
     return _canonical_json(history)
+
+
+def human_text(value: str) -> str:
+    """Freeze a person's words before measuring, fingerprinting or storing them, never the surrounding payload."""
+    return value if value.isascii() else utf8(value).decode()
 
 
 def message_snapshot(
@@ -4605,7 +4611,7 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)
         .values(
-            composer_draft_text=text if text and text.strip() else None,
+            composer_draft_text=human_text(text) if text and text.strip() else None,
             composer_draft_updated_at=now,
             updated_at=now,
         )

@@ -326,7 +326,7 @@ def surviving_input(
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]
     label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    from core.agent_input import HOW_SENTENCES, SPEAKING_TRANSITION_LINE, joined_letters, quote_forged_headers
+    from core.agent_input import HOW_SENTENCES, SPEAKING_NEWS, joined_letters, quote_forged_headers
     from storage.message_deliveries import TURN_CARRY_LINES
 
     hints = {f"[{s['hint']}]" for s in survivors if s["hint"]}
@@ -335,9 +335,8 @@ def surviving_input(
     handoff = header[:size] if size else _handoff_from_header(header)
     if handoff:
         header = header.removeprefix(handoff + "\n\n")
-    transition = SPEAKING_TRANSITION_LINE in header.splitlines()
     letters = render.get("letters") or []  # Older batches have none, and are rebuilt as they always were.
-    above, below = [SPEAKING_TRANSITION_LINE] if transition else [], header.splitlines()
+    above, below = [line for line in header.splitlines() if line in SPEAKING_NEWS][:1], header.splitlines()
     if letters and len(letters) == len(ids):
         # Each letter takes its own piece along. The rest of the line stays as it was, and so do the sentences that explain it.
         line = render["line"]

@@ -52,7 +52,14 @@ import { readStoredTopicList } from '../lib/topicList/snapshot';
 import { keepProjects, keyOf, patchTopic, ROOT, setGroupFlags, topicRowFrom } from '../lib/topicList/state';
 import { isTopicListOn, subscribeTopicListSwitch } from '../lib/topicList/switchStore';
 import type { TopicRowData } from '../lib/topicList/types';
-import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '../lib/topicList/useTopicList';
+import {
+  NO_TOPIC_LIST,
+  NO_TOPIC_SEARCH,
+  TopicListContext,
+  TopicListSearchContext,
+  type TopicListStore,
+  type TopicSearchFn,
+} from '../lib/topicList/useTopicList';
 import { useTopicListStore } from '../lib/topicList/useTopicListStore';
 
 // How many sessions to load per page under a project. The server clamps the
@@ -2426,10 +2433,16 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadMore: (place) => void topics.readPlace(keyOf(place), { more: true }),
       reload: (place) => void (place === null ? topics.readList() : topics.readPlace(place)),
       move: topics.move,
+      search: topics.search,
       activate,
       show: showPlace,
     };
   }, [activate, isExpanded, projects, projectsError, projectsLoaded, showPlace, shownTopics, toggleExpanded, topics, topicsOn]);
+
+  const topicListSearch = useMemo<TopicSearchFn>(
+    () => (topicsOn ? topics.search : NO_TOPIC_SEARCH),
+    [topics, topicsOn],
+  );
 
   const valueRef = useLatestRef(value);
   useLayoutEffect(() => {
@@ -2441,9 +2454,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     <WorkbenchProjectsActionsContext.Provider value={actionsValue}>
       <WorkbenchProjectsSnapshotContext.Provider value={getSnapshot}>
         <WorkbenchProjectsContext.Provider value={value}>
-          <TopicListContext.Provider value={topicList}>
-            <TopicUnreadProvider list={topicsOn ? shownTopics : null}>{children}</TopicUnreadProvider>
-          </TopicListContext.Provider>
+          <TopicListSearchContext.Provider value={topicListSearch}>
+            <TopicListContext.Provider value={topicList}>
+              <TopicUnreadProvider list={topicsOn ? shownTopics : null}>{children}</TopicUnreadProvider>
+            </TopicListContext.Provider>
+          </TopicListSearchContext.Provider>
         </WorkbenchProjectsContext.Provider>
       </WorkbenchProjectsSnapshotContext.Provider>
     </WorkbenchProjectsActionsContext.Provider>

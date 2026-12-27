@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { useApi, type LogEntry, type LogSource } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { startVisibleTicker } from '../../lib/useVisibleNow';
 import { Button } from '../ui/button';
 import { SearchBox } from '../ui/search-box';
@@ -58,7 +59,9 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   const [logsBatch, setLogsBatch] = useState(0);
   const [sources, setSources] = useState<LogSource[]>([]);
   const [selectedSource, setSelectedSource] = useState('all');
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [logsTotal, setLogsTotal] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
@@ -69,37 +72,62 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   });
   const [autoRefresh, setAutoRefresh] = useState(false);
   const logsContainerRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
 
-  const loadLogs = async (source = selectedSource) => {
-    setLoading(true);
+  const readLogs = useCallback(async (source: string) => {
+    const seq = (loadSeqRef.current += 1);
+    inFlightRef.current = true;
     try {
       const res = await api.getLogs(2000, source);
+      if (seq !== loadSeqRef.current) return;
+      if (!res || !Array.isArray(res.logs)) {
+        throw new Error('Invalid logs response');
+      }
       setLogs(res.logs);
       setLogsBatch((n) => n + 1);
-      setLogsTotal(res.total);
-      setSources(res.sources);
-      setSelectedSource(res.source);
+      setLogsTotal(typeof res.total === 'number' ? res.total : res.logs.length);
+      setSources(Array.isArray(res.sources) ? res.sources : []);
+      if (typeof res.source === 'string') setSelectedSource(res.source);
+      setLoaded(true);
+      setLoadFailed(false);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      if (isAuthorizationRefusal(err)) {
+        setLogs([]);
+        setSources([]);
+        setLogsTotal(0);
+        setLoaded(false);
+      }
+      setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
-  };
+  }, [api]);
+
+  const loadLogs = useCallback(async (source = selectedSource) => {
+    setLoading(true);
+    setLoadFailed(false);
+    await readLogs(source);
+  }, [readLogs, selectedSource]);
 
   useEffect(() => {
-    void loadLogs();
-    // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, []);
+    void readLogs('all');
+  }, [readLogs]);
 
   useEffect(() => {
     if (!autoRefresh) return undefined;
     let skipInitial = true;
     const stop = startVisibleTicker(() => {
-      if (skipInitial) return;
-      void loadLogs(selectedSource);
+      if (skipInitial || inFlightRef.current) return;
+      void readLogs(selectedSource);
     }, LOG_AUTO_REFRESH_MS);
     skipInitial = false;
     return stop;
-    // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, [autoRefresh, selectedSource]);
+  }, [autoRefresh, readLogs, selectedSource]);
 
   useEffect(() => {
     if (logsContainerRef.current) {
@@ -252,10 +280,10 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
             wrapperClassName="w-auto"
           >
             <option value="ALL">{t('logs.allLevels')}</option>
-            <option value="ERROR">{t('logs.error')} ({levelCounts.ERROR})</option>
-            <option value="WARNING">{t('logs.warning')} ({levelCounts.WARNING})</option>
-            <option value="INFO">{t('logs.info')} ({levelCounts.INFO})</option>
-            <option value="DEBUG">{t('logs.debug')} ({levelCounts.DEBUG})</option>
+            <option value="ERROR">{loaded ? `${t('logs.error')} (${levelCounts.ERROR})` : t('logs.error')}</option>
+            <option value="WARNING">{loaded ? `${t('logs.warning')} (${levelCounts.WARNING})` : t('logs.warning')}</option>
+            <option value="INFO">{loaded ? `${t('logs.info')} (${levelCounts.INFO})` : t('logs.info')}</option>
+            <option value="DEBUG">{loaded ? `${t('logs.debug')} (${levelCounts.DEBUG})` : t('logs.debug')}</option>
           </Select>
         </div>
       </div>
@@ -297,18 +325,34 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
             )}
           >
             {level === 'ALL' ? t('logs.all') : level}
-            {level !== 'ALL' && (
+            {loaded && level !== 'ALL' && (
               <span className="font-mono text-[10px] opacity-70">{levelCounts[level]}</span>
             )}
           </button>
         ))}
       </div>
 
+      {loaded && loadFailed && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+        >
+          <span>{t('waits.loadError')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void loadLogs(selectedSource)} disabled={loading}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-foreground/[0.02] px-4 py-2.5">
           <span className="font-mono text-[11px] font-medium text-muted">
-            {t('logs.entriesCount', { filtered: filteredLogs.length, total: logs.length })}
-            {logsTotal > logs.length && ` · ${t('logs.totalInFile', { total: logsTotal })}`}
+            {loaded && (
+              <>
+                {t('logs.entriesCount', { filtered: filteredLogs.length, total: logs.length })}
+                {logsTotal > logs.length && ` · ${t('logs.totalInFile', { total: logsTotal })}`}
+              </>
+            )}
           </span>
           <div className="flex items-center gap-3">
             <button
@@ -324,12 +368,19 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
           </div>
         </div>
 
-        {loading && logs.length === 0 ? (
+        {!loaded && loading ? (
           <div className="flex flex-1 items-center justify-center p-8 text-[12px] text-muted">
             <div className="flex flex-col items-center gap-2">
               <RefreshCw className="size-5 animate-spin" />
               {t('logs.loadingLogs')}
             </div>
+          </div>
+        ) : !loaded && loadFailed ? (
+          <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-[12px] text-muted">
+            <span>{t('waits.loadErrorInitial')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={() => void loadLogs(selectedSource)}>
+              {t('common.retry')}
+            </Button>
           </div>
         ) : filteredLogs.length === 0 ? (
           <div className="flex flex-1 items-center justify-center p-8 text-[12px] text-muted">

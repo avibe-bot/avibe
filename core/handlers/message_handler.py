@@ -1244,6 +1244,9 @@ class MessageHandler(BaseHandler):
         from core.im_input import im_address, im_origin
         from .im_delivery import register_im_files
 
+        # The display copy also sets the length used when replaying a merged steer.
+        display_text = message_deliveries.human_text(display_text)
+        dispatch_text = message_deliveries.human_text(dispatch_text)
         author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
@@ -1752,7 +1755,7 @@ class MessageHandler(BaseHandler):
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
                                       speaks_by_send=spec.get('speaks_by_send') is True,
-                                      plans=tuple(spec.get('plan_lines') or ()),
+                                      plans=tuple(spec.get('plan_lines') or ()), place=spec.get('topic_place'),
                                       system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
@@ -1769,7 +1772,8 @@ class MessageHandler(BaseHandler):
             room=spec.get("room_input"),
             plans=tuple(spec.get("plan_lines") or ()),
             ticked=tuple(spec.get("ticked_lines") or ()),
-            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"),
+            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"), place=spec.get("topic_place"),
+            mentions=tuple(spec.get("input_mentions") or ()),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )
 

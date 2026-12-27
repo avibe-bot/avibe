@@ -123,7 +123,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
     if author_id and name is None:
         row['author_display_state'] = 'removed'
     display = message_revisions.receipt(conn, row, final=True, committed=False, files=bool(parsed.files),
-                                        secrets=bool(parsed.secret_requests), author_id=agent, turn_token=turn)
+                                        secrets=bool(parsed.secret_requests), turn_token=turn)
     if display:
         row.update(Projection(conn).take(display, sid, row['type']))
     conn.exec_driver_sql('UPDATE agent_sessions SET last_active_at=?, updated_at=? WHERE id=?',
@@ -213,8 +213,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     handle = rooms.address_of(source)
     sid = rooms.spoken_in(source, address)
     main = sid == source
-    agent, name = (visible_bot_session_agent_id(conn, source), None) if is_bot_session_id(source) else _agent_of(conn, source, ran)
-    if not sid or (is_bot_session_id(source) and not agent):
+    agent, name = _agent_of(conn, source, ran)
+    if not sid:
         raise RoomRefused('room_not_found', address=address)
     if not main:
         binding = conn.exec_driver_sql('''SELECT status, json_extract(metadata_json,'$.partner_agent_id') AS partner

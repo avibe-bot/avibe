@@ -21,6 +21,7 @@ import { useApi } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { resolveSessionDisplayTitle } from '@/lib/bots';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta } from '@/lib/filesApi';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -193,11 +194,14 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const [saveEnabled, setSaveEnabled] = useState<boolean>(false);
 
   // Separate search-result state so searching never replaces the canonical conversation.
+  const [searchRetryNonce, setSearchRetryNonce] = useState<number>(0);
   const [searchState, setSearchState] = useState<{
     query: string;
     baseHead: string;
+    attempt: number;
     blocks: ContextRewriteBlock[];
     nextOffset: number | null;
+    failed: boolean;
   } | null>(null);
   // Extra conversation block metadata discovered via search (for pages beyond canonical load).
   const [discoveredBlocksById, setDiscoveredBlocksById] = useState<
@@ -281,10 +285,17 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const canonicalKeyRef = useRef<string>(currentCanonicalKey);
   const loadingMore = loadingMoreKey === currentCanonicalKey;
   const isSearchActive = debouncedQuery.length > 0;
+  const currentSearchMatches =
+    isSearchActive
+    && searchState !== null
+    && searchState.query === debouncedQuery
+    && searchState.baseHead === baseHead
+    && searchState.attempt === searchRetryNonce;
+  const searchFailed = currentSearchMatches && searchState.failed;
   const loading = loadedCanonicalKey === null;
   const searching =
     (loadedCanonicalKey !== null && loadedCanonicalKey !== currentCanonicalKey)
-    || (isSearchActive && (searchState?.query !== debouncedQuery || searchState.baseHead !== baseHead));
+    || (isSearchActive && Boolean(baseHead) && !currentSearchMatches);
 
   useEffect(() => {
     planRef.current = plan;
@@ -438,6 +449,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     if (!sessionId || !debouncedQuery || !baseHead) return;
     const controller = new AbortController();
     searchControllerRef.current = controller;
+    const attempt = searchRetryNonce;
 
     contextRewriteApi
       .list(
@@ -452,8 +464,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         setSearchState({
           query: debouncedQuery,
           baseHead,
+          attempt,
           blocks: res.blocks,
           nextOffset: res.next_offset,
+          failed: false,
         });
         setDiscoveredBlocksById((prev) => {
           const nextMap = { ...prev };
@@ -468,21 +482,38 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
         if (code === 'stale_head') setStaleHead(true);
         else if (code === 'busy') setRunningReadOnly(true);
-        setSearchState({ query: debouncedQuery, baseHead, blocks: [], nextOffset: null });
+        const refused =
+          isAuthorizationRefusal(cause)
+          || (cause instanceof ContextRewriteApiError && (cause.status === 401 || cause.status === 403));
+        setSearchState((prev) => {
+          const retain =
+            !refused
+            && prev !== null
+            && prev.query === debouncedQuery
+            && prev.baseHead === baseHead
+            && !prev.failed;
+          return {
+            query: debouncedQuery,
+            baseHead,
+            attempt,
+            blocks: retain ? prev.blocks : [],
+            nextOffset: retain ? prev.nextOffset : null,
+            failed: true,
+          };
+        });
       });
 
     return () => controller.abort();
-  }, [baseHead, debouncedQuery, sessionId]);
+  }, [baseHead, debouncedQuery, searchRetryNonce, sessionId]);
 
   const handleLoadMore = async () => {
     if (!sessionId || loadingMore) return;
     const requestCanonicalKey = currentCanonicalKey;
     const requestBaseHead = baseHead;
     if (isSearchActive) {
-      const currentSearchNext =
-        searchState?.query === debouncedQuery && searchState.baseHead === baseHead
-          ? searchState.nextOffset
-          : null;
+      if (!currentSearchMatches || searchState.failed) return;
+      const requestSearchAttempt = searchRetryNonce;
+      const currentSearchNext = searchState.nextOffset;
       if (currentSearchNext === null) return;
       loadMoreControllerRef.current?.abort();
       const controller = new AbortController();
@@ -510,7 +541,15 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         setRestorePointsEnabled(res.restore_points_enabled);
         setSaveEnabled(res.save_enabled);
         setSearchState((prev) => {
-          if (!prev || prev.query !== debouncedQuery || prev.baseHead !== requestBaseHead) return prev;
+          if (
+            !prev
+            || prev.query !== debouncedQuery
+            || prev.baseHead !== requestBaseHead
+            || prev.attempt !== requestSearchAttempt
+            || prev.failed
+          ) {
+            return prev;
+          }
           const seen = new Set(prev.blocks.map((block) => block.id));
           return {
             ...prev,
@@ -532,6 +571,19 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           return;
         }
         const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        const refused =
+          isAuthorizationRefusal(cause)
+          || (cause instanceof ContextRewriteApiError && (cause.status === 401 || cause.status === 403));
+        if (refused) {
+          setSearchState({
+            query: debouncedQuery,
+            baseHead: requestBaseHead,
+            attempt: requestSearchAttempt,
+            blocks: [],
+            nextOffset: null,
+            failed: true,
+          });
+        }
         if (code === 'stale_head') setStaleHead(true);
         else if (code === 'busy') setRunningReadOnly(true);
         else setLoadErrorCode(code);
@@ -603,11 +655,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   );
 
   const activeSearchBlocks = useMemo(
-    () =>
-      isSearchActive && searchState?.query === debouncedQuery && searchState.baseHead === baseHead
-        ? searchState.blocks
-        : null,
-    [baseHead, debouncedQuery, isSearchActive, searchState],
+    () => (currentSearchMatches && !searchState.failed ? searchState.blocks : null),
+    [currentSearchMatches, searchState],
   );
 
   const listSystemBlocks = useMemo(
@@ -1851,14 +1900,14 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
               ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
               hasMore={
                 isSearchActive
-                  ? (searchState?.query === debouncedQuery && searchState.baseHead === baseHead
-                      ? searchState.nextOffset !== null
-                      : false)
+                  ? (currentSearchMatches && !searchState.failed ? searchState.nextOffset !== null : false)
                   : nextOffset !== null
               }
               loadingMore={loadingMore}
               onLoadMore={() => void handleLoadMore()}
               searching={searching}
+              searchFailed={searchFailed}
+              onRetrySearch={() => setSearchRetryNonce((n) => n + 1)}
             />
             {renderRightPane()}
           </div>

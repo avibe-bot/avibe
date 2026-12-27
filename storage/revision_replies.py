@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from storage import message_revisions
 from storage.rooms import room_of, shown_id
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, reserve_write_lock
+from storage.agent_session_rows import reserve_write_lock
 from storage.context_boundary import latest, stamp_message
 
 FACTS = '_revision_replies'
@@ -27,8 +27,6 @@ class ReservationFailed(RuntimeError):
 
 
 def admission(session_id: str, authority, held: object, others: object = None) -> Admission | None:
-    if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
-        return None
     from vibe.authorization import manages
 
     if not manages(authority):
@@ -52,7 +50,6 @@ def _snapshot(conn, sid, mid, number):
     value = conn.exec_driver_sql('''
         SELECT r.display_json FROM message_revisions r JOIN messages m ON m.id=r.message_id
         WHERE r.message_id=? AND r.revision=? AND r.author_session_id=? AND m.session_id=r.author_session_id
-          AND r.author_agent_id=json_extract(m.metadata_json,'$.author_agent_id')
     ''', (mid, number, sid)).scalar()
     return json.loads(value) if value else None
 
@@ -86,9 +83,8 @@ def wordings(conn: Connection, sid: str, mid: str, revision: int, limit: int):
     return [], 0
 
 
-def _visible(conn, sid, mid, author, cut, *, pending=False):
-    row = message_revisions.display_target(conn, sid, mid)
-    return message_revisions.visible_revision(row, author, cut, pending=pending)
+def _visible(conn, sid, mid, cut, *, pending=False):
+    return message_revisions.visible_revision(message_revisions.display_target(conn, sid, mid), cut, pending=pending)
 
 
 @dataclass
@@ -115,17 +111,16 @@ class Admission:
         if self.loaded or not self.generation:
             return
         self.loaded = True
-        author = message_revisions.revision_author(conn, self.sid)
-        if not author:
+        if not message_revisions.author_session(conn, self.sid):
             return
         cut = latest(conn, [(self.sid, None)])
         head = conn.exec_driver_sql('''
             SELECT * FROM message_revision_heads WHERE session_id=? AND generation=?
-              AND author_agent_id=? AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
-        ''', (self.sid, self.generation, author, cut.event_id if cut else None)).mappings().first()
+              AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
+        ''', (self.sid, self.generation, cut.event_id if cut else None)).mappings().first()
         if head:
             target = message_revisions.display_target(conn, self.sid, head['message_id'])
-            high = message_revisions.visible_revision(target, author, cut, pending=head['state'] == 'pending')
+            high = message_revisions.visible_revision(target, cut, pending=head['state'] == 'pending')
             if high is not None:
                 if high != (head['revision'] or 0):
                     raise ReservationFailed('Inconsistent revision head')
@@ -133,7 +128,7 @@ class Admission:
         mid, number = _hint(self.hint)
         if mid and (not answer_id or mid == answer_id):
             high = (self.head['revision'] if self.head and self.head['message_id'] == mid
-                    else _visible(conn, self.sid, mid, author, cut))
+                    else _visible(conn, self.sid, mid, cut))
             if high and number <= high:
                 display = _snapshot(conn, self.sid, mid, number)
                 current = display if number == high else _snapshot(conn, self.sid, mid, high)
@@ -142,7 +137,7 @@ class Admission:
         if self.current is None and self.head and self.head['revision']:
             self.current = _snapshot(conn, self.sid, self.head['message_id'], self.head['revision'])
         for mid, number in dict(map(_hint, self.others[:_MOST] if isinstance(self.others, list) else ())).items():
-            high = mid and mid != self.target and _visible(conn, self.sid, mid, author, cut)
+            high = mid and mid != self.target and _visible(conn, self.sid, mid, cut)
             if high and number < high:
                 seen, newest = (_snapshot(conn, self.sid, mid, each) for each in (number, high))
                 if seen and newest and _origin(seen) < _origin(newest):
@@ -214,13 +209,12 @@ def _split(conn, sid, did):
     ''', (did, sid)).mappings().first()
     if not row:
         return None
-    author = message_revisions.revision_author(conn, sid)
-    if not author:
+    if not message_revisions.author_session(conn, sid):
         return None
     cut = latest(conn, [(sid, None)])
     target = row['answered_message_id'] or row['message_id']
     for mid in {row['message_id'], target}:
-        number = _visible(conn, sid, mid, author, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id'])
+        number = _visible(conn, sid, mid, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id'])
         if number is None:
             return None
         if mid == target:

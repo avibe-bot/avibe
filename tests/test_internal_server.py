@@ -8654,7 +8654,10 @@ def test_flush_merged_batch_names_each_bodys_sender(tmp_path, monkeypatch, trigg
     assert text == "first body\n\n---\n\nsecond body"
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(object(), context, human=False))
     rendered = prepared.render(text, types.SimpleNamespace(include_time_info=False, include_user_info=True))
-    assert rendered.splitlines()[0] == expected
+    # The first input of a chat in a Project says so, once for all of them.
+    place = context.platform_specific["topic_place"]
+    assert place.startswith('in Project "proj_')
+    assert rendered.splitlines()[0] == f"{expected[:-1]}, {place}]"
     assert rendered.splitlines()[1 : 1 + len(hints) + 1] == [*hints, "first body"]
 
 

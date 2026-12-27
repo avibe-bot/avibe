@@ -33,8 +33,9 @@ vibe topic new --title 'Voice cards' <<'MSG_END'
 The first two drafts are ready.
 MSG_END
 """,
-    "title": """usage: vibe topic title ADDRESS 'short title'
+    "title": """usage: vibe topic title ADDRESS 'short title' [--if-untitled]
 Name one of your topics. A title the user gave stays unless they ask for another.
+  --if-untitled  keep any title you or the user already set
 example: vibe topic title topk7m2x9qf4c 'Voice cards'
 """,
     "move": """usage: vibe topic move ADDRESS (--project NAME | --no-project)
@@ -103,6 +104,7 @@ def add_topic_parser(subparsers: Any) -> None:
     title = leaf(verbs, "title", "Name one")
     title.add_argument("address")
     title.add_argument("title", nargs="*")
+    title.add_argument("--if-untitled", action="store_true")
     move = leaf(verbs, "move", "Move one")
     move.add_argument("address")
     where = move.add_mutually_exclusive_group()
@@ -213,6 +215,8 @@ def _new(payload: dict, args: Any) -> str:
 
 
 def _title(payload: dict, args: Any) -> str:
+    if payload.get("updated") is False:
+        return f'No change: {payload["address"]} keeps its title "{_safe(payload.get("title") or "")}".'
     before = f' The user had named it "{_safe(payload["users_title"])}".' if payload.get("users_title") else ""
     return f'{payload["address"]} is now "{_safe(payload["title"])}".{before}'
 
@@ -260,6 +264,8 @@ def cmd_topic(args: Any) -> int:
         arguments = {"address": args.address}
         if verb == "title":
             arguments["title"] = " ".join(args.title)
+            if args.if_untitled:
+                arguments["if_untitled"] = True
         elif verb == "move":
             if not args.project and not args.no_project:
                 return _refuse(verb, _REFUSED["no_place"])

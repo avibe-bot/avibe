@@ -41,6 +41,19 @@ export type TopicGroup = {
  *  move goes through with ``confirmShared`` once the reader has said yes. */
 export type MoveResult = 'moved' | 'ask-shared' | 'failed';
 
+export type TopicSearchRow = {
+  id: string;
+  title: string | null;
+  pinned: boolean;
+  sorted_at: string;
+};
+
+export type TopicSearchParams = {
+  q?: string;
+  limit?: number;
+  exclude?: string | null;
+};
+
 export interface TopicList {
   projects: WorkbenchProject[] | null;
   /** The list is the server's answer, not the one stored on this device. */
@@ -52,6 +65,7 @@ export interface TopicList {
   loadMore(place: TopicPlace): void;
   reload(place: TopicPlace): void;
   move(sessionId: string, to: TopicPlace, options?: { confirmShared?: boolean }): Promise<MoveResult>;
+  search?(params?: TopicSearchParams): Promise<TopicSearchRow[]>;
 }
 
 /** Unread messages, each counted at one place (see ``unread.ts``). */

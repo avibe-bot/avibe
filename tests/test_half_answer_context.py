@@ -83,7 +83,7 @@ async def test_a_half_nobody_was_shown_is_not_given_as_read(
     continuation_policy(initial_delay_s=0)
     if not marked:
         with engine.begin() as conn:
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.speaks_by_send.ses_main"))
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.topic-list"))
     harness = _Harness(engine, tmp_path, "avibe", [_cut(half, again=False), [Done(assistant("More."))]],
                        session_id="ses_main")
     first = harness.request("write", message_kind="original")

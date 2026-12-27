@@ -521,7 +521,7 @@ async def test_scope_is_rechecked_even_for_a_committed_receipt(live):
     assert _call(engine, ref, 'new')['changed']
     assert _call(engine, 'msg_unknown@1', 'new') == dict(ok=False, changed=False, code='not_yours', ref='msg_unknown@1')
     with engine.begin() as conn:
-        conn.exec_driver_sql('UPDATE agents SET enabled=0 WHERE id=?', (_head(engine)['author_agent_id'],))
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='hidden' WHERE id='ses_main'")  # As a partner that is removed.
     assert _call(engine, ref, 'new') == dict(ok=False, changed=False, code='not_partner', ref=ref)
     assert _call(engine, ref, 'different')['code'] == 'not_partner'
 

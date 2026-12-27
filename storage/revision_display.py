@@ -3,7 +3,6 @@ from functools import cached_property
 import logging
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic
 from vibe.authorization import manages
 
 
@@ -14,14 +13,17 @@ PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revis
 class Projection:
     """One lazy setting read per page, including when a window has three slices."""
 
-    def __init__(self, conn, context=None):
+    def __init__(self, conn, context=None, *, on=False):
         self.conn = conn
         self.context = context
+        self.on = on  # The caller has found topics switched on: only the reader's role is asked.
 
     @cached_property
     def enabled(self):
         if self.conn is None:
             return False
+        if self.on:
+            return self.context is None or self.context.has_role('member')
         lost_write = message_revisions.rollback_guard(self.conn)
         try:
             return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
@@ -41,8 +43,6 @@ class Projection:
         values = {key: content.pop(key, None) for key in FIELDS}
         for key in PRIVATE:
             content.pop(key, None)
-        if not (is_bot_session_id(sid) or is_partner_topic(sid)):
-            return {}
         if kind == 'output':
             # Row identity survives switch and role changes; only the display
             # coordinates belong in FIELDS, which streams may strip at delivery.
@@ -59,7 +59,7 @@ class Projection:
 
 
 def seen_candidates(context, sid, items):
-    if not isinstance(items, list) or not 0 < len(items) <= 20 or not (is_bot_session_id(sid) or is_partner_topic(sid)):
+    if not isinstance(items, list) or not 0 < len(items) <= 20:
         return []
     if not manages(context):
         return []
@@ -73,7 +73,7 @@ def mark_seen(conn, sid, items):
     from storage import context_visibility
 
     with message_revisions.optional(conn):
-        if not message_revisions.enabled(conn) or not message_revisions.revision_author(conn, sid):
+        if not message_revisions.enabled(conn) or not message_revisions.author_session(conn, sid):
             return
         with context_visibility.scope(conn, sid) as mask:
             visible = ' AND visible_message(session_id,id,context_seq)' if mask else ''

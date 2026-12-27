@@ -23,16 +23,22 @@ function RecordedSummary({ record }: { record: RecordedError }) {
   </>;
 }
 
-/** Inline mark on the hop the recorded turn failed on; opens the full record. */
-export function RecordedTurnBadge({ record, onOpen }: { record: RecordedError; onOpen: () => void }) {
+/** Inline mark on the hop the recorded turn failed on; opens the full record (or renders inert in a drag overlay). */
+export function RecordedTurnBadge({ record, onOpen }: { record: RecordedError; onOpen?: () => void }) {
   const { t } = useTranslation();
   const reason = useReason(record);
+  const content = (
+    <>
+      <AlertTriangle aria-hidden="true" />
+      {(record.terminal_error.reason !== 'backend_error'
+        ? record.terminal_error.http_status ?? record.terminal_error.upstream_error_code : null) ?? t('settings.models.routing.errorShort')}
+    </>
+  );
+  if (!onOpen) {
+    return <span aria-hidden="true" className="model-hub-recorded-turn-badge flex shrink-0 items-center font-mono">{content}</span>;
+  }
   const label = `${t('settings.models.routing.latestRecorded')} · ${reason}`;
-  return <button type="button" className="model-hub-recorded-turn-badge flex shrink-0 items-center font-mono" aria-label={label} title={label} onClick={onOpen}>
-    <AlertTriangle aria-hidden="true" />
-    {(record.terminal_error.reason !== 'backend_error'
-      ? record.terminal_error.http_status ?? record.terminal_error.upstream_error_code : null) ?? t('settings.models.routing.errorShort')}
-  </button>;
+  return <button type="button" className="model-hub-recorded-turn-badge flex shrink-0 items-center font-mono" aria-label={label} title={label} onClick={onOpen}>{content}</button>;
 }
 
 export function RecordedTurnDetails({ record, open, onOpenChange }: { record: RecordedError | null; open: boolean; onOpenChange: (open: boolean) => void }) {
