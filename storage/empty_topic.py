@@ -11,6 +11,7 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import reserve_write_lock
+from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import (
     agent_events,
     agent_messages,
@@ -30,6 +31,9 @@ from storage.models import (
 
 OPENED_EMPTY_BY_KEY = "opened_empty_by"
 OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
+_NON_TERMINAL_DELIVERY_STATES = tuple(
+    state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
+)
 
 
 def creator_key(context: Any) -> str:
@@ -132,6 +136,7 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
     row = conn.execute(
         select(
             agent_sessions.c.status,
+            agent_sessions.c.visibility,
             agent_sessions.c.title,
             agent_sessions.c.pinned,
             agent_sessions.c.composer_draft_text,
@@ -163,20 +168,39 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
         if conn.scalar(select(1).select_from(table).where(table.c.session_id == session_id).limit(1)) is not None:
             return False
 
-    # Partner topic deliveries are keyed by room_id in addition to session_id.
-    delivery_match = or_(
-        message_deliveries.c.session_id == session_id,
-        message_deliveries.c.room_id == session_id,
-    )
-    if conn.scalar(select(1).select_from(message_deliveries).where(delivery_match).limit(1)) is not None:
+    # Check deliveries strictly via indexed lookups (never scan message_deliveries under the write lock):
+    # 1. Ordinary chats key deliveries directly by session_id (ix_message_deliveries_session_state).
+    if conn.scalar(
+        select(1).select_from(message_deliveries).where(message_deliveries.c.session_id == session_id).limit(1)
+    ) is not None:
         return False
+    # 2. Partner topics route deliveries through the partner's Bot Session with room_id=topic; insertion
+    #    already clears opened_empty_by via mark_non_empty(), and checking live non-terminal states on
+    #    the partner's Bot Session stays bounded by ix_message_deliveries_session_state(session_id, state).
+    if row.visibility == "topic":
+        from storage import rooms
 
-    # Protect deferred Agent mailbox messages (--when later) referencing this session.
-    mail_match = or_(
-        agent_messages.c.sender_session_id == session_id,
-        agent_messages.c.receiver_session_id == session_id,
-    )
-    if conn.scalar(select(1).select_from(agent_messages).where(mail_match).limit(1)) is not None:
+        partner_sid = rooms.person_of(conn, session_id, gone=True)
+        if partner_sid and conn.scalar(
+            select(1)
+            .select_from(message_deliveries)
+            .where(
+                message_deliveries.c.session_id == partner_sid,
+                message_deliveries.c.state.in_(_NON_TERMINAL_DELIVERY_STATES),
+                message_deliveries.c.room_id == session_id,
+            )
+            .limit(1)
+        ) is not None:
+            return False
+
+    # Protect deferred Agent mailbox messages (--when later) via two indexed lookups (ix_agent_messages_out / _in).
+    if conn.scalar(
+        select(1).select_from(agent_messages).where(agent_messages.c.sender_session_id == session_id).limit(1)
+    ) is not None:
+        return False
+    if conn.scalar(
+        select(1).select_from(agent_messages).where(agent_messages.c.receiver_session_id == session_id).limit(1)
+    ) is not None:
         return False
 
     if _has_restore_points(conn, session_id) or _has_draft_quote(conn, session_id, row.composer_draft_updated_at):

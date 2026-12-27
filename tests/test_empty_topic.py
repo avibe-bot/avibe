@@ -417,3 +417,37 @@ def test_exclude_session_ids_prevents_reusing_browser_drafted_empty_topic(manage
     )
     assert third.status_code == 201
     assert third.get_json()["id"] == sid_fresh
+
+
+def test_is_strictly_empty_uses_indexed_searches_never_table_scans(management_http, tmp_path):
+    """Codex P1: every lookup inside is_strictly_empty (including partner topic deliveries) must use an index."""
+    from sqlalchemy import event
+
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    top_sid = owner(
+        "POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}
+    ).get_json()["id"]
+
+    engine = get_cached_sqlite_engine()
+    captured: list[tuple[str, object]] = []
+
+    def _capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            captured.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        with engine.connect() as conn:
+            assert empty_topic.is_strictly_empty(conn, top_sid) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert len(captured) >= 10
+    with engine.connect() as conn:
+        for statement, parameters in captured:
+            if "sqlite_master" in statement or "sqlite_schema" in statement:
+                continue
+            plan_rows = conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters).fetchall()
+            plan_text = "\n".join(str(r[-1]) for r in plan_rows)
+            assert "SCAN " not in plan_text, f"Unindexed table scan in is_strictly_empty:\nSQL: {statement}\nPLAN:\n{plan_text}"
