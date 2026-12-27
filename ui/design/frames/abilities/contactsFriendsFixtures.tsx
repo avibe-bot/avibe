@@ -1,7 +1,6 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
 import { DESIGN_NOW } from '../../shell/clock';
-import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
 import { useFriends } from '@/components/workbench/letters/useFriends';
@@ -439,16 +438,8 @@ export function FriendsRequestsScene() {
   );
 }
 
-export function FriendCardScene({ variant, menu = false }: { variant: 'outside' | 'own' | 'stopped'; menu?: boolean }) {
+export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'stopped' }) {
   const { t, i18n } = useTranslation();
-  // The frame of the open menu presses the card's own ⋯ once, so what it shows is the shipped menu.
-  const root = useRef<HTMLDivElement | null>(null);
-  const pressed = useRef(false);
-  useEffect(() => {
-    if (!menu || pressed.current) return;
-    pressed.current = true;
-    root.current?.querySelector<HTMLButtonElement>('[data-friend-menu]')?.click();
-  }, [menu]);
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
   const friends = buildFriends(en);
@@ -457,7 +448,7 @@ export function FriendCardScene({ variant, menu = false }: { variant: 'outside' 
   const resolveBotName = (h: string) =>
     bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   return (
-    <div ref={root} className="px-4 py-3">
+    <div className="px-4 py-3">
       <FriendCardView
         friend={friend}
         now={NOW}

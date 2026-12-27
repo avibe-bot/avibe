@@ -39,7 +39,7 @@ const friend = {
   added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: '2026-12-26T01:00:00Z',
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
-const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, more: 0 };
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, more: 0, blocked: [] as object[] };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 function serve(path: string): Response {
@@ -49,7 +49,7 @@ function serve(path: string): Response {
     state.asked.push(query);
     return state.pages[query] ? answer(state.pages[query]) : answer({ letters: [], next: null });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: [] });
+  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: state.blocked });
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/friends/read') {
     const id = get.get('at') ?? 'newest';
@@ -113,7 +113,7 @@ function open(entry: string) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { pages: {}, asked: [], strangers: true, more: 0 });
+  Object.assign(state, { pages: {}, asked: [], strangers: true, more: 0, blocked: [] });
   desktop.is = false;
   apiFetchMock.mockImplementation(async (path) => serve(path));
   await i18n.changeLanguage('zh');
@@ -331,6 +331,16 @@ describe('「邮件」 in 通讯录', () => {
     open('/contacts?view=mail&tab=junk&like=j');
     fireEvent.click(await screen.findByRole('button', { name: '清除筛选' }));
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
+  });
+
+  it('leads from a junk letter to the card of its Avibe, whichever partner there wrote it', async () => {
+    state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
+    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } })], next: null };
+    open('/contacts?view=mail&tab=junk');
+    fireEvent.click(await letterRow('j'));
+    await screen.findByText('whole text of j');
+    fireEvent.click(screen.getByRole('button', { name: 'li@acme' }));
+    await waitFor(() => expect(where()).toContain('b1'));
   });
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
