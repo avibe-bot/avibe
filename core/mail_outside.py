@@ -151,7 +151,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     for item in head["missing"]:
         if not isinstance(item, dict) or item.keys() != {"name", "size"}:
             raise ValueError
-        missing.append((_line(item["name"], 100), None if item["size"] is None else _count(item["size"], 2**53)))
+        missing.append((_line(item["name"], 100) or "file", None if item["size"] is None else _count(item["size"], 2**53)))
     later = _later(head["later"], head["place"], head["left_at"], files) if "later" in head else ()
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
@@ -173,7 +173,7 @@ def _later(items: object, place: object, left_at: object, files: list[File]) -> 
             raise ValueError
         if len(item["pieces"]) != -(-_count(item["size"], LARGE) // PIECE) or not item["size"]:
             raise ValueError
-        later.append(dict(name=_line(item["name"], 100), type=item["type"], size=item["size"], sha256=item["sha256"], pieces=item["pieces"]))
+        later.append(dict(name=_line(item["name"], 100) or "file", type=item["type"], size=item["size"], sha256=item["sha256"], pieces=item["pieces"]))
     pieces = [i for item in later for i in item["pieces"]]
     if len(pieces) != len(set(pieces)) or sum(item["size"] for item in later) > LARGE:
         raise ValueError

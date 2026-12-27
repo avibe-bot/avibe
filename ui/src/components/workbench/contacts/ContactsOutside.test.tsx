@@ -183,6 +183,26 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.queryAllByRole('button', { name: '预览' })).toHaveLength(1 - drawn);
   });
 
+  it('lets a slow reading of a letter finish while a larger file is on its way', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const id = letter('wang@harbor.example', 'outside', { proof: 'domain', known: false }, { later: [{ n: 0, name: '大图.jpg', size: 4_000_000, state: 'coming' }] });
+    open(`/contacts?stranger=${id}`);
+    await screen.findByText('正在取…');
+    let reads = 0;
+    let arrived!: () => void;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (!path.startsWith('/api/mail/strangers/stranger')) return serve(path, init);
+      reads += 1;
+      await new Promise<void>((resolve) => { arrived = resolve; });
+      return answer({ ...state.letters[id], later: [], files: [{ name: '大图.jpg', size: 4_000_000 }] });
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads).toBe(1);
+    arrived();
+    await vi.waitFor(() => expect(screen.queryByText('正在取…')).toBeNull());
+    vi.useRealTimers();
+  });
+
   it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {
     letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }] });
     const view = open('/contacts?stranger=st_unknown@unknown.invalid');

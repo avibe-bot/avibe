@@ -1,7 +1,7 @@
 // One letter between a friend and a partner, for the owner, read only: opened by a tap on
 // 「3 封信」 on either card, the newest first, then the older ones one by one.
 // Same paper as a quiet letter; the partner's own read state never changes.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
@@ -56,8 +56,11 @@ export function ExchangedLetterView({
   const [problem, setProblem] = useState<'gone' | 'failed' | null>(null);
   const [attempt, setAttempt] = useState(0);
 
+  // One reading at a time: whoever looks again and again must not cut off the one under way.
+  const reading = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
+    reading.current = true;
     defaultFriendsClient.readLetter({ id: friendId, bot, at }, controller.signal).then(
       (next) => {
         if (controller.signal.aborted) return;
@@ -68,11 +71,17 @@ export function ExchangedLetterView({
         if (controller.signal.aborted) return;
         setProblem(err instanceof FriendsApiError && err.refusal.error === 'changed' ? 'gone' : 'failed');
       },
-    );
+    ).finally(() => {
+      if (!controller.signal.aborted) reading.current = false;
+    });
     return () => controller.abort();
   }, [friendId, bot, at, attempt]);
 
-  const readAgain = useCallback(() => setAttempt((n) => n + 1), []);
+  const readAgain = useCallback(() => {
+    if (reading.current) return;
+    reading.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
   const backButton = onBack ? (
     <button
       type="button"

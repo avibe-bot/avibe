@@ -89,7 +89,13 @@ export function QuietLetterView({
       : { id: letterId, letter: null, status: 'loading' },
   );
   const [reloadNonce, setReloadNonce] = useState(0);
-  const readAgain = useCallback(() => setReloadNonce((n) => n + 1), []);
+  // One reading at a time: whoever looks again and again must not cut off the one under way.
+  const reading = useRef(false);
+  const readAgain = useCallback(() => {
+    if (reading.current) return;
+    reading.current = true;
+    setReloadNonce((n) => n + 1);
+  }, []);
   const [blocking, setBlocking] = useState(false);
   const blockingRef = useRef(false);
   const [handingOverId, setHandingOverId] = useState<string | null>(null);
@@ -127,6 +133,7 @@ export function QuietLetterView({
 
     const seq = ++reqSeqRef.current;
     const controller = new AbortController();
+    reading.current = true;
     queueMicrotask(() => {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       // Preserve an already-loaded letter for this same id during a retry ("a failed retry forgets nothing").
@@ -163,6 +170,9 @@ export function QuietLetterView({
               ? prev
               : { id: letterId, letter: null, status: 'failed' },
           );
+        })
+        .finally(() => {
+          if (seq === reqSeqRef.current) reading.current = false;
         });
     });
 

@@ -237,7 +237,7 @@ class LargeFiles:
             places.append(mail_files.join(uid, item["name"], path))
             facts["later"]["files"] = left
             # Not counted against the box: somebody wanted it, and it goes with its letter. Else it would push other letters out.
-            facts["files"].append(dict(name=item["name"] or "file", type=item["type"], size=item["size"], path=str(places[0])))
+            facts["files"].append(dict(name=item["name"], type=item["type"], size=item["size"], path=str(places[0])))
 
         try:
             self._write(uid, keep)

@@ -446,6 +446,12 @@ def test_a_letter_that_promises_nonsense_is_dropped(change, monkeypatch):
             parse_outside(_change(LETTERS["plain"], **{k: v for k, v in good.items() if k != field}))
 
 
+def test_a_file_without_a_name_that_can_be_shown_has_one(monkeypatch):
+    monkeypatch.setattr(mail_outside, "PIECE", 1000)
+    nameless = parse_outside(_change(LETTERS["plain"], later=[GOOD | dict(name="\u202e")], place=PLACE, left_at=AT, missing=[dict(name="\u200b", size=1)]))
+    assert nameless.later[0]["name"] == nameless.missing[0][0] == "file"
+
+
 def test_all_large_files_together_have_one_bound():
     def item(size):
         return dict(GOOD, size=size, pieces=[uid() for _ in range(-(-size // mail_outside.PIECE))])
