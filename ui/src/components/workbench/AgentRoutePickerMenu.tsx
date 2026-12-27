@@ -1048,7 +1048,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           <Loader2 className="size-3 animate-spin" />
           {t('common.loading')}
         </div>
-      ) : backendModelsFailed && !backendModelsLoaded ? (
+      ) : backendModelsFailed && models.length === 0 ? (
         <>
           <div role="alert" className="flex flex-col gap-1.5 px-2 py-2.5 text-[11px] text-destructive-ink">
             <span>{t('waits.loadErrorInitial')}</span>
@@ -1066,8 +1066,6 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         </>
       ) : models.length === 0 && !showStaleSelectedModel ? (
         <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModels')}</div>
-      ) : filteredModels.length === 0 && !showStaleSelectedModel ? (
-        <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModelMatch')}</div>
       ) : (
         <>
           {backendModelsFailed && (
@@ -1085,8 +1083,14 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
               </button>
             </div>
           )}
-          {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
-          {filteredModels.map((model) => renderRow(model, false))}
+          {filteredModels.length === 0 && !showStaleSelectedModel ? (
+            <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModelMatch')}</div>
+          ) : (
+            <>
+              {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
+              {filteredModels.map((model) => renderRow(model, false))}
+            </>
+          )}
         </>
       )}
       {showNewModelsHint && (

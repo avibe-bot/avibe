@@ -6,13 +6,11 @@ import { workbenchFixtures } from '../workbench/fixtures';
 
 const fixtures = workbenchFixtures();
 const readFailedFixtures = workbenchFixtures({
-  api: {
-    '/api/projects': () =>
-      new Response(JSON.stringify({ detail: 'projects unavailable' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-  },
+  '/api/projects': () =>
+    new Response(JSON.stringify({ detail: 'projects unavailable' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    }),
 });
 const dialog = (kind: 'task' | 'watch') => () => <CreateViaChatDialog kind={kind} onClose={() => {}} />;
 

@@ -269,4 +269,48 @@ describe('AgentRoutePickerMenu model catalog load-error states', () => {
     expect(screen.queryByText('chat.picker.noModels')).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
   });
+
+  it('shows Retry alert instead of noModels when a refresh fails after a previously empty catalog', async () => {
+    const user = userEvent.setup();
+    let hubCall = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path.includes('/api/models/agents/vibey/models')) {
+        hubCall += 1;
+        if (hubCall === 1) {
+          return jsonResponse({
+            ok: true,
+            agent: {
+              backend: 'vibey',
+              mode: 'hub',
+              cli_present: false,
+              catalog_models: [],
+            },
+          });
+        }
+        return jsonResponse({ detail: 'refresh-failed' }, 500);
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    render(
+      <MemoryRouter>
+        <AgentRoutePickerMenu
+          initialOpen
+          value={{ agent_name: 'vibey', agent_backend: 'vibey' }}
+          agents={[VIBEY_AGENT]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('chat.picker.noModels')).toBeTruthy();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByText('chat.picker.noModels')).toBeNull());
+
+    await user.click(screen.getByRole('button', { name: /Vibey/i }));
+    expect(await screen.findByText('waits.loadErrorInitial')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'common.retry' })).toBeTruthy();
+    expect(screen.queryByText('chat.picker.noModels')).toBeNull();
+  });
 });
