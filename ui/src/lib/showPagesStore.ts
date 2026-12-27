@@ -1,4 +1,5 @@
 import type { ApiContextType } from '../context/ApiContext';
+import { isAuthorizationRefusal } from './apiClient/authRefusal';
 import { isPartnerTopicId } from './partnerTopicId';
 
 export type Visibility = 'private' | 'limited' | 'public' | 'offline';
@@ -37,6 +38,7 @@ export interface ShowPagesInventorySnapshot {
   pages: ShowPage[];
   loading: boolean;
   loaded: boolean;
+  error: boolean;
 }
 
 export type ShowPagesInventoryApi = Pick<
@@ -70,6 +72,7 @@ export class ShowPagesInventoryStore {
     pages: [],
     loading: false,
     loaded: false,
+    error: false,
   };
   private readonly listeners = new Set<Listener>();
   private activeConsumers = 0;
@@ -153,7 +156,7 @@ export class ShowPagesInventoryStore {
 
   reload = (): Promise<void> => {
     if (this.inFlight) return this.inFlight;
-    this.updateSnapshot({ loading: true });
+    this.updateSnapshot({ loading: true, error: false });
     this.inFlight = this.fetchCurrentRevision();
     return this.inFlight;
   };
@@ -198,7 +201,7 @@ export class ShowPagesInventoryStore {
   // fails. Stronger than revalidating, which depended on a fetch succeeding.
   private discardAuthorizedPages(): void {
     this.revision += 1;
-    this.updateSnapshot({ pages: [], loaded: false });
+    this.updateSnapshot({ pages: [], loaded: false, error: false });
     this.syncEventSubscription();
   }
 
@@ -207,7 +210,8 @@ export class ShowPagesInventoryStore {
     if (
       next.pages === this.snapshot.pages &&
       next.loading === this.snapshot.loading &&
-      next.loaded === this.snapshot.loaded
+      next.loaded === this.snapshot.loaded &&
+      next.error === this.snapshot.error
     ) {
       return;
     }
@@ -229,15 +233,23 @@ export class ShowPagesInventoryStore {
           // repeated, a disposal wants it abandoned.
           if (this.retired) return;
           if (revision !== this.revision) continue;
+          if (!Array.isArray(res?.pages)) {
+            throw new Error('Invalid show pages response');
+          }
           this.updateSnapshot({
-            pages: Array.isArray(res.pages) ? (res.pages as ShowPage[]) : [],
+            pages: res.pages as ShowPage[],
             loaded: true,
+            error: false,
           });
           return;
-        } catch {
+        } catch (err) {
           if (this.retired) return;
           if (revision !== this.revision) continue;
-          this.updateSnapshot({ loaded: true });
+          if (isAuthorizationRefusal(err)) {
+            this.updateSnapshot({ pages: [], loaded: false, error: true });
+          } else {
+            this.updateSnapshot({ error: true });
+          }
           return;
         }
       }

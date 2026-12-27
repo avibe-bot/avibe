@@ -4,13 +4,17 @@ import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../../context/ApiContext';
 import zh from '../../i18n/zh.json';
 import type { MessageVersion, MessageVersions } from '../../lib/apiClient/types/sessions';
 import { RewrittenMark } from './RewrittenParts';
 
 const getMessageVersions = vi.fn<(sessionId: string, messageId: string) => Promise<MessageVersions>>();
 const api = { getMessageVersions };
-vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
+vi.mock('../../context/ApiContext', async (original) => ({
+  ...(await original<typeof import('../../context/ApiContext')>()),
+  useApi: () => api,
+}));
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } }, interpolation: { escapeValue: false } });
@@ -148,6 +152,22 @@ describe('the earlier versions of a rewritten message', () => {
     await act(async () => view.rerender(mark(4)));
     expect(title()).toContain('第 3 版，共 3 版');
     expect(screen.queryByRole('button', { name: '加载失败，点击重试' })).toBeNull();
+  });
+
+  it('drops loaded versions on 401 or 403 refusal and lets the user retry', async () => {
+    getMessageVersions.mockResolvedValueOnce(answer([version(1), version(2), version(3)]));
+    const view = await open();
+    expect(title()).toContain('第 3 版，共 3 版');
+
+    getMessageVersions.mockRejectedValueOnce(new ApiError('forbidden', 403, 'forbidden'));
+    await act(async () => view.rerender(mark(4)));
+    const again = await screen.findByRole('button', { name: '加载失败，点击重试' });
+    expect(screen.queryByRole('slider')).toBeNull();
+
+    getMessageVersions.mockResolvedValueOnce(answer([version(1), version(2), version(3), version(4)]));
+    fireEvent.click(again);
+    await screen.findByRole('slider');
+    expect(title()).toContain('第 4 版，共 4 版');
   });
 
   it('takes a sideways finger as the version beside this one, and leaves every other gesture alone', async () => {

@@ -313,7 +313,7 @@ describe('HarnessPage scale & render isolation', () => {
       </MemoryRouter>,
     );
     await settle();
-    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+    expect(screen.getByText('waits.loadErrorInitial')).toBeTruthy();
 
     let resolveRecovery!: (value: unknown) => void;
     const recoveryResult = new Promise((resolve) => {
@@ -329,7 +329,7 @@ describe('HarnessPage scale & render isolation', () => {
     });
 
     // While the silent refresh is still in flight, the error banner remains visible.
-    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+    expect(screen.getByText('waits.loadErrorInitial')).toBeTruthy();
 
     const counts = {
       tasks: { total: 2, running: 0, waiting: 2, paused: 0, finished: 0 },
@@ -341,7 +341,7 @@ describe('HarnessPage scale & render isolation', () => {
       await recoveryResult;
     });
 
-    expect(screen.queryByText('Bootstrap temporarily unavailable')).toBeNull();
+    expect(screen.queryByText('waits.loadErrorInitial')).toBeNull();
     expect(screen.getByText('Run message 0')).toBeTruthy();
   });
 

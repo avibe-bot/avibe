@@ -72,16 +72,16 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
             <button
               type="button"
               onClick={onOpenAddress}
-              className="min-w-0 break-all text-left font-mono text-base font-semibold text-foreground underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-w-0 break-all text-left font-mono text-base font-semibold text-foreground md:text-sm underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {address}
             </button>
           ) : (
-            <span className="min-w-0 break-all font-mono text-base font-semibold text-foreground">{address}</span>
+            <span className="min-w-0 break-all font-mono text-base font-semibold text-foreground md:text-sm">{address}</span>
           )}
           {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
         </div>
-        <span className="text-sm text-muted">{t('contacts.mailFriends.quiet.letter.writtenTo', { partner: to })}</span>
+        <span className="text-sm text-muted md:text-xs">{t('contacts.mailFriends.quiet.letter.writtenTo', { partner: to })}</span>
       </div>
 
       <p

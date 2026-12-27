@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useApi, type VaultRequest } from './ApiContext';
+import { ApiError, useApi, type VaultRequest } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
 import { isReviewableVaultRequest } from '../lib/vaultPendingRequests';
 
@@ -44,10 +44,17 @@ export function usePendingVaultRequestsSource(): PendingVaultRequests {
   // Reads the list; the answer lands only if no newer read started meanwhile.
   const read = useCallback(() => {
     const mine = (seq.current += 1);
-    return api.getVaultRequests({ status: 'pending' }, { handleError: false }).then(
-      (res) => mine === seq.current ? (res.requests ?? []).filter(isReviewableVaultRequest) : null,
-      // A failed read is not an empty list: keep the last one.
-      () => null,
+    return api.getVaultRequests({ status: 'pending' }, { quiet: true }).then(
+      (res) => {
+        if (mine !== seq.current || !Array.isArray(res?.requests)) return null;
+        return res.requests.filter(isReviewableVaultRequest);
+      },
+      // A refusal (401/403) drops rows this reader may no longer see; any other failure keeps the last list.
+      (err) => {
+        if (mine !== seq.current) return null;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return [];
+        return null;
+      },
     );
   }, [api]);
   const load = useCallback(() => {

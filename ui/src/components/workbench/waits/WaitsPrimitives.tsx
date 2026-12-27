@@ -17,7 +17,7 @@ export function WaitGroupCard({
   return (
     <div
       className={cn(
-        'divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0',
+        'card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0',
         className,
       )}
     >
@@ -120,7 +120,8 @@ export function WaitRowItem({
       data-wait-row={row.key}
       className={cn(
         'flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
-        !actions && (selected ? 'session-row-selected' : 'hover:bg-foreground/[0.03]'),
+        actions && 'rounded-[inherit]',
+        !actions && (selected ? 'card-row-selected' : 'hover:bg-foreground/[0.03]'),
       )}
     >
       <Icon aria-label={kindLabel} className="size-5 shrink-0 text-muted" />
@@ -146,7 +147,7 @@ export function WaitRowItem({
   );
   if (!actions) return item;
   return (
-    <div className={cn('group/row flex items-center transition-colors md:pr-3.5', selected ? 'session-row-selected' : 'hover:bg-foreground/[0.03]')}>
+    <div className={cn('group/row flex items-center transition-colors md:pr-3.5', selected ? 'card-row-selected' : 'hover:bg-foreground/[0.03]')}>
       {item}
       {actions}
     </div>

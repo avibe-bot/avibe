@@ -25,6 +25,7 @@ import {
 } from '../../context/ApiContext';
 import { createBotsAgentsApi } from './domains/botsAgentsApi';
 import { createHarnessApi } from './domains/harnessApi';
+import { createInitialBotsAgentsApi, createInitialVaultApi } from './domains/initialCoreApi';
 import { createModelsApi } from './domains/modelsApi';
 import { createProjectsApi } from './domains/projectsApi';
 import { createSessionsApi } from './domains/sessionsApi';
@@ -180,6 +181,69 @@ describe('createApiTransport', () => {
     apiFetch.mockResolvedValue(jsonResponse(refused, 400));
     await expect(vault.listVaultSecrets()).rejects.toBeInstanceOf(ApiError);
     expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects quiet reads of pending requests, inbox, message versions, and chat find on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const initialVault = createInitialVaultApi(transport);
+    const sessions = createSessionsApi({ transport, emitLocalSessionActivity: () => {} }).api;
+    const refused = { ok: false, error: 'bad request' };
+
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getVaultRequests({ status: 'pending' }, { quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getPendingDeviceRequests({ quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.listInbox({ platform: 'avibe', limit: 1, cache: false, quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.getMessageVersions('ses_1', 'm1')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.findSessionMessages('ses_1', 'hello')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('rejects quiet reads of pages, MCP servers, Show Pages, and skills registry search on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const botsAgents = createBotsAgentsApi(transport);
+    const initialBotsAgents = createInitialBotsAgentsApi(transport);
+    const harness = createHarnessApi(transport);
+    const projects = createProjectsApi(transport);
+    const showPages = createShowPagesApi(transport);
+    const refused = { ok: false, error: 'bad request' };
+
+    const calls = [
+      () => botsAgents.listMcpServers(null),
+      () => botsAgents.listMcpServers('proj_a'),
+      () => botsAgents.findSkills('git'),
+      () => botsAgents.listSkills({ scope: 'global', quiet: true }),
+      () => initialBotsAgents.listVibeAgents({ includeDisabled: true, cache: false, quiet: true }),
+      () => harness.getHarnessBootstrap({ tab: 'runs', quiet: true }),
+      () => harness.getHarnessRun('run_1', { quiet: true }),
+      () => projects.listProjects(false, { quiet: true }),
+      () => showPages.getShowPages(),
+    ];
+    for (const call of calls) {
+      apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+      await expect(call()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    }
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {

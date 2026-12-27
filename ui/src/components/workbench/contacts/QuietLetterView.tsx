@@ -17,7 +17,7 @@ import { withApiDeadline } from '@/lib/apiFetch';
 import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, PartnerCardBodySkeleton } from './contactsPrimitives';
 import {
   daysUntilExpiry,
   formatFriendsRefusal,
@@ -394,13 +394,14 @@ export function QuietLetterView({
               <Button
                 type="button"
                 variant="secondary"
+                className={CARD_BUTTON}
                 disabled={!onAddPerson || blocking}
                 onClick={() => void decide('add', onAddPerson && (() => onAddPerson(letter.address)))}
               >
                 {t('contacts.mailFriends.strangers.addOutside')}
               </Button>
             ) : (
-              <Button type="button" variant="secondary" disabled={!onAddFriend} onClick={() => onAddFriend?.(letter.address)}>
+              <Button type="button" variant="secondary" className={CARD_BUTTON} disabled={!onAddFriend} onClick={() => onAddFriend?.(letter.address)}>
                 {t('contacts.mailFriends.strangers.add')}
               </Button>
             )}
@@ -408,6 +409,7 @@ export function QuietLetterView({
               <Button
                 type="button"
                 variant="secondary"
+                className={CARD_BUTTON}
                 disabled={!onBlockStranger || blocking}
                 onClick={() => void decide('block', onBlockStranger && (() => onBlockStranger(letter.id)))}
               >
@@ -443,7 +445,7 @@ export function QuietLetterView({
           <Button
             type="button"
             variant="secondary"
-            className="w-full"
+            className={cn('w-full', CARD_BUTTON)}
             disabled={isHandingOver || partnerRemoved || isLetterGone}
             onClick={() => void handleHandOver()}
           >

@@ -23,6 +23,8 @@ import {
   sanitizeDisplayText,
   sanitizeStrangerName,
 } from './friendsModel';
+import { CARD_BUTTON } from './contactsPrimitives';
+import { cn } from '@/lib/utils';
 
 export interface FriendRequestsViewProps {
   requests: readonly LetterIncomingRequest[];
@@ -183,7 +185,7 @@ export function FriendRequestsView({
       ) : null}
 
       <div className="flex flex-col gap-1">
-        <h2 className="text-xl font-bold leading-tight text-foreground">
+        <h2 className="text-xl font-bold leading-tight text-foreground md:text-base md:font-semibold">
           {t('contacts.mailFriends.requests.title')}
         </h2>
         {!loading && subtitle ? (
@@ -328,6 +330,7 @@ export function FriendRequestsView({
                   type="button"
                   variant="brand"
                   size="sm"
+                  className={CARD_BUTTON}
                   disabled={busy || cannotCheck}
                   onClick={() => void handleAgreeRequest(request.id)}
                 >
@@ -340,7 +343,7 @@ export function FriendRequestsView({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="ml-auto text-destructive-ink"
+                  className={cn(CARD_BUTTON, 'ml-auto text-destructive-ink')}
                   disabled={busy}
                   onClick={() => setConfirmBlockId(request.id)}
                 >
@@ -422,6 +425,7 @@ export function FriendRequestsView({
                   type="button"
                   variant="brand"
                   size="sm"
+                  className={CARD_BUTTON}
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'agree')}
                 >
@@ -431,6 +435,7 @@ export function FriendRequestsView({
                   type="button"
                   variant="secondary"
                   size="sm"
+                  className={CARD_BUTTON}
                   disabled={busy}
                   onClick={() => void handleProposalAction(proposal.id, 'decline')}
                 >

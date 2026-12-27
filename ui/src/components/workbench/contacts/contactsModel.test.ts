@@ -81,21 +81,25 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
     });
   });
 
-  it('prefixes age in front of own line when older than a day (book scene example)', () => {
+  it('shows the role once the own line is a day old, in the row and on the card', () => {
     const bot = makeBot({
       handle: 'main',
       builtin: true,
       line: '整理本周发布清单与回归记录',
       line_set_at: new Date(NOW - 5 * ONE_DAY_MS).toISOString(),
     });
-    expect(resolvePartnerRowLine(bot, tZh, NOW)).toEqual({
-      text: '5 天前 · 整理本周发布清单与回归记录',
-      tone: 'default',
-    });
-    expect(resolvePartnerRowLine(bot, tEn, NOW)).toEqual({
-      text: '5d ago · 整理本周发布清单与回归记录',
-      tone: 'default',
-    });
+    const role = resolvePartnerRowLine({ ...bot, line: null }, tZh, NOW);
+    expect(role?.text).toBeTruthy();
+    expect(resolvePartnerRowLine(bot, tZh, NOW)).toEqual(role);
+    const doing = (age: number) => {
+      const partner = { ...bot, line_set_at: new Date(NOW - age).toISOString() };
+      return [
+        resolvePartnerRowLine(partner, tZh, NOW)?.text,
+        resolvePartnerCardModel({ partner, card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: tZh, now: NOW })?.doing?.text,
+      ];
+    };
+    expect(doing(ONE_DAY_MS - 1)).toEqual([bot.line, bot.line]);
+    expect(doing(ONE_DAY_MS)).toEqual([role?.text, undefined]);
   });
 
   it('falls back to role when own line is missing or blank, and omits role (including mainRole) for viewers', () => {

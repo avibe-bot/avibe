@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { ArrowLeftRight, Bot as BotIcon, ChevronRight, FileText, Plus } from 'lucide-react';
+import { ArrowLeftRight, Bot as BotIcon, ChevronRight, Plus } from 'lucide-react';
 
 import { formatMoney } from '@/components/settings/models/balanceProjection';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
@@ -35,7 +35,7 @@ import {
 } from './intelligenceState';
 
 const GROUP_CLASS =
-  'divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
+  'card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 
 const ROW_BUTTON_CLASS =
   'relative flex w-full items-center gap-3 text-left transition hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-mint/60';
@@ -132,7 +132,7 @@ function PartnerRow({
       data-partner={partner.handle}
       aria-current={selected ? 'true' : undefined}
       onClick={() => onSelect?.(partner)}
-      className={clsx(ROW_BUTTON_CLASS, 'px-3.5 py-3', selected && 'session-row-selected')}
+      className={clsx(ROW_BUTTON_CLASS, 'px-3.5 py-3', selected && 'card-row-selected')}
     >
       <BotAvatar avatar={partner.avatar} name={partner.name} size={40} inList />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -642,8 +642,6 @@ export interface IntelligencePageViewProps {
   selectedHandle?: string | null;
   detail?: ReactNode;
   onAddPartner?: () => void;
-  /** The instructions every Agent and partner reads; absent for a reader who may not change them. */
-  onGlobalPrompts?: () => void;
   onSelectPartner?: (partner: IntelligencePartnerRow) => void;
   onOpenQuota?: (to: string, quota: IntelligenceQuotaRow) => void;
   onOpenBalance?: (to: string, balance: IntelligenceBalanceRow) => void;
@@ -674,7 +672,6 @@ export function IntelligencePageView({
   selectedHandle = null,
   detail,
   onAddPartner,
-  onGlobalPrompts,
   onSelectPartner,
   onOpenQuota,
   onOpenBalance,
@@ -708,21 +705,11 @@ export function IntelligencePageView({
       title={t('intelligence.title')}
       subtitle={stateText}
       actions={
-        onGlobalPrompts || canManageBots ? (
-          <>
-            {onGlobalPrompts ? (
-              <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
-                <FileText className="size-3.5" />
-                <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
-              </Button>
-            ) : null}
-            {canManageBots ? (
-              <Button variant="secondary" size="xs" onClick={onAddPartner}>
-                <Plus />
-                {t('intelligence.add')}
-              </Button>
-            ) : null}
-          </>
+        canManageBots ? (
+          <Button variant="secondary" size="xs" onClick={onAddPartner}>
+            <Plus />
+            {t('intelligence.add')}
+          </Button>
         ) : undefined
       }
     />
