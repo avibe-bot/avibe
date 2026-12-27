@@ -389,6 +389,9 @@ def list_sessions(
         query = query.where(agent_sessions.c.scope_id.in_(accessible_scope_ids))
     if scope_id is not None:
         query = query.where(agent_sessions.c.scope_id == scope_id)
+    from storage import empty_topic
+
+    query = query.where(empty_topic.sql_visible_to(context))
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
     if title_query:
@@ -520,6 +523,10 @@ def get_session(
         query = query.add_columns(message_revisions.setting_column())
     row = conn.execute(query).mappings().first()
     if row is None:
+        raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(row.get("metadata_json"), context):
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
     if bot and not context.can_manage_instance and not bot_conversation:
@@ -816,9 +823,10 @@ TOPIC_AGENT_NAME = "/"
 
 
 def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project_id: str | None,
-                         opened_from: dict | None, title_source: str | None = None) -> str:
+                         opened_from: dict | None, title_source: str | None = None,
+                         opened_empty_by: str | None = None) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
-    from storage import topic_list
+    from storage import empty_topic, topic_list
 
     reserve_write_lock(conn)
     topic_list.require_enabled(conn)
@@ -831,7 +839,8 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     sid = "top" + "".join(secrets.choice(TOPIC_ALPHABET) for _ in range(10))
     now = _utc_now_iso()
     metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
-                **({"title_source": title_source} if title_source else {})}
+                **({"title_source": title_source} if title_source else {}),
+                **({empty_topic.OPENED_EMPTY_BY_KEY: opened_empty_by} if opened_empty_by else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",
@@ -1887,6 +1896,10 @@ def update_session(
         if not isinstance(pinned, bool):
             raise ValueError("pinned must be a boolean")
         values["pinned"] = int(pinned)
+    from storage import empty_topic
+
+    if existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None) is not None:
+        values["metadata_json"] = _dumps_metadata(existing_metadata)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None
         target_scope = None

@@ -12857,6 +12857,10 @@ def sessions_create():
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    from storage import empty_topic
+
+    reuse_empty = bool(payload.get("reuse_empty"))
+    opened_empty = bool(payload.get("opened_empty") or reuse_empty)
     if 'partner' in payload and payload.get('project_id') is not None and not isinstance(payload['project_id'], str):
         return jsonify({'code': 'invalid_project'}), 400
     project_id = (payload.get("project_id") or "").strip()
@@ -12866,14 +12870,25 @@ def sessions_create():
     if 'partner' in payload:
         from storage import topic_list
         from storage.topic_list import ListError
+        context = _request_authorization_context()
         try:
             with _projects_engine().begin() as conn:
-                session = topic_list.create(conn, _request_authorization_context(), payload['partner'], project_id or None)
+                session = topic_list.create(
+                    conn,
+                    context,
+                    payload['partner'],
+                    project_id or None,
+                    opened_empty=opened_empty,
+                    reuse_empty=reuse_empty,
+                )
         except ListError as exc:
             return jsonify({'code': exc.code}), exc.status
         except LookupError as exc:
             return jsonify({'code': str(exc)}), 409
-        broker.publish('session.activity', {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'created'})
+        activity = {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'created'}
+        if opened_empty and empty_topic.opened_empty_by(session.get('metadata')) is not None:
+            activity['only_user_key'] = empty_topic.creator_key(context)
+        broker.publish('session.activity', activity)
         return jsonify(session), 201
     root = "project_id" in payload and payload["project_id"] is None
     if not project_id and not root:
@@ -12887,7 +12902,11 @@ def sessions_create():
     # Vibe Agent — including default_agent_name — at dispatch time.
 
     scope_id = None if root else _project_to_scope_id(project_id)
-    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    metadata = dict(payload.get("metadata")) if isinstance(payload.get("metadata"), dict) else {}
+    metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+    auth_context = getattr(g, "authorization_context", None)
+    if opened_empty:
+        metadata[empty_topic.OPENED_EMPTY_BY_KEY] = empty_topic.creator_key(auth_context)
     engine = _projects_engine()
     try:
         with engine.begin() as conn:
@@ -12927,22 +12946,46 @@ def sessions_create():
                         "root_chat_workdir_unavailable", t("error.rootChatWorkdirUnavailable", _request_ui_language()),
                         403 if isinstance(err, PermissionError) else 500,
                     )
-            session = workbench_sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                workdir_prepared=root,
-                agent_backend=agent_backend,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                agent_variant=payload.get("agent_variant"),
-                model=payload.get("model"),
-                reasoning_effort=payload.get("reasoning_effort"),
-                title=payload.get("title"),
-                workdir=workdir,
-                metadata=metadata,
-                speed=payload.get("speed"),
-                authorization_context=getattr(g, "authorization_context", None),
-            )
+            reused_id = None
+            if reuse_empty and not payload.get("title"):
+                from sqlalchemy import select
+                from storage import project_access_service as _pas
+                from storage.models import scopes
+
+                if not root:
+                    if conn.scalar(select(scopes.c.id).where(scopes.c.id == scope_id)) is None:
+                        raise workbench_sessions_service.ProjectNotFoundError(project_id)
+                    if not _pas.can_chat_project(conn, auth_context, project_id):
+                        raise workbench_sessions_service.ProjectAccessDeniedError
+                    if not _pas.is_active_project(conn, project_id):
+                        raise workbench_sessions_service.ProjectArchivedError(project_id)
+                reused_id = empty_topic.find_reusable(
+                    conn,
+                    auth_context,
+                    scope_id=scope_id,
+                    partner_agent_id=None,
+                )
+            if reused_id is not None:
+                session = workbench_sessions_service.get_session(
+                    conn, reused_id, authorization_context=auth_context,
+                )
+            else:
+                session = workbench_sessions_service.create_session(
+                    conn,
+                    scope_id=scope_id,
+                    workdir_prepared=root,
+                    agent_backend=agent_backend,
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    agent_variant=payload.get("agent_variant"),
+                    model=payload.get("model"),
+                    reasoning_effort=payload.get("reasoning_effort"),
+                    title=payload.get("title"),
+                    workdir=workdir,
+                    metadata=metadata,
+                    speed=payload.get("speed"),
+                    authorization_context=auth_context,
+                )
     except ConfiguredAssistantRefusal as err:
         return _assistant_refusal_response(err, starting=True)
     except workbench_sessions_service.ProjectNotFoundError as err:
@@ -12973,7 +13016,10 @@ def sessions_create():
         )
     except PermissionError as err:
         return jsonify({"error": str(err)}), 403
-    broker.publish("session.activity", {"session_id": session["id"], "scope_id": session["scope_id"], "event": "created"})
+    activity = {"session_id": session["id"], "scope_id": session["scope_id"], "event": "created"}
+    if opened_empty and empty_topic.opened_empty_by(session.get("metadata")) is not None:
+        activity["only_user_key"] = empty_topic.creator_key(auth_context)
+    broker.publish("session.activity", activity)
     return jsonify(session), 201
 
 
@@ -13842,8 +13888,14 @@ def _publish_session_update_activity(
     session_id: str,
     session: dict,
     previous_session: dict | None = None,
+    became_non_empty: bool = False,
 ) -> None:
     """Publish one canonical title/placement reconciliation sequence."""
+    if became_non_empty:
+        broker.publish(
+            "session.activity",
+            {"session_id": session_id, "scope_id": session.get("scope_id"), "event": "created"},
+        )
     broker.publish(
         "session.activity",
         {
@@ -14045,6 +14097,16 @@ async def sessions_update(session_id: str):
                 updatable["agent_name"] = identity["name"]
                 updatable["agent_backend"] = identity["backend"]
                 updatable.setdefault("agent_variant", identity["backend"])
+            from sqlalchemy import select
+            from storage import empty_topic
+            from storage.models import agent_sessions
+
+            was_empty = (
+                empty_topic.opened_empty_by(
+                    conn.scalar(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == session_id))
+                )
+                is not None
+            )
             previous_session = (
                 workbench_sessions_service.get_session(conn, session_id)
                 if {"visibility", "scope_id"}.intersection(updatable)
@@ -14057,10 +14119,11 @@ async def sessions_update(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
                 **updatable,
             )
-        return session, previous_session
+            became_non_empty = was_empty and empty_topic.opened_empty_by(session.get("metadata")) is None
+        return session, previous_session, became_non_empty
 
     try:
-        session, previous_session = await asyncio.to_thread(commit_update)
+        session, previous_session, became_non_empty = await asyncio.to_thread(commit_update)
     except topic_list.ListError as exc:
         return jsonify({"code": exc.code}), exc.status
     except LookupError as err:
@@ -14110,6 +14173,7 @@ async def sessions_update(session_id: str):
         session_id=session_id,
         session=session,
         previous_session=previous_session,
+        became_non_empty=became_non_empty,
     )
     return jsonify(session)
 
@@ -14355,6 +14419,28 @@ async def _partner_topic_archive(session_id: str):
     broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
                                         "event": "archived"})
     return jsonify(session)
+
+
+@app.route("/api/sessions/<session_id>/empty", methods=["DELETE"])
+async def sessions_discard_empty(session_id: str):
+    """Silently delete an untouched empty topic opened by the caller; any message or edit wins."""
+    from storage import empty_topic
+    from vibe.sse_broker import broker
+
+    context = getattr(g, "authorization_context", None)
+
+    def discard():
+        engine = _projects_engine()
+        with engine.begin() as conn:
+            return empty_topic.discard_if_empty(conn, context, session_id)
+
+    deleted, scope_id, owner_key = await asyncio.to_thread(discard)
+    if deleted:
+        activity = {"session_id": session_id, "scope_id": scope_id, "event": "deleted"}
+        if owner_key:
+            activity["only_user_key"] = owner_key
+        broker.publish("session.activity", activity)
+    return jsonify({"ok": True, "deleted": bool(deleted)})
 
 
 @app.route("/api/sessions/<session_id>", methods=["DELETE"])
@@ -15997,6 +16083,11 @@ async def sessions_messages_create(session_id: str):
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
             else:
+                from storage import empty_topic
+
+                if empty_topic.mark_non_empty(conn, session_id):
+                    switched["became_non_empty_scope_id"] = current_session.get("scope_id")
+                    switched["became_non_empty"] = True
                 if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
@@ -16074,6 +16165,16 @@ async def sessions_messages_create(session_id: str):
         _publish_restored(reopened)
     # A page knows only the shown id. The controller and the Delivery know the one it was taken under.
     taken = heard_id(session_id, str(message["id"]))
+    if switched.get("became_non_empty"):
+        from vibe.sse_broker import broker
+
+        try:
+            broker.publish(
+                "session.activity",
+                {"session_id": session_id, "scope_id": switched.get("became_non_empty_scope_id"), "event": "created"},
+            )
+        except Exception:
+            logger.warning("Could not publish newly populated Session", exc_info=True)
     if switched.get("session") is not None:
         from vibe.sse_broker import broker
 
@@ -16942,6 +17043,9 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     if event_type in {"bots.changed", "experiments.changed"}:
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
+    only_user_key = data.get("only_user_key") if isinstance(data, dict) else None
+    if isinstance(only_user_key, str) and only_user_key:
+        return only_user_key == _notification_user_key_for_context(context)
     session_id = data.get("session_id") if data is not None else None
     step = event_type in _BOT_MESSAGE_EVENTS and data is not None and data.get('type') in ('assistant', 'tool_call')
     if data and event_type in _BOT_MESSAGE_EVENTS and str(data.get('id') or '').startswith(TOPIC_INPUT) and not step:
@@ -17301,6 +17405,11 @@ def _workbench_payload_for_delivery(context, event_type, payload):
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
     projected = _workbench_event_payload_for_context(context, event_type, payload)
+    if projected and event_type == "session.activity":
+        raw_data = _workbench_event_data(projected)
+        if isinstance(raw_data, dict) and "only_user_key" in raw_data:
+            stripped = {k: v for k, v in raw_data.items() if k != "only_user_key"}
+            projected = json.dumps({**json.loads(projected), "data": stripped}, separators=(",", ":"))
     if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
             or not topic_list_setting.events_enabled(_projects_engine())):
         return projected

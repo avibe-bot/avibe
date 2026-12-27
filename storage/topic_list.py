@@ -11,7 +11,7 @@ from sqlalchemy import bindparam, case, func, literal_column, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import messages_service, project_access_service as access, projects_service, topic_list_setting, topic_summary
+from storage import empty_topic, messages_service, project_access_service as access, projects_service, topic_list_setting, topic_summary
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
@@ -34,7 +34,15 @@ def require_enabled(conn: Connection) -> None:
         raise ListError(409, "topic_list_disabled")
 
 
-def create(conn: Connection, context, handle: str, project_id: str | None) -> dict:
+def create(
+    conn: Connection,
+    context,
+    handle: str,
+    project_id: str | None,
+    *,
+    opened_empty: bool = False,
+    reuse_empty: bool = False,
+) -> dict:
     """An empty topic with a partner. The first words said in it name it."""
     from core.bots import bot_session_id, is_valid_handle
 
@@ -47,7 +55,23 @@ def create(conn: Connection, context, handle: str, project_id: str | None) -> di
     if not agent:
         known = partner and conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == partner))
         raise ListError(409, "bot_unavailable" if known else "unknown_bot")
-    sid = sessions.create_partner_topic(conn, agent_id=agent, title="", project_id=project_id, opened_from=None)
+    if project_id is not None and not access.is_active_project(conn, project_id):
+        raise LookupError("project_not_found")
+    scope_id = access.project_scope_id(project_id) if project_id is not None else None
+    if reuse_empty:
+        reused = empty_topic.find_reusable(
+            conn, context, scope_id=scope_id, partner_agent_id=agent, now_iso=sessions._utc_now_iso(),
+        )
+        if reused is not None:
+            return sessions.get_session(conn, reused, authorization_context=context)
+    sid = sessions.create_partner_topic(
+        conn,
+        agent_id=agent,
+        title="",
+        project_id=project_id,
+        opened_from=None,
+        opened_empty_by=empty_topic.creator_key(context) if (opened_empty or reuse_empty) else None,
+    )
     return sessions.get_session(conn, sid, authorization_context=context)
 
 
@@ -218,8 +242,8 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
 
 def _eligible(conn, context=None):
     c = agent_sessions.c
-    return (c.status == "active", access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
-            sessions._not_bot_session(conn))
+    return (c.status == "active", access.history_visibility(context), empty_topic.sql_visible_to(context),
+            c.id != WORKSPACE_NOTICE_SESSION_ID, sessions._not_bot_session(conn))
 
 
 def _places(context, project_ids):
@@ -290,7 +314,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     # Project read access to a live topic does not grant access to its archive.
     topics = access.can_read_partner_topic(conn, context)
     visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
-    filters = [c.status == "archived", visible, c.id != WORKSPACE_NOTICE_SESSION_ID,
+    filters = [c.status == "archived", visible, empty_topic.sql_visible_to(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
                sessions._not_bot_session(conn)]
     if context.can_manage_instance:
         filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
@@ -331,7 +355,7 @@ def _live_placement(context=None, *, include_archived=False):
     query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
+    ).where(access.history_visibility(context), empty_topic.sql_visible_to(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")
