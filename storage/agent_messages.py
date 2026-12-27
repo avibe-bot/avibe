@@ -23,12 +23,11 @@ def speech_stamp(conn: Connection, sender: str, number: int) -> None:
     from core.speech_route import TURN, live_shell
 
     if token == TURN:
-        from storage import message_deliveries, turn_speech
+        from storage import turn_speech
 
-        turn = message_deliveries.active_turn(conn, sender)
-        if turn and turn['backend'] != 'vibey' and turn_speech.marked(conn, turn['id']):
+        if turn := turn_speech.of_a_shell(conn, sender):
             conn.exec_driver_sql('UPDATE agent_messages SET sender_turn_id=? WHERE number=? AND sender_session_id=? AND room_message_id IS NULL',
-                                 (turn['id'], number, sender))
+                                 (turn, number, sender))
     elif binding := live_shell(token):
         from storage import message_deliveries, turn_speech
 

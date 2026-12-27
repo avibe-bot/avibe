@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from secrets import token_hex
+import time
 
 from core.agent_core.tools.base import CallInstance
 
@@ -13,6 +14,8 @@ ENV = 'AVIBE_SPEECH_CALL'
 TURN = 'turn'
 #: A word that is committed and still has to go out to its chat app (``carry``).
 OUTWARD = 'outward'
+#: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
+_START_CONFIRMED_WITHIN = 5.0
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -48,11 +51,9 @@ def live_shell(token):
 def _of_the_turn(conn, sid, key) -> CallInstance | None:
     """The Turn a command of another backend speaks in; asked again with the same key, the one it has spoken in."""
     from storage import turn_speech
-    from storage.message_deliveries import active_turn
 
-    turn = conn.exec_driver_sql('SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
-    if not turn and (live := active_turn(conn, sid)) and live['backend'] != 'vibey' and turn_speech.marked(conn, live['id']):
-        turn = live['id']
+    turn = (conn.exec_driver_sql('SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
+            or turn_speech.of_a_shell(conn, sid))
     return CallInstance(sid, turn, None, key) if turn else None
 
 
@@ -60,9 +61,19 @@ def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
     """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one."""
     if token != TURN:
         return token, _identity(token) if token else None
-    with engine.connect() as conn:
-        call = _of_the_turn(conn, sid, key) if sid and key else None
-    return (TURN, call) if call else (None, None)
+    if not (sid and key):
+        return None, None
+    from storage.message_deliveries import active_turn
+
+    until = time.monotonic() + _START_CONFIRMED_WITHIN
+    while True:
+        with engine.connect() as conn:
+            if call := _of_the_turn(conn, sid, key):
+                return TURN, call
+            turn = active_turn(conn, sid)
+        if not turn or turn['state'] == 'active' or time.monotonic() > until:
+            return None, None
+        time.sleep(0.1)  # Its first command can be quicker than the word that it has begun.
 
 
 def _identity(token: str) -> CallInstance | None:
