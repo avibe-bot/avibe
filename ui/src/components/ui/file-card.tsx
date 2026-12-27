@@ -115,8 +115,8 @@ export const FileCard: React.FC<{ href: string; children?: React.ReactNode }> = 
           <Icon className="size-5" />
         </span>
         <span className="flex min-w-0 flex-col">
-          <span className="truncate text-[13px] font-semibold text-foreground">{label ? children : title}</span>
-          {metaLine && <span className="font-mono text-[10px] text-muted">{metaLine}</span>}
+          <span data-not-words={label ? undefined : ''} className="truncate text-[13px] font-semibold text-foreground">{label ? children : title}</span>
+          {metaLine && <span data-not-words="" className="font-mono text-[10px] text-muted">{metaLine}</span>}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {previewable &&

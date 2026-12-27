@@ -92,10 +92,14 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
     entered, release = asyncio.Event(), asyncio.Event()
     child = await asyncio.create_subprocess_exec(
         sys.executable, '-I', '-S', '-c',
-        'import signal, sys, time\n'
+        'import os, select, signal, sys\n'
+        'r, w = os.pipe()\n'
+        'os.set_blocking(w, False)\n'
+        'signal.set_wakeup_fd(w, warn_on_full_buffer=False)\n'
         'if sys.argv[1] == "kill": signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
         'elif sys.argv[1] not in ("term", "crash"): signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
-        'print("ready", flush=True)\ntime.sleep(20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',
+        'print("ready", flush=True)\n'
+        'select.select([r], [], [], 20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',
         cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
     )
 

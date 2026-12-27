@@ -11,7 +11,7 @@ from sqlalchemy import select
 from storage import messages_service, projects_service, topic_list_setting, workbench_sessions_service as sessions
 from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 from storage.db import get_cached_sqlite_engine
-from storage.models import agent_sessions, scopes
+from storage.models import agent_sessions, messages, scopes
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_topic_list import _answer, _chat, _event
 from vibe.sse_broker import broker
@@ -26,7 +26,8 @@ def test_only_a_transition_is_announced_and_unread_returns(management_http, tmp_
         project = projects_service.create_project(conn, str(tmp_path))
         sid = _chat(conn, project, title='Preserved')
         original = sessions.get_session(conn, sid)
-        _answer(conn, sid, 'before')
+        answer = _answer(conn, sid, 'before')
+        answer_at = conn.scalar(select(messages.c.created_at).where(messages.c.id == answer))
         sessions.archive_session(conn, sid)
         other = _chat(conn, project)
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == other).values(session_anchor=sid))
@@ -48,7 +49,7 @@ def test_only_a_transition_is_announced_and_unread_returns(management_http, tmp_
     assert data['event'] == 'restored' and data['project_id'] == project['id']
     assert data['visibility'] == 'foreground' and data['session_id'] == sid
     if enabled:
-        assert _event(kind, data)['sorted_at'] == restored['last_active_at']
+        assert _event(kind, data)['sorted_at'] == answer_at
     with engine.begin() as conn:
         assert messages_service.unread_counts_by_session(conn, platform='avibe')[sid] == 1
         assert sessions.get_session(conn, other)['session_anchor'] == sid

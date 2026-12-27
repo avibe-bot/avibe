@@ -1768,6 +1768,7 @@ class MessageHandler(BaseHandler):
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),
             plans=tuple(spec.get("plan_lines") or ()),
+            ticked=tuple(spec.get("ticked_lines") or ()),
             quoted=spec.get("quoted_words"), quotes=spec.get("quotes"), place=spec.get("topic_place"),
             speaks_by_send=spec.get("speaks_by_send") is True,
         )

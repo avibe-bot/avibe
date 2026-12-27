@@ -9,7 +9,7 @@ import { DESKTOP, NARROW, open, serveProduct, type Lang } from './support';
 // - touch swipe marks an unread row read without opening it
 // - desktop hover swaps time -> Mark read in place with zero layout shift
 // - Mark all read + Undo 6 s hold, live reply arriving in between, and commit with until_message_id
-// - arriving with nothing unread opens All without overwriting remembered tab
+// - the tab changes only when a person taps it, also with nothing unread
 // - 375 px English layout with 99+ unread and a muted kind (no overflow or control overlap)
 
 const NOW = new Date('2026-11-01T08:00:00Z').getTime();
@@ -350,20 +350,40 @@ test('Mark all read holds writes for Undo, shows a mid-hold reply, restores on U
   expect(denied).toEqual([]);
 });
 
-test('arriving with nothing unread opens on All without overwriting the remembered tab', async ({ page }) => {
-  const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: {} });
+test('the tab changes only when a person taps it: with the last one read, Unread stays open and says so', async ({ page }) => {
+  const { denied } = await serveInboxTwo(page, { lang: 'zh', unreadBySession: { ses_pm: 1 } });
   await page.setViewportSize(DESKTOP);
+  // What an older version kept: chosen long ago, with the time the Inbox was left.
   await page.addInitScript(() => {
-    window.localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: 'unread', leftAt: 0 }));
+    if (!sessionStorage.getItem('seeded')) window.localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: 'unread', leftAt: 1 }));
+    sessionStorage.setItem('seeded', '1');
   });
   await open(page, '/inbox', { lang: 'zh', theme: 'light' });
-
+  const unreadTab = page.getByRole('tab', { name: new RegExp(`^${zh.workbench.inbox.filterUnread}`) });
   const allTab = page.getByRole('tab', { name: zh.workbench.inbox.filterAll, exact: true });
-  await expect(allTab).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('[data-inbox-session-id]')).toHaveCount(4);
 
-  const remembered = await page.evaluate(() => JSON.parse(window.localStorage.getItem('vibe-remote:inbox-filter') ?? '{}'));
-  expect(remembered.tab).toBe('unread');
+  // Read the last one: the list is empty and says so, in the tab he is in.
+  const row = page.locator('[data-inbox-session-id="ses_pm"]');
+  await row.hover();
+  await row.getByRole('button', { name: zh.workbench.inbox.markRead }).click();
+  await expect(page.locator('[data-inbox-empty]')).toHaveText(zh.workbench.inbox.allClearTitle);
+  await expect(unreadTab).toHaveAttribute('aria-selected', 'true');
+
+  // The same after leaving and coming back, and after a fresh load.
+  await page.locator('aside a[href="/"]').first().click();
+  await page.goBack();
+  await expect(page.locator('[data-inbox-empty]')).toBeVisible();
+  await expect(unreadTab).toHaveAttribute('aria-selected', 'true');
+  await page.reload();
+  await expect(page.locator('[data-inbox-empty]')).toBeVisible();
+  await expect(unreadTab).toHaveAttribute('aria-selected', 'true');
+
+  // His own choice of All stays in the same way.
+  await allTab.click();
+  await expect(page.locator('[data-inbox-session-id]')).toHaveCount(4);
+  await page.reload();
+  await expect(page.locator('[data-inbox-session-id]')).toHaveCount(4);
+  await expect(allTab).toHaveAttribute('aria-selected', 'true');
   expect(denied).toEqual([]);
 });
 

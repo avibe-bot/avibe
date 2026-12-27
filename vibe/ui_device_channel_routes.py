@@ -9,9 +9,10 @@ from functools import partial
 from sqlite3 import DatabaseError as SQLiteError
 
 from fastapi import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import Response
 
 from core import device_channel_release
+from core.json_response import JSONResponse
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
 from vibe.health_refusal_log import log_device_503, log_refusal
 

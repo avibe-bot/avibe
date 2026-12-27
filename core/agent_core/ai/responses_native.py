@@ -226,6 +226,9 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             )
             if packet is None or cancel.cancelled:
                 break
+            if req.image_trial and req.image_trial.body and req.image_trial.body.over(len(packet.content)):
+                yield ProviderError("overflow", "request_too_large", False, oversized_bytes=len(packet.content))
+                return
             attempt = {
                 "mode": "continue" if parent else "recovery" if offset is not None or obs.ordinary_retry else "create",
                 "reason": reason,
@@ -239,6 +242,8 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             sent_at_us = time.time_ns() // 1000
             opening = asyncio.create_task(client.send(packet, stream=True, follow_redirects=False))
             try:
+                if req.on_upload is not None:
+                    await req.on_upload()
                 resp = await _await_network(opening, cancel)
                 if resp is None:
                     break

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import secrets
 import stat
@@ -11,7 +13,7 @@ import pytest
 
 from config import paths
 from vibe import api, system_secrets
-from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore
+from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateError, EngineStateStore
 
 
 @pytest.fixture
@@ -268,3 +270,196 @@ def test_real_file_store_custody_through_model_hub(tmp_path, monkeypatch):
             manager.reset()
     store.revoke_api_key_credential(ref)
     assert not list(_envelopes().iterdir())
+
+def _storage_adapter(custody):
+    from tests.test_model_hub_api import FakeAdapter
+
+    class Adapter(FakeAdapter):
+        async def provision_transient_credential(self, vendor, secret, base_url):
+            return await asyncio.to_thread(
+                custody.store_api_key, secret, vendor=vendor, protocol="openai_chat", base_url=base_url,
+            )
+
+        async def provision_credential(self, vendor, protocol, secret, base_url, **kwargs):
+            return await asyncio.to_thread(
+                custody.store_api_key, secret, vendor=vendor, protocol=protocol, base_url=base_url, **kwargs,
+            )
+
+        async def credential_auth_scheme(self, credential_ref):
+            return await asyncio.to_thread(custody.credential_auth_scheme, credential_ref)
+
+        async def revoke_credential(self, credential_ref):
+            await asyncio.to_thread(custody.revoke_credential, credential_ref)
+
+    return Adapter()
+
+
+def _source_payload(key):
+    return {
+        "kind": "api_key",
+        "vendor": "custom",
+        "display_name": "Relay",
+        "base_url": "https://relay.example/v1",
+        "key": key,
+    }
+
+
+@pytest.mark.parametrize(
+    ("platform", "detail"),
+    [
+        ("darwin", "modelHub.errors.credential_storage_keychain"),
+        ("linux", "modelHub.errors.credential_storage_unavailable"),
+    ],
+)
+def test_create_source_reports_unstorable_key_without_adding_a_source(
+    custody, monkeypatch, tmp_path, caplog, platform, detail,
+):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+    from vibe.model_hub_runtime import state as state_module
+
+    service, store, _adapter = _service(tmp_path / "service", _storage_adapter(custody))
+    monkeypatch.setattr(state_module.sys, "platform", platform)
+
+    def fail_seal(*_args, **_kwargs):
+        raise api.AvaultError("system credential operation failed")
+
+    monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+    secret = "sk-fixture-unstorable"
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(ModelHubError) as error:
+            asyncio.run(service.create_source(_source_payload(secret)))
+
+    assert (error.value.code, error.value.status, error.value.detail) == (
+        "credential_storage_unavailable", 503, detail,
+    )
+    assert store.config.sources == []
+    assert not list((custody.root / "credentials").glob("*"))
+    assert secret not in caplog.text
+    assert "system credential operation failed" in caplog.text
+    assert "reason=" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("raised", "code", "detail"),
+    [
+        (
+            api.AvaultAuthorizationRequiredBeforeHandoffError,
+            "avault_authorization_required",
+            "modelHub.errors.avault_authorization_required",
+        ),
+        (
+            api.AvaultOutsideGuiSessionBeforeHandoffError,
+            "outside_gui_session",
+            "modelHub.errors.outside_gui_session",
+        ),
+        (
+            api.AvaultStaleLoginSessionBeforeHandoffError,
+            "stale_login_session",
+            "modelHub.errors.stale_login_session",
+        ),
+    ],
+)
+def test_create_source_keeps_existing_avault_authorization_or_session_refusal(
+    custody, monkeypatch, tmp_path, raised, code, detail,
+):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+
+    service, store, _adapter = _service(tmp_path / "service", _storage_adapter(custody))
+
+    def refuse(*_args, **_kwargs):
+        raise raised("fixture refusal")
+
+    monkeypatch.setattr(api, "avault_system_seal", refuse)
+    with pytest.raises(ModelHubError) as error:
+        asyncio.run(service.create_source(_source_payload("sk-fixture-refused")))
+
+    assert (error.value.code, error.value.status, error.value.detail) == (code, 503, detail)
+    assert store.config.sources == []
+    assert not list((custody.root / "credentials").glob("*"))
+
+
+def test_credential_storage_log_never_echoes_a_non_avault_exception_text(
+    custody, monkeypatch, caplog,
+):
+    import base64
+
+    secret = "sk-fixture-log-secret-99"
+    encoded = base64.urlsafe_b64encode(secret.encode()).decode()
+
+    def fail_seal(*_args, **_kwargs):
+        raise RuntimeError(f"unseal payload rejected: {encoded}")
+
+    monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+    with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.state"):
+        with pytest.raises(EngineCredentialStorageError) as error:
+            custody.store_api_key(secret)
+
+    assert error.value.reason == "credential_storage_unavailable"
+    assert encoded not in caplog.text
+    assert secret not in caplog.text
+    assert "RuntimeError code=avault_unavailable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        api.AvaultError("invalid system credential envelope"),
+        api.AvaultSystemEnvelopeError("key_mismatch"),
+        api.AvaultPreHandoffError("avault is required for system credentials"),
+    ],
+)
+def test_avault_wrong_answer_or_missing_helper_is_not_called_a_keychain_refusal(
+    custody, monkeypatch, failure,
+):
+    from vibe.model_hub_runtime import state as state_module
+
+    monkeypatch.setattr(state_module.sys, "platform", "darwin")
+
+    def fail_seal(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+    with pytest.raises(EngineCredentialStorageError) as error:
+        custody.store_api_key("sk-fixture-wrong-answer")
+    assert error.value.reason == "credential_storage_unavailable"
+
+
+def test_replace_credential_with_unstorable_key_keeps_the_old_key_working(
+    custody, monkeypatch, tmp_path,
+):
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _service
+    from vibe.model_hub_runtime import state as state_module
+
+    service, store, adapter = _service(tmp_path / "service", _storage_adapter(custody))
+    monkeypatch.setattr(state_module.sys, "platform", "darwin")
+    old_key, new_key = "sk-fixture-old-working", "sk-fixture-new-unstorable"
+
+    async def scenario():
+        source = (await service.create_source(_source_payload(old_key)))["source"]
+        old_ref = source["credential_ref"]
+        assert custody.read_api_key(old_ref) == old_key
+        before = store.config.to_payload()
+        credentials_before = sorted((custody.root / "credentials").glob("*"))
+        envelopes_before = sorted(_envelopes().glob("*"))
+
+        def fail_seal(*_args, **_kwargs):
+            raise api.AvaultError("system credential operation failed")
+
+        monkeypatch.setattr(api, "avault_system_seal", fail_seal)
+        with pytest.raises(ModelHubError) as error:
+            await service.replace_credential(source["id"], {"key": new_key})
+
+        assert (error.value.code, error.value.status, error.value.detail) == (
+            "credential_storage_unavailable", 503, "modelHub.errors.credential_storage_keychain",
+        )
+        assert store.config.to_payload() == before
+        assert [each.credential_ref for each in store.config.sources] == [old_ref]
+        assert custody.read_api_key(old_ref) == old_key
+        assert adapter.revoked == []
+        assert sorted((custody.root / "credentials").glob("*")) == credentials_before
+        assert sorted(_envelopes().glob("*")) == envelopes_before
+
+    asyncio.run(scenario())

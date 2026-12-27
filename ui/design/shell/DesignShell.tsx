@@ -35,6 +35,7 @@ import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
+import { seenChats } from '@/lib/seenChats';
 import { ROOT, type TopicState } from '@/lib/topicList/state';
 import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
@@ -380,6 +381,11 @@ export function DesignShell({
   children: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  // The rows read this store before they are drawn, as they read the map of an Inbox answer.
+  useState(() => {
+    seenChats.clear();
+    seenChats.read(Object.fromEntries((fixtures.seenChats ?? []).map((id) => [id, '2026-11-01T08:00:00Z'])), Date.now());
+  });
   const english = i18n.language.toLowerCase().startsWith('en');
   const initialToasts = useMemo(
     () => fixtures.toasts?.map((each) => ({ message: 'draft' in each ? each.draft[english ? 'en' : 'zh'] : t(each.key, each.values), type: each.type })),

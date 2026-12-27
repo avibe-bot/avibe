@@ -14,6 +14,7 @@ from typing import Callable
 
 from PIL import Image
 
+from core.agent_core.ai.body_budget import BodyBudget
 from core.agent_core.ai.image_limits import MAX_DECODE_PIXELS, LoadedImage, fit_image
 from core.agent_core.messages import ImageBlock
 
@@ -106,6 +107,7 @@ class ImageTrial:
     ordinary: bool = False
     copies: set[tuple[str, bytes]] = field(default_factory=set)
     switch: set[str] = field(default_factory=set)
+    body: BodyBudget | None = None
 
     async def confirm(self, identity: str | None, images: set[str]) -> None:
         # Keep confirmed omissions for later tool steps even if the optional record cannot be written.

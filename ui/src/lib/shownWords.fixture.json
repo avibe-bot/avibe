@@ -149,5 +149,114 @@
     "picked": [
       "https://a.b/~anna/x_y~z*1*2 and"
     ]
+  },
+  {
+    "markdown": "one two one two **one** two",
+    "words": "one two one two one two",
+    "places": [
+      [
+        "two",
+        1,
+        9
+      ],
+      [
+        "one two",
+        2,
+        12
+      ],
+      [
+        "o one",
+        1,
+        11
+      ]
+    ]
+  },
+  {
+    "markdown": "| a b | c |\n| --- | --- |\n| b c | a b |\n\na b c",
+    "words": "a b | c b c | a b a b c",
+    "places": [
+      [
+        "a b",
+        1,
+        5
+      ],
+      [
+        "b c",
+        0,
+        1
+      ],
+      [
+        "c a b",
+        0,
+        4
+      ],
+      [
+        "b c",
+        2,
+        8
+      ]
+    ]
+  },
+  {
+    "markdown": "- see #6616\n- 6616 | see",
+    "words": "see #6616 6616 | see",
+    "places": [
+      [
+        "6616",
+        1,
+        8
+      ],
+      [
+        "see",
+        1,
+        12
+      ],
+      [
+        "#6616",
+        0,
+        3
+      ]
+    ]
+  },
+  {
+    "markdown": "👍 yes, @<agent:Merge Helper>: yes\n\n| 👍🏽 | yes |\n| --- | --- |\n| yes | 🎉 yes |\n\n`@<bot:main>` yes",
+    "words": "👍 yes, @<agent:Merge Helper>: yes 👍🏽 | yes yes | 🎉 yes @<bot:main> yes",
+    "places": [
+      [
+        "yes",
+        0,
+        1
+      ],
+      [
+        "yes",
+        1,
+        19
+      ],
+      [
+        "yes",
+        2,
+        24
+      ],
+      [
+        "yes",
+        4,
+        31
+      ],
+      [
+        "yes",
+        5,
+        39
+      ],
+      [
+        "@<agent:merge-helper>",
+        0,
+        5
+      ],
+      [
+        "🎉 yes",
+        0,
+        30
+      ]
+    ]
   }
 ]

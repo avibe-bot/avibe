@@ -104,7 +104,7 @@ it('says so when an unread session sits outside the loaded pages', () => {
   expect(screen.getByText('Full inbox')).toBeTruthy();
   // The full inbox resolves its tab from this store on entry, so the click has to
   // land the user on Unread rather than whichever tab they last left behind.
-  expect(readInboxFilter()).toEqual({ tab: 'unread', leftAt: 0 });
+  expect(readInboxFilter()).toBe('unread');
 });
 
 it('stays quiet when the loaded rows already hold every unread session', () => {

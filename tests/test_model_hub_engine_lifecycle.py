@@ -1260,6 +1260,58 @@ def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_ge
     assert corrupt_journal["blocked"] == "engine_rollback_failed"
 
 
+def test_credential_sealing_failure_during_confirmation_does_not_quarantine_generation(tmp_path, monkeypatch):
+    """A key that cannot be sealed is credential custody, not a failed engine generation."""
+    from vibe import api, system_secrets
+    from vibe.model_hub_runtime.state import (
+        EngineCredentialHelperUnavailableError,
+        EngineCredentialStorageError,
+        EngineStateStore,
+    )
+
+    state_store = EngineStateStore(tmp_path / "state-check")
+    monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: True)
+
+    def fail_verify(_key, _value):
+        raise api.AvaultError("system credential operation failed")
+
+    monkeypatch.setattr(system_secrets, "_verify", fail_verify)
+    with pytest.raises(EngineCredentialStorageError) as sealed:
+        state_store.store_api_key("sk-test-sealing-failure", vendor="openai", protocol="openai_chat")
+    assert isinstance(sealed.value, EngineCredentialHelperUnavailableError)
+
+    transient_dir = tmp_path / "transient"
+    transient_dir.mkdir()
+    owner, supervisor, baseline = owner_fixture(transient_dir, monkeypatch)
+    assert owner.journal.load()["health"] == "preflight_only"
+    real_ensure = supervisor.ensure_running
+    fail_once = {"flag": True}
+
+    def sealing_failure_once():
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise sealed.value
+        return real_ensure()
+
+    monkeypatch.setattr(supervisor, "ensure_running", sealing_failure_once)
+    with pytest.raises(EngineCredentialStorageError):
+        owner.ensure_running()
+
+    journal_after_failure = owner.journal.load()
+    assert journal_after_failure["quarantine"] == {}
+    assert journal_after_failure["blocked"] is None
+    assert journal_after_failure["pending"] is None
+    assert journal_after_failure["health"] == "preflight_only"
+    assert owner.stage_required()["ok"] is True
+
+    owner.ensure_running()
+    journal_after_recovery = owner.journal.load()
+    assert journal_after_recovery["health"] == "confirmed"
+    assert journal_after_recovery["quarantine"] == {}
+    assert journal_after_recovery["blocked"] is None
+    assert supervisor.running == baseline["generation"]
+
+
 def test_recover_lifecycle_reopens_routine_admission_after_transient_avault_unavailable(tmp_path, monkeypatch):
     """Interrupted restart hitting avault_unavailable during recovery must reopen routine admission."""
     import asyncio
