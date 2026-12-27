@@ -4,7 +4,6 @@ on:
     branches: [diag/row10-waiting-across-versions]
 permissions:
   contents: read
-  actions: read
 jobs:
   waiting:
     runs-on: ubuntu-24.04
@@ -16,10 +15,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Fetch the trial from run 52104864103
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17974716257/zip" > "$RUNNER_TEMP/trial.zip"
       - name: Verify both wheels and exercise one isolated installation
         env:
           DIAGNOSTIC_RUNNER: ${{ runner.environment }}

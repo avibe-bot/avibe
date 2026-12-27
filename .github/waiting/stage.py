@@ -10,13 +10,13 @@ import tempfile
 import zipfile
 
 OLD = '3.2.15rc30'
-NEW = '3.2.15rc31+trial'
+NEW = '3.2.15rc31'
 DIGESTS = {
     OLD: 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a',
-    NEW: '63d30cc17d9695273a5573bf7a0c3cc0e260f28f995cda0598e521eac629296d',
+    NEW: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae',
 }
-TRIAL_SOURCE = 'd890c3fad96ad90d478e42beb3bdf886eca32bdf'
-ARCHIVE = '8ef8943f68c626d8dc750e7f0e5986c44113a5ac8a8d711975832417695cb1c4'
+SIZES = {OLD: 27616586, NEW: 27651469}
+NEW_SOURCE = 'd890c3fad96ad90d478e42beb3bdf886eca32bdf'
 
 
 def record(event, **data):
@@ -44,21 +44,17 @@ def main():
     repo = Path.cwd()
     tmp = Path(os.environ['RUNNER_TEMP']).resolve()
     os.environ['RECORD'] = str(tmp / 'waiting.jsonl')
-    record('inputs', probe=os.environ['GITHUB_SHA'], trial_source=TRIAL_SOURCE, artifact=17974716257)
+    record('inputs', probe=os.environ['GITHUB_SHA'], new_source=NEW_SOURCE, releases=['gh-v' + OLD, 'gh-v' + NEW])
     root = Path(tempfile.mkdtemp(dir=tmp, prefix='wt'))
     for directory in ['home', 'state', 'work', 'tmp', 'home/config', 'home/cache', 'home/data', 'home/state']:
         (root / directory).mkdir()
     old, new = (wheel(root, v) for v in (OLD, NEW))
-    subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', old,
-                    f'https://github.com/avibe-bot/avibe/releases/download/gh-v{OLD}/{old.name}'], check=True)
-    assert old.stat().st_size == 27616586
-    verify(old, DIGESTS[OLD])
-    archive = tmp / 'trial.zip'
-    verify(archive, ARCHIVE)
-    with zipfile.ZipFile(archive) as z:
-        member, = [m for m in z.namelist() if Path(m).name == new.name]
-        new.write_bytes(z.read(member))
-    verify(new, DIGESTS[NEW])
+    # Both sides are the published wheels, fetched by tag and bound by size and digest.
+    for version, path in ((OLD, old), (NEW, new)):
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', path,
+                        f'https://github.com/avibe-bot/avibe/releases/download/gh-v{version}/{path.name}'], check=True)
+        assert path.stat().st_size == SIZES[version]
+        verify(path, DIGESTS[version])
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
         pin = 'vibe/model_hub_runtime/cliproxyapi_manifest.json'
         assert a.read(pin) == b.read(pin)
