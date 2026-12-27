@@ -343,7 +343,7 @@ def surviving_input(
         line = render["line"]
         mark, whole = line[: line.index(letters[0])], joined_letters(letters)
         named = mark + joined_letters([piece for i, piece in zip(ids, letters) if i not in removed_ids]) + line[len(mark) + len(whole):]
-        at = below.index(line)
+        at = len(below) - 1 - below[::-1].index(line)  # The last one: a plan above it may quote the whole line.
         kept, above, below = HOW_SENTENCES, below[:at], below[at + 1:]  # What stood above it, a plan of its own, was not theirs.
     else:
         named, kept = f"[Harness: {label}]", hints

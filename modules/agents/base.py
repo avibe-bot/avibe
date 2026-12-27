@@ -150,7 +150,7 @@ class BaseAgent(ABC):
 
     def render_input(self, text: str, metadata: AgentInputMetadata | None) -> str:
         """Build a native request copy at the last write boundary."""
-        return self.compose_input(text, metadata).text
+        return BaseAgent.compose_input(self, text, metadata).text
 
     def compose_input(self, text: str, metadata: AgentInputMetadata | None) -> ComposedInput:
         """The same, with what of it is Avibe's own."""

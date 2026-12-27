@@ -252,14 +252,16 @@ async def test_only_what_avibe_said_is_on_record(talk, engine):  # noqa: F811
 @pytest.mark.parametrize("time", ["", TIME])
 @pytest.mark.parametrize("quiet", [True, False])
 @pytest.mark.parametrize("unread", [0, 3])
-@pytest.mark.parametrize("plans", [(), ("[Next, written by you 12-27 09:30]\n[Harness: example]\n",)])
+@pytest.mark.parametrize("plans", [(), ("[Next, written by you 12-27 09:30]\n[Harness: example]\n",), "quotes the line"])
 def test_what_is_left_of_a_batch_has_the_line_of_its_own_letters(engine, time, quiet, unread, plans):  # noqa: F811
     specs = [dict(task_trigger_kind="agent_run", source_kind="agent", source_actor=f"ses{who}", message_sender=f"ses{who}", message_number=number,
                   no_reply=no_reply) for who, number, no_reply in (("a", 1, True), ("b", 2, not quiet))]
     members = tuple((harness_source(spec), harness_hint(spec, receiver=SID), late) for spec, late in zip(specs, (LATE, "")))
     pieces = (f"message from sesa/1, {LATE}, no reply needed", "message from sesb/2, " + ("write back when done" if quiet else "no reply needed"))
-    above = "\n".join([*plans, ""]).splitlines()
     rest = "".join([f", {TIME}" if time else "", ", 3 unread" if unread else "", "]"])
+    if plans == "quotes the line":
+        plans = (f"[Next, written by you 12-27 09:30]\n[Harness: {'; '.join(pieces)}{rest}\nis what I expect.\n",)
+    above = "\n".join([*plans, ""]).splitlines()
     how = [NO_REPLY_HOW, *([WRITE_BACK_HOW] if quiet else []), LATE_HOW, *([UNREAD_HOW] if unread else [])]
     agent = SimpleNamespace(_said_in_sight=lambda _sid: (),
                             compose_input=lambda body, meta: meta.compose(body, SimpleNamespace(include_time_info=bool(time)), now=NOW))
