@@ -6495,6 +6495,9 @@ extension NavigationPolicyTests {
 
     @MainActor
     func testErrorResponseInPopupShowsFailureViewRetriesAndDoesNotDownload() async throws {
+        let restoreAutomation = try enableAccessibilityAutomation()
+        defer { restoreAutomation() }
+
         let attempts = LockedCounter()
         let server = try LocalHTTPServer { request in
             if request.path == "/show/123/point" {
@@ -6553,6 +6556,29 @@ extension NavigationPolicyTests {
         }
         let nav = try XCTUnwrap(popupNavigation)
         let popupController = try XCTUnwrap(nav.topViewController)
+
+        // Confirm the presented failure view never stalls the main actor (< 1 s).
+        try await waitUntil("Failure hosting controller attached") {
+            popupController.children.contains { $0 is UIHostingController<PopupLoadFailureView> }
+        }
+        let clock = ContinuousClock()
+        let heartbeatEnd = clock.now.advanced(by: .seconds(1))
+        var lastTick = clock.now
+        var maxHeartbeatGapMs: Double = 0
+        while clock.now < heartbeatEnd {
+            try await Task.sleep(for: .milliseconds(20))
+            let now = clock.now
+            let elapsed = lastTick.duration(to: now)
+            let gapMs = Double(elapsed.components.seconds) * 1000.0
+                + Double(elapsed.components.attoseconds) / 1e15
+            if gapMs > maxHeartbeatGapMs { maxHeartbeatGapMs = gapMs }
+            lastTick = now
+        }
+        XCTAssertLessThan(
+            maxHeartbeatGapMs,
+            1000.0,
+            "Popup failure view must not stall the main actor (max gap \(maxHeartbeatGapMs) ms)."
+        )
 
         let expectedHost = try XCTUnwrap(baseURL.host)
         let expectedTitle = String(
@@ -6900,6 +6926,9 @@ extension NavigationPolicyTests {
 
     @MainActor
     func testClosingPopupDuringRetryIgnoresLateResponse() async throws {
+        let restoreAutomation = try enableAccessibilityAutomation()
+        defer { restoreAutomation() }
+
         let attempts = LockedCounter()
         let retryHeadersSent = FixtureEvent(description: "retry response started")
         let releaseRetry = DispatchSemaphore(value: 0)

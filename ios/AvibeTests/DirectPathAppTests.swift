@@ -10715,7 +10715,7 @@ final class DirectPathAppTests: XCTestCase {
 
 /// Turns on the simulator's accessibility automation, as XCUITest does, and
 /// returns what restores its previous value.
-private func enableAccessibilityAutomation() throws -> () -> Void {
+func enableAccessibilityAutomation() throws -> () -> Void {
     let root = ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? ""
     guard
         let handle = dlopen(root + "/usr/lib/libAccessibility.dylib", RTLD_NOW)
