@@ -103,6 +103,48 @@ def test_show_runtime_address_filter(runtime, surface):
     assert not seen
 
 
+def test_show_runtime_address_not_found(runtime, monkeypatch):
+    _, share, seen = runtime
+    client = ui_server.app.test_client()
+    client._client.headers.pop('accept', None)  # Exercise an absent header, not httpx's default */*.
+    origin = 'http://127.0.0.1:5123'
+    for path in ('/show/ses123/src/item[1].js', f'/p/{share}/item[1].png', '/_show-runtime/vendor/abc/a.js?extra'):
+        for accept in ('text/html', '*/*', None):
+            for method in ('GET', 'HEAD'):
+                headers = {'Accept': accept} if accept else {}
+                response = client.request(method, path, base_url=origin, headers=headers)
+                assert response.status_code == 404
+                expected = 'text/html' if accept == 'text/html' else 'application/json'
+                assert response.headers['content-type'].startswith(expected)
+                assert 'no-store' in response.headers['cache-control']
+                if method == 'HEAD':
+                    assert not response.content
+                elif accept == 'text/html':
+                    assert b'<h1>' in response.content
+                else:
+                    assert response.get_json() == {'error': 'not_found'}
+    for headers, expected in (
+        ({'Sec-Fetch-Dest': 'document'}, 'text/html'),
+        ({'Sec-Fetch-Dest': 'iframe', 'Accept': '*/*'}, 'text/html'),
+        ({'Sec-Fetch-Mode': 'navigate', 'Accept': '*/*'}, 'text/html'),
+        ({'Sec-Fetch-Dest': 'document', 'Accept': 'application/json, */*'}, 'application/json'),
+        ({'Sec-Fetch-Mode': 'navigate', 'Accept': 'text/html;q=0, */*'}, 'application/json'),
+    ):
+        response = client.get('/show/ses123/src/item[1].js', base_url=origin, headers=headers)
+        assert response.status_code == 404 and response.headers['content-type'].startswith(expected)
+    assert not seen
+
+    async def missing(self, request):
+        return httpx.Response(404, text='Not found') if request.url.path.endswith('typed.js') else httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', missing)
+    for prefix in ('/show/ses123/', f'/p/{share}/', '/_show-runtime/vendor/abc/'):
+        response = client.get(prefix + 'empty.js', base_url=origin)
+        assert response.status_code == 404 and response.get_json() == {'error': 'not_found'}
+        typed = client.get(prefix + 'typed.js', base_url=origin)
+        assert typed.status_code == 404 and typed.text == 'Not found'
+
+
 async def test_show_runtime_refusal_log(tmp_path, caplog, monkeypatch):
     from core import show_runtime_address as addresses
 
@@ -111,19 +153,20 @@ async def test_show_runtime_refusal_log(tmp_path, caplog, monkeypatch):
     monkeypatch.setattr(addresses, '_refusals', addresses.OrderedDict())
     caplog.set_level('INFO', logger=addresses.__name__)
 
-    async def refused(page, name):
+    async def refused(page, name, accept=''):
         path = f'/sessions/{page}/app/{name}?private=value'
-        assert await addresses.runtime_address(path, workspace_root=tmp_path) is None
+        assert await addresses.runtime_address(path, workspace_root=tmp_path, accept=accept) is None
 
     await refused('ses1', 'a\nb' + 'x' * 140)
     await refused('ses1', 'a//b')
-    await refused('ses1', '@id/demo')
-    await refused('ses1', 'bad[1]')
-    await refused('ses2', 'bad[2]')
+    await refused('ses1', '@id/demo', 'text/html, */*')
+    await refused('ses1', 'bad[1]', '*/*')
+    await refused('ses2', 'bad[2]', 'application/json;private=value')
     now += 10
     await refused('ses1', 'bad[3]')
     lines = [r.getMessage() for r in caplog.records if r.name == addresses.__name__]
-    assert [line.split('reason=')[-1] for line in lines] == ['form', 'query', 'name', 'name', 'name']
+    assert [line.split('reason=')[-1].split()[0] for line in lines] == ['form', 'query', 'name', 'name', 'name']
+    assert [line.split('status=404 accept=')[-1] for line in lines] == ['none', 'html', 'any', 'other', 'none']
     assert 'page=ses1 name=a\\nb' + 'x' * 116 + ' reason=form' in lines[0]
     assert all('private' not in line and len(line.splitlines()) == 1 for line in lines)
 

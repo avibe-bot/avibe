@@ -28,7 +28,7 @@ _refusals: OrderedDict[tuple[str, str], float] = OrderedDict()
 _refusal_lock = threading.Lock()
 
 
-def _refuse(page: str, name: str, reason: str) -> None:
+def _refuse(page: str, name: str, reason: str, accept: str) -> None:
     with _refusal_lock:
         now = monotonic()
         while _refusals and next(iter(_refusals.values())) <= now:
@@ -36,8 +36,11 @@ def _refuse(page: str, name: str, reason: str) -> None:
         if (page, reason) in _refusals or len(_refusals) >= 1024:
             return
         _refusals[page, reason] = now + 10
+    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
+    kind = 'none' if not accept.strip() else 'html' if 'text/html' in media else 'any' if media == {'*/*'} else 'other'
     logging.getLogger(__name__).info(
-        "Show Page address refused page=%s name=%s reason=%s", page, repr(name[:120])[1:-1][:120], reason,
+        "Show Page address refused page=%s name=%s reason=%s status=404 accept=%s",
+        page, repr(name[:120])[1:-1][:120], reason, kind,
     )
 
 
@@ -107,7 +110,7 @@ async def _page_file(root: Path, asset: str, *, runtime_dir: Path | None = None)
 
 async def runtime_address(
     path: str, *, workspace_root: Path | None = None, runtime_dir: Path | None = None,
-    render_target: str | None = None, socket: bool = False,
+    render_target: str | None = None, socket: bool = False, accept: str = "",
 ) -> str | None:
     """Check the final wire spelling, retaining only runtime parameters on page files."""
     raw, _, query = path.partition("?")
@@ -140,7 +143,7 @@ async def runtime_address(
         return raw
     asset = _module_path(relative)
     if asset is None:
-        return _refuse(match[1], relative, "form")
+        return _refuse(match[1], relative, "form", accept)
     # Node dispatches on the literal pathname before entering Vite.
     if relative == "api" or relative.startswith("api/"):
         return path
@@ -148,14 +151,14 @@ async def runtime_address(
     filtered = _asset_query(query) if query else ""
     if filtered != query or not _MODULE.fullmatch(asset):
         if asset.startswith("@id/") or "__vite-" in asset or (filtered != query and asset.startswith("@fs/")):
-            return _refuse(match[1], relative, "query" if filtered != query else "name")
+            return _refuse(match[1], relative, "query" if filtered != query else "name", accept)
         if not await _page_file(root, asset, runtime_dir=runtime_dir):
             # A page route can have its own query, but it cannot select a file transform.
             if (len(asset) <= 512 and not asset.startswith(("@fs/", "@vite/")) and asset != "@react-refresh"
                     and not any(part.startswith(".") for part in asset.split("/"))
                     and all(c in " _@./:+~-" or unicodedata.category(c)[0] in "LNM" for c in asset)):
                 return raw
-            return _refuse(match[1], relative, "name")
+            return _refuse(match[1], relative, "name", accept)
     if asset.lower().endswith((".html", ".htm")) and not asset.startswith(("@id/", "@fs/")) and not re.search(
         r"(?:^|&)(?:html-proxy|import|raw|url)(?:=|&|$)", filtered
     ):

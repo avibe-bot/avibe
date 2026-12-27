@@ -192,8 +192,17 @@ async def test_real_ui_runtime_signed_handler_inbox(tmp_path, monkeypatch):
                     if filename.suffix in {".log", ".crash", ".ips"} and filename.is_file() and not filename.is_symlink():
                         records.append(filename.read_text(errors="replace"))
                 assert not any(key in record for record in records)
-            for suffix in ('', '?import', '?t=1780732068677', '?form=b'):
-                missing = await client.get(base + 'src/missing.tsx' + suffix, headers={'accept': '*/*'})
+            for accept in ("text/html", "*/*", None):
+                route = client.build_request("GET", base + "point?form=b")
+                if accept is None:
+                    route.headers.pop("accept", None)
+                else:
+                    route.headers["accept"] = accept
+                document = await client.send(route)
+                assert document.status_code == 200 and document.headers["content-type"].startswith("text/html")
+                assert "@vite/client" in document.text and "globalThis.__AVIBE_SHOW__=Object.assign" in document.text
+            for suffix in ("", "?import", "?t=1780732068677", "?form=b"):
+                missing = await client.get(base + "src/missing.tsx" + suffix, headers={"accept": "*/*"})
                 assert missing.status_code == 404, suffix
             await asyncio.to_thread(manager.stop)
             # A separately configured CLI that does not accept this launch mode
