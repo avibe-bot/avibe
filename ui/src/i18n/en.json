@@ -7289,6 +7289,7 @@
     "seen": "Seen",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
+      "onWords": "{{emoji}} {{words}}",
       "more": "More emojis",
       "failed": "The emoji was not saved. Try again.",
       "changed": "This message has just changed. Read it first."

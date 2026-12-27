@@ -36,6 +36,7 @@ from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voi
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage import message_quotes, revision_replies, turn_speech
+from storage.message_reactions import TICKED
 from storage.optional_step import StepFailed, optional_step
 from storage.rooms import TOPIC_INPUT, shown_id
 from storage.delivery_states import (
@@ -811,6 +812,33 @@ def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
     return {**payload, "unconfirmed": True} if payload["source"] == "user" else None
 
 
+def words_of_his(conn: Connection, delivery_id: str) -> str:
+    """What has become of a message he wrote: it ``waits``, nobody has begun with it; it is ``away``; it was ``read``;
+    it is ``unsent`` and stands so in the chat; or he took it ``back``, or it came to nothing."""
+    row = get_delivery(conn, delivery_id)
+    if row is None:
+        return "back"
+    if row["state"] == "retired":
+        unsent = _unconfirmed_input_payload(row) is not None or retryable_composer_rejection(last_history_event(row))
+        return "unsent" if unsent else "back"
+    if row["state"] == "accepted":
+        return "read"
+    return "waits" if row["state"] in ("reserved", "queued") else "away"
+
+
+def tell_above(conn: Connection, delivery_id: str, lines: list[str]) -> None:
+    """These lines about his emojis stand above a message of his that nobody has begun with, instead of those that did."""
+    row = get_delivery(conn, delivery_id)
+    snapshot = _verified_snapshot(row)
+    metadata = _json_object(snapshot["metadata_json"])
+    metadata.pop(TICKED, None)
+    snapshot["metadata_json"] = _canonical_json({**metadata, **({TICKED: lines} if lines else {})})
+    saved = _canonical_json(snapshot)
+    if cas_delivery(conn, delivery_id, expected_version=int(row["version"]), expected_states=(row["state"],),
+                    values={"snapshot_json": saved, "snapshot_sha256": _sha256_text(saved)}) is None:
+        raise RuntimeError("Delivery changed under the writer")
+
+
 def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
     """Hide the authorized queue item without deleting its snapshot or reopening it."""
     if _unconfirmed_input_payload(row) is None:
@@ -994,7 +1022,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', 'carry_render', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'quota_notice', 'carry_render', revision_replies.FACTS, TICKED, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1121,6 +1149,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         is_voice_input(metadata),
         # One materialized Message has room for exactly one quote.
         _canonical_json((value.get('content') or _json_object(value.get('content_json'))).get(message_quotes.KEY)),
+        # What he ticked before these words stands above them, and not above what he wrote before he ticked it.
+        _canonical_json(metadata.get(TICKED)),
         # A single frozen reference cannot describe unrelated queued inputs.
         metadata.get('answers_message') if isinstance(metadata.get('answers_message'), str) else None,
         # A batch carries one terminal label, just as it carries one input mode.

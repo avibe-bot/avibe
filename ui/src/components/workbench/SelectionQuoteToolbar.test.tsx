@@ -200,6 +200,25 @@ describe('chat selection action gesture lifetime', () => {
     expect(quote.mock.calls).toEqual([['Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.', 'one']]);
   });
 
+  it('says on which of the words of a message he puts an emoji', () => {
+    const containerRef = createRef<HTMLDivElement>();
+    const react = vi.fn();
+    render(
+      <>
+        <div ref={containerRef}><div data-message-id="one"><div data-message-bubble=""><p>Fine. Or not?</p><p>Fine.</p></div></div></div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} onReact={react} />
+      </>,
+    );
+    selectContainer(containerRef.current!.querySelectorAll('p')[1] as unknown as HTMLDivElement);
+    for (const [name, emoji] of [['🎉', '🎉'], ['chat.react.more', null]] as const) {
+      const button = screen.getByRole('button', { name });
+      fireEvent.pointerDown(button, press);
+      fireEvent.pointerUp(button, press);
+      expect(react).toHaveBeenLastCalledWith('one', emoji, { text: 'Fine.', nth: 1 });
+      selectContainer(containerRef.current!.querySelectorAll('p')[1] as unknown as HTMLDivElement);
+    }
+  });
+
   it('copies the Markdown the selection was rendered from', async () => {
     const container = mountBubble();
     const range = document.createRange();

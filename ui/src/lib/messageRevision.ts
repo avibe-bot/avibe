@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { chatRowKind } from './chatRowKind';
+import type { Stands } from './reactions';
 import { formatLocalDayOrClockTime } from './relativeTime';
 
 /**
@@ -134,10 +135,12 @@ const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
     ? held.quote
     : next.quote
 );
-/** The emojis by the later of two copies. */
-const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
-  const { reactions, reactions_count } = (next.reactions_count ?? 0) < (held.reactions_count ?? 0) ? held : next;
-  return { reactions, reactions_count };
+/** The emojis by the later of two copies. Those on words go with the words they were found in: `words` is the copy whose
+ *  text stays, and tells them when both have heard of the same changes. */
+const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage, words = next): Stands => {
+  const later = (next.reactions_count ?? 0) - (held.reactions_count ?? 0);
+  const { reactions, marks, reactions_count } = later < 0 ? held : later > 0 ? next : { ...next, marks: words.marks };
+  return { reactions, marks, reactions_count };
 };
 /** The sign by the later of two copies: what a Stop put back goes out anew, and that nothing came of it stays so. */
 const seenAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
@@ -155,11 +158,11 @@ export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): Workb
   return { ...next, quote: quoteAfter(held, next), ...emojis, ...sign };
 };
 /** The instance's answer to a tap, unless the row has heard of a later change already. */
-export const withStanding = (held: WorkbenchMessage, stands: Pick<WorkbenchMessage, 'reactions' | 'reactions_count'>): WorkbenchMessage => (
+export const withStanding = (held: WorkbenchMessage, stands: Stands): WorkbenchMessage => (
   { ...held, ...reactionsAfter(held, { ...held, ...stands }) }
 );
 const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
-  JSON.stringify(reactionsAfter(held, read)) !== JSON.stringify(reactionsAfter(held, held))
+  JSON.stringify(reactionsAfter(held, read, held)) !== JSON.stringify(reactionsAfter(held, held))
 );
 
 const seenChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
@@ -252,7 +255,7 @@ export function patchReadProvenance(
       ...(seenChanged(existing, incoming) ? seenAfter(existing, incoming) : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
-      ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming) : {}),
+      ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming, existing) : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }

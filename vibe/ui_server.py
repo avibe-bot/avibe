@@ -15534,7 +15534,8 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
 
 @app.route("/api/sessions/<session_id>/messages/<message_id>/reaction", methods=["PUT"])
 async def sessions_message_reaction(session_id: str, message_id: str):
-    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person.
+    """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person. With ``words``
+    (``text``, and ``nth``, which of the places where it stands) on these words of a partner's message.
 
     Whoever may write in the chat may do it. It stands there at once; the partner is told a little later.
     On a message of an ended topic too, which it does not bring back.
@@ -15550,7 +15551,9 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     payload = request.json
     if not isinstance(payload, dict) or "emoji" not in payload:
         return jsonify({"error": "emoji is required"}), 400
-    wished, seen = payload["emoji"], payload.get("revision")
+    wished, seen, words = payload["emoji"], payload.get("revision"), payload.get("words")
+    if words is not None and not (isinstance(words, dict) and isinstance(words.get("text"), str) and type(words.get("nth")) is int):
+        return jsonify({"error": "words need text and nth"}), 400
     emoji = known(wished) if wished is not None else None
     if wished is not None and emoji is None:
         return _coded_error_response("unknown_emoji", "This emoji cannot be put on a message.", 400)
@@ -15580,7 +15583,13 @@ async def sessions_message_reaction(session_id: str, message_id: str):
                 metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
                 speaker = {"scope_id": answers["scope_id"], "author_id": author_id, "metadata": metadata,
                            "steer": _steer_session_messages_enabled()}
-            changed = reactions.put(conn, where, session_id, message_id, message_reactions.person(authorization), emoji, speaker=speaker)
+            who = message_reactions.person(authorization)
+            if words is None:
+                changed = reactions.put(conn, where, session_id, message_id, who, emoji, speaker=speaker)
+            elif target["author"] != "agent":
+                return None
+            else:
+                changed = reactions.put_on_words(conn, where, session_id, target, who, emoji, words["text"], words["nth"], speaker=speaker)
         with engine.connect() as conn:
             return messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=authorization), changed
 
@@ -15595,13 +15604,16 @@ async def sessions_message_reaction(session_id: str, message_id: str):
     if done is None or done[0] is None:
         return _coded_error_response("not_found", "There is no such message in this chat.", 404)
     row, changed = done
+    if changed is None:
+        return _coded_error_response("words_not_found", "These words do not stand in the message.", 409)
     if changed:
         _reaction_teller.wake()
         try:
             broker.publish("message.updated", row)
         except Exception:
             logger.warning("Could not publish a reaction", exc_info=True)
-    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "reactions_count": row.get("reactions_count", 0)})
+    return jsonify({"message_id": message_id, "reactions": row.get("reactions") or [], "marks": row.get("marks") or [],
+                    "reactions_count": row.get("reactions_count", 0)})
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
@@ -15656,6 +15668,7 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata.pop('answers_message', None)
     incoming_metadata.pop('_answer_reference', None)
     incoming_metadata.pop(revision_replies.FACTS, None)
+    incoming_metadata.pop(message_reactions.TICKED, None)
     held = incoming_metadata.pop('held_revision', None)
     payload['metadata'] = incoming_metadata
     try:
@@ -15841,9 +15854,13 @@ async def sessions_messages_create(session_id: str):
         """Atomically persist one unaccepted submission as a Delivery."""
         nonlocal reserved_answer, quota_wake, message_kind, reopened
 
+        from dataclasses import replace
+
+        from core import reactions
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries, topic_list, turn_speech
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+        from storage.optional_step import StepFailed, optional_step
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
@@ -16009,10 +16026,24 @@ async def sessions_messages_create(session_id: str):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
+                ticked, bind = [], None
+                try:
+                    with optional_step(conn):  # Nothing about an emoji keeps his words back.
+                        ticked, bind = reactions.along(conn, session_id, message_reactions.person(authorization))
+                except StepFailed:
+                    logger.warning("Could not tell of the emojis with the words", exc_info=True)
+                if ticked:
+                    envelope = replace(envelope, metadata={**(envelope.metadata or {}), message_reactions.TICKED: ticked})
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
                     admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
+                if ticked and row["id"] == delivery_id:
+                    try:
+                        with optional_step(conn):
+                            bind(delivery_id)
+                    except StepFailed:
+                        logger.warning("Emojis told with the words are still owed", exc_info=True)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)
@@ -17069,7 +17100,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
-        if data.pop('reactions', None) is not None:
+        if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
             with _projects_engine().connect() as conn:
                 message_reactions.attach(conn, [data], context)
