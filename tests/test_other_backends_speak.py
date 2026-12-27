@@ -235,14 +235,16 @@ def test_an_answer_that_was_only_written_comes_back_once(chat):
     assert [row['id'] for row in ends_with_words(chat, 'turn_back')] == [waits]  # Once: it may have had nothing to say.
 
 
-def test_the_line_has_the_authority_of_who_asked(chat):
+def test_the_line_has_the_authority_and_the_place_of_who_asked(chat):
+    """The answer to it goes where he asked: into a room of a chat app, or on the page."""
     asker = {'instance_role': 'member', 'user_key': 'u7'}
     tid = begin(chat)
     with chat.engine.begin() as conn:
-        conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
+        conn.exec_driver_sql("UPDATE messages SET platform='telegram', metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
                              (json.dumps(asker), chat.sid))
     line, = ends_with_words(chat, tid)
-    assert store.delivery_payload(line)['metadata']['resource_user_context'] == asker
+    heard = store.delivery_payload(line)
+    assert heard['metadata']['resource_user_context'] == asker and heard['platform'] == 'telegram'
 
 
 @pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page', 'he put the chat away'])

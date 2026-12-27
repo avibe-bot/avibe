@@ -247,7 +247,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
     heard, turn_id, session_id = _heard_last(conn, turn["id"]), turn["id"], turn["session_id"]
     person = heard is not None or turn_took_person_input(conn, turn_id)
     from_ = conn.execute(sql(
-        "SELECT m.type, m.author_name, m.scope_id, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
+        "SELECT m.type, m.author_name, m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
         "JOIN agent_sessions s ON s.id = d.session_id AND s.status = 'active' WHERE d.id = :id"),
         {"id": heard["id"] if heard else turn["initial_delivery_id"]}).mappings().first()
     if not from_ or not (person or from_["type"] == "agent_initiated" and from_["author_name"] != NET):
@@ -258,7 +258,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
     store.insert_delivery(
         conn, delivery_id=store.new_delivery_id(), session_id=session_id, priority="p3", state="queued", dedupe_key=f"{NET}:{turn_id}",
         now=turn["started_at"], dispatch_text=_line(conn, session_id, heard), snapshot=store.message_snapshot(
-            scope_id=from_["scope_id"], session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
+            scope_id=from_["scope_id"], session_id=session_id, platform=from_["platform"], author="harness", author_name=NET, source="harness",
             message_type="agent_initiated", metadata={key: known[key] for key in ("resource_user_context", "delegated_memory_owner") if key in known}))
 
 
