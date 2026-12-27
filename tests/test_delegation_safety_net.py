@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select, text, update
 
-from core.agent_input import AgentInputMetadata, harness_source
+from core.agent_input import RECEIPT_HOW, AgentInputMetadata, harness_source
 from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
@@ -1887,7 +1887,8 @@ def test_notice_header_is_single_sanitized_harness_line(harness, recipient):
     assert "\n" not in label
     assert "went idle without reporting" not in label
     rendered = AgentInputMetadata(harness_source=label).render(notice["prompt"], SimpleNamespace())
-    assert f"[Harness: {expected}]" in rendered
+    assert rendered.startswith(f"[Harness: {expected}, 20") and ", ended without writing back" in rendered.splitlines()[0]
+    assert rendered.splitlines()[1] == RECEIPT_HOW
     assert "went idle without reporting" not in rendered
 
 

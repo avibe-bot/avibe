@@ -46,6 +46,10 @@ export interface AgentsPageViewProps {
   /** The organization-access summary, when the instance has one. */
   onboarding?: ReactNode;
   loading: boolean;
+  /** Whether the Agent list has answered at least once (false before first answer or after refusal). */
+  loaded?: boolean;
+  /** Whether the latest Agent list read failed. */
+  loadFailed?: boolean;
   onRefresh: () => void;
   /** Agent management: new, import, global prompts. Without it the page reads "read only". */
   canEdit: boolean;
@@ -54,8 +58,8 @@ export interface AgentsPageViewProps {
   onSearchChange: (value: string) => void;
   backendFilter: Backend | 'all';
   onBackendFilterChange: (value: Backend | 'all') => void;
-  /** All listed Agents, for the subtitle. */
-  agentCount: number;
+  /** All listed Agents, for the subtitle; `null` until the first answer arrives (never 0 on failure). */
+  agentCount: number | null;
   /** The Agents the search and filter keep, without any Bot's Agent; the view orders them. */
   agents: VibeAgentBrief[];
   defaultAgentName: string | null;
@@ -104,6 +108,8 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   running,
   onboarding,
   loading,
+  loaded = true,
+  loadFailed = false,
   onRefresh,
   canEdit,
   onGlobalPrompts,
@@ -127,7 +133,9 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   const { t } = useTranslation();
   const searching = search.trim() !== '' || backendFilter !== 'all';
   const listed = agentsListOrder(agents, t('common.removedAssistant'));
-  const showAgents = listed.length > 0 || !searching;
+  const initialLoading = !loaded && loading;
+  const initialFailed = !loaded && loadFailed && !loading;
+  const showAgents = !loaded || listed.length > 0 || !searching;
   const definitions = activeTab === 'definitions';
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 py-2">
@@ -137,7 +145,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
         <WorkbenchPageHeader
           icon={<BotIcon className="size-5" />}
           title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
-          subtitle={t('agents.subtitle', { count: agentCount })}
+          subtitle={agentCount === null ? undefined : t('agents.subtitle', { count: agentCount })}
           actions={
             <>
               {canEdit && definitions && (
@@ -181,13 +189,25 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
           </div>
         )}
 
+        {loaded && loadFailed && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink"
+          >
+            <span>{t('waits.loadError')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={onRefresh} disabled={loading}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+
         <div className="flex items-start gap-5">
           <div className={clsx('flex min-w-0 flex-1 flex-col gap-7', detailOpen && 'max-lg:hidden')}>
             {showAgents ? (
               <section className="flex flex-col gap-2.5">
                 <SectionHeading
                   title={t('agents.title')}
-                  count={listed.length}
+                  count={loaded ? listed.length : null}
                   actions={
                     canEdit ? (
                       <>
@@ -205,23 +225,42 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
                     )
                   }
                 />
-                <div className="flex flex-col gap-1.5">
-                  {listed.map((agent) => (
-                    <AgentListRow
-                      key={agent.id}
-                      agent={agent}
-                      isDefault={agent.name === defaultAgentName}
-                      modelMissing={agent.enabled && withoutModel.has(agent.name)}
-                      selected={selectedName === agent.name}
-                      onSelect={() => onSelect(agent.name)}
-                    />
-                  ))}
-                </div>
-                {agentCount === 0 && !loading && !searching && (
-                  <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
-                    <BotIcon className="size-8 text-muted" />
-                    <div className="text-sm font-semibold text-foreground">{t('agents.empty')}</div>
+                {initialLoading ? (
+                  <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-xs text-muted">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>{t('common.loading')}</span>
                   </div>
+                ) : initialFailed ? (
+                  <div
+                    role="alert"
+                    className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
+                  >
+                    <div className="text-sm text-muted">{t('waits.loadErrorInitial')}</div>
+                    <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
+                      {t('common.retry')}
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-col gap-1.5">
+                      {listed.map((agent) => (
+                        <AgentListRow
+                          key={agent.id}
+                          agent={agent}
+                          isDefault={agent.name === defaultAgentName}
+                          modelMissing={agent.enabled && withoutModel.has(agent.name)}
+                          selected={selectedName === agent.name}
+                          onSelect={() => onSelect(agent.name)}
+                        />
+                      ))}
+                    </div>
+                    {agentCount === 0 && !loading && !searching && (
+                      <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
+                        <BotIcon className="size-8 text-muted" />
+                        <div className="text-sm font-semibold text-foreground">{t('agents.empty')}</div>
+                      </div>
+                    )}
+                  </>
                 )}
               </section>
             ) : (
@@ -246,11 +285,11 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   );
 };
 
-function SectionHeading({ title, count, actions }: { title: string; count: number; actions?: ReactNode }) {
+function SectionHeading({ title, count, actions }: { title: string; count: number | null; actions?: ReactNode }) {
   return (
     <div className="flex min-h-8 items-center gap-2 px-1">
       <h2 className="text-sm font-bold text-foreground">{title}</h2>
-      <span className="font-mono text-xs text-muted">{count}</span>
+      {count !== null && <span className="font-mono text-xs text-muted">{count}</span>}
       <div className="flex-1" />
       {actions}
     </div>

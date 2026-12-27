@@ -354,7 +354,7 @@ instructions: current
 </environment>
 ```
 
-The date and time are not fields: every input's `[Now: ...]` line (`core/agent_input.py`) already carries the date,
+The date and time are not fields: the line above every input (`core/agent_input.py`) already carries the date,
 time, and UTC offset. Blocks stored while the block still had `date` and `timezone` keep replaying; those two lines
 are ignored when the loop reads back what the model was last told.
 

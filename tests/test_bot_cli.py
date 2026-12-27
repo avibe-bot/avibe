@@ -437,10 +437,11 @@ def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, c
     ))
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(object(), context, human=False))
     lines = prepared.render("Review the login flow.", SimpleNamespace(include_time_info=False)).splitlines()
+    from core.agent_input import WRITE_BACK_HOW
+
     assert lines == [
-        f"[Harness: agent run {stored['id']} from @<bot:main>]",
-        "[Write back with `vibe send main <<'MSG_END'` when the work is done, when you need a decision, "
-        "or when a problem changes the plan; not for progress.]",
+        f"[Harness: agent run {stored['id']} from @<bot:main>, write back when done]",
+        WRITE_BACK_HOW,
         "Review the login flow.",
     ]
 

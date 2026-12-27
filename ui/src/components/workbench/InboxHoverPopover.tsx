@@ -146,9 +146,11 @@ export const InboxHoverPopover: React.FC<{
           <div className="flex items-start gap-1.5">
             <div className="flex flex-1 flex-col">
               <div className="text-[13px] font-bold text-foreground">{t('workbench.inbox.title')}</div>
-              <div className="text-[10px] text-muted">
-                {t('workbench.inbox.headerCount', { unread: unreadSessions, total: sessions.length })}
-              </div>
+              {!showSkeleton && !showFailed && (
+                <div className="text-[10px] text-muted">
+                  {t('workbench.inbox.headerCount', { unread: unreadSessions, total: sessions.length })}
+                </div>
+              )}
             </div>
             <Presence show={canMarkRead && totalUnread > 0} kind="fade">
               {() => (

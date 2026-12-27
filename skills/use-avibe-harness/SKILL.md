@@ -43,7 +43,7 @@ Title every new Session; `delegate-work` picks Agent, model, effort. Put text un
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
 
-`--no-reply` on `vibe send` tags `[No reply needed. ...]`: opens no receipt, closes a reverse pair, keeps delivery.
+`--no-reply` on `vibe send` tags `no reply needed`: opens no receipt, closes a reverse pair, keeps delivery.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

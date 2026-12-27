@@ -101,7 +101,7 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
           active={activeTab === 'showpages'}
           onClick={() => setTab('showpages')}
           label={t('library.tab.ai')}
-          count={controller.pages.length}
+          count={controller.loaded ? controller.pages.length : null}
         />
       </div>
       <div className="min-h-0 flex-1">
@@ -118,7 +118,7 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
   );
 };
 
-const TabButton: React.FC<{ active: boolean; onClick: () => void; label: string; count: number }> = ({
+const TabButton: React.FC<{ active: boolean; onClick: () => void; label: string; count: number | null }> = ({
   active,
   onClick,
   label,
@@ -134,7 +134,9 @@ const TabButton: React.FC<{ active: boolean; onClick: () => void; label: string;
     )}
   >
     <span>{label}</span>
-    <span className={clsx('font-mono text-[11px]', active ? 'text-muted' : 'text-muted/70')}>· {count}</span>
+    {count !== null && (
+      <span className={clsx('font-mono text-[11px]', active ? 'text-muted' : 'text-muted/70')}>· {count}</span>
+    )}
   </button>
 );
 

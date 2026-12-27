@@ -2362,7 +2362,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mark_active_calls, [runtime_key])
         self.assertEqual(client.query.await_count, 1)
         prompt, origin = await _query_text(client.query.await_args.args[0])
-        self.assertEqual(prompt, "[Now: 2026-09-06 11:10:00 UTC+00:00]\n[Sender<U1>]\n[Input: voice dictation; may contain speech-recognition errors]\n[Source: mac_app; surface=main; evidence=hint]\nhello")
+        self.assertEqual(prompt, "[Now: 2026-09-06 11:10 UTC+00:00, mac_app, evidence=hint, voice, from \"Sender\" <U1>]\n[voice: may contain speech-recognition errors]\nhello")
         self.assertEqual(origin, {"kind": "human"})
         self.assertEqual(client.query.await_args.kwargs, {"session_id": runtime_key})
         self.assertEqual(request.message, "hello")

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import re
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
@@ -242,8 +244,7 @@ async def test_trials_do_not_consume_tasks_queued_behind_a_wait(blocked, clock):
     scheduled = await q.reply("scheduled", "Report ready")
     by_hand = await q.reply("scheduled", "Check ready")
     assert scheduled.endswith("Daily report") and by_hand.endswith("Manual check")
-    hint = "[Scheduled for 2026-11-29T11:30:00+00:00; delivered 40 minutes late: check that it still applies before acting.]"
-    assert scheduled.count(hint) == 1 and "delivered " not in by_hand
+    assert re.search(r'^\[Harness: Task .*, due (?:\d\d-\d\d )?\d\d:\d\d, 40 minutes late', scheduled, re.M) and " late" not in by_hand
     assert len(q.turns) == len({tid for tid, _, _ in q.turns}) == 7
     assert [text for kind, text in q.chat() if kind == "result"] == ["Plan ready", "Report ready", "Check ready"]
     for rid, answer in ((daily, "Report ready"), (manual, "Check ready")):

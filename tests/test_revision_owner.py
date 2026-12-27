@@ -124,7 +124,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
         assert conn.exec_driver_sql('SELECT answered_revision,newer_revision,frozen_revision,state '
                                     'FROM message_revision_splits WHERE delivery_id=?', (did,)).one() == (2, 3, 4, 'pending')
     prepared, lines = await _input(engine, queue)
-    assert lines[0].startswith('[Reply sent ') and lines[1].startswith('[Now:') and lines[-1] == 'then'
+    assert lines[0].startswith('[Now:') and lines[1].startswith('[Reply sent ') and lines[-1] == 'then'
     assert prepared.replies[0].case == ('tap' if tap else 'split')
     assert prepared.replies[0].slots['split']
     assert prepared.replies[0].slots['first_line'] == 'held'
@@ -150,7 +150,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     recovered, lines = await _input(engine, queue)
     fact, = recovered.replies
     assert (fact.case, fact.slots['split'], fact.slots['r'], fact.slots['k']) == ('tap' if tap else 'split', True, 2, 3)
-    assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[0]
+    assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[1]
 
 
 async def test_web_reply_freezes_held_revision_while_quota_wait_is_pending(question, queue):
@@ -807,7 +807,7 @@ async def test_restored_origin_outlives_its_head(bot, question, queue, r, later)
     prepared, lines = await _input(engine, queue[1:])
     fact, = prepared.replies
     assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', _number(engine, mid), r, 3)
-    assert lines[0].startswith('[Reply ') and 'latest' not in lines[0]
+    assert lines[1].startswith('[Reply ') and 'latest' not in lines[1]
 
 
 async def test_split_and_later_tap_match_supplied_f8_from_admission(question, queue, monkeypatch):
@@ -828,7 +828,7 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
         for i, member in enumerate(f8['members']):
             sample = member['slots']
             line = expected[i].replace(sample['id'], _number(engine, mid)).replace(first_words(sample['first_line']), 'held')
-            assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
+            assert lines[i + 1] == line.replace(sample['T'], prepared.replies[i].slots['T'])
 
 
 @pytest.mark.parametrize('enabled', [False, True])

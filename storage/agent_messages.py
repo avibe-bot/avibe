@@ -54,6 +54,16 @@ _INSERT = text("""
 """)
 
 
+def first_words_of(conn: Connection, number: int) -> str:
+    """What a letter is recalled by beside its number. The caller has checked who may read it."""
+    from core.first_prompt import first_words
+    from storage.shown_words import shown_words
+
+    body = conn.exec_driver_sql("""SELECT COALESCE((SELECT prompt FROM agent_runs WHERE id=run_id),
+        (SELECT body FROM agent_message_bodies b WHERE b.number=m.number)) FROM agent_messages m WHERE number=?""", (number,)).scalar()
+    return first_words(shown_words(body)) if body else ""
+
+
 def reserve_number(conn: Connection) -> int:
     """Allocate in the caller's transaction for a record stored elsewhere.
 
@@ -106,5 +116,7 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any], *, admitted_at
     number = row.lastrowid
     speech_stamp(conn, sender, number)
     metadata["message_number"] = number
+    if answers is not None:
+        metadata["answers_words"] = first_words_of(conn, answers)
     enqueue_run_in_connection(conn, {**values, "metadata_json": json_dumps(metadata)})
     return number
