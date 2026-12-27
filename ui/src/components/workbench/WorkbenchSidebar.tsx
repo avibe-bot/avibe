@@ -23,6 +23,7 @@ import clsx from 'clsx';
 import type { LucideIcon } from 'lucide-react';
 
 import { visibleAbilityEntries } from '../../lib/abilityEntries';
+import { DRAG_HANDLE_HOLD } from '../../lib/dragCursor';
 import { isSettingsEntryPath, useSettingsOverlayOrigin } from '../../lib/settingsOverlay';
 import { useSidebarSectionOpen } from '../../lib/sidebarSectionsMemory';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
@@ -830,9 +831,9 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
             {/* The whole row opens the project, and the folder opens with it (tinted like
                 the phone's): no chevron, the same row on both. */}
             {expanded ? (
-              <FolderOpen className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-3.5 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-muted" />
             )}
             <span className="flex-1 truncate text-[12px] font-medium text-foreground">
               {project.display_name}

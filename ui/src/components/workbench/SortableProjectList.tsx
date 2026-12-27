@@ -11,6 +11,7 @@ import { useReducedMotion } from '../../lib/motion';
 import { Folder } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { WorkbenchProject } from '../../context/ApiContext';
+import { cancelActiveDndKitDrag, useWindowDragCursor } from '../../lib/dragCursor';
 import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { orderProjects } from '../../lib/projectOrder';
 import { useSortableItems } from '../../lib/sortableItems';
@@ -56,6 +57,7 @@ export function SortableProjectList({ projects, disabled, mobile = false, onReor
 }) {
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
+  const dragCursor = useWindowDragCursor(cancelActiveDndKitDrag);
   const [activeProject, setActiveProject] = useState<WorkbenchProject | null>(null);
   const [baseline, setBaseline] = useState<string[] | null>(null);
   const sensors = useSensors(
@@ -89,11 +91,16 @@ export function SortableProjectList({ projects, disabled, mobile = false, onReor
         },
       }}
       onDragStart={({ active }) => {
+        dragCursor.start();
         setBaseline(ids);
         setActiveProject(projects.find((project) => project.id === active.id) ?? null);
       }}
-      onDragCancel={finish}
+      onDragCancel={() => {
+        dragCursor.end();
+        finish();
+      }}
       onDragEnd={({ active, over }) => {
+        dragCursor.end();
         const expected = baseline ?? ids;
         const from = expected.indexOf(String(active.id));
         const to = expected.indexOf(String(over?.id));
@@ -121,7 +128,7 @@ export function SortableProjectList({ projects, disabled, mobile = false, onReor
             <div
               data-project-drag-preview
               className={cn(
-                'project-drag-preview flex cursor-grabbing items-center gap-2 rounded-md border border-edge bg-popover text-foreground shadow-elevation-2',
+                'project-drag-preview flex items-center gap-2 rounded-md border border-edge bg-popover text-foreground shadow-elevation-2',
                 mobile ? 'px-4 py-3.5 text-sm font-semibold' : 'px-2 py-1.5 text-xs font-medium',
               )}
             >

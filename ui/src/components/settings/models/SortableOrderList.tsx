@@ -1,23 +1,179 @@
-// An executor order list whose rows can be dragged by their ordinal (Models › Tools): the search, fetch and X search
-// orders. The sensors, keyboard keys and announcements follow the workbench project list (SortableProjectList), so
-// reordering feels the same across Avibe. Only switched-on rows move; switched-off rows stay at the end, outside the
-// sortable set. A drop saves once, and the dropped order shows until that save settles.
+// Executor and gateway order lists built on @dnd-kit. `SortableOrderList` serves the Models › Tools
+// lists (with dnd-kit's own keyboard sensor and announcements). `PointerSortableList` / `PointerSortableRow`
+// share the same pointer/touch sensors, vertical modifier, reduced-motion transitions, overlay portal and
+// window drag cursor with the three gateway lists whose keyboard protocols and live regions stay their own.
 import * as React from 'react';
+import { createPortal } from 'react-dom';
 import {
-  DndContext, KeyboardSensor, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors, type Modifier,
+  DndContext, DragOverlay, KeyboardSensor, MouseSensor, TouchSensor, closestCenter,
+  defaultDropAnimationSideEffects, useSensor, useSensors, type Announcements, type Modifier,
 } from '@dnd-kit/core';
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { useReducedMotion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 
+import { DRAG_HANDLE_HOLD, cancelActiveDndKitDrag, useWindowDragCursor } from '@/lib/dragCursor';
+import { selectNothingWhileHeld } from '@/lib/fingerHold';
+import { useReducedMotion } from '@/lib/motion';
 import { useSortableItems } from '@/lib/sortableItems';
 import { cn } from '@/lib/utils';
 
 /** What the row's drag handle (its ordinal) spreads onto itself; null for a row that does not move. */
 export type OrderDragHandle = React.ComponentPropsWithRef<'button'> | null;
 
-const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+/** Pointer/touch handle props for lists that own their own keyboard interaction and ARIA state. */
+export type PointerSortableHandle = {
+  ref: (node: HTMLButtonElement | null) => void;
+  'data-drag-handle': typeof DRAG_HANDLE_HOLD;
+  onMouseDown?: React.MouseEventHandler<HTMLButtonElement>;
+  onTouchStart?: React.TouchEventHandler<HTMLButtonElement>;
+  onPointerDown?: React.PointerEventHandler<HTMLButtonElement>;
+};
+
+export const verticalOnly: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+
+const holdPress: React.PointerEventHandler<HTMLElement> = (event) => selectNothingWhileHeld(event);
+
+const sortableTransition = (reducedMotion: boolean) => (reducedMotion ? null : { duration: 220, easing: 'ease' });
+
+const SILENT_DND_ANNOUNCEMENTS: Announcements = {
+  onDragStart: () => undefined,
+  onDragOver: () => undefined,
+  onDragEnd: () => undefined,
+  onDragCancel: () => undefined,
+};
+
+export function usePointerSortableSensors() {
+  return useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
+  );
+}
+
+/**
+ * Shared pointer/touch sortable list for dialogs that keep their own keyboard
+ * navigation, roving focus, and polite live-region announcements.
+ */
+export const PointerSortableList: React.FC<{
+  items: readonly string[];
+  onDragStart?: (id: string) => void;
+  onReorder: (from: number, to: number) => void;
+  onDragEnd?: () => void;
+  /** Synchronous ref held true while a pointer drag is active (and through the Escape
+   *  tick that cancels it), so an enclosing Radix dialog stays open on Escape. */
+  draggingRef?: React.MutableRefObject<boolean>;
+  renderOverlay?: (activeId: string) => React.ReactNode;
+  children: React.ReactNode;
+}> = ({ items, onDragStart, onReorder, onDragEnd, draggingRef, renderOverlay, children }) => {
+  const reducedMotion = useReducedMotion();
+  const sensors = usePointerSortableSensors();
+  const ids = useSortableItems(items);
+  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const dragCursor = useWindowDragCursor(cancelActiveDndKitDrag);
+
+  React.useEffect(() => () => {
+    if (draggingRef) draggingRef.current = false;
+  }, [draggingRef]);
+
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      modifiers={[verticalOnly]}
+      accessibility={{
+        container: typeof document !== 'undefined' ? document.body : undefined,
+        announcements: SILENT_DND_ANNOUNCEMENTS,
+        screenReaderInstructions: { draggable: '' },
+        restoreFocus: false,
+      }}
+      onDragStart={({ active }) => {
+        dragCursor.start();
+        if (draggingRef) draggingRef.current = true;
+        const id = String(active.id);
+        setActiveId(id);
+        onDragStart?.(id);
+      }}
+      onDragCancel={() => {
+        dragCursor.end();
+        setActiveId(null);
+        if (draggingRef) {
+          // Keep the guard across the synchronous Escape dispatch in case dnd-kit's
+          // keydown listener ran before Radix's DismissableLayer listener.
+          queueMicrotask(() => {
+            if (!dragCursor.activeRef.current) draggingRef.current = false;
+          });
+        }
+        onDragEnd?.();
+      }}
+      onDragEnd={({ active, over }) => {
+        dragCursor.end();
+        if (draggingRef) draggingRef.current = false;
+        setActiveId(null);
+        const from = ids.indexOf(String(active.id));
+        const to = over ? ids.indexOf(String(over.id)) : -1;
+        if (from >= 0 && to >= 0 && from !== to) onReorder(from, to);
+        onDragEnd?.();
+      }}
+    >
+      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+        {children}
+      </SortableContext>
+      {renderOverlay && typeof document !== 'undefined' && createPortal(
+        <DragOverlay
+          className="pointer-events-none"
+          transition={reducedMotion ? '' : undefined}
+          dropAnimation={reducedMotion ? null : {
+            duration: 220,
+            easing: 'ease',
+            sideEffects: defaultDropAnimationSideEffects({ styles: { active: { opacity: '0' } } }),
+          }}
+        >
+          {activeId !== null ? renderOverlay(activeId) : null}
+        </DragOverlay>,
+        document.body,
+      )}
+    </DndContext>
+  );
+};
+
+export const PointerSortableRow: React.FC<{
+  id: string;
+  disabled: boolean;
+  as?: 'li' | 'div';
+  className?: string;
+  rowAttrs?: Record<`data-${string}`, string | boolean | undefined>;
+  children: (handle: PointerSortableHandle, state: { isDragging: boolean }) => React.ReactNode;
+}> = ({ id, disabled, as = 'li', className, rowAttrs, children }) => {
+  const reducedMotion = useReducedMotion();
+  const { listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled,
+    transition: sortableTransition(reducedMotion),
+  });
+  const handle: PointerSortableHandle = {
+    ref: setActivatorNodeRef,
+    'data-drag-handle': DRAG_HANDLE_HOLD,
+    ...(disabled ? {} : {
+      onMouseDown: listeners?.onMouseDown as React.MouseEventHandler<HTMLButtonElement> | undefined,
+      onTouchStart: listeners?.onTouchStart as React.TouchEventHandler<HTMLButtonElement> | undefined,
+      onPointerDown: holdPress,
+    }),
+  };
+  const style: React.CSSProperties = { transform: CSS.Translate.toString(transform), transition };
+  const classes = cn(className, isDragging && 'opacity-0');
+  if (as === 'div') {
+    return (
+      <div ref={setNodeRef} {...rowAttrs} className={classes} style={style}>
+        {children(handle, { isDragging })}
+      </div>
+    );
+  }
+  return (
+    <li ref={setNodeRef} {...rowAttrs} className={classes} style={style}>
+      {children(handle, { isDragging })}
+    </li>
+  );
+};
 
 const SortableRow: React.FC<{
   id: string;
@@ -33,7 +189,7 @@ const SortableRow: React.FC<{
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id,
     disabled,
-    transition: reducedMotion ? null : { duration: 220, easing: 'ease' },
+    transition: sortableTransition(reducedMotion),
   });
   return (
     <li
@@ -43,7 +199,7 @@ const SortableRow: React.FC<{
       style={{ transform: CSS.Translate.toString(transform), transition }}
     >
       {/* Disabled, the handle keeps its node and focus with no listeners and aria-disabled set. */}
-      {children(handled ? { ...attributes, ...listeners, ref: setActivatorNodeRef } : null)}
+      {children(handled ? { ...attributes, ...listeners, onPointerDown: disabled ? undefined : holdPress, ref: setActivatorNodeRef } : null)}
     </li>
   );
 };
@@ -67,6 +223,7 @@ export function SortableOrderList<Row>({
   children: (row: Row, index: number, handle: OrderDragHandle) => React.ReactNode;
 }) {
   const { t } = useTranslation();
+  const dragCursor = useWindowDragCursor(cancelActiveDndKitDrag);
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
@@ -112,7 +269,10 @@ export function SortableOrderList<Row>({
           onDragCancel: ({ active }) => t('settings.models.tools.order.dragCancelled', { source: name(active.id) }),
         },
       }}
+      onDragStart={() => dragCursor.start()}
+      onDragCancel={() => dragCursor.end()}
       onDragEnd={({ active, over }) => {
+        dragCursor.end();
         const from = ids.indexOf(String(active.id));
         const to = ids.indexOf(String(over?.id));
         if (from < 0 || to < 0 || from === to) return;
@@ -151,6 +311,7 @@ export const OrderOrdinal: React.FC<{ index: number; off: boolean; handle: Order
     <button
       type="button"
       {...handle}
+      data-drag-handle={DRAG_HANDLE_HOLD}
       className={cn(className, 'is-handle')}
       aria-label={t('settings.models.tools.order.dragHandle', { source: name, position: index + 1 }) as string}
     >

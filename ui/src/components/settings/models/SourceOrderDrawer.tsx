@@ -1,6 +1,6 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { Reorder, useDragControls } from 'framer-motion';
+import { arrayMove } from '@dnd-kit/sortable';
 import { ArrowUp, ArrowDown, GripVertical, LoaderCircle, Minus, Plus, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -14,6 +14,7 @@ import type { CollectionReadAuthority } from './collectionReadAuthority';
 import { apiFailure, modelsApi } from './modelsApi';
 import { mayHaveWritten } from './repair';
 import { movedOrder, sameIds } from './reorder';
+import { PointerSortableList, PointerSortableRow } from './SortableOrderList';
 import { combineSourceOrderReads } from './sourceOrderComposition';
 import type { AgentSupply, Source } from './types';
 
@@ -52,37 +53,45 @@ const OrderedRow: React.FC<{
   onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
 }> = ({ source, index, count, busy, grabbed, handleRef, onExclude, onMove, onKeyDown }) => {
   const { t } = useTranslation();
-  const controls = useDragControls();
   const inert = count <= 1;
   return (
-    <Reorder.Item
-      value={source.id}
-      dragListener={false}
-      dragControls={controls}
+    <PointerSortableRow
+      id={source.id}
+      disabled={busy || inert}
       className="model-hub-order-row model-hub-order-row--ordered list-none"
     >
-      <button
-        ref={handleRef}
-        type="button"
-        aria-label={t('settings.models.order.reorder')}
-        aria-grabbed={grabbed}
-        disabled={busy || inert}
-        onPointerDown={(event) => !inert && controls.start(event)}
-        onKeyDown={onKeyDown}
-        className={cn('model-hub-order-grip cursor-grab active:cursor-grabbing disabled:cursor-not-allowed', grabbed && 'is-grabbed')}
-      >
-        <GripVertical />
-      </button>
-      <span className={cn('model-hub-order-ordinal', index === 0 && 'is-first')}>{index + 1}</span>
-      <SourceIdentity source={source} />
-      <span className="model-hub-order-row-actions">
-        <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.routing.moveUp')} disabled={busy || index === 0} onClick={() => onMove(-1)}><ArrowUp aria-hidden /></Button>
-        <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.routing.moveDown')} disabled={busy || index === count - 1} onClick={() => onMove(1)}><ArrowDown aria-hidden /></Button>
-        <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.order.action.exclude')} disabled={busy} onClick={onExclude}>
-          <Minus aria-hidden />
-        </Button>
-      </span>
-    </Reorder.Item>
+      {(handle) => (
+        <>
+          <button
+            ref={(node) => {
+              handle.ref(node);
+              handleRef(node);
+            }}
+            type="button"
+            aria-label={t('settings.models.order.reorder')}
+            aria-grabbed={grabbed}
+            disabled={busy || inert}
+            data-drag-handle={handle['data-drag-handle']}
+            onMouseDown={handle.onMouseDown}
+            onTouchStart={handle.onTouchStart}
+            onPointerDown={handle.onPointerDown}
+            onKeyDown={onKeyDown}
+            className={cn('model-hub-order-handle', grabbed && 'is-grabbed')}
+          >
+            <GripVertical aria-hidden />
+            <span className={cn('model-hub-order-ordinal', index === 0 && 'is-first')}>{index + 1}</span>
+          </button>
+          <SourceIdentity source={source} />
+          <span className="model-hub-order-row-actions">
+            <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.routing.moveUp')} disabled={busy || index === 0} onClick={() => onMove(-1)}><ArrowUp aria-hidden /></Button>
+            <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.routing.moveDown')} disabled={busy || index === count - 1} onClick={() => onMove(1)}><ArrowDown aria-hidden /></Button>
+            <Button type="button" variant="ghost" size="icon" className="model-hub-route-action model-hub-order-row-action" aria-label={t('settings.models.order.action.exclude')} disabled={busy} onClick={onExclude}>
+              <Minus aria-hidden />
+            </Button>
+          </span>
+        </>
+      )}
+    </PointerSortableRow>
   );
 };
 
@@ -106,6 +115,7 @@ export const SourceOrderDrawer: React.FC<{
   const [announcement, setAnnouncement] = React.useState<OrderAnnouncement>(null);
   const [saved, setSaved] = React.useState<string[]>([]);
   const grabbedFrom = React.useRef<string[]>([]);
+  const pointerDraggingRef = React.useRef(false);
   const handles = React.useRef(new Map<string, HTMLButtonElement>());
   const heldOutActions = React.useRef(new Map<string, HTMLButtonElement>());
   const readAttempt = React.useRef(0);
@@ -162,6 +172,7 @@ export const SourceOrderDrawer: React.FC<{
   const byId = React.useMemo(() => new Map(available.map((source) => [source.id, source])), [available]);
   const orderedEntries = order.map((id) => ({ id, source: byId.get(id) }));
   const ordered = order.map((id) => byId.get(id)).filter((source): source is Source => Boolean(source));
+  const orderedIds = ordered.map((source) => source.id);
   const heldOut = available.filter((source) => !order.includes(source.id));
   const persist = (next: string[]) => {
     if (sameIds(next, order)) return;
@@ -293,7 +304,9 @@ export const SourceOrderDrawer: React.FC<{
         <DialogPrimitive.Content
           className="model-hub-order-drawer fixed inset-y-0 right-0 z-50 flex flex-col overflow-hidden bg-surface outline-none"
           onEscapeKeyDown={(event) => {
-            if (grabbedId) {
+            if (pointerDraggingRef.current) {
+              event.preventDefault();
+            } else if (grabbedId) {
               event.preventDefault();
               cancelGrab();
             } else if (saving) event.preventDefault();
@@ -362,29 +375,53 @@ export const SourceOrderDrawer: React.FC<{
                   </div>
                   {ordered.length === 0
                     ? <div className="model-hub-order-empty">{t('settings.models.order.empty.ordered')}</div>
-                    : <Reorder.Group axis="y" values={order} onReorder={persist} className="flex flex-col gap-2">
-                      {ordered.map((source, index) => (
-                        <OrderedRow
-                          key={source.id}
-                          source={source}
-                          index={index}
-                          count={ordered.length}
-                          onMove={(direction) => { persist(movedOrder(order, index, direction)); focusHandleAfterRender(source.id); }}
-                          busy={saving}
-                          grabbed={grabbedId === source.id}
-                          handleRef={(node) => {
-                            if (node) handles.current.set(source.id, node);
-                            else handles.current.delete(source.id);
-                          }}
-                          onExclude={() => {
-                            if (grabbedId === source.id) setGrabbedId(null);
-                            persist(order.filter((id) => id !== source.id));
-                            focusHeldOutAfterRender(source.id);
-                          }}
-                          onKeyDown={(event) => handleRowKey(source.id, event)}
-                        />
-                      ))}
-                    </Reorder.Group>}
+                    : <PointerSortableList
+                      items={orderedIds}
+                      draggingRef={pointerDraggingRef}
+                      onDragStart={() => { if (grabbedId) setGrabbedId(null); }}
+                      onReorder={(from, to) => {
+                        if (saving || orderedIds.length <= 1) return;
+                        persist(arrayMove(orderedIds, from, to));
+                      }}
+                      renderOverlay={(activeId) => {
+                        const activeIndex = ordered.findIndex((source) => source.id === activeId);
+                        if (activeIndex < 0) return null;
+                        const activeSource = ordered[activeIndex];
+                        return (
+                          <div className="model-hub-order-row model-hub-order-row--ordered model-hub-drag-overlay">
+                            <span className="model-hub-order-handle">
+                              <GripVertical aria-hidden />
+                              <span className={cn('model-hub-order-ordinal', activeIndex === 0 && 'is-first')}>{activeIndex + 1}</span>
+                            </span>
+                            <SourceIdentity source={activeSource} />
+                          </div>
+                        );
+                      }}
+                    >
+                      <ul className="flex flex-col gap-2">
+                        {ordered.map((source, index) => (
+                          <OrderedRow
+                            key={source.id}
+                            source={source}
+                            index={index}
+                            count={ordered.length}
+                            onMove={(direction) => { persist(movedOrder(order, index, direction)); focusHandleAfterRender(source.id); }}
+                            busy={saving}
+                            grabbed={grabbedId === source.id}
+                            handleRef={(node) => {
+                              if (node) handles.current.set(source.id, node);
+                              else handles.current.delete(source.id);
+                            }}
+                            onExclude={() => {
+                              if (grabbedId === source.id) setGrabbedId(null);
+                              persist(order.filter((id) => id !== source.id));
+                              focusHeldOutAfterRender(source.id);
+                            }}
+                            onKeyDown={(event) => handleRowKey(source.id, event)}
+                          />
+                        ))}
+                      </ul>
+                    </PointerSortableList>}
                 </section>
                 <section className="model-hub-order-section">
                   <div className="model-hub-order-section-head">

@@ -10,6 +10,7 @@
 // (`--sheet-exit-duration`, `--sheet-exit-ease`).
 import { useLayoutEffect } from 'react';
 
+import { DRAG_HANDLE_ATTRIBUTE, DRAG_HANDLE_HOLD, DRAGGING_ATTRIBUTE } from './dragCursor';
 import { canAnimate, motionTiming, prefersReducedMotion, readMotionMs, readMotionToken, releaseVelocity, springTiming, trackGesture, type GestureSample } from './motion';
 import { useLatestRef } from './useLatestRef';
 
@@ -59,15 +60,23 @@ const browserPansVertically = (touchAction: string) =>
 
 /** Whether a touch at `target` inside `sheet` may drag it: `both` ways where nothing scrolls under it,
  *  only `down` from a scroller at its top, and `none` from a scroller scrolled down, from a field, or from
- *  anything that handles its own touch: a stage that pans (its `touch-action`), or a handle that drags
- *  something else (its `grab` cursor, as a reorder grip shows). */
+ *  anything that handles its own touch: a stage that pans (its `touch-action`), an active drag, or an
+ *  immediate drag handle (its `grab` cursor). Hold-to-drag handles (`data-drag-handle="hold"`) share the
+ *  touch: a quick swipe scrolls or pulls the sheet, while a resting finger activates `data-dragging` and
+ *  hands off from sheet drag. */
 function dragAllowance(target: Element, sheet: HTMLElement): 'both' | 'down' | 'none' {
+  if (document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)) return 'none';
   if (target.closest(OWN_TOUCH)) return 'none';
   let allowance: 'both' | 'down' = 'both';
   for (let node: Element | null = target; node && sheet.contains(node); node = node.parentElement) {
     if (!(node instanceof HTMLElement)) continue;
     const style = getComputedStyle(node);
-    if (!browserPansVertically(style.touchAction) || style.cursor === 'grab' || style.cursor === 'grabbing') return 'none';
+    const holdsToDrag = node.getAttribute(DRAG_HANDLE_ATTRIBUTE) === DRAG_HANDLE_HOLD;
+    if (
+      !browserPansVertically(style.touchAction)
+      || style.cursor === 'grabbing'
+      || (style.cursor === 'grab' && !holdsToDrag)
+    ) return 'none';
     if (node.scrollHeight <= node.clientHeight + 1) continue;
     if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue;
     if (node.scrollTop > 0) return 'none';
@@ -122,6 +131,15 @@ export function useSheetDrag(sheet: HTMLElement | null, { enabled, onDismiss }: 
 
     const onMove = (event: TouchEvent) => {
       if (!gesture) return;
+      // A hold-to-drag handle activated while the finger rested: yield to the row drag.
+      if (document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)) {
+        if (gesture.dragging) {
+          place(0);
+          sheet.style.removeProperty('will-change');
+        }
+        gesture = null;
+        return;
+      }
       const touch = touchOf(event, gesture.id);
       if (!touch) return;
       const dx = touch.clientX - gesture.startX;
@@ -154,6 +172,10 @@ export function useSheetDrag(sheet: HTMLElement | null, { enabled, onDismiss }: 
       gesture = null;
       if (!ended.dragging) return;
       sheet.style.removeProperty('will-change');
+      if (document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)) {
+        place(0);
+        return;
+      }
       const velocity = releaseVelocity(ended.samples, event.timeStamp);
       const height = sheet.getBoundingClientRect().height;
       if (event.type === 'touchend' && releaseDismisses(ended.offset, height, velocity)) {
