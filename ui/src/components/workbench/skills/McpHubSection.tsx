@@ -702,10 +702,8 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
     [t],
   );
 
-  const load = useCallback(async () => {
+  const readServers = useCallback(async () => {
     const seq = (loadSeqRef.current += 1);
-    setLoading(true);
-    setLoadFailed(false);
     try {
       const res = await api.listMcpServers(projectId);
       if (seq !== loadSeqRef.current) return;
@@ -730,6 +728,12 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
     }
   }, [api, projectId]);
 
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadFailed(false);
+    await readServers();
+  }, [readServers]);
+
   // The OAuth login returns with `?oauth=success`: say so once, and drop it so a reload does not.
   const oauthReturn = searchParams.get('oauth') === 'success';
   const oauthAnnounced = useRef(false);
@@ -745,33 +749,8 @@ export const McpHubSection: React.FC<McpHubSectionProps> = ({ project = null, se
   }, [oauthReturn, setSearchParams, showToast, t]);
 
   useEffect(() => {
-    const seq = (loadSeqRef.current += 1);
-    api
-      .listMcpServers(projectId)
-      .then((res) => {
-        if (seq !== loadSeqRef.current) return;
-        if (res?.ok && Array.isArray(res.servers)) {
-          setServers(res.servers);
-          if (res.oauthMode === 'direct' || res.oauthMode === 'paste') setOauthMode(res.oauthMode);
-          setLoaded(true);
-          setLoadFailed(false);
-        } else {
-          setLoadFailed(true);
-        }
-      })
-      .catch((err) => {
-        if (seq !== loadSeqRef.current) return;
-        if (isAuthorizationRefusal(err)) {
-          setServers([]);
-          setSelected(null);
-          setLoaded(false);
-        }
-        setLoadFailed(true);
-      })
-      .finally(() => {
-        if (seq === loadSeqRef.current) setLoading(false);
-      });
-  }, [api, projectId]);
+    void readServers();
+  }, [readServers]);
 
   useEffect(
     () =>

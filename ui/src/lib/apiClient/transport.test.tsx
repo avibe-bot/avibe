@@ -224,8 +224,11 @@ describe('createApiTransport', () => {
     const botsAgents = createBotsAgentsApi(transport);
     const initialBotsAgents = createInitialBotsAgentsApi(transport);
     const harness = createHarnessApi(transport);
+    const models = createModelsApi(transport);
     const projects = createProjectsApi(transport);
+    const settings = createSettingsApi(transport);
     const showPages = createShowPagesApi(transport);
+    const system = createSystemApi(transport);
     const refused = { ok: false, error: 'bad request' };
 
     const calls = [
@@ -236,8 +239,17 @@ describe('createApiTransport', () => {
       () => initialBotsAgents.listVibeAgents({ includeDisabled: true, cache: false, quiet: true }),
       () => harness.getHarnessBootstrap({ tab: 'runs', quiet: true }),
       () => harness.getHarnessRun('run_1', { quiet: true }),
+      () => models.getOpencodeProviders({ quiet: true }),
       () => projects.listProjects(false, { quiet: true }),
+      () => settings.getUsers('slack'),
+      () => settings.getBindCodes(),
+      () => settings.slackChannels('tok'),
+      () => settings.discordChannels('tok', 'g1'),
+      () => settings.telegramChats(),
+      () => settings.larkChats('app', 'sec'),
       () => showPages.getShowPages(),
+      () => system.getLogs(100, 'all'),
+      () => system.doctor({ deep: false, quiet: true }),
     ];
     for (const call of calls) {
       apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));

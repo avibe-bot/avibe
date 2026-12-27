@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { useBots } from '../../context/BotsContext';
 import { nextBotActivityReadOrder } from '../../lib/bots';
 import { useToast } from '../../context/ToastContext';
@@ -135,7 +136,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     keys: ReadonlySet<string>;
   }>({ bot: '', keys: new Set() });
   const [configLoaded, setConfigLoaded] = useState(!isPage);
+  const [configFailed, setConfigFailed] = useState(false);
+  const [configRetryNonce, setConfigRetryNonce] = useState(0);
   const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
+  const [singlePlatformLoaded, setSinglePlatformLoaded] = useState(false);
   const [channelsLoadFailed, setChannelsLoadFailed] = useState(false);
   const [lastPageLoadOrder, setLastPageLoadOrder] = useState(0);
   const [lastBindingSaveOrder, setLastBindingSaveOrder] = useState(0);
@@ -157,9 +161,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   };
 
   useEffect(() => {
-    if (!isPage || !botFilter || !allPlatformsLoaded) return;
+    if (!isPage || !botFilter || (!allPlatformsLoaded && !channelsLoadFailed)) return;
     void refreshBots?.();
-  }, [allPlatformsLoaded, botFilter, isPage, lastPageLoadOrder, refreshBots]);
+  }, [allPlatformsLoaded, botFilter, channelsLoadFailed, isPage, lastPageLoadOrder, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
   const [channels, setChannels] = useState<any[]>([]);
@@ -217,6 +221,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   // All-channels aggregation: keyed by platform
   const [allChannelsByPlatform, setAllChannelsByPlatform] = useState<Record<string, any[]>>({});
   const [allConfigsByPlatform, setAllConfigsByPlatform] = useState<Record<string, Record<string, ChannelConfig>>>({});
+  const allChannelsByPlatformRef = useRef<Record<string, any[]>>({});
+  const allConfigsByPlatformRef = useRef<Record<string, Record<string, ChannelConfig>>>({});
+  useEffect(() => {
+    allChannelsByPlatformRef.current = allChannelsByPlatform;
+  }, [allChannelsByPlatform]);
+  useEffect(() => {
+    allConfigsByPlatformRef.current = allConfigsByPlatform;
+  }, [allConfigsByPlatform]);
   const [allLoading, setAllLoading] = useState(false);
   const vibeAgents = config.agent_catalog?.agents || [];
   const defaultAgentName = config.agent_catalog?.default_agent_name || null;
@@ -315,6 +327,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   useEffect(() => {
     if (isPage) {
       api.getConfig().then(c => {
+        setConfigFailed(false);
         applyConfig(c);
         setConfigLoaded(true);
         const allowlist = getDiscordGuildAllowlist(c);
@@ -346,14 +359,21 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             setSelectedGuild(allowlist[0] || '');
           }
         }).catch(() => {});
-      }).catch(() => {
+      }).catch((err) => {
+        if (isAuthorizationRefusal(err)) {
+          setAllChannelsByPlatform({});
+          setAllConfigsByPlatform({});
+          setChannels([]);
+        }
+        setConfigFailed(true);
         setConfigLoaded(true);
         setChannelsLoadFailed(true);
-        setAllPlatformsLoaded(true);
+        setAllPlatformsLoaded(false);
+        setSinglePlatformLoaded(false);
         setLastPageLoadOrder(nextBotActivityReadOrder());
       });
     }
-  }, [forcedPlatform, isPage]);
+  }, [configRetryNonce, forcedPlatform, isPage]);
 
   const platform = isWizardMultiPlatform
     ? wizardActivePlatform
@@ -591,6 +611,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     }
     const isAll = all ?? browseAll;
     const loadingKey = beginChannelLoading(isAll);
+    setChannelsLoadFailed(false);
     try {
       if (platform === 'lark') {
         const result = await api.larkChats(larkAppId, larkAppSecret, larkDomain, force, showUnavailable);
@@ -598,12 +619,16 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         recordRefreshMeta(platform, result);
         if (result.ok) {
           setChannels(result.channels || []);
+          setSinglePlatformLoaded(true);
+          setChannelsLoadFailed(false);
           // Feishu's bot token can only ever list chats the bot already belongs
           // to — there is no member-vs-all-workspace distinction like Slack, so
           // "Browse All Groups" is simply a full re-discovery of the bot's
           // groups. Deliberately do NOT flip browseAll here: the "showing all
           // workspace groups" badge would be misleading for Lark.
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
+        } else {
+          setChannelsLoadFailed(true);
         }
       } else if (platform === 'telegram') {
         const result = await api.telegramChats(false, showUnavailable);
@@ -612,6 +637,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         if (result.ok) {
           setChannels(result.channels || []);
           setTelegramSummary(result.summary || null);
+          setSinglePlatformLoaded(true);
+          setChannelsLoadFailed(false);
+        } else {
+          setChannelsLoadFailed(true);
         }
       } else if (platform === 'discord') {
         if (!selectedGuild) {
@@ -623,7 +652,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         if (result.ok) {
           const filtered = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
           setChannels(filtered);
+          setSinglePlatformLoaded(true);
+          setChannelsLoadFailed(false);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
+        } else {
+          setChannelsLoadFailed(true);
         }
       } else {
         const result = await api.slackChannels(botToken, isAll, force, showUnavailable);
@@ -632,10 +665,20 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         if (result.ok) {
           setChannels(result.channels || []);
           if (isAll) setBrowseAll(true);
+          setSinglePlatformLoaded(true);
+          setChannelsLoadFailed(false);
           if (result.refreshing) scheduleRefreshFollowup(platform, isAll);
+        } else {
+          setChannelsLoadFailed(true);
         }
       }
     } catch (e) {
+      if (channelRequestVersionRef.current !== requestVersion) return;
+      if (isAuthorizationRefusal(e)) {
+        setChannels([]);
+        setSinglePlatformLoaded(false);
+      }
+      setChannelsLoadFailed(true);
       console.error('Failed to load channels:', e);
     } finally {
       endChannelLoading(loadingKey);
@@ -674,6 +717,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   // uses the per-platform `channels` state for the currently selected platform
   // and `allChannelsByPlatform` for the rest, so refresh both.
   const reloadCurrentView = async () => {
+    if (configFailed) {
+      setConfigFailed(false);
+      setConfigLoaded(false);
+      setChannelsLoadFailed(false);
+      setConfigRetryNonce((n) => n + 1);
+      return;
+    }
     if (isPage && pageTab === 'all') {
       await Promise.all([loadAllPlatformsData(false), loadChannels(undefined, false)]);
     } else {
@@ -1025,7 +1075,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   };
 
   const loadAllPlatformsData = async (force = false) => {
-    if (!isPage) return;
+    if (!isPage || configFailed) return;
     const platforms = getEnabledPlatforms(config).filter((p) => platformSupportsChannels(config, p));
     if (platforms.length === 0) {
       setAllChannelsByPlatform({});
@@ -1037,14 +1087,16 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     }
     const requestVersion = nextAllPlatformsRequestVersion();
     beginAllPlatformsLoading();
+    setChannelsLoadFailed(false);
     try {
       const results = await Promise.all(
         platforms.map(async (p) => {
-          let channelsList: any[] = [];
-          let configsMap: Record<string, ChannelConfig> = {};
-          let threadConfigsMap: Record<string, Record<string, ChannelConfig>> = {};
+          let channelsList: any[] | null = [];
+          let configsMap: Record<string, ChannelConfig> | null = {};
+          let threadConfigsMap: Record<string, Record<string, ChannelConfig>> | null = {};
           let refreshing = false;
           let failed = false;
+          let refused = false;
           try {
             const settings = await api.getSettings(p);
             configsMap = (settings.channels || {}) as Record<string, ChannelConfig>;
@@ -1060,13 +1112,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
-                else failed = true;
+                else { failed = true; channelsList = null; }
               }
             } else if (p === 'telegram') {
               if (hasChannelCredentials('telegram')) {
                 const result = await api.telegramChats(false, showUnavailable);
                 if (result.ok) channelsList = result.channels || [];
-                else failed = true;
+                else { failed = true; channelsList = null; }
               }
             } else if (p === 'discord') {
               const allowlist = getDiscordGuildAllowlist(settings);
@@ -1080,6 +1132,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                   channelsList = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
                 } else {
                   failed = true;
+                  channelsList = null;
                 }
               }
             } else if (p === 'slack') {
@@ -1088,35 +1141,55 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
-                else failed = true;
+                else { failed = true; channelsList = null; }
               }
             }
-          } catch {
+          } catch (err) {
             failed = true;
+            refused = isAuthorizationRefusal(err);
+            channelsList = null;
+            if (refused) {
+              configsMap = null;
+              threadConfigsMap = null;
+            }
           }
-          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, refreshing, failed };
+          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, refreshing, failed, refused };
         })
       );
       if (allPlatformsRequestVersionRef.current !== requestVersion) return;
-      const channelsByPlatform: Record<string, any[]> = {};
-      const configsByPlatform: Record<string, Record<string, ChannelConfig>> = {};
+      const prevChannels = allChannelsByPlatformRef.current;
+      const prevConfigs = allConfigsByPlatformRef.current;
+      const mergedChannels: Record<string, any[]> = {};
+      const mergedConfigs: Record<string, Record<string, ChannelConfig>> = {};
       for (const r of results) {
-        channelsByPlatform[r.platform] = r.channels;
-        configsByPlatform[r.platform] = r.configs;
+        if (r.channels !== null) {
+          mergedChannels[r.platform] = r.channels;
+        } else if (!r.refused && prevChannels[r.platform]) {
+          mergedChannels[r.platform] = prevChannels[r.platform];
+        }
+        if (r.configs !== null) {
+          mergedConfigs[r.platform] = r.configs;
+        } else if (!r.refused && prevConfigs[r.platform]) {
+          mergedConfigs[r.platform] = prevConfigs[r.platform];
+        }
       }
-      setAllChannelsByPlatform(channelsByPlatform);
-      setAllConfigsByPlatform(configsByPlatform);
+      allChannelsByPlatformRef.current = mergedChannels;
+      allConfigsByPlatformRef.current = mergedConfigs;
+      setAllChannelsByPlatform(mergedChannels);
+      setAllConfigsByPlatform(mergedConfigs);
       const telegramResult = results.find((result) => result.platform === 'telegram');
-      if (telegramResult) setThreadConfigs(telegramResult.threadConfigs);
+      if (telegramResult?.threadConfigs) setThreadConfigs(telegramResult.threadConfigs);
       if (botFilter) {
         const matched: string[] = [];
         for (const r of results) {
-          for (const ch of r.channels) {
-            const cfg = r.configs[ch.id];
+          const rows = mergedChannels[r.platform] || [];
+          const cfgs = mergedConfigs[r.platform] || {};
+          for (const ch of rows) {
+            const cfg = cfgs[ch.id];
             const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
             const topicMatch =
               r.platform === 'telegram' &&
-              Object.values(r.threadConfigs[ch.id] || {}).some(
+              Object.values((r.threadConfigs ?? {})[ch.id] || {}).some(
                 (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
               );
             if (directMatch || topicMatch) matched.push(scopeRowKey(r.platform, ch.id));
@@ -1124,8 +1197,15 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         }
         pinBotFilterKeys(botFilter, matched);
       }
-      setChannelsLoadFailed(results.some((r) => r.failed));
-      setAllPlatformsLoaded(true);
+      const anyFailed = results.some((r) => r.failed);
+      const anySucceeded = results.some((r) => !r.failed);
+      const allRefused = results.length > 0 && results.every((r) => r.refused);
+      setChannelsLoadFailed(anyFailed);
+      if (allRefused) {
+        setAllPlatformsLoaded(false);
+      } else if (anySucceeded) {
+        setAllPlatformsLoaded(true);
+      }
       setLastPageLoadOrder(nextBotActivityReadOrder());
       if (results.some((r) => r.refreshing)) scheduleAllPlatformsRefreshFollowup();
     } finally {
@@ -1522,7 +1602,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         }, 0)
       : 0;
     const anyRowSaving = Object.values(savingRows).some((count) => count > 0);
-    const pageReadsPending = !configLoaded || (pageTab === 'all' && !allPlatformsLoaded) || isRescanLoading;
+    const activeTabLoaded = pageTab === 'all' ? allPlatformsLoaded : singlePlatformLoaded;
+    const pageReadsPending =
+      !configLoaded ||
+      isRescanLoading ||
+      (pageTab === 'all' && !allPlatformsLoaded && !channelsLoadFailed);
     const rosterFreshForFilter = rosterReadOrder > Math.max(lastPageLoadOrder, lastBindingSaveOrder);
     const countedBoundGroups = filteredBot?.rooms?.groups ?? 0;
     const unreadableGroupsCount =
@@ -1785,13 +1869,15 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           {/* List header */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-[13px] text-muted">
-              {pageTab === 'all'
-                ? t('channelList.headerSummary', { active: summary.active, discovered: summary.total })
-                : t('channelList.headerSummaryPlatform', {
-                    platform: platformText(t, pageTab, 'title'),
-                    active: summary.active,
-                    discovered: summary.total,
-                  })}
+              {!pageReadsPending && (activeTabLoaded || visibleRows.length > 0) && (
+                pageTab === 'all'
+                  ? t('channelList.headerSummary', { active: summary.active, discovered: summary.total })
+                  : t('channelList.headerSummaryPlatform', {
+                      platform: platformText(t, pageTab, 'title'),
+                      active: summary.active,
+                      discovered: summary.total,
+                    })
+              )}
             </div>
             <div className="flex items-center gap-4">
               <label className="inline-flex cursor-pointer items-center gap-2">
@@ -1811,12 +1897,34 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             </div>
           </div>
 
+          {channelsLoadFailed && visibleRows.length > 0 && !botFilter && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+            >
+              <span>{t('waits.loadError')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={() => void reloadCurrentView()} disabled={isRescanLoading}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          )}
+
           {/* Channel rows */}
           <div className="flex-1 space-y-3 overflow-y-auto p-px">
             {visibleRows.length === 0 && (
               pageReadsPending ? (
                 <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
                   {t('common.loading')}
+                </div>
+              ) : channelsLoadFailed && !botFilter ? (
+                <div
+                  role="alert"
+                  className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted"
+                >
+                  <span>{t('waits.loadErrorInitial')}</span>
+                  <Button type="button" variant="outline" size="xs" onClick={() => void reloadCurrentView()}>
+                    {t('common.retry')}
+                  </Button>
                 </div>
               ) : searchQuery ? (
                 <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
@@ -2212,11 +2320,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               )}
               content={t(inviteHintKey(platform))}
             />
-            {channels.length === 0 && !loading && (
+            {singlePlatformLoaded && channels.length === 0 && !loading && !channelsLoadFailed && (
               <span className="text-sm text-gold-ink">{t('channelList.noChannelsFound')}</span>
             )}
           </div>
-          <span className="text-sm text-muted font-mono">{t('channelList.enabledCount', { count: selectedCount })}</span>
+          {singlePlatformLoaded && (
+            <span className="text-sm text-muted font-mono">{t('channelList.enabledCount', { count: selectedCount })}</span>
+          )}
         </div>
         {platform === 'discord' && (
           <div className="rounded-xl border border-edge bg-surface-3/60 p-3 text-sm shadow-elevation-0">
@@ -2295,12 +2405,39 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       </div>
 
       <div className="flex-1 overflow-y-auto rounded-2xl border border-edge bg-surface-2/40 p-3 shadow-elevation-0 space-y-3">
-        {!loading && channels.length === 0 && !botToken && platform !== 'lark' && (
+        {channelsLoadFailed && channels.length > 0 && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+          >
+            <span>{t('waits.loadError')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={() => void loadChannels(browseAll, true)} disabled={loading}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+        {loading && channels.length === 0 && (
+          <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
+            {t('common.loading')}
+          </div>
+        )}
+        {!loading && channels.length === 0 && channelsLoadFailed && (
+          <div
+            role="alert"
+            className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted"
+          >
+            <span>{t('waits.loadErrorInitial')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={() => void loadChannels(browseAll, true)}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+        {!loading && channels.length === 0 && !channelsLoadFailed && !botToken && platform !== 'lark' && (
           <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
             {t('channelList.addTokenFirst')}
           </div>
         )}
-        {!loading && channels.length === 0 && platform === 'telegram' && !!botToken && (
+        {!loading && singlePlatformLoaded && channels.length === 0 && !channelsLoadFailed && platform === 'telegram' && !!botToken && (
           <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center">
             <div className="text-sm font-medium text-foreground">{t('channelList.telegramDiscoveryEmptyTitle')}</div>
             <div className="mt-2 text-sm text-muted">{t('channelList.telegramDiscoveryEmptyDesc')}</div>
@@ -2415,7 +2552,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             </div>
           );
         })}
-        {channels.length === 0 && !loading && (
+        {singlePlatformLoaded && channels.length === 0 && !loading && !channelsLoadFailed && (
           <div className="p-8 text-center text-muted">
             {t('channelList.noChannelsLoaded')}
           </div>

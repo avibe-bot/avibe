@@ -30,6 +30,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import {
   formatRewriteLogBytes,
   SourceFilterApiError,
@@ -77,15 +78,18 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const isDesktop = useIsDesktop();
 
   const [filter, setFilter] = useState<OutcomeFilter>('all');
+  const [retryNonce, setRetryNonce] = useState(0);
   const activeFilterRef = useRef<OutcomeFilter>(filter);
   useEffect(() => {
     activeFilterRef.current = filter;
   }, [filter]);
   const [listState, setListState] = useState<{
     filter: OutcomeFilter;
+    attempt: number;
     entries: RewriteLogMetadata[];
     nextCursor: string | null;
     summary: { count: number; bytes: number; maxDays: number };
+    loaded: boolean;
     error: 'unavailable' | 'failed' | null;
   } | null>(null);
   const [loadingMoreFilter, setLoadingMoreFilter] = useState<OutcomeFilter | null>(null);
@@ -112,8 +116,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const entries = listState?.filter === filter ? listState.entries : [];
   const nextCursor = listState?.filter === filter ? listState.nextCursor : null;
   const summary = listState?.summary ?? { count: 0, bytes: 0, maxDays: 7 };
-  const listLoading = listState?.filter !== filter;
-  const listError = listState?.filter === filter ? listState.error : null;
+  const listLoaded = listState?.filter === filter ? listState.loaded : false;
+  const listLoading = listState?.filter !== filter || listState?.attempt !== retryNonce;
+  const listError = listState?.filter === filter && listState?.attempt === retryNonce ? listState.error : null;
 
   const viewMode: DiffViewMode = (() => {
     if (chosenViewMode) {
@@ -160,24 +165,32 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         if (controller.signal.aborted || epoch !== listEpochRef.current) return;
         setListState({
           filter,
+          attempt: retryNonce,
           entries: page.entries,
           nextCursor: page.next_cursor,
           summary: { count: page.count, bytes: page.bytes, maxDays: page.max_days },
+          loaded: true,
           error: null,
         });
       })
       .catch((cause) => {
         if (controller.signal.aborted || epoch !== listEpochRef.current) return;
+        const refused = isAuthorizationRefusal(cause);
         const error = cause instanceof SourceFilterApiError && cause.status === 503
           ? 'unavailable'
           : 'failed';
-        setListState((prev) => ({
-          filter,
-          entries: [],
-          nextCursor: null,
-          summary: prev?.summary ?? { count: 0, bytes: 0, maxDays: 7 },
-          error,
-        }));
+        setListState((prev) => {
+          const keepPrior = !refused && prev !== null && prev.filter === filter && prev.loaded;
+          return {
+            filter,
+            attempt: retryNonce,
+            entries: keepPrior ? prev.entries : [],
+            nextCursor: keepPrior ? prev.nextCursor : null,
+            summary: keepPrior ? prev.summary : { count: 0, bytes: 0, maxDays: 7 },
+            loaded: keepPrior,
+            error,
+          };
+        });
       });
     return () => {
       controller.abort();
@@ -185,7 +198,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       loadMoreControllerRef.current?.abort();
       loadMoreControllerRef.current = null;
     };
-  }, [filter]);
+  }, [filter, retryNonce]);
 
   const handleLoadMore = () => {
     if (!nextCursor || loadingMore || clearingAll) return;
@@ -206,9 +219,11 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         if (controller.signal.aborted || epoch !== listEpochRef.current) return;
         setListState((prev) => ({
           filter: targetFilter,
+          attempt: prev?.attempt ?? retryNonce,
           entries: prev?.filter === targetFilter ? [...prev.entries, ...page.entries] : page.entries,
           nextCursor: page.next_cursor,
           summary: { count: page.count, bytes: page.bytes, maxDays: page.max_days },
+          loaded: true,
           error: null,
         }));
       })
@@ -319,9 +334,11 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       retirePendingLogRequests();
       setListState((prev) => ({
         filter: activeFilterRef.current,
+        attempt: prev?.attempt ?? retryNonce,
         entries: [],
         nextCursor: null,
         summary: { count: 0, bytes: 0, maxDays: prev?.summary.maxDays ?? summary.maxDays },
+        loaded: true,
         error: null,
       }));
       setSelectedId(null);
@@ -569,13 +586,15 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
 
   const summaryText = listError === 'unavailable'
     ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
-    : summary.count > 0
-      ? t('settings.experimental.sourceFilter.log.summaryFull', {
-        count: summary.count,
-        bytes: formatRewriteLogBytes(summary.bytes),
-        days: summary.maxDays,
-      })
-      : t('settings.experimental.sourceFilter.log.summaryEmpty');
+    : !listLoaded
+      ? null
+      : summary.count > 0
+        ? t('settings.experimental.sourceFilter.log.summaryFull', {
+          count: summary.count,
+          bytes: formatRewriteLogBytes(summary.bytes),
+          days: summary.maxDays,
+        })
+        : t('settings.experimental.sourceFilter.log.summaryEmpty');
 
   const listColumn = (
     <div className="flex min-w-0 flex-col gap-3">
@@ -603,21 +622,38 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         })}
       </div>
 
-      {listError ? (
+      {listError && listLoaded ? (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 text-[12.5px] text-destructive-ink"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-[12.5px] text-destructive-ink"
         >
-          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span>
-            {t(
-              listError === 'unavailable'
-                ? 'settings.experimental.sourceFilter.errors.source_filter_log_unavailable'
-                : 'settings.experimental.sourceFilter.log.loadFailed',
-            )}
+          <span className="flex items-center gap-2">
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t('waits.loadError')}</span>
           </span>
+          <Button type="button" variant="outline" size="xs" onClick={() => setRetryNonce((n) => n + 1)}>
+            {t('common.retry')}
+          </Button>
         </div>
-      ) : listLoading && entries.length === 0 ? (
+      ) : null}
+
+      {listError && !listLoaded ? (
+        <div className="flex flex-col items-start gap-2.5 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-3 text-[12.5px] text-destructive-ink">
+          <div role="alert" className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span>
+              {t(
+                listError === 'unavailable'
+                  ? 'settings.experimental.sourceFilter.errors.source_filter_log_unavailable'
+                  : 'settings.experimental.sourceFilter.log.loadFailed',
+              )}
+            </span>
+          </div>
+          <Button type="button" variant="outline" size="xs" onClick={() => setRetryNonce((n) => n + 1)}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      ) : listLoading && !listLoaded ? (
         <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-surface py-10 text-[12.5px] text-muted">
           <Loader2 className="size-4 animate-spin" aria-hidden="true" />
           <span>{t('settings.experimental.sourceFilter.log.loadingDetail')}</span>

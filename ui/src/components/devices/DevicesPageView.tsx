@@ -98,6 +98,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   thisDeviceMeasure?: ThisDeviceMeasure;
   devices: Device[];
   activity?: DeviceActivity[];
+  /** The activity list as read: being read for the first time, or not readable. Absent once read. */
+  activityRead?: 'loading' | 'unknown';
   /** The activity list has older entries the instance still keeps: offered, or being read. */
   moreActivity?: 'available' | 'loading';
   /** The device list as read: being read for the first time, or not readable. Absent once read. */
@@ -701,7 +703,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 }
 
 export function DevicesPageView({
-  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
   healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
@@ -729,9 +731,22 @@ export function DevicesPageView({
       <SettingsPageShell title={t('devices.activity.title')} subtitle={t('devices.activity.subtitle')} activeTab="remote-access">
         <BackToDevices onBack={actions.onBack} />
         <SettingsPanel>
-          {latest.length > 0
-            ? latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
-            : <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>}
+          {latest.length > 0 ? (
+            latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
+          ) : activityRead === 'loading' ? (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('common.loading')}</p>
+          ) : activityRead === 'unknown' ? (
+            <div role="alert" className="flex flex-col items-center gap-2.5 px-5 py-6 text-center">
+              <p className="text-[12px] text-muted">{t('waits.loadErrorInitial')}</p>
+              {actions.onRetry && (
+                <Button type="button" variant="outline" size="xs" onClick={actions.onRetry}>
+                  {t('common.retry')}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>
+          )}
           {moreActivity && (
             <div className="flex justify-center border-t border-border px-5 py-2.5">
               <Button variant="ghost" size="compact" disabled={moreActivity === 'loading'} onClick={actions.onMoreActivity}>

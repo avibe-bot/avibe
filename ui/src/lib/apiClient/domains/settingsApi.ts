@@ -108,7 +108,7 @@ export function createSettingsApi(
         `/api/settings/thread?platform=${encodeURIComponent(platform)}&channel_id=${encodeURIComponent(channelId)}&thread_id=${encodeURIComponent(threadId)}`,
       ),
     getUsers: (platform?: string) =>
-      getJson(platform ? `/api/users?platform=${encodeURIComponent(platform)}` : '/api/users'),
+      getJson(platform ? `/api/users?platform=${encodeURIComponent(platform)}` : '/api/users', { quiet: true }),
     saveUsers: (payload: unknown, platform?: string) =>
       postJson('/api/users', platform ? { ...(payload as Record<string, unknown>), platform } : payload),
     toggleAdmin: (userId: string, isAdmin: boolean, platform?: string) =>
@@ -218,7 +218,7 @@ export function createSettingsApi(
       );
       return payloadJson;
     },
-    getBindCodes: () => getJson('/api/bind-codes'),
+    getBindCodes: () => getJson('/api/bind-codes', { quiet: true }),
     createBindCode: (type: string, expiresAt?: string) =>
       postJson('/api/bind-codes', { type, expires_at: expiresAt }),
     deleteBindCode: (code: string) =>
@@ -232,7 +232,7 @@ export function createSettingsApi(
         browse_all: browseAll || false,
         force: force || false,
         include_not_returned: includeNotReturned || false,
-      }),
+      }, { quiet: true }),
     slackManifest: (): Promise<{ ok: boolean; manifest?: string; manifest_compact?: string; error?: string }> =>
       getJson<{ ok: boolean; manifest?: string; manifest_compact?: string; error?: string }>(
         '/api/slack/manifest',
@@ -247,14 +247,14 @@ export function createSettingsApi(
         guild_id: guildId,
         force: force || false,
         include_not_returned: includeNotReturned || false,
-      }),
+      }, { quiet: true }),
     telegramAuthTest: (botToken?: string, proxyUrl?: string) =>
       postJson('/api/telegram/auth_test', { bot_token: botToken, proxy_url: proxyUrl || undefined }),
     telegramChats: (includePrivate?: boolean, includeNotReturned?: boolean) =>
       postJson('/api/telegram/chats', {
         include_private: includePrivate || false,
         include_not_returned: includeNotReturned || false,
-      }),
+      }, { quiet: true }),
     larkAuthTest: (appId: string, appSecret?: string, domain?: string, proxyUrl?: string) =>
       postJson('/api/lark/auth_test', {
         app_id: appId,
@@ -269,7 +269,7 @@ export function createSettingsApi(
         domain: domain || 'feishu',
         force: force || false,
         include_not_returned: includeNotReturned || false,
-      }),
+      }, { quiet: true }),
     deleteChannel: (platform: string, id: string, scopeType?: string) =>
       postJson('/api/channels/delete', { platform, id, scope_type: scopeType || 'channel' }),
     larkTempWsStart: (appId: string, appSecret?: string, domain?: string) =>
