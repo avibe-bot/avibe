@@ -161,6 +161,42 @@ async def test_an_answer_to_its_full_id_whose_receipt_is_lost_is_sent_once(chat,
 
 
 @pytest.mark.asyncio
+async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_chat(chat, monkeypatch):
+    """The comment names no address, only the command that answers it in place. What the Session says besides goes to its chat."""
+    import asyncio
+
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_quotes_both_ways import _read
+    from vibe import cli, ui_server
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes, sid = chat
+    assert owner('POST', f'/api/show-pages/{sid}/ensure', payload={}).status_code == 200
+    pages = ShowSessionEventStore()
+    try:
+        await ui_server._run_show_event_dispatch(pages.append(sid, {'type': 'human.annotation.created', 'annotation': {
+            'intent': 'question', 'comment': 'Why this part?', 'dispatch': True,
+            'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}, reserve_dispatch=True))
+        wake = wakes.pop()
+        tid = await begin(engine, wake)
+        with engine.connect() as conn:
+            assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
+        lines = await asyncio.to_thread(_read, engine, [wake], tid)
+        assert lines[0].startswith('[Harness: ') and sid not in lines[0], lines[0]
+        [command] = [line.split(' --message-file')[0].split()[1:] for line in lines if ' show reply ' in line]
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+        assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
+        await step(engine, tid, 'a', address=sid, words='I changed two parts.', person=sid)
+        assert [mark['body'] for mark in pages.active_marks(sid)] == ['Because'] and end(engine, tid, text='Answered.')
+    finally:
+        pages.close()
+    said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [(row['author'], row['text']) for row in said] == [
+        ('user', 'Why this part?'), ('agent', 'Because'), ('agent', 'I changed two parts.')]
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
