@@ -34,6 +34,10 @@ async def ask(talk):  # noqa: F811
             sid, day = (None, "sesa", "sesb", "zz")[n % 4], f"2026-12-{n % 9 + 10}T0{n % 10}:00:00Z"
             # Some waited before they were delivered: the time that counts is the later one.
             conn.exec_driver_sql(INSERT, (f"m{n:02}", sid, f"word {n}" if n % 5 else "", day, day, "2026-12-20T00:00:00Z" if n % 7 == 0 else None))
+        # Said at the very same moment, in one Session and in two; and one whose words were changed later.
+        for name, sid in (("same1", "sesa"), ("same2", "sesa"), ("same3", "sesb"), ("changed", "sesb")):
+            conn.exec_driver_sql(INSERT, (name, sid, f"at once {name}", "2026-12-14T12:00:00Z", "2026-12-14T12:00:00Z", None))
+        conn.exec_driver_sql("UPDATE messages SET content_text='other words', updated_at='2026-12-21T00:00:00Z' WHERE id='changed'")
     path = Path(engine.url.database)
     return lambda sql: read_only_query.run_read_only_query(sql, db_path=path, page_request=PageRequest(page=1, limit=200)).rows
 
@@ -41,7 +45,7 @@ async def ask(talk):  # noqa: F811
 async def test_both_ways_give_the_same_rows(ask, monkeypatch):
     statements = [f"SELECT * FROM transcript{where} ORDER BY at, message_id" for where in (
         "", " WHERE at>='2026-12-12'", " WHERE at>='2026-12-12T03:00:00Z' AND at<'2026-12-15'", " WHERE at BETWEEN '2026-12-19' AND '2026-12-21'",
-        " WHERE at>'2026-12-10' AND role='agent'", " WHERE session_id IS NULL AND at>='2026-12-01'", " WHERE at>='2027-06-01'", " WHERE session_id='sesa'")]
+        " WHERE at>='2026-12-14T12:00:00Z' AND at<='2026-12-14T12:00:00Z'", " WHERE at>'2026-12-14T12:00:00Z'", " WHERE at>'2026-12-10' AND role='agent'", " WHERE session_id IS NULL AND at>='2026-12-01'", " WHERE at>='2027-06-01'", " WHERE session_id='sesa'")]
     statements += ["SELECT session_id, topic, count(*) AS n FROM transcript WHERE at>='2026-12-01' GROUP BY 1, 2 ORDER BY 1, 2",
                    "SELECT t.message_id, s.title FROM transcript t LEFT JOIN sessions s ON s.session_id=t.session_id WHERE t.at>='2026-12-01' ORDER BY t.message_id"]
     rows = {}
@@ -50,7 +54,9 @@ async def test_both_ways_give_the_same_rows(ask, monkeypatch):
         rows[way] = [ask(statement) for statement in statements]
     assert rows[True] == rows[False]
     assert len(rows[True][0]) > 24 and any(row["session_id"] is None for row in rows[True][1]) and any(row["topic"] for row in rows[True][0])
-    assert rows[True][3] and rows[True][6] == []
+    assert rows[True][3] and rows[True][8] == []
+    assert [(row["message_id"], row["text"]) for row in rows[True][4]] == [
+        ("changed", "other words"), ("same1", "at once same1"), ("same2", "at once same2"), ("same3", "at once same3")]
 
 
 def test_the_time_is_sought_in_each_session(ask, talk):  # noqa: F811
@@ -67,12 +73,12 @@ def test_the_time_is_sought_in_each_session(ask, talk):  # noqa: F811
     assert "SEARCH m USING INDEX ix_messages_session_transcript_id (session_id=? AND <expr>>? AND <expr><?)" in found
 
 
-NOW, OLD = date.today().isoformat(), (date.today() - timedelta(days=40)).isoformat()
+NOW, EDGE, OLD = ((date.today() - timedelta(days=days)).isoformat() for days in (0, 14, 15))
 
 
 @pytest.mark.parametrize("where,chosen", [
     (f"at >= '{NOW}T02:37'", True), (f"at>'{NOW}'", True), (f"t.at BETWEEN '{NOW}' AND '2099'", True), (f"'{NOW}' <= t.at", True), (f'"at" >= \'{NOW}\'', True),
-    ("at >= datetime('now', '-1 hour')", True), ("at > strftime('%Y-%m-%d', 'now')", True),
+    (f"at >= '{EDGE}'", True), ("at >= datetime('now', '-1 hour')", True), ("at > strftime('%Y-%m-%d', 'now')", True),
     (f"at >= '{OLD}'", False), (f"at < '{NOW}'", False), (f"at <= '{NOW}'", False), ("role='user'", False), ("text LIKE '%look at > this%'", False),
     (f"session_id='sesa' AND at >= '{NOW}'", False), (f"topic='top1234567890' AND at >= '{NOW}'", False),
 ])
