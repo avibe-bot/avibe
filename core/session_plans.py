@@ -27,6 +27,8 @@ MOST = 20
 LONGEST = 4000
 #: A plan that only waits for an answer comes back without one, so that none is lost (Product, 2026-12-27).
 PATIENCE = timedelta(days=7)
+#: So long a plan that has come still gives its message to one of the same name.
+JUST_COME = timedelta(days=1)
 #: So many Turns in a row may begin from its own plans with nothing from outside between them; then one an hour. It
 #: slows and never stops, and nothing is dropped (Product, 2026-12-27).
 IN_A_ROW, THEN_EVERY = 5, timedelta(hours=1)
@@ -62,15 +64,18 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
     return plans
 
 
-def _last_words(conn: Connection, session_id: str, name: str) -> str | None:
-    """What a plan of that name said when it came the last time. The prompt says that a plan named again keeps its message,
-    and the usual moment to put one off is when it has just come."""
-    row = conn.execute(sql(
-        "SELECT coalesce(message, prompt) AS message, metadata_json FROM run_definitions "
-        "WHERE session_id = :sid AND enabled = 0 AND deleted_at IS NULL AND retired_at > '' AND +definition_type = 'scheduled' "
-        f"AND json_extract(metadata_json, '$.{PLAN}.name') = :name ORDER BY retired_at DESC LIMIT 1"),
-        {"sid": session_id, "name": name}).mappings().first()
-    return row["message"] if row and _for_any_turn({"of": json.loads(row["metadata_json"]).get(RESOURCE_USER_CONTEXT_METADATA_KEY)}) else None
+def _last_words(conn: Connection, session_id: str, name: str, now: datetime) -> str | None:
+    """What the plan of that name said that has just come. The prompt says that a plan named again keeps its message, and the
+    usual moment to put one off is when it has come. What ended last under this name counts: one that was dropped says nothing.
+    """
+    row = conn.execute(sql(" UNION ALL ".join(
+        f"SELECT coalesce(message, prompt) AS message, metadata_json, deleted_at, {ended} AS ended FROM run_definitions "
+        f"WHERE session_id = :sid AND enabled IN (0, 1) AND {which} >= :since AND +definition_type = 'scheduled' "
+        f"AND json_extract(metadata_json, '$.{PLAN}.name') = :name" for ended, which in (("retired_at", "deleted_at IS NULL AND retired_at"), ("deleted_at", "deleted_at"))
+    ) + " ORDER BY ended DESC LIMIT 1"), {"sid": session_id, "name": name, "since": (now - JUST_COME).isoformat()}).mappings().first()
+    if row is None or row["deleted_at"] or not _for_any_turn({"of": json.loads(row["metadata_json"]).get(RESOURCE_USER_CONTEXT_METADATA_KEY)}):
+        return None
+    return row["message"]
 
 
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
@@ -80,7 +85,7 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
     With a time beside it, a message it cannot wait for (``unmet``) is no reason to lose the time.
     """
     old = old or {}
-    message = plan["message"] if "message" in plan else old["message"] if old else _last_words(conn, session_id, name)
+    message = plan["message"] if "message" in plan else old["message"] if old else _last_words(conn, session_id, name, now)
     if not isinstance(message, str) or not message.strip():
         raise NotKept("it has no message")
     if len(message) > LONGEST:

@@ -99,6 +99,12 @@ def test_a_plan_that_has_come_and_is_put_off_keeps_its_message(write):
     assert write(dentist={'at': '2026-12-30T09:00', 'message': 'Has he been there?'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
     ends('dentist', came.replace('12-28', '12-30'))
     assert write(dentist={'at': '2026-12-31T09:00'}) == [] and write.standing()['dentist']['message'] == 'Has he been there?'
+    # A day later it has not just come any more. Dropped after it came, its words are gone too.
+    ends('dentist', came.replace('12-28', '12-31'))
+    late = NOW + timedelta(days=6)
+    assert write(now=late, dentist={'at': '2027-01-05T09:00'}) == ['Your plan "dentist" was not kept: it has no message.']
+    assert write(dentist={'at': '2027-01-01T09:00'}) == [] and write(dentist=None) == []
+    assert write(dentist={'at': '2027-01-01T09:00'}) == ['Your plan "dentist" was not kept: it has no message.']
     # Nothing is known of a name that never was, of one that was dropped, and of one from the Turn of somebody else.
     assert write(never={'at': '2026-12-31T09:00'}) == ['Your plan "never" was not kept: it has no message.']
     assert write(gone={'at': '2026-12-28T10:00', 'message': 'x'}) == [] and write(gone=None) == []
@@ -328,14 +334,16 @@ def test_the_answer_is_found_from_the_input_on(write):
     finally:
         event.remove(write.engine, 'before_cursor_execute', listen)
     with write.engine.connect() as conn:
-        [came] = [row[3] for statement, parameters in seen if "retired_at > ''" in statement for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
-        assert came.endswith('(session_id=? AND enabled=? AND deleted_at=? AND retired_at>?)')  # From the newest back, nothing sorted.
+        came = [row[3] for statement, parameters in seen if 'AS ended' in statement for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
+        # What ended since yesterday, and nothing of all that ever did.
+        assert [step.partition('pending ')[2] for step in came if step.startswith('SEARCH')] == [
+            '(session_id=? AND enabled=? AND deleted_at=? AND retired_at>?)', '(session_id=? AND enabled=? AND deleted_at>?)'], came
         steps = [row[3] for statement, parameters in seen if statement.startswith(('SELECT', 'UPDATE')) for row in conn.exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}', parameters)]
     assert steps and not [step for step in steps if step.startswith('SCAN') and not step.startswith(('SCAN d ', 'SCAN w ', 'SCAN json_each'))], steps
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
     # Nor through all the Tasks it ever had: only those that stand, and those written since a Turn began.
     assert not [step for step in steps if 'run_definitions' in step and not any(bound in step for bound in (
-        '(session_id=? AND enabled=? AND deleted_at=? AND retired_at', '(updated_at>?)', '(id=?)'))], steps
+        '(session_id=? AND enabled=? AND deleted_at=? AND retired_at', '(session_id=? AND enabled=? AND deleted_at>?)', '(updated_at>?)', '(id=?)'))], steps
 
 
 @pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])  # Days since it moved.

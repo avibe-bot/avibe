@@ -47,7 +47,7 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 `[Next, written by you 12-27 10:30]`, its Session's own word and nobody's consent.
 
 - Named again, a plan stays the same Task (`vibe task update`) and keeps what is not said anew. `null` for `at` or
-  `after` takes that one away. One that has come already is a new Task by then, and still keeps its message: he puts a
+  `after` takes that one away. One that came within the last day is a new Task by then, and still keeps its message: he puts a
   reminder off when it has just come.
 - `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
   says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
