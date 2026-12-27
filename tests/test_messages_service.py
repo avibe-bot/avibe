@@ -2564,8 +2564,9 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
         assert len(queries) == 1, queries
         assert "session_id=?" in catalog and "session_id>?" not in catalog, catalog
         assert not [step for step in plan if "session_id>?" in step], plan
-        for ordered in ("ix_messages_inbox_activity", "ix_messages_inbox_agent_reply"):
-            assert any(f"{ordered} (platform=? AND session_id=?)" in step for step in plan), plan
+        assert any("ix_messages_inbox_agent_reply (platform=? AND session_id=?)" in step for step in plan), plan
+        # Resolve the author at the winning transcript time, not over the Session's history.
+        assert any("ix_messages_inbox_activity (platform=? AND session_id=? AND <expr>=?)" in step for step in plan), plan
         assert not any("ix_message_deliveries_message" in step for step in plan), plan
     elif reader == "feed":
         assert "session_id=?" in catalog, catalog

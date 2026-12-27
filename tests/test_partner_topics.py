@@ -19,7 +19,7 @@ from core.vibe_agents import VibeAgentStore
 from storage import background_turn_runs, message_deliveries, projects_service, restore_points, topic_list_setting
 from storage import workbench_sessions_service as sessions
 from storage.db import get_cached_sqlite_engine
-from storage.models import agent_runs, agent_sessions, message_deliveries as deliveries, session_turns
+from storage.models import agent_runs, agent_sessions, message_deliveries as deliveries, messages, session_turns
 from storage.sessions_service import SQLiteSessionsService
 from tests.test_member_management_parity import management_http  # noqa: F401
 from vibe.authorization import AuthorizationContext, instance_owner_context
@@ -328,6 +328,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     url = "/api/topic-list"
     with db.begin() as conn:
         answer = _answer(conn, sid)
+        answer_at = conn.scalar(select(messages.c.created_at).where(messages.c.id == answer))
         message_deliveries.set_draft(conn, sid, "keep me")
     frame = owner("GET", f"{url}?open={pid}:8").get_json()
     row, = frame["open"][pid]["rows"]
@@ -335,7 +336,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert row["partner"] == "research" and row["person_id"] == main["id"]
     assert all(row[key] == main[key] for key in ("agent_name", "agent_display_name", "agent_backend", "model", "speed"))
     assert row["sentence"]["text"] == "Independent answer" and row["sentence"]["message_id"] == answer
-    assert row["sorted_at"] == row["last_active_at"]
+    assert row["sorted_at"] == answer_at
     assert row["capabilities"] == {"can_chat": True, "can_edit": True, "can_move": True}
     assert frame["projects"][0]["total"] == 1
     assert owner("GET", f"{url}/page?place={pid}").get_json()["rows"] == [row]
@@ -359,7 +360,8 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
         assert owner("POST", session + "/restore").get_json()["session"] == restored
         [(kind, event)] = events
         assert (kind, event["event"], event["session_id"]) == ("session.activity", "restored", sid)
-    assert restored["last_active_at"] == moved["sorted_at"]
+    assert restored["last_active_at"] == moved["last_active_at"]
+    assert moved["sorted_at"] == _event(sid, event="restored")["sorted_at"] == answer_at
     moved["updated_at"] = restored["updated_at"]
     with db.connect() as conn:
         assert message_deliveries.get_draft(conn, sid)["text"] == "keep me"
@@ -524,7 +526,6 @@ def test_live_reader_follows_confirmed_placement_revocation_and_project_archive(
 
 def test_work_in_a_topic_does_not_move_the_main_inbox_card(topic, partner, management_http):
     from storage import messages_service, topic_list
-    from storage.models import messages
 
     sid, pid = topic
     main = partner[0].session_id
