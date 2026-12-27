@@ -187,9 +187,11 @@ async def test_the_words_are_sought_by_their_turn(chat):
     entry = await call(engine, tid, says("main/1"), spoken={0: "main"})
     asked = []
     with engine.connect() as conn:
-        conn.exec_driver_sql("ANALYZE")
         event.listen(conn, "before_cursor_execute", lambda _c, _cur, statement, params, *_: asked.append((statement, params)))
         tool_activity_service.response_steps(conn, session_id=ME, response_ids=(entry.row_id,))
         (statement, params), = [each for each in asked if "sender_turn_id" in each[0]]
-        plan = "\n".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params))
-    assert "ix_agent_messages_turn (sender_turn_id=?)" in plan and "SCAN w" not in plan, plan
+        for known in (False, True):  # As in a young database, and once SQLite has counted its rows.
+            if known:
+                conn.exec_driver_sql("ANALYZE")
+            plan = "\n".join(row[3] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN /* {known} */ " + statement, params))
+            assert "ix_agent_messages_turn (sender_turn_id=?)" in plan and "SCAN w" not in plan, plan
