@@ -19,7 +19,7 @@ from collections.abc import Iterator, Sequence
 from hashlib import sha256
 import json
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from storage import message_quotes
@@ -112,11 +112,14 @@ def of_a_person(conn: Connection, message_id: str) -> str | None:
 def used(conn: Connection, who: str, most: int = 50) -> list[str]:
     """The emojis ``who`` has put on messages or on words of them and not taken back, the last one first, ``most`` of them.
 
-    Looked for on the newest messages that have any: the ids of messages rise with time, so their own index tells these
-    without a look at the others. Where many people react in one Avibe that may be fewer.
+    Looked for on the 2,000 newest messages that have any from anybody: the ids of messages rise with time, so their own
+    index tells these without a look at the others. (Copies in a topic have ids of another kind, but no page shows those,
+    so none has an emoji.)
     """
     r = runtime_records.c
-    rows = conn.scalars(select(r.payload_json).where(r.id >= _KEY, r.id < "reaction;").order_by(r.id.desc()).limit(4 * most))
+    newest = select(r.payload_json).where(r.id >= _KEY, r.id < "reaction;").order_by(r.id.desc()).limit(2000).subquery().c.payload_json
+    name = json.dumps(who, ensure_ascii=False)[:-1]  # As it stands in the row, alone or with words behind it.
+    rows = conn.scalars(select(newest).where(func.instr(newest, name) > 0).limit(4 * most)).all()
     his = [(each.get("at") or "", each["emoji"]) for raw in rows for key, each in _people(raw)[0].items() if whose(key) == who and each.get("emoji")]
     return [emoji for _, emoji in sorted(his, reverse=True)[:most]]
 

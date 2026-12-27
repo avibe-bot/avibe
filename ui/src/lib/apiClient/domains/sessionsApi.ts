@@ -520,14 +520,14 @@ export function createSessionsApi(deps: SessionsApiDeps) {
      *  says something else by now, nothing is put there and this fails with `message_changed`. `words`: on these alone. */
     reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null, words: Passage | null = null): Promise<Stands> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
-      const epoch = getLocalSnapshotEpoch();
+      const [asked, epoch] = [Date.now(), getLocalSnapshotEpoch()];
       const { payloadJson } = await requestJson<Stands & { code?: string; at_hand?: string[] }>(
         path,
         { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }), ...(words ? { words } : {}) }) },
         `PUT ${path}`,
         { handleError: false },
       );
-      atHand.take(payloadJson?.at_hand, Date.now(), epoch);
+      atHand.take(payloadJson?.at_hand, asked, epoch);
       if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
       return payloadJson;
     },

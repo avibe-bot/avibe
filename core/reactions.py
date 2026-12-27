@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 
 from sqlalchemy.engine import Connection
 
@@ -22,6 +23,8 @@ from storage.agent_session_rows import is_bot_session
 from storage.messages_service import canonical_message_timestamp
 from storage.room_numbers import number_for
 from storage.rooms import Place, heard_id, place
+
+logger = logging.getLogger(__name__)
 
 #: How long after the last one it is told, and after the first at the latest: (on a message, on some of its words). To hold,
 #: select and read the next point takes a hand about twenty seconds (measured on a phone, 2026-12-27).
@@ -45,8 +48,12 @@ def target(conn: Connection, chat: str, message_id: str) -> dict | None:
 
 def at_hand(conn: Connection, who: str) -> list[str]:
     """The emojis in ``who``'s menu: those used most of late, of two used as often the one used last, and the usual ones
-    where there are fewer. One this version has no drawing for falls out."""
-    used = [emoji for each in reactions.used(conn, who) if (emoji := known(each))]
+    where there are fewer. One this version has no drawing for falls out. No fault here costs anybody what it comes with."""
+    try:
+        used = [emoji for each in reactions.used(conn, who) if (emoji := known(each))]
+    except Exception:
+        logger.warning("Could not read the emojis at hand", exc_info=True)
+        used = []
     first = sorted(dict.fromkeys(used), key=lambda emoji: -used.count(emoji))  # In the order of use, which a sort keeps.
     return list(dict.fromkeys([*first, *AT_HAND]))[:len(AT_HAND)]
 

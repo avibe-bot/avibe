@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
 
 import { createSessionsApi } from './apiClient/domains/sessionsApi';
@@ -45,6 +45,33 @@ describe('the five at hand', () => {
     await tap(clearLocalSnapshots);
     expect(opened()).toEqual(AT_HAND);
     await tap();
+    expect(opened()[0]).toBe('🔥');
+  });
+
+  it('are as the later of two taps says, whichever is answered first', async () => {
+    const answers: ((at_hand: string[]) => void)[] = [];
+    const requestJson = () => new Promise((resolve) => { answers.push((at_hand) => resolve({ payloadJson: { reactions: [], marks: [], at_hand } })); });
+    const { api } = createSessionsApi({ transport: { requestJson }, emitLocalSessionActivity: () => {} } as unknown as Parameters<typeof createSessionsApi>[0]);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    const first = api.reactToMessage('chat', 'one', '🔥');
+    clock.mockReturnValue(2);
+    const second = api.reactToMessage('chat', 'two', '👏');
+    clock.mockReturnValue(9);
+    answers[1](['👏', '🔥', '👍', '❤️', '😂']);
+    await second;
+    answers[0](['🔥', '👍', '❤️', '😂', '🎉']);
+    await first;
+    clock.mockRestore();
+    expect(opened()[0]).toBe('👏');
+    atHand.take(['🎉', '👏', '🔥', '👍', '❤️'], 3); // And a read that went out after both.
+    expect(opened()[0]).toBe('🎉');
+  });
+
+  it('are taken once from an answer that is kept and handed out again', () => {
+    const kept = [...AT_HAND];
+    atHand.take(kept, 1);
+    atHand.take(['🔥', '👍', '❤️', '😂', '🎉'], 2);
+    atHand.take(kept, 3); // The cache gives the old answer to somebody who asks now.
     expect(opened()[0]).toBe('🔥');
   });
 

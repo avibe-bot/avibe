@@ -8,12 +8,15 @@ import { AT_HAND, REACTION_EMOJIS } from './reactionEmojis';
 let row: readonly string[] = AT_HAND;
 /** By this device's clock: from when on the row counts. A read that went out before it is older. */
 let since = 0;
+/** A read of the Inbox is kept for a moment and handed out again: it counts once, from when it went out. */
+let taken = new WeakSet<object>();
 
 export const atHand = {
   now: () => row,
   /** What a request that went out at `asked` says. An instance before this one says nothing. */
   take(told: unknown, asked: number, epoch = getLocalSnapshotEpoch()) {
-    if (!Array.isArray(told) || asked < since || epoch !== getLocalSnapshotEpoch()) return;
+    if (!Array.isArray(told) || taken.has(told) || asked < since || epoch !== getLocalSnapshotEpoch()) return;
+    taken.add(told);
     const drawn = told.filter((each): each is string => REACTION_EMOJIS.has(each));
     row = [...new Set([...drawn, ...AT_HAND])].slice(0, AT_HAND.length);
     since = asked;
@@ -21,6 +24,7 @@ export const atHand = {
   clear() {
     row = AT_HAND;
     since = 0;
+    taken = new WeakSet();
   },
 };
 registerLocalSnapshotClearHook(async () => atHand.clear());
