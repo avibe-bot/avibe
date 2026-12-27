@@ -46,11 +46,8 @@ def speaking(talk, capsys):
     from tests.test_cli_mutation_control_requests import _request as control, _spoken_setting
 
     controller = SimpleNamespace()
-    # Its own switch decides only where topics are off.
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
 
-    async def submit(*value, handle='main', caller=None):
+    async def submit(*value, handle, caller=None):
         request = control('bot.speaking', ['bot', 'speaking', handle, *value],
                           env={'AVIBE_SESSION_ID': caller} if caller else {})
         response = await handle_control_request(controller, request.to_payload())
@@ -63,92 +60,46 @@ def speaking(talk, capsys):
 
 
 @pytest.mark.asyncio
-async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch):
-    from storage import turn_speech
-    from storage.models import agent_sessions
-
-    engine, _, _ = talk
-    for caller in ('ses_main', 'ses_research'):
-        assert (await speaking(caller=caller))['enabled'] is False
-        for value in ('on', 'off'):
-            assert (await speaking(value, caller=caller))['code'] == 'partner_caller'
-    assert (await speaking('on', handle='missing'))['code'] == 'not_found'
-    assert (await speaking('on'))['changed']
-    with monkeypatch.context() as patch:
-        patch.setattr(turn_speech, '_ready', lambda: False)
-        assert (await speaking())['code'] == 'not_ready'
-        assert (await speaking('off'))['changed']
-        assert (await speaking('on'))['code'] == 'not_ready'
-    assert not (await speaking())['enabled']
-    with engine.begin() as conn:
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(agent_backend='codex'))
-    assert await speaking('on') == dict(ok=False, code='wrong_backend', backend='codex')
+async def test_the_internal_switches_are_not_for_a_partner(talk, speaking):
+    for handle in ('+slip', '+every'):
+        for caller in ('ses_main', 'ses_research'):
+            assert (await speaking(handle=handle, caller=caller))['enabled'] is False
+            for value in ('on', 'off'):
+                assert (await speaking(value, handle=handle, caller=caller))['code'] == 'partner_caller'
+        assert await speaking('on', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=True, changed=True)
+        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=False)
+        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=True)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['disabled', 'removed', 'backend'])
-async def test_speaking_can_always_clear_a_retained_mark(talk, partner, speaking, change):
-    from storage import turn_speech
-    from storage.models import agents
-
-    engine, _, _ = talk
-    bot, bots = partner
-    assert (await speaking('on', handle=bot.handle))['changed']
-    if change == 'removed':
-        bots.remove_bot(bot.handle)
-    else:
-        values = dict(enabled=False) if change == 'disabled' else dict(backend='codex')
-        with engine.begin() as conn:
-            conn.execute(agents.update().where(agents.c.id == bot.agent.id).values(**values))
-    refusal = 'wrong_backend' if change == 'backend' else 'not_found'
-    assert (await speaking('on', handle=bot.handle))['code'] == refusal
-    assert (await speaking(handle=bot.handle, caller='ses_main'))['enabled']
-    assert (await speaking('off', handle=bot.handle))['changed']
-    assert not (await speaking(handle=bot.handle))['enabled']
-
-
-@pytest.mark.asyncio
-async def test_speaking_command_freezes_live_turn_and_rearms_only_after_off(talk, speaking, caplog, published):
+def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
+    """It is told once, and again where final messages were shown for a while in between."""
     from storage import turn_speech
     from tests.test_partner_topic_talk import main_delivery
 
     engine, _, _ = talk
+
+    def topics(on):
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': on})
+
+    topics(False)
     with engine.begin() as conn:
         messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
                         message_type='result', text='earlier visible answer')
     live = start(engine, [main_delivery(engine)], 'before')
-    published.clear()
-    with caplog.at_level('INFO', logger='vibe.cli'):
-        assert await speaking('on', caller='ses1234567890') == dict(ok=True, enabled=True, changed=True, running=True)
-    assert not published
-    assert [m for m in caplog.messages if 'bot.speaking partner=' in m] == [
-        "bot.speaking partner=main value=on who='ses1234567890'"]
-    assert await speaking('on') == dict(ok=True, enabled=True, changed=False, running=True)
-    assert await speaking(caller='ses_main') == dict(ok=True, enabled=True, changed=False, running=True)
+    topics(True)
     with engine.begin() as conn:
         assert accept(conn, live) and not turn_speech.marked(conn, live)
     assert end(engine, live)
-    for tid, first in [('one', True), ('two', False), ('three', True)]:
+    for tid, marked, news in [('one', True, True), ('two', True, False), ('off', False, False), ('three', True, True), ('four', True, False)]:
+        topics(marked)
         delivery = main_delivery(engine)
         start(engine, [delivery], tid)
+        topics(not marked)
         with engine.begin() as conn:
-            assert accept(conn, tid) and turn_speech.marked(conn, tid)
-            assert turn_speech.first_input(conn, delivery['id']) is first
-        if tid == 'one':
-            assert await speaking('on') == dict(ok=True, enabled=True, changed=False, running=False)
-        if tid == 'two':
-            assert await speaking('off') == dict(ok=True, enabled=False, changed=True, running=True)
-            assert await speaking('off') == dict(ok=True, enabled=False, changed=False, running=True)
-            assert await speaking() == dict(ok=True, enabled=False, changed=False, running=True)
-            with engine.connect() as conn:
-                assert turn_speech.marked(conn, tid)
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is marked
+            assert turn_speech.first_input(conn, delivery['id']) is news
         assert end(engine, tid)
-        if tid == 'two':
-            assert await speaking('on') == dict(ok=True, enabled=True, changed=True, running=False)
-    assert (await speaking())['enabled'] and not (await speaking(handle='research'))['enabled']
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
-    assert await speaking('off', handle='research') == dict(ok=True, enabled=True, changed=False, running=False)
 
 
 @pytest.mark.asyncio

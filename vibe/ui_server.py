@@ -12740,6 +12740,7 @@ def _project_to_scope_id(project_id: str) -> str:
 
 @app.get("/api/topic-list", include_in_schema=False)
 @app.get("/api/topic-list/page", include_in_schema=False)
+@app.get("/api/topic-list/search", include_in_schema=False)
 @app.get("/api/topic-list/row/{session_id}", include_in_schema=False)
 async def topic_list_read(starlette_request: FastAPIRequest):
     from storage import topic_list
@@ -12760,6 +12761,9 @@ async def topic_list_read(starlette_request: FastAPIRequest):
             if starlette_request.url.path.endswith("/page"):
                 return topic_list.snapshot(conn, context, place=args.get("place", ""),
                                            limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            if starlette_request.url.path.endswith("/search"):
+                return topic_list.search(conn, context, q=args.get("q", ""),
+                                         limit=args.get("limit", "12"), exclude=args.get("exclude") or None)
             return topic_list.snapshot(conn, context, opened=args.getlist("open"))
 
         try:
@@ -15785,6 +15789,7 @@ async def sessions_messages_create(session_id: str):
     from vibe import internal_client
 
     from core import message_answers
+    from storage.message_deliveries import human_text
 
     payload = request.json or {}
     retry_for = payload.get("retry_for")
@@ -15810,6 +15815,10 @@ async def sessions_messages_create(session_id: str):
     held = incoming_metadata.pop('held_revision', None)
     held_above = incoming_metadata.pop('held_revisions', None)
     payload['metadata'] = incoming_metadata
+    # Both the answer fingerprint and the composer key precede the delivery snapshot.
+    for part in (payload, payload.get("content")):
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            part["text"] = human_text(part["text"])
     try:
         answer = message_answers.parse(payload)
     except (ValueError, TypeError, AttributeError):

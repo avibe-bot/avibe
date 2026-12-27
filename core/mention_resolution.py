@@ -33,7 +33,12 @@ from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
 from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
-from storage.agent_session_rows import is_bot_session, is_partner_topic, session_openable_in_chat
+from storage.agent_session_rows import (
+    SESSION_ID_ALPHABET,
+    is_bot_session,
+    is_partner_topic,
+    session_openable_in_chat,
+)
 from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, agents, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
@@ -72,9 +77,11 @@ _SKIP_SEGMENT_RE = re.compile(
 # Ordinary destinations (URLs, `#heading` anchors, URL fragments) never match.
 _MARKER_LINK_DEST_RE = re.compile(r"^\((?P<trigger>[#@])<(?P<inner>[^>\n]+)>\)$")
 _SINGLE_BRACKETED_MENTION_RE = re.compile(r"^(?P<trigger>[#@])<(?P<inner>[^><\n]+)>$")
-_SINGLE_BARE_SESSION_RE = re.compile(
-    r"^#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$"
+_BARE_TARGET_RE_PART = (
+    rf"(?:ses(?:_[a-z][a-z0-9-]{{1,23}}|[A-Za-z0-9][A-Za-z0-9_-]{{0,62}})"
+    rf"|top[{SESSION_ID_ALPHABET}]{{10}})"
 )
+_SINGLE_BARE_SESSION_RE = re.compile(rf"^#(?P<bare_session>{_BARE_TARGET_RE_PART})$")
 
 _LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
@@ -82,14 +89,14 @@ _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
 # Bracketed Session (`#<session-id>`) and Bot (`@<bot:handle>`) markers.
 _BRACKETED_MENTION_RE = re.compile(r"(?P<trigger>[#@])<(?P<inner>[^>\n]+)>")
 
-# Bare `#ses...` written by models that omit brackets, matched only in Agent
-# replies and converted only when the candidate resolves to an openable Session.
-# Allows CJK/punctuation immediately before `#` (e.g. `（#sesw34zgzgcvp）`),
-# rejects URL fragments/paths (`/#ses...`, `x#ses...`), doubled hashes, and
-# backslash escapes.
+# Bare `#ses...` / `#top...` written by models that omit brackets, matched only
+# in Agent replies and converted only when the candidate resolves to an openable
+# Session or readable topic. Allows CJK/punctuation immediately before `#`
+# (e.g. `（#sesw34zgzgcvp）`, `（#topk7m2x9qf4c）`), rejects URL fragments/paths
+# (`/#ses...`, `x#ses...`), doubled hashes, and backslash escapes.
 _BARE_SESSION_PART = (
     r"(?<![A-Za-z0-9_/:.?=&@#\\])"
-    r"#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))"
+    rf"#(?P<bare_session>{_BARE_TARGET_RE_PART})"
     r"(?![A-Za-z0-9_-])"
 )
 
@@ -380,7 +387,7 @@ def _might_contain_mentions(text: str, *, include_bare_sessions: bool) -> bool:
         return False
     if "#<" in text or "@<bot:" in text or "@<agent:" in text:
         return True
-    return include_bare_sessions and "#ses" in text
+    return include_bare_sessions and ("#ses" in text or "#top" in text)
 
 
 def extract_mention_candidates(
@@ -499,7 +506,7 @@ def resolve_mentions_in_conn(
 
     resolved_sessions: dict[str, ResolvedSession] = {}
     if unique_sessions:
-        from storage import project_access_service
+        from storage import empty_topic, project_access_service
 
         can_manage = ctx is None or _has_runtime_management_access(ctx)
         project_read_cache: dict[str, bool] = {}
@@ -511,6 +518,7 @@ def resolve_mentions_in_conn(
                     agent_sessions.c.id,
                     agent_sessions.c.title,
                     agent_sessions.c.scope_id,
+                    agent_sessions.c.metadata_json,
                     scopes.c.native_type.label("scope_native_type"),
                 )
                 .select_from(
@@ -521,6 +529,10 @@ def resolve_mentions_in_conn(
 
             for row in rows:
                 sid = str(row["id"])
+                if empty_topic.opened_empty_by(row["metadata_json"]) is not None and (
+                    ctx is None or not empty_topic.visible_to_context(row["metadata_json"], ctx)
+                ):
+                    continue
                 if not session_openable_in_chat(
                     session_id=sid,
                     scope_native_type=row["scope_native_type"],

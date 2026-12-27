@@ -4036,6 +4036,16 @@ class SessionTurnManager:
             logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
             return ()
 
+    @staticmethod
+    def _topic_place(conn, leader) -> str | None:
+        from storage import topic_place
+
+        try:
+            return topic_place.told_with(conn, leader)
+        except Exception:
+            logger.warning("Could not read where Session=%s stands", leader["session_id"], exc_info=True)
+            return None
+
     def _hydrate_delivery_batch_context(
         self,
         context: "MessageContext",
@@ -4112,6 +4122,7 @@ class SessionTurnManager:
                 room_input = resolve_room_input(conn, target_sid, leader, first)
                 if slip:
                     plan_lines = self._plan_lines(conn, target_sid, deliveries)
+            context.platform_specific["topic_place"] = self._topic_place(conn, leader)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(

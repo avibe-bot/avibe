@@ -31,6 +31,7 @@ import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
 import { DockProvider } from '@/context/DockProvider';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { ShowPageDragProvider } from '@/context/ShowPageDragProvider';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
 import { WindowManagerProvider } from '@/context/WindowManagerProvider';
@@ -450,19 +451,21 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     const rendered = render(
       <ToastProvider>
         <ApiProvider>
-          <DockProvider>
-            <WindowManagerProvider>
-              <WorkbenchProjectsProvider>
-                <WorkbenchInboxContext.Provider value={emptyInbox}>
-                  <BotsContext.Provider value={EMPTY_BOTS}>
-                    <ComposerBridgeContext.Provider value={bridge}>
-                      <RouterProvider router={router} />
-                    </ComposerBridgeContext.Provider>
-                  </BotsContext.Provider>
-                </WorkbenchInboxContext.Provider>
-              </WorkbenchProjectsProvider>
-            </WindowManagerProvider>
-          </DockProvider>
+          <ShowPageDragProvider>
+            <DockProvider>
+              <WindowManagerProvider>
+                <WorkbenchProjectsProvider>
+                  <WorkbenchInboxContext.Provider value={emptyInbox}>
+                    <BotsContext.Provider value={EMPTY_BOTS}>
+                      <ComposerBridgeContext.Provider value={bridge}>
+                        <RouterProvider router={router} />
+                      </ComposerBridgeContext.Provider>
+                    </BotsContext.Provider>
+                  </WorkbenchInboxContext.Provider>
+                </WorkbenchProjectsProvider>
+              </WindowManagerProvider>
+            </DockProvider>
+          </ShowPageDragProvider>
         </ApiProvider>
       </ToastProvider>,
     );

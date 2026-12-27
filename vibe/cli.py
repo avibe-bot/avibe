@@ -1518,9 +1518,6 @@ def _control_command(operation: str, args) -> int:
 _BOT_SPEAKING_REFUSALS = {
     "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
-    "not_found": 'Refused: there is no partner "{handle}".',
-    "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
-    "not_ready": "Refused: this Avibe cannot do it yet.",
     "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
     "service_unavailable": "Refused: the Avibe service is not running.",
 }
@@ -1531,13 +1528,12 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     uncertain = f"Not certain: no clear answer came from the service. `vibe bot speaking {handle}` shows how it stands."
     if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
         msg = None if response["execution"] == "execution_unknown" else _BOT_SPEAKING_REFUSALS.get(payload.get("code", ""))
-        print(msg.format(handle=handle, backend=payload.get("backend") or "another backend") if msg else uncertain, file=sys.stderr)
+        print(msg or uncertain, file=sys.stderr)
         return 1
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
-    note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
     what = "the closing slip" if handle == "+slip" else "speaking by vibe send"  # "+every": all Sessions that are no partner.
-    print(f"{handle}: {what} is {state}{word}{note}.")
+    print(f"{handle}: {what} is {state}{word}.")
     return 0
 
 
@@ -17422,7 +17418,7 @@ def build_parser(*, account_browser: bool = False):
     bot_remove_parser.add_argument("handle", help="Bot handle")
     _add_json_noop(bot_remove_parser)
     bot_speaking_parser = bot_subparsers.add_parser("speaking", add_help=False)
-    bot_speaking_parser.add_argument("handle")
+    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every"))
     bot_speaking_parser.add_argument("value", nargs="?", choices=("on", "off"), default=None)
     _hide_subcommands(bot_subparsers, "speaking")
 
@@ -19715,9 +19711,7 @@ def _room_operation(args, invocation: _ServiceInvocation):
 
 
 def _bot_speaking_operation(args, invocation: _ServiceInvocation):
-    from core.bots import bot_session_id
-    from storage import agent_session_rows as sessions, message_deliveries, turn_speech
-    from storage.models import agent_sessions, agents
+    from storage import agent_session_rows as sessions, turn_speech
     from storage.project_access_service import manages
     from vibe.authorization import current_invocation_authority, instance_owner_context
 
@@ -19727,49 +19721,17 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
-    if args.handle in ('+slip', '+every'):
-        # Internal, for all at once: the final message is a slip for the system (``core.closing_slip``), and every Session
-        # speaks as the partners do.
-        read, write = ((turn_speech.slip_enabled, turn_speech.set_slip) if args.handle == '+slip'
-                       else (turn_speech.every_session, turn_speech.set_every_session))
-        with invocation.stores.session_engine.begin() as conn:
-            old = enabled = read(conn)
-            if args.value is not None:
-                sessions.reserve_write_lock(conn)
-                write(conn, args.value == 'on')
-                enabled = read(conn)
-        return dict(ok=True, enabled=enabled, changed=enabled != old, running=False)
-    sid = bot_session_id(args.handle)
+    # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
+    # partners do.
+    read, write = ((turn_speech.slip_enabled, turn_speech.set_slip) if args.handle == '+slip'
+                   else (turn_speech.every_session, turn_speech.set_every_session))
     with invocation.stores.session_engine.begin() as conn:
+        old = enabled = read(conn)
         if args.value is not None:
             sessions.reserve_write_lock(conn)
-        else:
-            conn.exec_driver_sql('BEGIN')  # Read the setting and the live Turn from one snapshot.
-        if args.value == 'on':
-            target = sessions._visible_bot_sessions(include_other_backends=True).where(agent_sessions.c.id == sid)
-            row = conn.execute(target.add_columns(agents.c.backend, agent_sessions.c.agent_backend)).first()
-            if not row:
-                return dict(ok=False, code='not_found')
-            for backend in (row.backend, row.agent_backend):
-                if backend != 'vibey':
-                    return dict(ok=False, code='wrong_backend', backend=backend)
-        elif not sessions.is_bot_session(conn, sid):
-            return dict(ok=False, code='not_found')
-        elif args.value is None and not turn_speech._ready():
-            return dict(ok=False, code='not_ready')
-        old = enabled = turn_speech.chosen(conn, sid)
-        if args.value is not None:
-            try:
-                turn_speech.set_enabled(conn, sid, args.value == 'on')
-            except ValueError:
-                return dict(ok=False, code='not_ready')
-            enabled = turn_speech.chosen(conn, sid)  # Topics keep it on, whatever this partner's own switch says.
-        turn = message_deliveries.active_turn(conn, sid)
-        deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled
-    if args.value is not None:
-        who = caller.session_id if caller else 'no caller Session'
-        logger.info('bot.speaking partner=%s value=%s who=%r', args.handle, args.value, who)
-    return dict(ok=True, enabled=enabled, changed=enabled != old, running=deferred)
+            write(conn, args.value == 'on')
+            enabled = read(conn)
+    return dict(ok=True, enabled=enabled, changed=enabled != old)
 
 
 #: Each named mutation's existing semantics, run by the warm service for one

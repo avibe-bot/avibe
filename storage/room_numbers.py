@@ -6,7 +6,7 @@ import logging
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import is_partner_topic
 from storage.optional_step import StepFailed, optional_step
 
 
@@ -45,7 +45,7 @@ def _speaks(conn, sid, row) -> bool:
     without a number the word would be refused while its final message is shown to nobody."""
     from storage import turn_speech
 
-    if not turn_speech.every_session(conn):
+    if turn_speech.held_back(conn, sid):
         turn = json.loads(row.get('metadata_json') or '{}').get('turn_id') if row['author'] == 'agent' else None
         if not turn or not turn_speech.marked(conn, turn):
             return False
@@ -60,7 +60,7 @@ def _allocate(conn, sid, row):
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif visible_bot_session_agent_id(conn, sid) if is_bot_session_id(sid) else _speaks(conn, sid, row):
+    elif _speaks(conn, sid, row):
         sender = sid
     else:
         return
