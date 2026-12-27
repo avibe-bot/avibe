@@ -129,6 +129,9 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     (ASKED, 'room', 'Answered.', False),
     # Product, 10:18: he asked, the work went to a Session, and he hears nothing of it.
     (ASKED, 'letter', 'I have asked X, back in an hour.', True),
+    # A comment on a Show Page is answered on the page. A mark from before he asked is no answer.
+    (ASKED, 'page', 'Answered on the page.', False),
+    (ASKED, 'older mark', 'It is 42.', True),
     (FROM_A_TASK, 'letter', 'Handed on.', False),
     (FROM_A_TASK, None, 'Nothing new.', True),
 ])
@@ -136,7 +139,12 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
     request = harness.request('What is it?', **how)
     tid = _turn(request.context)
-    if said:
+    if said in ('page', 'older mark'):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO show_session_events (id, session_id, event_type, actor, scope, anchor_json, payload_json, created_at) "
+                                 "VALUES ('evt', ?, 'assistant.mark.created', 'assistant', 'default', '{}', '{}', ?)",
+                                 (SID, message_deliveries.turn_now_iso() if said == 'page' else '2026-12-01T00:00:00Z'))
+    elif said:
         _sent(engine, tid, room=said == 'room')
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (2 if comes_back else 1)
