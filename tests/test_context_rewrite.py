@@ -395,3 +395,68 @@ async def test_target_and_snapshot_race(editor, engine, session, monkeypatch):
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(agent_backend="codex"))
     assert (await request(editor, session))["code"] == "not_vibey"
     assert (await request(editor, "ses_unknown"))["code"] == "not_found"
+
+
+async def test_remote_manager_context_rewrite_guard_stays_off_controller_event_loop(editor, session, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    import storage.resource_access_service as ras
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+
+    _pair_instance()
+    real_state = ras._configured_resource_state
+    lookup_lock = threading.Lock()
+    held = threading.Event()
+    entered = threading.Event()
+
+    def hold_credential_lookup():
+        with lookup_lock:
+            held.set()
+            time.sleep(2.0)
+
+    def slow_state(*args, **kwargs):
+        entered.set()
+        with lookup_lock:
+            return real_state(*args, **kwargs)
+
+    monkeypatch.setattr(ras, "_configured_resource_state", slow_state)
+
+    holder = threading.Thread(target=hold_credential_lookup, daemon=True)
+    holder.start()
+    assert held.wait(timeout=2.0)
+
+    max_gap = 0.0
+    ticks = 0
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def measure_loop_standstill():
+        nonlocal max_gap, ticks
+        last = time.monotonic()
+        started.set()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            max_gap = max(max_gap, now - last)
+            ticks += 1
+            last = now
+
+    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
+    ticker = asyncio.create_task(measure_loop_standstill())
+    await started.wait()
+    try:
+        result = await api.handle(
+            editor.controller.session_turns,
+            {"caller": caller, "session_id": session, "action": "list", "payload": {}, "language": "en"},
+        )
+    finally:
+        stop.set()
+        await ticker
+        holder.join(timeout=5.0)
+
+    assert entered.is_set()
+    assert result["ok"] is True, result
+    assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
+    assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
