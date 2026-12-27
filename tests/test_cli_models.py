@@ -171,7 +171,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     monkeypatch.setattr(model_hub_client.internal_client, "_resolve_endpoint_async", endpoint)
     monkeypatch.setattr(model_hub_client.internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
     (tmp_path / "in.png").write_bytes(base64.b64decode(PNG))
-    (tmp_path / "prompt").write_bytes("A café".encode() + b"\xff")
+    (tmp_path / "prompt").write_bytes("A café".encode() + b"\x80")
     result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", "prompt", "--image", "in.png",
                   "--image", "in.png", "--size", "1024x1024", "--option", "quality=high", "--option", "seed=43",
                   "--options-json", '{"background":"transparent","extra":[1,null]}', "--option", "future=true",
@@ -362,9 +362,11 @@ def test_image_bad_arguments_never_reach_the_controller(tmp_path, monkeypatch, c
     assert result["code"] == "invalid_arguments"
 
 
-def test_image_rejects_oversized_prompt_file(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537, "A café".encode() + b"\xff"],
+                         ids=["not-utf8", "over-limit", "bad-suffix"])
+def test_image_rejects_invalid_prompt_file(tmp_path, monkeypatch, capsys, content):
     path = tmp_path / "prompt"
-    path.write_bytes(b"x" * 65537)
+    path.write_bytes(content)
     monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
     result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", str(path), code=1)
     assert result["code"] == "invalid_arguments"

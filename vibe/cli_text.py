@@ -1,10 +1,12 @@
 """Human text only, after parsing. Never walk argv, opaque payloads or command tails."""
+import codecs
 from contextvars import ContextVar
+import re
 import sys
 
 from core.agent_core.ai.wire_json import utf8
 
-
+SURROGATE = re.compile("[\ud800-\udfff]")
 notes: ContextVar[list[str] | None] = ContextVar("cli_text_notes", default=None)
 
 
@@ -14,20 +16,26 @@ def _notice(argument: str) -> str:
             "write ${NAME}. What you sent or made stands as it arrived: correct that one.")
 
 
-def text(value: str | bytes, argument: str) -> str:
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", "surrogateescape")
-    if value.isascii():
-        return value
-    repaired = utf8(value).decode()
-    if value == repaired:
+def file_text(data: str | bytes, argument: str | None = None) -> str:
+    if isinstance(data, str) and not SURROGATE.search(data):
+        return data
+    raw = data if isinstance(data, bytes) else data.encode("utf-8", "surrogateescape")
+    # A non-final decode sets aside a truncated UTF-8 tail. Elsewhere allow only 1–3 orphan continuations.
+    prefix, end = codecs.utf_8_decode(raw, "surrogateescape", False)
+    if "\0" in prefix or re.search("[\udcc0-\udcff]|[\udc80-\udcbf]{4}", prefix):
+        return raw.decode()  # Preserve the caller's strict UTF-8 error.
+    value = prefix + raw[end:].decode("utf-8", "surrogateescape")
+    return text(value, argument) if argument else value  # Structured input waits for field validation.
+
+
+def text(value: str, argument: str) -> str:
+    if not SURROGATE.search(value):
         return value
     pending = notes.get()
-    if pending is not None:
-        note = _notice(argument)
-        if note not in pending:
-            pending.append(note)
-    return repaired
+    note = _notice(argument)
+    if pending is not None and note not in pending:
+        pending.append(note)
+    return utf8(value).decode()
 
 
 def prepare(args) -> None:

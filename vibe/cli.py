@@ -2743,12 +2743,19 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
         raise SystemExit(1)
     human = flag in {"--message-file", "--title", "who set", "who set --when"}
     if path != "-":
-        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape" if human else "strict")
-    else:
-        data = getattr(sys.stdin, "buffer", sys.stdin).read() if sys.stdin is not None else ""
-    if not human:
+        if not human:
+            return Path(path).read_text(encoding="utf-8")
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.file_text(data, "stdin" if path == "/dev/stdin" else flag)
+    if sys.stdin is None:
+        return ""
+    data = getattr(sys.stdin, "buffer", sys.stdin).read()
+    try:
+        if human:
+            return cli_text.file_text(data, "stdin")
         return data.decode("utf-8") if isinstance(data, bytes) else data
-    return cli_text.text(data, "stdin" if path in {"-", "/dev/stdin"} else flag)
+    except UnicodeDecodeError as exc:
+        raise OSError(f"{flag} - is not valid UTF-8.") from exc
 
 
 def _resolve_message_input(args, *, help_command: str, example_command: str, materialized: bool = False) -> str:
@@ -5144,7 +5151,7 @@ def _read_optional_text(path: str | None, *, field_name: str) -> str | None:
         return None
     try:
         data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
-        return cli_text.text(data, "--system-prompt-file").strip() or None
+        return cli_text.file_text(data, "--system-prompt-file").strip() or None
     except OSError as exc:
         raise TaskCliError(
             f"failed to read {field_name} file: {exc}",
@@ -9327,14 +9334,12 @@ def cmd_vault_request(args):
         if not vault_crypto.is_valid_secret_name(name):
             raise TaskCliError(f"invalid secret name: {name!r} (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name", help_command=help_command)
         spec = _load_vault_request_spec(args, help_command=help_command)
-        if spec and isinstance(spec.get("description"), str) and not spec["description"].isascii():
-            try:
-                spec["description"].encode()
-            except UnicodeEncodeError:
-                vault_service.normalize_provision_spec(spec)  # Reject secret material before repairing any text.
-                path = getattr(args, "spec", None)
-                source = "stdin" if path in ("-", "/dev/stdin") else "--spec" if path else "--spec-json"
-                spec["description"] = cli_text.text(spec["description"], source)
+        description = spec.get("description") if spec else None
+        if isinstance(description, str) and cli_text.SURROGATE.search(description):
+            vault_service.normalize_provision_spec(spec)  # Reject secret material before repairing any text.
+            path = getattr(args, "spec", None)
+            source = "stdin" if path in ("-", "/dev/stdin") else "--spec" if path else "--spec-json"
+            spec["description"] = cli_text.text(description, source)
         engine = _open_vault_engine()
         with engine.begin() as conn:
             req = vault_service.create_provision_request(
@@ -9789,12 +9794,10 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
     elif getattr(args, "spec", None):
         spec_arg = str(args.spec)
         if spec_arg == "-":
-            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", "surrogateescape")
+            raw = cli_text.file_text(getattr(sys.stdin, "buffer", sys.stdin).read())
         else:
             try:
-                raw = Path(spec_arg).read_text(encoding="utf-8", errors="surrogateescape")
+                raw = cli_text.file_text(Path(spec_arg).read_text(encoding="utf-8", errors="surrogateescape"))
             except OSError as exc:
                 raise TaskCliError(f"cannot read --spec: {exc}", code="spec_unreadable", help_command=help_command) from exc
 

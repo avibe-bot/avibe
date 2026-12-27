@@ -296,6 +296,8 @@ def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke
 
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: False)
     expected_off = 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "qa@harbor" is neither.\n'
+    bad_utf8 = tmp_path / "bad"
+    bad_utf8.write_bytes(b"\xff")
     for argv, stdin in (
         (("qa@harbor", "--when", "next"), "hello\n"),
         (("qa@harbor", "--when", "later"), "hello\n"),
@@ -303,6 +305,8 @@ def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke
         (("qa@harbor", "extra"), "hello\n"),
         (("qa@harbor",), "  "),
         (("qa@harbor", "--text-file", str(tmp_path / "missing")), "hello\n"),
+        (("qa@harbor", "--text-file", str(bad_utf8)), "hello\n"),
+        (("qa@harbor",), io.TextIOWrapper(io.BytesIO(b"\xff"))),
     ):
         assert run(*argv, stdin=stdin) == (1, expected_off)
     submit.assert_not_called()

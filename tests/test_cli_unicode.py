@@ -88,6 +88,27 @@ def test_message_bytes_and_odd_path(run, source, tmp_path, monkeypatch):
     assert submit.call_args.args[0]["arguments"]["message"] == "café 你好private-marker��"
 
 
+@pytest.mark.parametrize("data", [
+    "老板，3.2.15 今晚不装，明早九点再说。".encode("gbk"), "Do not send".encode("utf-16"),
+    b"private-marker\x80\x81\x82\x83", b"private-marker\0\x80", b"private-marker\xe4\xb8!",
+], ids=["gbk", "utf16", "four-orphans", "binary", "not-at-end"])
+def test_send_refuses_unrecognized_file_before_submission(run, tmp_path, data):
+    invoke, submit = run
+    path = tmp_path / "private-path"
+    path.write_bytes(data)
+    out, err = invoke("send", "product", "--text-file", str(path), code=1)
+    assert not out and err == "Not sent: the text is not UTF-8.\n"
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("tail", [b"\x9f\x98\x80", b"\xf0\x9f\x98", b"\xe4\xb8", b"\xc3"])
+def test_send_repairs_orphans_or_truncated_tail(run, tail):
+    invoke, submit = run
+    out, err = invoke("send", "product", stdin="你好😀".encode() + tail)
+    assert not err and out.splitlines() == ["Sent as product/7.", NOTE % "stdin"]
+    assert submit.call_args.args[0]["arguments"]["message"] == "你好😀" + "�" * len(tail)
+
+
 def test_title_on_stdin_and_existing_notes(run):
     invoke, submit = run
     submit.return_value = result({"ok": True, "notes": ["existing"]})
@@ -132,8 +153,8 @@ def test_authored_name_and_prompt(run, monkeypatch, tmp_path, flag):
 def test_topic_words_are_not_a_child_command(run):
     invoke, submit = run
     submit.return_value = result({"ok": True, "address": "top123", "title": "after"})
-    out, err = invoke("topic", "title", "top123", "first", BAD, BAD)
-    assert submit.call_args.args[0]["arguments"]["title"] == "first private-marker�� private-marker��"
+    out, err = invoke("topic", "title", "top123", "first", BAD, "\udcff")
+    assert submit.call_args.args[0]["arguments"]["title"] == "first private-marker�� �"
     assert not err and out.splitlines()[1:] == [NOTE % "title"]
 
 
@@ -165,6 +186,15 @@ def test_structured_show_input_remains_strict(tmp_path, indirect):
     args = ("@" + str(path), None) if indirect else (None, str(path))
     with pytest.raises(UnicodeDecodeError):
         _read_event_json_argument(*args)
+
+
+@pytest.mark.parametrize("flag, data", [("--event-json-file", RAW), ("--message-file", b"private-marker\xff")])
+def test_refused_stdin_keeps_the_flag_and_error_cause(monkeypatch, flag, data):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    with pytest.raises(OSError) as error:
+        cli._read_utf8_input("-", flag=flag)
+    assert str(error.value) == f"{flag} - is not valid UTF-8."
+    assert isinstance(error.value.__cause__, UnicodeDecodeError)
 
 
 def test_failed_send_keeps_stdout_empty(run):

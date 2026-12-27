@@ -353,11 +353,13 @@ def test_message_stdin_is_literal_before_service_admission(kind, tmp_path, monke
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
-def test_message_stdin_refuses_blank_input(monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b" \n")))
+@pytest.mark.parametrize("data, code", [(b" \n", "empty_message"), (b"\xff", "message_file_read_failed")])
+def test_message_stdin_refuses_blank_or_invalid_utf8(monkeypatch, capsys, data, code):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
     assert cli.cmd_agent_run(_parse(["agent", "run", "--agent", "worker", "--message-file", "-"])) == 1
     error = _err(capsys)
-    assert error["code"] == "empty_message" and "stdin" in error["error"]
+    assert error["code"] == code
+    assert ("UTF-8" if data == b"\xff" else "stdin") in error["error"]
 
 
 @pytest.mark.parametrize("argv", [["agent", "run", "--agent", "worker", "--message-file", "-"],
