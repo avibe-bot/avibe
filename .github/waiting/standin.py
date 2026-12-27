@@ -16,7 +16,7 @@ class Fixture(ThreadingHTTPServer):
         self.origin = f'http://127.0.0.1:{self.server_port}'
         self.instance = secrets.token_hex(12)
         self.revision = 41
-        self.denials = 0
+        self.denials = Counter()
         self.gates = {}
         self.calls = Counter()
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -63,8 +63,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith('/authorization-context'):
             body = json.loads(raw)
             who = body['sub']
-            if who == 'manager' and src.revision > 41:
-                src.denials += 1
+            if who == 'manager' and src.revision in (42, 44):
+                src.denials[src.revision] += 1
                 return self.send(dict(error='access_denied'), 403)
             return self.send(dict(**body, instance_kind='personal', **src.claims(who)))
         if not self.path.endswith('/chat/completions'):

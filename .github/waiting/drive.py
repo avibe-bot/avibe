@@ -265,7 +265,15 @@ def before(case, pairs, version):
         assert identity.get('sub') == queued.who
 
 
-def finish(case, pairs, version, *, removed=False):
+def change_list(version, *, removed):
+    # The local list changes at the issuer. Only the installed product moves its watermark;
+    # a dispatch (or /api/session on readmission) must resolve the actual grant.
+    fixture.revision += 1
+    command(sys.executable, '-B', ROOT / 'drive.py', 'sync', str(fixture.revision), cwd=ROOT)
+    record('removed' if removed else 'readmitted', version=version, revision=fixture.revision)
+
+
+def finish(case, pairs, version, *, switched, removed):
     for running, _ in pairs:
         fixture.gates[running.tag].set()
     try:
@@ -279,13 +287,14 @@ def finish(case, pairs, version, *, removed=False):
         active, pending = running.inspect(), queued.inspect()
         record('after', case=case, version=version, running=active, waiting=pending)
         ok = (running.answered(active) and active['turn'] in pending['waits_for']
-              and (len(pairs) == 1 or active['model_calls'] >= 2))
+              and (not switched or active['model_calls'] >= 2))
         if removed:
             visible = api(f'/api/sessions/{queued.chat}/queue', 'owner')['queued']
             item = next((r for r in visible if r['id'] == queued.key), {})
-            record('owner_queue', id=queued.key, denials=fixture.denials,
-                   **{k: item.get(k) for k in ('state', 'unsent', 'unconfirmed', 'reason', 'retry_reason')})
-            ok = (ok and fixture.denials > 0 and pending['state'] == 'retired' and pending['web_unsent']
+            denials = fixture.denials[fixture.revision]
+            record('owner_queue', case=case, id=queued.key, denials=denials, keys=sorted(item),
+                   **{k: item.get(k) for k in ('error', 'state', 'unsent', 'unconfirmed', 'reason', 'retry_reason')})
+            ok = (ok and denials > 0 and pending['state'] == 'retired' and pending['web_unsent']
                   and pending['reason'] == 'remote_chat_access_forbidden' and item.get('unsent') is True
                   and not any(pending[k] for k in ('runs', 'inputs', 'replies', 'model_calls')))
         else:
@@ -310,30 +319,34 @@ def check():
     version = OLD
     observed = []
     for case, target in [('old_control', None), ('upgrade', NEW), ('new_control', None),
-                         ('rollback', OLD), ('reupgrade', NEW), ('removal', None)]:
+                         ('rollback', OLD), ('reupgrade', NEW), ('removal', None),
+                         ('return_to_old', OLD), ('removal_upgrade', NEW)]:
+        removed = case in ('removal', 'removal_upgrade')
         record('begin', case=case, version=version)
         sessions(case + '_before')
         pairs = [prepare(case, chats[0] if target else chats[2], 'manager')]
-        if target:
+        if target and not removed:
             pairs.append(prepare(case, chats[1], 'owner'))
         before(case, pairs, version)
+        if removed:
+            assert version == (OLD if target else NEW)
+            change_list(version, removed=True)
+            before(case, pairs, version)
         if target:
             pid = install(target, pid)
             version = target
             for running, queued in pairs:
                 record('before_model_release', case=case, version=version,
                        running=running.inspect(), waiting=queued.inspect())
-            sessions(case + '_after')
-        elif case == 'removal':
-            # Change only the stand-in's list. The installed product reads the watermark;
-            # the Turn's own dispatch fence must obtain the actual decision.
-            fixture.revision += 1
-            command(sys.executable, '-B', ROOT / 'drive.py', 'sync', cwd=ROOT)
-            record('removed', version=version, revision=fixture.revision)
-            before(case, pairs, version)
-        results[case] = finish(case, pairs, version, removed=case == 'removal')
-        if case == 'removal':
+            # Do not let the removed browser refresh the grant before queue dispatch.
+            if not removed:
+                sessions(case + '_after')
+        results[case] = finish(case, pairs, version, switched=bool(target), removed=removed)
+        if removed:
             sessions(case, removed=True)
+            if case == 'removal':
+                change_list(version, removed=False)
+                sessions('readmitted')
         else:
             observed.extend(q for _, q in pairs)
     for q in observed:
@@ -363,7 +376,7 @@ if __name__ == '__main__':
         if sys.argv[1] == 'sync':
             from vibe.remote_access import sync_authorization_revision_once
 
-            assert sync_authorization_revision_once().get('authorization_revision') == 42
+            assert sync_authorization_revision_once().get('authorization_revision') == int(sys.argv[2])
         else:
             try:
                 check()
