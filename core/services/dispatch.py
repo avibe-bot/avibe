@@ -9,7 +9,7 @@ implementation:
   dispatch_turn(controller, context, text)`` directly. Today wired in
   ``Controller._wire_im_callbacks`` so every Slack / Discord / Telegram
   / Lark / WeChat / avibe inbound message lands here.
-* **CLI** (``vibe agent run --sync``, future N3 socket path) — separate
+* **CLI** (future N3 socket path) — separate
   process; the internal HTTP endpoint built in ``core/internal_server.py``
   (commit C4) will wrap this with SSE chunked output.
 * **Scheduled / hook / watch runs** — already routed through

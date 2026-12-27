@@ -179,7 +179,7 @@ def test_start_repairs_every_bot_and_next_turn_uses_current_home(bots, monkeypat
     assert row(bots, main.session_id)["workdir"] == str(main.directory)
     assert ScheduledTaskService._bound_session_workdir(None, SimpleNamespace(session_id=main.session_id)) == str(main.directory)
     monkeypatch.setenv("AVIBE_SESSION_ID", custom[0].session_id)
-    result, payload, store = _agent_run(paths.get_vibe_remote_dir(), capsys, ["--bot", "main", "--message", "hello"])
+    result, payload, store = _agent_run(paths.get_vibe_remote_dir(), capsys, [], to="main")
     assert result == 0, payload
     assert store.get_run(payload["run"]["id"])["session_id"] == main.session_id
     with bots.engine.connect() as conn:

@@ -67,7 +67,7 @@ AGENT_RUN_CLOSE_AFTER_METADATA_KEY = "close_after"
 #: failure-only route, so a run that fails, is canceled, or is interrupted still tells its sender.
 AGENT_RUN_CALLBACK_MODE_METADATA_KEY = "callback_mode"
 AGENT_RUN_CALLBACK_FAILURE_ONLY = "failure"
-#: A new Agent Run may suppress the accepted delegation projection and its read receipt.
+#: Nobody owes an answer to such a message.
 AGENT_RUN_NO_REPLY_METADATA_KEY = "no_reply"
 FAILURE_CODE_SESSION_TURN_GATE_UNAVAILABLE = "session_turn_gate_unavailable"
 SESSION_TURN_GATE_UNAVAILABLE_I18N_KEY = "harness.run.sessionTurnGateUnavailable"
@@ -513,7 +513,7 @@ def private_turn_result_message(status: str, privacy: TurnResultPrivacy = TurnRe
 
 def classify_turn_result(
     request_store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict[str, Any], *,
-    recipient_session_id: str | None = None, require_settled: bool = True, wait_for_inputs: bool = True,
+    recipient_session_id: str | None = None, require_settled: bool = True,
 ) -> TurnResultPrivacy:
     """Classify once at egress; snapshot CLI reads need not wait for future input."""
     run_metadata = run.get("metadata")
@@ -556,7 +556,7 @@ def classify_turn_result(
                 if unresolved_steer or turn_took_person_input(conn, turn_id):
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
-        if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
+        if _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
         return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id, own=True) else TurnResultPrivacy.UNKNOWN
 
@@ -858,7 +858,7 @@ def resolve_session_id_target(
     # THE ROUTE-LOCAL GUARD WAS NOT ENOUGH (review thread 3678900318). Refusing the
     # send in ``POST /api/sessions/<id>/messages`` closed the composer, which is the
     # door a human finds; it left every OTHER turn entry point open, because they all
-    # come through HERE instead. ``vibe agent run --session-id ses-workspace-notices``
+    # come through HERE instead. ``vibe send ses-workspace-notices``
     # (``cmd_agent_run`` resolves the pin at ``vibe/cli.py``'s ``session_policy in
     # {"existing", "fork"}`` branch), a task or watch pinned with ``--session-id``, and
     # ``enqueue_session_callback`` all resolve first and enqueue a real turn second. So

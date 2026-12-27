@@ -623,7 +623,7 @@ def test_only_winning_snippets_and_first_harness_provenance_reach_payloads(db):
     assert Roster(db, "worker", NOW).snapshot(all_rows=True) == out
 
 
-def test_queued_dispatch_and_sync_return_are_real_waits(db):
+def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     from storage.session_delegations import record_accepted_exchange
 
     for sid in ["lead", "child"]:
@@ -658,12 +658,18 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
     accept("assign", "child", "m1")
     assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
-    run(db, "ask", "lead", "agent_run", "running", "child")
-    db.exec_driver_sql("UPDATE agent_runs SET callback_session_id='child' WHERE id='ask'")
+    run(db, "ask", "lead", "agent_run", "succeeded", "child")
     accept("ask", "lead", "m2")
-    assert view().detail("child")["waits"] == ["you"]
-    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='ask'")
-    assert view().detail("child")["waits"] == []
+    assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
+    # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.
+    run(db, "question", "lead", "agent_run", "succeeded", "child")
+    accept("question", "lead", "m3")
+    run(db, "reply", "child", "agent_run", "succeeded", "lead")
+    accept("reply", "child", "m4")
+    run(db, "next", "child", "agent_run", "queued", "lead")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1}',))
+    assert view().detail("lead")["waits"] == []
 
 
 def test_wait_preview_keeps_the_caller_without_hiding_overflow(db):

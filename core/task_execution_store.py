@@ -20,7 +20,6 @@ from core.run_settlement import (
     SETTLEMENT_TERMINAL_STATUS,
 )
 from core.scheduled_tasks_models import (
-    AGENT_RUN_CALLBACK_MODE_METADATA_KEY,
     AGENT_RUN_DELIVERY_INTENT_METADATA_KEY,
     AGENT_RUN_DELIVERY_STEER,
     ScheduledTask,
@@ -761,7 +760,6 @@ class TaskExecutionStore:
         source_actor: Optional[str] = None,
         parent_run_id: Optional[str] = None,
         callback_session_id: Optional[str] = None,
-        callback_active: bool = True,
         delivery_intent: str = AGENT_RUN_DELIVERY_STEER,
         metadata: Optional[dict[str, Any]] = None,
         expected_enabled_agent_id: Optional[str] = None,
@@ -797,7 +795,7 @@ class TaskExecutionStore:
             source_actor=source_actor,
             parent_run_id=parent_run_id,
             callback_session_id=callback_session_id,
-            callback_status="pending" if callback_session_id and callback_active else None,
+            callback_status="pending" if callback_session_id else None,
             agent_name=agent_name,
             agent_id=agent_id,
             agent_backend=agent_backend,
@@ -991,12 +989,6 @@ class TaskExecutionStore:
                 break
             count += 1
         return count
-
-    def record_sync_return(self, run_id: str) -> None:
-        if self._sqlite is not None:
-            from storage.session_delegations import acknowledge_sync_return
-
-            acknowledge_sync_return(self._sqlite.engine, run_id)
 
     def list_pending_callbacks(
         self,
@@ -1237,9 +1229,13 @@ class TaskExecutionStore:
             write_atomic(path, json.dumps(payload, indent=2))
             return
 
-    def mark_callback_pending(self, run_id: str, *, deliver_result: bool = False) -> None:
+    def adopt_waited_runs(self) -> None:
         if self._sqlite is not None:
-            self._sqlite.mark_callback_pending(run_id, deliver_result=deliver_result)
+            self._sqlite.adopt_waited_runs()
+
+    def mark_callback_pending(self, run_id: str) -> None:
+        if self._sqlite is not None:
+            self._sqlite.mark_callback_pending(run_id)
             return
         now = _utc_now_iso()
         for state in ("pending", "processing", "completed"):
@@ -1252,8 +1248,6 @@ class TaskExecutionStore:
                 payload = {"id": run_id}
             if not isinstance(payload, dict):
                 payload = {"id": run_id}
-            if deliver_result and isinstance(payload.get("metadata"), dict):
-                payload["metadata"].pop(AGENT_RUN_CALLBACK_MODE_METADATA_KEY, None)
             payload.update(
                 {
                     "callback_status": "pending",

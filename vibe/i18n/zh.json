@@ -329,6 +329,8 @@
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
     "agentInitiatedContinuation": "Agent 主动发起的续接",
+    "idleOwesAnswer": "{who} 闲着，你发给它的 {number} 还没有回答。",
+    "idleOwesWork": "{who} 闲着，你交给它的事还没有回答。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
       "watch": "👀 监听",
