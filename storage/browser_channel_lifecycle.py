@@ -100,21 +100,34 @@ def consume_publication_edge(db):
     db.execute(state_meta.delete().where(state_meta.c.key == _PUBLICATION_EDGE))
 
 
-def _owner_publication_edge(db, previous, transition):
+def publication_predecessor(db, previous, scope) -> Transition | None:
+    """Use an Owner edge only for its exact live target and the same instance/epoch."""
+    if previous is None:
+        return None
     try:
         edge = publication_edge(db)
     except (ValueError, RecursionError):
-        # Broken publication history must never prevent an owner from revoking access.
-        consume_publication_edge(db)
-        return
+        return None
+    if (edge is not None and edge.target == previous and scope[::2] == previous.scope[::2]
+            and not any(is_retired(db, item) for item in (edge.source.scope, edge.target.scope, scope))):
+        return edge.source
+    return None
+
+
+def _owner_publication_edge(db, previous, transition):
     if transition.phase == "off":
+        try:
+            edge = publication_edge(db)
+        except (ValueError, RecursionError):
+            # Broken publication history must never prevent an owner from revoking access.
+            consume_publication_edge(db)
+            return
         source = edge.source if edge is not None and edge.target == previous else previous
-    elif (edge is not None and edge.target == previous and transition.scope[::2] == previous.scope[::2]
-          and not any(is_retired(db, step.scope) for step in (edge.source, previous, transition))):
-        source = edge.source
     else:
-        consume_publication_edge(db)
-        return
+        source = publication_predecessor(db, previous, transition.scope)
+        if source is None:
+            consume_publication_edge(db)
+            return
     _write_meta(db, _PUBLICATION_EDGE, asdict(PublicationEdge(source, transition)))
 
 

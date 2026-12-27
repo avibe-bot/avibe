@@ -1039,6 +1039,71 @@ def test_owner_off_on_after_remote_pause_bridges_same_epoch_with_revocation(pair
     assert successor.scope != original.scope
 
 
+@pytest.mark.parametrize("history", [
+    "retired_off_binding", "retired_source", "retired_target", "retired_both", "normal", "replacement",
+])
+def test_owner_on_uses_only_a_live_publication_predecessor(paired_config, monkeypatch, history):
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication as evidence
+    from vibe import browser_channel_setting as setting
+
+    owner, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    off = setting.save_choice(False, owner, expected_decision=first.id).transition
+    cloud = paired_config.remote_access.vibe_cloud
+    if history in ("retired_source", "retired_target", "retired_both"):
+        # An authorized toggle without Controller startup advances the target,
+        # but the source is still the last proved publication on the old binding.
+        cloud.session_secret = "synthetic-intermediate-binding"
+        paired_config.save()
+        middle = setting.save_choice(True, owner).transition
+        off = setting.save_choice(False, owner, expected_decision=middle.id).transition
+        assert off.scope[1] != first.scope[1]
+    if history in ("retired_off_binding", "retired_source", "retired_both", "replacement"):
+        device_registry.retire_binding(first.scope[1], epoch=first.scope[2] if history == "replacement" else None, now=1)
+    if history in ("retired_target", "retired_both"):
+        device_registry.retire_binding(off.scope[1], now=1)
+    if history == "replacement":
+        cloud.instance_secret = "synthetic-new-pairing"
+    cloud.session_secret = "synthetic-destination-binding"
+    paired_config.save()
+    target = (cloud.instance_id, remote_access.device_binding(paired_config), identity.pairing_epoch(paired_config))
+    assert target[1] not in (first.scope[1], off.scope[1])
+    assert (target[2] != first.scope[2]) is (history == "replacement")
+    with settings_writer() as db:
+        edge = lifecycle.publication_edge(db)
+        assert edge.source == first.decision and edge.target == off
+        assert lifecycle.is_retired(db, edge.source.scope) is (history in (
+            "retired_off_binding", "retired_source", "retired_both", "replacement",
+        ))
+        assert lifecycle.is_retired(db, edge.target.scope) is (history in (
+            "retired_off_binding", "retired_target", "retired_both", "replacement",
+        ))
+        assert not lifecycle.is_retired(db, target)
+    account.calls.clear()
+    saved = evidence._path().read_bytes()
+    receipt = identity._key_path().read_bytes()
+    permitted = history in ("normal", "replacement")
+    shown = setting.read_settings()
+    chosen = setting.save_choice(True, owner)
+    assert shown.can_enable is permitted and chosen.enabled is permitted
+    assert not account.calls
+    if not permitted:
+        assert shown.blocked == chosen.blocked == "publication_pairing_required"
+        assert lifecycle.read() == off and not setting.read_choice().enabled
+        assert evidence._path().read_bytes() == saved and identity._key_path().read_bytes() == receipt
+        return
+    device_channel_release.configure_browser_channel_at_startup()
+    if history == "replacement":
+        account = Account(REPLACEMENT)
+        monkeypatch.setattr(publication_recovery, "request", account.request)
+    new = device_channel_release.start_browser_controller()
+    assert new is not None and new.scope == target and new.number > first.number
+    assert _publish(new).binding_id == account.binding
+    assert [method for method, _ in account.calls] == (
+        ["GET", "PUT", "PUT"] if history == "replacement" else ["GET", "POST", "PUT"]
+    )
+
+
 def test_system_retirement_or_idempotent_off_cannot_forge_owner_edge(paired_config, monkeypatch):
     from storage import browser_channel_lifecycle as lifecycle
     from vibe import browser_channel_setting as setting

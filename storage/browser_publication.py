@@ -221,10 +221,8 @@ def _checkpoint_failed(db, scope):
 
 def _same_pairing_allowed(db, stamp, decision):
     if stamp.decision == decision:
-        return True
-    edge = lifecycle.publication_edge(db)
-    return (edge is not None and edge.source == stamp.decision and edge.target == decision
-            and not lifecycle.is_retired(db, edge.source.scope))
+        return not lifecycle.is_retired(db, decision.scope)
+    return lifecycle.publication_predecessor(db, decision, decision.scope) == stamp.decision
 
 
 def _confirmed_stage(journal):
@@ -344,8 +342,7 @@ def requires_pairing(db, scope):
     try:
         decision = lifecycle.read(db)
         if decision is not None and decision.phase == "off":
-            edge = lifecycle.publication_edge(db)
-            decision = edge.source if edge and edge.target == decision else None
+            decision = lifecycle.publication_predecessor(db, decision, scope)
         prior = lifecycle.controller_record(db)
         recovered = _recover_local(db, prior, decision, scope=scope,
                                    existing_key=_exists(get_state_dir() / "browser-channel-key.json"))
