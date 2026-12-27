@@ -6684,10 +6684,218 @@ extension NavigationPolicyTests {
             }
             let retryControl = try XCTUnwrap(largeRetryElement)
             XCTAssertTrue(retryControl.accessibilityTraits.contains(.button))
+            let scrollView = try XCTUnwrap(
+                findScrollView(in: hosting.view),
+                "[\(language)] PopupLoadFailureView must host content in a scroll view for Large Text"
+            )
+            scrollView.layoutIfNeeded()
+            let screenFrame = retryControl.accessibilityFrame
+            XCTAssertGreaterThan(screenFrame.width, 0)
+            XCTAssertGreaterThan(screenFrame.height, 0)
+            let frameInScroll = scrollView.convert(
+                screenFrame,
+                from: previewWindow.screen.coordinateSpace
+            )
+            XCTAssertGreaterThanOrEqual(
+                frameInScroll.minY,
+                -1,
+                "[\(language)] Retry frame minY \(frameInScroll) must lie inside scroll content \(scrollView.contentSize)"
+            )
+            XCTAssertLessThanOrEqual(
+                frameInScroll.maxY,
+                max(scrollView.contentSize.height, scrollView.bounds.height) + 1,
+                "[\(language)] Retry frame maxY \(frameInScroll) must lie inside scroll content \(scrollView.contentSize)"
+            )
+            XCTAssertGreaterThanOrEqual(frameInScroll.minX, -1)
+            XCTAssertLessThanOrEqual(
+                frameInScroll.maxX,
+                max(scrollView.contentSize.width, scrollView.bounds.width) + 1
+            )
             XCTAssertTrue(retryControl.accessibilityActivate())
             XCTAssertEqual(largeTextRetried, 1, "[\(language)] Retry must be reachable at Large Text")
             XCTAssertGreaterThan(hosting.view.bounds.height, 0)
         }
+    }
+
+    @MainActor
+    func testErrorResponseInPopupWithCommittedPageShowsAlertKeepsPageAndRetries() async throws {
+        let brokenAttempts = LockedCounter()
+        let heldRetryHeadersSent = FixtureEvent(description: "held alert retry started")
+        let releaseHeldRetry = DispatchSemaphore(value: 0)
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/page":
+                return .html("""
+                    <!doctype html>
+                    <html>
+                    <head><title>Committed Page</title></head>
+                    <body>
+                      <input id="note" type="text" value="" />
+                      <a id="broken" href="/show/broken/point">Broken</a>
+                      <a id="broken-slow" href="/show/broken-slow/point">Broken Slow</a>
+                    </body>
+                    </html>
+                    """, headers: [("Cache-Control", "no-store")])
+            case "/show/broken/point":
+                let n = brokenAttempts.next()
+                if n <= 3 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data()
+                    )
+                }
+                return .html(
+                    "<!doctype html><html><head><title>Loaded After Retry</title></head><body>OK</body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            case "/show/broken-slow/point":
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data(),
+                    headersSentEvent: heldRetryHeadersSent,
+                    bodyRelease: releaseHeldRetry
+                )
+            default:
+                return .html("""
+                    <!doctype html><html><head><title>Workbench</title></head><body>
+                      <a id="open-page" href="/page" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                    </body></html>
+                    """)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { releaseHeldRetry.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // Open popup and let it commit a real page.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
+        let childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+
+        // Type into a field on the committed page.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#note').value = 'keep me'"
+        )
+
+        let expectedHost = try XCTUnwrap(baseURL.host)
+        let expectedTitle = String(
+            format: String(localized: "runtime.open.phase.failed.named"),
+            locale: .current,
+            expectedHost
+        )
+        let expectedRetry = String(localized: "browser.error.retry")
+        let expectedDismiss = String(localized: "runtime.open.timeout.dismiss")
+
+        // Tap broken link (attempt 1 -> 404): system alert appears, page stays, no full overlay.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        var alert: UIAlertController?
+        try await waitUntil("Alert appears on committed popup") {
+            alert = popupController.presentedViewController as? UIAlertController
+            return alert != nil
+        }
+        let firstAlert = try XCTUnwrap(alert)
+        XCTAssertEqual(firstAlert.title, expectedTitle)
+        XCTAssertNil(firstAlert.message)
+        XCTAssertEqual(firstAlert.actions.map(\.title), [expectedDismiss, expectedRetry])
+        XCTAssertTrue(
+            popupController.children.isEmpty,
+            "Popup with a committed page must not add a full-screen failure overlay."
+        )
+        XCTAssertEqual(childWebView.url?.path, "/page")
+        XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
+
+        // Close/Dismiss alert: committed page and typed field stay untouched.
+        firstAlert.dismiss(animated: false)
+        try await waitUntil("First alert dismissed") {
+            popupController.presentedViewController == nil
+        }
+        let noteAfterDismiss = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#note').value"
+        ) as? String
+        XCTAssertEqual(noteAfterDismiss, "keep me")
+        let titleAfterDismiss = try await childWebView.evaluateJavaScript("document.title") as? String
+        XCTAssertEqual(titleAfterDismiss, "Committed Page")
+
+        // Tap broken link again (attempt 2 -> 404), then trigger Retry (attempt 3 -> 404): alert comes again, page stays.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        try await waitUntil("Second alert appears") {
+            alert = popupController.presentedViewController as? UIAlertController
+            return alert != nil
+        }
+        let secondAlert = try XCTUnwrap(alert)
+        let retryAction2 = try XCTUnwrap(secondAlert.actions.first { $0.title == expectedRetry })
+        await invokeAlertAction(retryAction2, on: secondAlert)
+        try await waitUntil("Failed retry shows alert again") {
+            guard brokenAttempts.count >= 3 else { return false }
+            let next = popupController.presentedViewController as? UIAlertController
+            guard next != nil, next !== secondAlert else { return false }
+            alert = next
+            return true
+        }
+        let thirdAlert = try XCTUnwrap(alert)
+        let noteAfterFailedRetry = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#note').value"
+        ) as? String
+        XCTAssertEqual(noteAfterFailedRetry, "keep me")
+
+        // Trigger Retry again (attempt 4 -> 200 HTML): recovers in the same popup!
+        let retryAction3 = try XCTUnwrap(thirdAlert.actions.first { $0.title == expectedRetry })
+        await invokeAlertAction(retryAction3, on: thirdAlert)
+        try await waitForTitle("Loaded After Retry", in: childWebView)
+        XCTAssertEqual(brokenAttempts.count, 4)
+
+        // Navigate back to /page, start a slow 404, close popup before it finishes -> no alert appears.
+        childWebView.load(URLRequest(url: baseURL.appendingPathComponent("page")))
+        try await waitForTitle("Committed Page", in: childWebView)
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken-slow').click()"
+        )
+        await fulfillment(of: [heldRetryHeadersSent.expectation], timeout: 15)
+        nav.dismiss(animated: false)
+        try await waitUntil("Popup closed before slow 404 finished") {
+            controller.presentedViewController == nil
+        }
+        releaseHeldRetry.signal()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(controller.presentedViewController)
+        XCTAssertNil(popupController.presentedViewController)
     }
 
     @MainActor
@@ -6752,11 +6960,12 @@ extension NavigationPolicyTests {
             return popupNavigation != nil
         }
         let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
         let expectedRetry = String(localized: "browser.error.retry")
         var retryElement: NSObject?
         try await waitUntil("Popup shows Retry") {
-            nav.view.layoutIfNeeded()
-            retryElement = self.accessibilityItems(in: nav.view)
+            popupController.view.layoutIfNeeded()
+            retryElement = self.accessibilityItems(in: popupController.view)
                 .first { $0.label == expectedRetry }?.object
             return retryElement != nil
         }
@@ -6956,6 +7165,36 @@ extension NavigationPolicyTests {
         }
         visit(root, depth: 0)
         return found
+    }
+
+    @MainActor
+    private func findScrollView(in view: UIView) -> UIScrollView? {
+        if let scrollView = view as? UIScrollView, !(view is WKWebView) {
+            return scrollView
+        }
+        for subview in view.subviews {
+            if let found = findScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func invokeAlertAction(
+        _ action: UIAlertAction,
+        on alert: UIAlertController
+    ) async {
+        await withCheckedContinuation { continuation in
+            alert.dismiss(animated: false) {
+                continuation.resume()
+            }
+        }
+        typealias HandlerBlock = @convention(block) (UIAlertAction) -> Void
+        if let block = action.value(forKey: "handler") {
+            let handler = unsafeBitCast(block as AnyObject, to: HandlerBlock.self)
+            handler(action)
+        }
     }
 }
 

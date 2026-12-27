@@ -3412,7 +3412,9 @@ extension WebViewController: WKNavigationDelegate {
                 setPageColorScheme(nil)
             }
         } else {
-            popupRecords[ObjectIdentifier(webView)]?.controller.clearLoadFailure()
+            popupRecords[ObjectIdentifier(webView)]?.controller.didCommitNavigation(
+                to: webView.url
+            )
         }
     }
 
@@ -3978,9 +3980,12 @@ private final class PopupWebViewController: UIViewController {
     private let onOpenInSafari: (URL) -> Void
     private var didRequestClose = false
     private var urlObservation: NSKeyValueObservation?
+    private var hasCommittedDocument = false
     private var failedURL: URL?
     private var showsLoadFailure = false
     private var isRetryingFailedURL = false
+    private var pendingAlertRetryURL: URL?
+    private weak var loadFailureAlert: UIAlertController?
     private var failureHostingController: UIHostingController<PopupLoadFailureView>?
     private lazy var openInSafariButton = UIBarButtonItem(
         title: String(localized: "browser.open_in_safari"),
@@ -4057,8 +4062,22 @@ private final class PopupWebViewController: UIViewController {
         webViewFactory?.refreshKeyboardViewportLayout(for: webView)
     }
 
+    func didCommitNavigation(to url: URL?) {
+        if let url,
+           !url.absoluteString.isEmpty,
+           url.scheme?.lowercased() != "about" {
+            hasCommittedDocument = true
+        }
+        clearLoadFailure()
+    }
+
     func showLoadFailure(for url: URL?) {
-        guard webView != nil else {
+        guard webView != nil, !didRequestClose else {
+            return
+        }
+        if hasCommittedDocument {
+            pendingAlertRetryURL = nil
+            presentCommittedPageFailureAlert(for: url)
             return
         }
         failedURL = url
@@ -4072,16 +4091,82 @@ private final class PopupWebViewController: UIViewController {
         failedURL = nil
         showsLoadFailure = false
         isRetryingFailedURL = false
+        pendingAlertRetryURL = nil
+        if let alert = loadFailureAlert {
+            loadFailureAlert = nil
+            alert.dismiss(animated: false)
+        }
         failureHostingController?.view.isHidden = true
         webView?.accessibilityElementsHidden = false
         updateNavigationItem(for: displayURL)
     }
 
     func handleRetryFailureIfNeeded() {
+        if let retryURL = pendingAlertRetryURL {
+            pendingAlertRetryURL = nil
+            showLoadFailure(for: retryURL)
+            return
+        }
         guard isRetryingFailedURL else {
             return
         }
         showLoadFailure(for: failedURL)
+    }
+
+    private func presentCommittedPageFailureAlert(for url: URL?) {
+        guard
+            webView != nil,
+            !didRequestClose,
+            !isBeingDismissed,
+            navigationController?.isBeingDismissed != true,
+            viewIfLoaded?.window != nil,
+            presentedViewController == nil
+        else {
+            return
+        }
+        let targetName = Self.displayTarget(for: url)
+        let title = String(
+            format: String(localized: "runtime.open.phase.failed.named"),
+            locale: .current,
+            targetName
+        )
+        let alert = UIAlertController(
+            title: title,
+            message: nil,
+            preferredStyle: .alert
+        )
+        alert.addAction(
+            UIAlertAction(
+                title: String(localized: "runtime.open.timeout.dismiss"),
+                style: .cancel
+            ) { [weak self] _ in
+                self?.loadFailureAlert = nil
+                self?.pendingAlertRetryURL = nil
+            }
+        )
+        if let url {
+            let retryAction = UIAlertAction(
+                title: String(localized: "browser.error.retry"),
+                style: .default
+            ) { [weak self] _ in
+                self?.loadFailureAlert = nil
+                self?.retryFromCommittedPageAlert(url)
+            }
+            alert.addAction(retryAction)
+            alert.preferredAction = retryAction
+        }
+        loadFailureAlert = alert
+        present(alert, animated: true)
+    }
+
+    private func retryFromCommittedPageAlert(_ url: URL) {
+        guard let webView, !didRequestClose else {
+            return
+        }
+        pendingAlertRetryURL = url
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        webView.load(request)
     }
 
     private func retryFailedLoad() {
@@ -4184,9 +4269,15 @@ private final class PopupWebViewController: UIViewController {
     func invalidateForAccountTransition() {
         urlObservation?.invalidate()
         urlObservation = nil
+        hasCommittedDocument = false
         failedURL = nil
         showsLoadFailure = false
         isRetryingFailedURL = false
+        pendingAlertRetryURL = nil
+        if let alert = loadFailureAlert {
+            loadFailureAlert = nil
+            alert.dismiss(animated: false)
+        }
         if let hostingController = failureHostingController {
             hostingController.willMove(toParent: nil)
             hostingController.view.removeFromSuperview()
