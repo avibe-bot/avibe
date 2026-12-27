@@ -13,7 +13,7 @@ concurrency:
 
 env:
   BASE_SHA: '222906e8e9b1cf190def3ba88fbfdad366038b51'
-  CANDIDATE_SHA: '3ae0911d470b87f4c1882e65b61b925165ddd588'
+  CANDIDATE_SHA: '2f58ebfff65c5fe7402311fca6053d3a3b59a3de'
   PRETEND_VERSION: '3.2.15rc32'
   RED_TEST_ID: 'tests/agent_core/agent/test_compaction.py::test_numbered_mind_edits_use_the_original_lines_once'
   INSTALLED_VERIFY_SCRIPT: 'scripts/numbered/rehearsal.py'

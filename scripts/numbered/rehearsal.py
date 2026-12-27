@@ -180,10 +180,15 @@ def configure():
         call(api+'sources', {'order': [sid]}, 'PUT')
     catalog = call(api+'models')['agent']['catalog_models']
     model = next((m for m in catalog if m['id'] == MODEL), None)
-    if model is None:
-        model = next(m for m in call(api+'models/candidates')['candidates']['providers'] if m['id'] == MODEL)
-        supplier, = model['suppliers']
-        check((supplier['source_id'], supplier['model_id']) == (sid, MODEL), 'supplier')
+    if model is not None:
+        # Existing provider/builtin rows already route through this sole source. The API accepts
+        # expected_suppliers only for caller-added IDs. Do not overwrite an existing row's limits.
+        # Check the effective route and the actual wire effort below rather than an optional list.
+        log('catalog-existing')
+        return sid
+    model = next(m for m in call(api+'models/candidates')['candidates']['providers'] if m['id'] == MODEL)
+    supplier, = model['suppliers']
+    check((supplier['source_id'], supplier['model_id']) == (sid, MODEL), 'supplier')
     fields = ('id', 'display_name', 'origin', 'models_dev_id', 'context_window', 'max_output_tokens',
               'input_modalities', 'output_modalities', 'supports_tools', 'supports_reasoning', 'reasoning_efforts')
     baseline = [{k: m[k] for k in fields if k in m} for m in catalog]
