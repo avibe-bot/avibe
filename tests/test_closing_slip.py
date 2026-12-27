@@ -231,3 +231,17 @@ async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatc
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
     with engine.connect() as conn:
         assert closing_slip.untold(conn, SID, 'turn_after_that') == []
+
+
+def test_the_internal_door(engine, speech_partner):  # noqa: F811
+    from types import SimpleNamespace
+
+    from vibe.cli import _bot_speaking_operation
+
+    def door(value=None, caller=None):
+        invocation = SimpleNamespace(caller_env={'AVIBE_SESSION_ID': caller} if caller else {}, stores=SimpleNamespace(session_engine=engine))
+        answer = _bot_speaking_operation(SimpleNamespace(handle='+slip', value=value), invocation)
+        return answer.get('code') or (answer['enabled'], answer['changed'])
+
+    assert door() == (False, False) and door('on') == (True, True) and door('on') == (True, False) and door() == (True, False)
+    assert door('off', caller=SID) == 'partner_caller' and door('off') == (False, True)

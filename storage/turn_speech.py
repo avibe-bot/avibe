@@ -49,6 +49,10 @@ def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
     conn.execute(insert(state_meta).values(key=key, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
+def slip_enabled(conn: Connection) -> bool:
+    return _SLIP in enabled_switches(conn, {_SLIP})
+
+
 def set_slip(conn: Connection, enabled: bool) -> None:
     """Internal switch of the closing slip and its net, for all partners at once."""
     from storage.message_deliveries import turn_now_iso
@@ -83,7 +87,7 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, topic: bool = F
             facts = {'speaks_by_send': True}
             if isinstance(pending, str) and pending:
                 facts['pending'] = pending
-            if _SLIP in enabled_switches(conn, {_SLIP}):
+            if slip_enabled(conn):
                 facts['slip'] = True
             return json.dumps(facts) if len(facts) > 1 else '{"speaks_by_send":true}'
     return '{}'
