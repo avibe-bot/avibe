@@ -248,8 +248,11 @@ export function createModelsApi(transport: ApiTransport) {
         `/api/backend/opencode/provider/${encodeURIComponent(providerId)}/test`,
         { ...(options?.model ? { model: options.model } : {}) },
       ),
-    getOpencodeProviders: (): Promise<OpencodeProviderListResult> =>
-      getJson<OpencodeProviderListResult>('/api/backend/opencode/providers'),
+    getOpencodeProviders: (options?: { quiet?: boolean }): Promise<OpencodeProviderListResult> =>
+      getJson<OpencodeProviderListResult>(
+        '/api/backend/opencode/providers',
+        options?.quiet ? { quiet: true } : undefined,
+      ),
     // Model pickers absorb the expected Owner-only refusal and retain typed-value
     // fallback. Keep that policy on this dedicated reader so direct options calls
     // still report access failures and no picker can forget the suppression.

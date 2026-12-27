@@ -708,6 +708,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: In which Project its topic stands, where the Agent does not know it yet (``storage.topic_place``).
+    place: str | None = None
     #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
     quotes: str | None = None
     #: What this person has put on messages here a moment before these words (``core.reactions``), one line each.
@@ -772,7 +774,7 @@ class AgentInputMetadata:
         if self.room:
             facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
             title = self.room.title if self.room.title and not title_in_sight(self.in_sight, self.room.address, self.room.title) else None
-            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(time, *facts, *waiting)))
+            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(self.place, time, *facts, *waiting)))
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
         elif self.harness_source:
@@ -786,13 +788,13 @@ class AgentInputMetadata:
             if self.harness_source == RETRY_HARNESS_SOURCE:
                 time = ""  # A retry already carries both event times, frozen at the press.
             if letters := self.letters():
-                facts = [joined_letters(letters), time, *waiting]
+                facts = [joined_letters(letters), self.place, time, *waiting]
             else:
                 if label.startswith("read receipt") and (receipt := _RECEIPT.match(text)):
                     body = text[receipt.end():]
                     waiting.insert(0, "ended without writing back" + (", its last reply is below" if body.strip() else ""))
                     how.append(RECEIPT_HOW)
-                facts = [label, late, time, _owed(hint)[0], *waiting]
+                facts = [label, self.place, late, time, _owed(hint)[0], *waiting]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
@@ -802,7 +804,7 @@ class AgentInputMetadata:
             forged = text.lstrip().startswith((HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,))
             show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
             facts, how = self._facts(config, show_sender=show_sender)
-            facts = [fact for fact in (time, *facts, *waiting) if fact]
+            facts = [fact for fact in (time, self.place, *facts, *waiting) if fact]
             if self.im_origin:
                 lines.append(f"[{', '.join((_im_label(self.im_origin, show_sender=show_sender), *facts))}]")
             elif facts:

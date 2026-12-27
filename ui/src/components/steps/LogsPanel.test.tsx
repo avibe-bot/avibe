@@ -4,7 +4,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LogEntry } from '../../context/ApiContext';
+import type { TFunction } from 'i18next';
+import { createSystemApi } from '../../lib/apiClient/domains/systemApi';
+import { createApiTransport } from '../../lib/apiClient/transport';
 import { LogsPanel } from './LogsPanel';
+
+const apiFetch = vi.hoisted(() => vi.fn());
+vi.mock('../../lib/apiFetch', () => ({ apiFetch }));
 
 const api = vi.hoisted(() => ({
   getLogs: vi.fn(),
@@ -105,5 +111,95 @@ describe('LogsPanel windowing and visibility-aware refresh', () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(api.getLogs).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows loadErrorInitial on a real-transport 400 with no toast or 0 counts, keeps logs on 400 refresh, and drops them on 403 refusal', async () => {
+    vi.useRealTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const showToast = vi.fn();
+    const realSystem = createSystemApi({
+      transport: createApiTransport({ showToast, tRef: { current: ((k: string) => k) as TFunction } }),
+      readAuthSession: async () => null,
+    });
+    api.getLogs.mockImplementation((lines?: number, source?: string) => realSystem.getLogs(lines, source));
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    apiFetch
+      .mockResolvedValueOnce(json({ ok: false, error: 'bad request' }, 400))
+      .mockResolvedValueOnce(
+        json({
+          logs: [{ timestamp: '2026-12-27 10:00:00', level: 'INFO', logger: 'core', message: 'booted cleanly' }],
+          total: 1,
+          source: 'all',
+          sources: [{ key: 'all', filename: 'all', path: '', exists: true, total: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(json({ ok: false, error: 'bad request' }, 400))
+      .mockResolvedValueOnce(json({ ok: false, error: 'forbidden' }, 403));
+
+    render(<LogsPanel />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('waits.loadErrorInitial');
+    expect(screen.queryByText('logs.noLogsAvailable')).toBeNull();
+    expect(screen.queryByText('logs.entriesCount')).toBeNull();
+    expect(showToast).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    expect(await screen.findByText('booted cleanly')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('waits.loadError');
+    expect(screen.getByText('booted cleanly')).toBeTruthy();
+    expect(showToast).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('waits.loadErrorInitial');
+    expect(screen.queryByText('booted cleanly')).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it('skips overlapping auto-refresh polls while a slow read is still in flight', async () => {
+    let resolveSlow!: (v: unknown) => void;
+    api.getLogs
+      .mockResolvedValueOnce({
+        logs: makeLogs(1),
+        total: 1,
+        source: 'all',
+        sources: [{ key: 'all', filename: 'all', path: '', exists: true, total: 1 }],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlow = resolve;
+          }),
+      );
+
+    render(<LogsPanel />);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(1));
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: 'logs.autoRefresh' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(api.getLogs).toHaveBeenCalledTimes(2);
+
+    // Next 5s tick arrives while the 2nd read is still pending: must skip instead of superseding it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(api.getLogs).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveSlow({
+        logs: [{ timestamp: '2026-12-27 10:05:00', level: 'INFO', logger: 'core', message: 'slow-reply-landed' }],
+        total: 1,
+        source: 'all',
+        sources: [{ key: 'all', filename: 'all', path: '', exists: true, total: 1 }],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('slow-reply-landed')).toBeTruthy();
   });
 });

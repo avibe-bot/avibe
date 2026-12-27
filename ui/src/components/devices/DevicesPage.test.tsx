@@ -1649,4 +1649,24 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     expect(screen.getByRole('button', { name: clearBtnLabel })).toBeTruthy();
     view.unmount();
   });
+
+  it('shows loadErrorInitial and retry on /settings/remote-access/activity when activity fails instead of empty', async () => {
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook]));
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    const activitySpy = vi.spyOn(devicesApi, 'activity')
+      .mockRejectedValueOnce(new DevicesApiError(500, 'internal', {}))
+      .mockResolvedValueOnce({
+        items: [{ id: 'a1', deviceId: 'host', at: new Date().toISOString(), device: 'MacBook', event: { kind: 'signedOut', actor: null } }],
+        nextCursor: null,
+      });
+
+    mount('/settings/remote-access/activity');
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('暂时读不到列表');
+    expect(screen.queryByText('还没有活动。')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(activitySpy).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/MacBook 已被退出/)).toBeTruthy();
+  });
 });
