@@ -10,13 +10,13 @@ import tempfile
 import zipfile
 
 OLD = '3.2.15rc30'
-NEW = OLD + '+trial'
+NEW = '3.2.15rc31+trial'
 DIGESTS = {
     OLD: 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a',
-    NEW: '069f6e6046497baf461112173cc229234acdf5758ac4519ad42cf8b6a7657a96',
+    NEW: '63d30cc17d9695273a5573bf7a0c3cc0e260f28f995cda0598e521eac629296d',
 }
-TRIAL_SOURCE = '8360bc95a5adea16f1cdd83149b1eb46f21ee0ee'
-ARCHIVE = '6afc8c346b33bd09bf55337d1edfc1650053994401b8b7f7226dbd562b1ae04a'
+TRIAL_SOURCE = 'd890c3fad96ad90d478e42beb3bdf886eca32bdf'
+ARCHIVE = '8ef8943f68c626d8dc750e7f0e5986c44113a5ac8a8d711975832417695cb1c4'
 
 
 def record(event, **data):
@@ -44,7 +44,7 @@ def main():
     repo = Path.cwd()
     tmp = Path(os.environ['RUNNER_TEMP']).resolve()
     os.environ['RECORD'] = str(tmp / 'waiting.jsonl')
-    record('inputs', probe=os.environ['GITHUB_SHA'], trial_source=TRIAL_SOURCE, artifact=17958703020)
+    record('inputs', probe=os.environ['GITHUB_SHA'], trial_source=TRIAL_SOURCE, artifact=17974716257)
     root = Path(tempfile.mkdtemp(dir=tmp, prefix='wt'))
     for directory in ['home', 'state', 'work', 'tmp', 'home/config', 'home/cache', 'home/data', 'home/state']:
         (root / directory).mkdir()
