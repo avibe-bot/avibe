@@ -20,6 +20,9 @@ from storage.rooms import heard_id, shown_id, topic_of
 _INPUTS = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
 #: Inputs can be taken in another order than they were written in, but not by this many.
 _LAST = 20
+_MOVES = ("FROM agent_events INDEXED BY ix_agent_events_session_type_created_id "
+          "WHERE session_id = :room AND event_type = 'topic_moved'")
+_WRITTEN = "%Y-%m-%dT%H:%M:%S.%fZ"  # As ``turn_now_iso`` writes it, so that the two can be compared as they stand.
 
 
 def told_with(conn: Connection, delivery: Mapping[str, Any]) -> str | None:
@@ -27,28 +30,29 @@ def told_with(conn: Connection, delivery: Mapping[str, Any]) -> str | None:
     room, own = topic_of(delivery) or delivery["session_id"], shown_id(str(delivery.get("message_id") or delivery["id"]))
     scope = conn.execute(sql("SELECT scope_id FROM agent_sessions WHERE id = :room"), {"room": room}).scalar()
     project = access.project_id_from_scope_id(scope)
-    moves = conn.execute(sql(
-        "SELECT created_at, json_extract(content_json, '$.previous_project_id') FROM agent_events "
-        "INDEXED BY ix_agent_events_session_type_created_id WHERE session_id = :room AND event_type = 'topic_moved' "
-        "ORDER BY created_at DESC, id DESC LIMIT :n"), {"room": room, "n": _LAST}).all()
-    if not project and not moves:
+    moved = conn.execute(sql(f"SELECT 1 {_MOVES} LIMIT 1"), {"room": room}).first()
+    if not project and not moved:
         return None
     if not conn.execute(sql(f"SELECT 1 FROM messages WHERE session_id = :room AND type IN ({_INPUTS}) AND id <> :own LIMIT 1"),
                         {"room": room, "own": own}).first():
         return f"in {_named(conn, scope)}" if project else None
-    if not moves:
+    if not moved:
         return None
-    known = _prepared(conn, room, own)
-    since = [before for at, before in moves if _instant(at) > known]
-    if not since or since[-1] == project:  # There and back again is no move.
+    # The first move it does not know tells where it believes the topic to stand, however many there were since.
+    first = conn.execute(sql(f"SELECT json_extract(content_json, '$.previous_project_id') {_MOVES} AND created_at > :known "
+                             "ORDER BY created_at, id LIMIT 1"), {"room": room, "known": _prepared(conn, room, own).strftime(_WRITTEN)}).first()
+    if first is None or first[0] == project:  # There and back again is no move.
         return None
     return f"now in {_named(conn, scope) if project else 'no Project'}"
 
 
 def _prepared(conn: Connection, room: str, own: str) -> datetime:
     """When the newest input before this one got its line: a move from then on is not known yet. Rather twice than never."""
-    asked = conn.execute(sql(f"SELECT id, created_at FROM messages WHERE session_id = :room AND type IN ({_INPUTS}) AND id <> :own "
-                             "ORDER BY created_at DESC, id DESC LIMIT :n"), {"room": room, "own": own, "n": _LAST}).all()
+    # The newest of each kind by its own index: a long work writes hundreds of other rows between two inputs.
+    asked = conn.execute(sql(" UNION ALL ".join(
+        f"SELECT * FROM (SELECT id, created_at FROM messages INDEXED BY ix_messages_session_type_created_id WHERE session_id = :room "
+        f"AND type = '{kind}' AND id <> :own ORDER BY created_at DESC, id DESC LIMIT :n)" for kind in INPUT_TYPES)
+        + " ORDER BY created_at DESC, id DESC LIMIT :n"), {"room": room, "own": own, "n": _LAST}).all()
     given = {row.id: row for row in conn.execute(sql(
         "SELECT d.id, d.turn_role, d.delivery_history_json, t.created_at FROM json_each(:ids) i "
         "CROSS JOIN message_deliveries d ON d.id = i.value JOIN session_turns t ON t.id = d.turn_id"),
@@ -72,7 +76,7 @@ def _instant(value: str) -> datetime:
 def _named(conn: Connection, scope: str) -> str:
     row = conn.execute(sql("SELECT COALESCE(NULLIF(s.display_name, ''), s.native_id), p.workdir FROM scopes s "
                            "LEFT JOIN scope_settings p ON p.scope_id = s.id WHERE s.id = :scope"), {"scope": scope}).first()
-    from core.agent_input import im_name
+    from core.agent_input import _token
 
-    folder = "".join(char for char in str(row[1] or "") if char.isprintable())
-    return f'Project "{im_name(row[0])}"' + (f" ({folder})" if folder else "")
+    name, folder = _token(row[0]).replace('"', "'"), "".join(char for char in str(row[1] or "") if char.isprintable())
+    return f'Project "{name}"' + (f" ({folder})" if folder else "")

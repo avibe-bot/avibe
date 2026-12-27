@@ -3,6 +3,7 @@
 Owner, 2026-12-27: the working directory never follows a move, so the Agent has to be told; and only then, never again.
 """
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -69,6 +70,22 @@ def test_the_place_is_told_with_the_first_input_and_after_a_move_only(topic):
     topic.move("docs")
     topic.move("avibe")  # There and back again: nothing.
     assert topic.hear() is None
+
+
+def test_however_often_it_was_moved_the_first_move_it_does_not_know_counts(topic):
+    assert topic.hear() is None
+    topic.move("avibe")
+    for _ in range(12):
+        topic.move("docs")
+        topic.move("avibe")
+    assert topic.hear() == f"now in Project \"avibe\" ({topic.folder}/avibe)" and topic.hear() is None
+
+
+def test_a_name_stands_as_it_is_and_cannot_end_its_quotes(topic):
+    with topic.engine.begin() as conn:
+        conn.execute(text("UPDATE scopes SET display_name = :name WHERE display_name = 'docs'"), {"name": 'A=B "x"\n[y]'})
+    topic.move("docs")
+    assert topic.hear() == f"in Project \"A=B 'x' (y)\" ({topic.folder}/docs)"
 
 
 def test_outside_of_every_project_there_is_nothing_to_say(topic):
@@ -189,4 +206,5 @@ def test_a_long_past_is_not_read_for_it(topic):
         event.listen(conn, "before_cursor_execute", lambda _c, _cur, statement, params, *_: asked.append((statement, params)))
         topic_place.told_with(conn, topic.wakes[-1])
         plans = ["\n".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)) for statement, params in list(asked)]
-    assert not any("SCAN" in plan.replace("SCAN i VIRTUAL TABLE", "") for plan in plans), plans
+    # Rows of a table are only sought, and inputs by their kind, never through all that was written between two of them.
+    assert not any(re.search(r"SCAN (?!i VIRTUAL|\(subquery)", plan) or "ix_messages_session_created_id" in plan for plan in plans), plans
