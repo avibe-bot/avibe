@@ -147,6 +147,40 @@ def test_step3_ipc_and_cli_doors_admit_member_refuse_viewer(management_http):  #
             pass
         else:
             raise AssertionError("expected refusal")
+
+    # A legacy PARTIAL pairing (instance_id present, instance_kind not yet backfilled) still admits a matching Owner.
+    import storage.resource_access_service as ras
+
+    orig_state = ras._configured_resource_state
+    try:
+        ras._configured_resource_state = lambda **_: ras.ConfiguredResourceState(
+            status=ras.RESOURCE_BINDING_STATE_PARTIAL,
+            instance_id="inst-legacy",
+            instance_kind=None,
+            runtime_ready=True,
+        )
+        legacy_owner = {
+            "kind": "remote",
+            "resource_user_context": {
+                "sub": "owner-sub",
+                "vibe_instance_role": "owner",
+                "vibe_instance_id": "inst-legacy",
+                "vibe_instance_access_source": "owner",
+            },
+        }
+        assert require_preview_owner(legacy_owner).is_instance_owner
+        wrong_legacy = {
+            "kind": "remote",
+            "resource_user_context": {**legacy_owner["resource_user_context"], "vibe_instance_id": "inst-other"},
+        }
+        try:
+            require_preview_owner(wrong_legacy)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            raise AssertionError("Mismatched instance_id on PARTIAL pairing must fail closed")
+    finally:
+        ras._configured_resource_state = orig_state
     with invocation_authority(viewer_ctx):
         try:
             preview_caller(None)

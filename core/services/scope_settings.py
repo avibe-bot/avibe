@@ -258,14 +258,13 @@ def apply_scope_change(
             merged = {**routing_to_dict(updated.routing), **routing_changes}
             updated.routing = normalize_routing_settings(RoutingSettings(**merged))
         bot_handle = updated.routing.bot_handle
-        activating_bot_topic = (
+        materializing_disabled_bot_topic = (
             kind == "thread"
             and existing is None
             and not source.enabled
-            and updated.enabled
             and bot_handle is not None
         )
-        if bot_handle is not None and (bot_handle != stored_bot or activating_bot_topic):
+        if bot_handle is not None and (bot_handle != stored_bot or materializing_disabled_bot_topic):
             # The Bot owns its model, effort, native variant and directory.
             updated.routing = RoutingSettings(bot_handle=bot_handle)
             updated.custom_cwd = None

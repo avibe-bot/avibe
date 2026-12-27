@@ -229,6 +229,24 @@ def test_member_enabling_topic_under_disabled_open_bot_parent_tightens_require_b
     saved_b = patch(topic_b, context=MEMBER, bot="main", enabled=True, routing={"bot_handle": "main"})
     assert saved_b["enabled"] is True and saved_b["routing"]["bot_handle"] == "main" and saved_b["require_bind"] is True
 
+    # Two-save split: preference-only save first materializes the disabled parent's Bot with require_bind=True,
+    # so a subsequent enable cannot leave the new topic open.
+    topic_c = {**TOPIC, "thread_id": "12"}
+    with pytest.raises(InstanceAuthorizationError, match="owner"):
+        patch(topic_c, context=MEMBER, require_mention=False, require_bind=False)
+    materialized = patch(topic_c, context=MEMBER, require_mention=False)
+    assert materialized["enabled"] is False and materialized["routing"]["bot_handle"] == "main" and materialized["require_bind"] is True
+    with pytest.raises(InstanceAuthorizationError, match="owner"):
+        patch(topic_c, context=MEMBER, enabled=True, require_bind=False)
+    activated = patch(topic_c, context=MEMBER, enabled=True)
+    assert activated["enabled"] is True and activated["routing"]["bot_handle"] == "main" and activated["require_bind"] is True
+
+    # An already-active open Bot parent still lets a Member tweak require_mention on an inherited topic.
+    patch(CHANNEL, enabled=True)
+    topic_d = {**TOPIC, "thread_id": "13"}
+    active_inherited = patch(topic_d, context=MEMBER, require_mention=False)
+    assert active_inherited["routing"]["bot_handle"] == "main" and active_inherited["require_bind"] is False
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "im_stop", "resume", "new", "settings", "setup"])

@@ -58,10 +58,18 @@ def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
     authority = resource_user_context_from_metadata(caller)
     if authority is None or not authority.subject or not authority.instance_id:
         raise InstanceAuthorizationError(minimum)
-    from storage.resource_access_service import _configured_resource_instance
+    from storage.resource_access_service import (
+        RESOURCE_BINDING_STATE_PARTIAL,
+        RESOURCE_BINDING_STATE_READY,
+        _configured_resource_state,
+    )
 
-    configured = _configured_resource_instance()
-    if not isinstance(configured, tuple) or configured[0] != authority.instance_id:
+    state = _configured_resource_state()
+    if (
+        state.status not in {RESOURCE_BINDING_STATE_READY, RESOURCE_BINDING_STATE_PARTIAL}
+        or not state.instance_id
+        or state.instance_id != authority.instance_id
+    ):
         raise InstanceAuthorizationError(minimum)
     return require_instance_role(authority, minimum)
 
