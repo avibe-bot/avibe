@@ -296,6 +296,25 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert told and end(engine, tid)
 
 
+async def answer_a_script(engine, owner, wakes, sid):
+    """Its asker reads nothing but the final message. Returns which news the next Turn is told with."""
+    import json
+
+    from storage import messages_service
+
+    send(owner, sid, 'From a script', key=f'script_{sid}')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES (?, 'agent_run', 'running', ?, ?, 'cli', 'n', 'n', '{}')", (f'run_{sid}', sid, wakes[-1]['id']))
+    tid = await begin(engine, wakes[-1], f'script_{sid}')
+    with engine.begin() as conn:
+        assert not turn_speech.marked(conn, tid)
+        messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', message_type='result', text='For the script', source='agent')
+    assert end(engine, tid)
+    with engine.connect() as conn:
+        return json.loads(turn_speech.snapshot(conn, sid, 'vibey')).get('pending')
+
+
 @pytest.mark.asyncio
 async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
     engine, owner, wakes, sid = chat
@@ -310,6 +329,8 @@ async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
     with engine.begin() as conn:
         turn_speech.set_every_session(conn, True)
         assert 'pending' not in turn_speech.snapshot(conn, sid, 'vibey')
+    # Nor to anybody but the script, whose answer is no reason to say so of the ones before it.
+    assert await answer_a_script(engine, owner, wakes, sid) == 'asker'
 
 
 @pytest.mark.parametrize('how', ['refused', 'stopped'])
@@ -372,21 +393,9 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
     assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
-    async def answer_a_script(name):
-        send(owner, name, 'From a script', key=name)
-        with engine.begin() as conn:
-            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
-                                 "VALUES (?, 'agent_run', 'running', ?, ?, 'cli', 'n', 'n', '{}')", (f'run_{name}', name, wakes[-1]['id']))
-        ran = await begin(engine, wakes[-1], f'script_{name}')
-        with engine.begin() as conn:
-            assert not turn_speech.marked(conn, ran)
-            messages_service.append(conn, scope_id=None, session_id=name, platform='avibe', author='agent', message_type='result', text='For the script', source='agent')
-        assert end(engine, ran)
-        return pending(name)
-
     # One that did nothing itself but answer a script goes by what it took along, and by its own answer where that is nothing.
     for source, upto, way in ((sid, heard, 'asker'), (early, 1, 'final'), (new, 0, 'final')):
-        assert await answer_a_script(fork(f'sesscript{upto}', source, upto)) == way
+        assert await answer_a_script(engine, owner, wakes, fork(f'sesscript{upto}', source, upto)) == way
 
     # A silent Turn of its own, in which a final message would have been shown, does not hide what it took along.
     with engine.begin() as conn:
@@ -404,7 +413,8 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     with engine.connect() as conn:
         noted = conn.exec_driver_sql("SELECT context_seq FROM messages WHERE session_id=? AND content_text LIKE 'Note this%'", (quiet,)).scalar()
     # Nor does it where a script came after it, in the same chat or in a fork of it.
-    assert await answer_a_script(fork('sesafter', quiet, noted)) == 'asker' and await answer_a_script(quiet) == 'asker'
+    for name in (fork('sesafter', quiet, noted), quiet):
+        assert await answer_a_script(engine, owner, wakes, name) == 'asker'
     # A word that was sent is no final message that was shown.
     await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
     assert pending(new) is None
