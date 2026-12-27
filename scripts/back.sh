@@ -26,16 +26,28 @@ set -euo pipefail
 #   V2_SHA256=<64-hex-sha256>
 # Optional per-entry overrides: V1_PKG_VER, V1_DESKTOP_VER, V2_PKG_VER, V2_DESKTOP_VER.
 
+resolve_abs_path() {
+  local p="$1"
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *) printf '%s/%s' "$(pwd)" "$p" ;;
+  esac
+}
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename "$0")"
-BACK_ENV_FILE="${AVIBE_BACK_ENV:-${SCRIPT_DIR}/back.env}"
-CACHE_DIR="${AVIBE_CACHE_DIR:-${SCRIPT_DIR}}"
+BACK_ENV_FILE="$(resolve_abs_path "${AVIBE_BACK_ENV:-${SCRIPT_DIR}/back.env}")"
+CACHE_DIR="$(resolve_abs_path "${AVIBE_CACHE_DIR:-${SCRIPT_DIR}}")"
 LOG_FILE="${CACHE_DIR}/back.log"
 LOCK_DIR="${CACHE_DIR}/back.lock"
-APP_DEST="${AVIBE_APP_DEST:-/Applications/Avibe.app}"
-AVIBE_HOME_DIR="${AVIBE_HOME:-${HOME}/.avibe}"
+APP_DEST="$(resolve_abs_path "${AVIBE_APP_DEST:-/Applications/Avibe.app}")"
+AVIBE_HOME_DIR="$(resolve_abs_path "${AVIBE_HOME:-${HOME}/.avibe}")"
 PORT="${AVIBE_PORT:-5100}"
 TREES_DIR="${HOME}/Library/Application Support/bot.avibe.desktop/runtime/trees.noindex"
+export AVIBE_BACK_ENV="$BACK_ENV_FILE"
+export AVIBE_CACHE_DIR="$CACHE_DIR"
+export AVIBE_APP_DEST="$APP_DEST"
+export AVIBE_HOME="$AVIBE_HOME_DIR"
 
 CHECK_ONLY=0
 WORKER=0
@@ -344,9 +356,12 @@ fail() {
   exit 1
 }
 
+LOCK_OWNED=0
+
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "$$" > "${LOCK_DIR}/pid"
+    LOCK_OWNED=1
     return 0
   fi
   local holder
@@ -358,14 +373,20 @@ acquire_lock() {
       sleep 1
       i=$((i + 1))
     done
+    if kill -0 "$holder" 2>/dev/null; then
+      fail "lock_held_by_active_worker_pid_${holder}"
+    fi
   fi
   rm -rf "$LOCK_DIR"
   mkdir "$LOCK_DIR" || fail "could_not_acquire_lock"
   echo "$$" > "${LOCK_DIR}/pid"
+  LOCK_OWNED=1
 }
 
 cleanup() {
-  rm -rf "$LOCK_DIR"
+  if [ "$LOCK_OWNED" -eq 1 ] && [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$LOCK_DIR"
+  fi
   if [ -n "${MOUNT_POINT:-}" ] && [ -d "${MOUNT_POINT}" ]; then
     run_with_timeout 60 /usr/bin/hdiutil detach -force "$MOUNT_POINT" >/dev/null 2>&1 || true
     rmdir "$MOUNT_POINT" 2>/dev/null || true
@@ -486,9 +507,31 @@ for py in "$TREES_DIR"/*/*/python/bin/python3; do
 done
 sleep 1
 
-lingering_runtime="$(/bin/ps -axo pid=,command= | awk -v t="$TREES_DIR" 'index($0, t) && (index($0, "service_main.py") || index($0, "vibe.ui_server") || index($0, "main.py")) {print $1}' | tr '\n' ' ' || true)"
+pid_owned_by_avibe_home() {
+  local pid="$1"
+  local env_line
+  env_line="$(/bin/ps eww -p "$pid" -o command= 2>/dev/null || true)"
+  [ -n "$env_line" ] || return 1
+  case " ${env_line} " in
+    *" AVIBE_HOME=${AVIBE_HOME_DIR} "*) return 0 ;;
+    *" AVIBE_HOME="*) return 1 ;;
+  esac
+  if [ "$AVIBE_HOME_DIR" = "${HOME}/.avibe" ]; then
+    case " ${env_line} " in
+      *" HOME=${HOME} "*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+lingering_runtime=""
+for candidate in $(/bin/ps -axo pid=,command= | awk -v t="$TREES_DIR" 'index($0, t) && (index($0, "service_main.py") || index($0, "vibe.ui_server") || index($0, "main.py")) {print $1}' || true); do
+  if pid_owned_by_avibe_home "$candidate"; then
+    lingering_runtime="${lingering_runtime} ${candidate}"
+  fi
+done
 if [ -n "${lingering_runtime// /}" ]; then
-  log "Force-killing lingering runtime service/UI pids: ${lingering_runtime}"
+  log "Force-killing lingering runtime service/UI pids for ${AVIBE_HOME_DIR}: ${lingering_runtime}"
   kill -KILL $lingering_runtime 2>/dev/null || true
   sleep 1
 fi

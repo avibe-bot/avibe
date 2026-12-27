@@ -149,3 +149,31 @@ def test_back_sh_resolves_both_directions_and_stable_tags(tmp_path: Path) -> Non
     to_stable = _run_back(script_stable, "--check", "rc29", "stable", tmp_path=tmp_path / "stable")
     assert to_stable.returncode == 1
     assert "target=gh-v3.2.15 (3.2.15, desktop=3.2.15)" in to_stable.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script")
+def test_back_sh_normalizes_relative_env_path(tmp_path: Path) -> None:
+    script = _stage_script(tmp_path)
+    custom_dir = tmp_path / "caller"
+    custom_dir.mkdir()
+    rel_env = custom_dir / "custom.env"
+    rel_env.write_text(SAMPLE_ENV, encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path / "home"),
+        "AVIBE_BACK_ENV": "custom.env",
+        "AVIBE_APP_DEST": str(tmp_path / "Applications" / "Avibe.app"),
+        "AVIBE_PORT": "5999",
+    }
+    res = subprocess.run(
+        ["/bin/bash", str(script), "--check", "rc30", "rc29"],
+        cwd=str(custom_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert f"env_file={rel_env.resolve()}" in res.stdout
+    assert "dmg_check=MISSING" in res.stdout
