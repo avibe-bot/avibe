@@ -72,6 +72,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     validate_api_key_auth_scheme,
 )
 from vibe.model_hub_runtime.probe_large import diagnostic_input
+from vibe.model_hub_runtime.probe_body import display_body
 from vibe.model_hub_runtime.probe_text import project_probe_text
 from vibe.model_hub_runtime.state import SourceRecord
 
@@ -2649,6 +2650,9 @@ def _reduce_protocol_observation(
             error_type=error_type,
             error_code=error_code,
             error_candidates=candidates,
+            engine_auth_unavailable=(http_status == 503 and display_body(
+                observation.error_payload or b"", (), status=503,
+            )[0].credential_error == "auth_unavailable"),
             upstream_policy_code=next(
                 (code for code in observation.error_code_candidates if code in UPSTREAM_POLICY_CODES), None
             ),
@@ -2779,6 +2783,7 @@ def _outcome(
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
     local_model_unregistered: bool = False,
+    engine_auth_unavailable: bool = False,
 ) -> RawCallOutcome:
     return RawCallOutcome(
         kind=kind,
@@ -2801,6 +2806,7 @@ def _outcome(
         hosted_tools=hosted_tools,
         served_tier=served_tier,
         local_model_unregistered=local_model_unregistered,
+        engine_auth_unavailable=engine_auth_unavailable,
     )
 
 

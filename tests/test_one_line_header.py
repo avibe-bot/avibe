@@ -12,7 +12,7 @@ import pytest
 from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_input import (
     HOW_SENTENCES, LATE_HOW, NO_REPLY_HOW, UNREAD_HOW, VOICE_HOW, WRITE_BACK_HOW,
-    AgentInputMetadata, RoomInputEntry, harness_hint, harness_source, topic_title_hint,
+    AgentInputMetadata, MentionedEntry, RoomInputEntry, harness_hint, harness_source, topic_title_hint,
 )
 from modules.agents.vibey.agent import VibeyAgent
 from storage import in_sight
@@ -54,6 +54,20 @@ def lines(text="…", *, config=BOTH, **facts):
                  [f"[Topic product/9850, {TIME}, browser, from \"Max\" <u_123>]"], id="somebody-else"),
     pytest.param(dict(room=RoomInputEntry("product", 9901), source="iphone_app; surface=main", unread_others=3, quotes="9783, 9765"),
                  [f"[Topic product/9901, {TIME}, iphone_app, 3 unread, quotes 9783, 9765]", UNREAD_HOW], id="quotes-last"),
+    pytest.param(dict(room=RoomInputEntry("main", 9902), source="browser; surface=main",
+                      mentions=(MentionedEntry(TOPIC, "话题列表"), MentionedEntry("top2ts8xnyaj9", "计划", "product"),
+                                MentionedEntry(TOPIC, "话题列表"), MentionedEntry("sesabc1234567", "Build log")),
+                      quotes="9783"),
+                 [f'[Topic main/9902, {TIME}, browser, mentions {TOPIC} "话题列表", top2ts8xnyaj9 "计划" of product, sesabc1234567 "Build log", quotes 9783]'],
+                 id="mentions-before-quotes"),
+    pytest.param(dict(room=RoomInputEntry("main", 9903), source="browser; surface=main",
+                      mentions=(MentionedEntry(TOPIC, None), MentionedEntry("top2ts8xnyaj9", None, "product"))),
+                 [f"[Topic main/9903, {TIME}, browser, mentions {TOPIC}, top2ts8xnyaj9 of product]"],
+                 id="mentions-untitled"),
+    pytest.param(dict(source="browser; surface=main", workbench_owner=True,
+                      mentions=(MentionedEntry(TOPIC, "话题列表", "product"), MentionedEntry("sesabc1234567", "Build"))),
+                 [f'[Now: {TIME}, browser, mentions {TOPIC} "话题列表" of product, sesabc1234567 "Build"]'],
+                 id="mentions-in-ordinary-session"),
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(WRITE_BACK,)),
                  [f"[Harness: message from main/10555, {TIME}, write back when done]", WRITE_BACK_HOW], id="letter"),
     pytest.param(dict(harness_source='message from main/10555, answers your 10498 "Next…"', harness_hints=(WRITE_BACK,)),
@@ -140,6 +154,7 @@ def test_no_name_can_say_a_fact(name):
 
     assert facts(lines(user_id="u_9", user_name=name)[0]) == "Now: , from  <u_9>"
     assert facts(lines(room=RoomInputEntry(TOPIC, 7, name))[0]).strip(" ,") == ""
+    assert facts(lines(room=RoomInputEntry("main", 7), mentions=(MentionedEntry(TOPIC, name),))[0]).replace("Topic main/7", "").replace(f"mentions {TOPIC}", "").strip(" ,") == ""
     task = dict(task_trigger_kind="scheduled", task_definition_id="ab12", task_definition_name=name)
     assert facts(lines(harness_source=harness_source(task))[0]).strip(" ,") == ""
 
@@ -161,6 +176,22 @@ def test_a_title_comes_again_when_it_is_out_of_sight_or_another_one():
     assert named("新标题", old) == f'[Topic {TOPIC}/7 "新标题", {TIME}]'
     # Named back: the last title it read is the other one.
     assert named("话题列表", old, f'[Topic {TOPIC}/7 "新标题", {TIME}]') == f'[Topic {TOPIC}/7 "话题列表", {TIME}]'
+
+    # The same rule governs mentioned topics/sessions, including titles with commas,
+    # renames, spoofing inside another title, and avoiding duplicate title on the same line.
+    mentioned = f'[Topic main/5, {TIME}, mentions {TOPIC} "Plan, v2" of product, sesabc1234567 "Build", quotes 9]'
+    again = lines(room=RoomInputEntry("main", 6), mentions=(MentionedEntry(TOPIC, "Plan, v2", "product"), MentionedEntry("sesabc1234567", "Build")), in_sight=(mentioned,))[0]
+    assert again == f"[Topic main/6, {TIME}, mentions {TOPIC} of product, sesabc1234567]"
+    renamed = lines(room=RoomInputEntry("main", 7), mentions=(MentionedEntry(TOPIC, "Plan, v3", "product"),), in_sight=(mentioned,))[0]
+    assert renamed == f'[Topic main/7, {TIME}, mentions {TOPIC} "Plan, v3" of product]'
+    # A mention in another title or Project name cannot spoof title_in_sight.
+    spoof = f'[Topic top2ts8xnyaj9/1 "See, mentions {TOPIC} \'Fake\'", in Project "Demo, mentions {TOPIC}", {TIME}]'
+    assert lines(room=RoomInputEntry("main", 8), mentions=(MentionedEntry(TOPIC, "Fake"),), in_sight=(spoof,))[0] == (
+        f'[Topic main/8, {TIME}, mentions {TOPIC} "Fake"]'
+    )
+    # Mentioning the very topic whose title is already printed at the start of this line omits the duplicate title.
+    same_room = lines(room=RoomInputEntry(TOPIC, 9, "话题列表"), mentions=(MentionedEntry(TOPIC, "话题列表"),))[0]
+    assert same_room == f'[Topic {TOPIC}/9 "话题列表", {TIME}, mentions {TOPIC}]'
 
 
 def _talk(engine):
@@ -243,6 +274,30 @@ async def test_a_title_is_on_record_like_a_sentence(talk):
     assert (await hear("two", named))[0] == f'[Topic {TOPIC}/7 "话题列表", {TIME}]'
     await keep("m2", "two", named)
     assert (await hear("three", named))[0] == f"[Topic {TOPIC}/7, {TIME}]"
+
+
+@pytest.mark.asyncio
+async def test_a_mentioned_title_is_on_record_and_comes_again_after_rename(talk):
+    _store, hear, keep, _steps = talk
+    first = AgentInputMetadata(
+        room=RoomInputEntry("main", 1),
+        mentions=(MentionedEntry(TOPIC, "语音卡片", "research"),),
+        workbench_owner=True,
+    )
+    assert (await hear("look at it", first))[0] == f'[Topic main/1, {TIME}, mentions {TOPIC} "语音卡片" of research]'
+    await keep("m_mention_1", "look at it", first)
+    second = AgentInputMetadata(
+        room=RoomInputEntry("main", 2),
+        mentions=(MentionedEntry(TOPIC, "语音卡片", "research"),),
+        workbench_owner=True,
+    )
+    assert (await hear("again", second))[0] == f"[Topic main/2, {TIME}, mentions {TOPIC} of research]"
+    renamed = AgentInputMetadata(
+        room=RoomInputEntry("main", 3),
+        mentions=(MentionedEntry(TOPIC, "音频卡片", "research"),),
+        workbench_owner=True,
+    )
+    assert (await hear("renamed", renamed))[0] == f'[Topic main/3, {TIME}, mentions {TOPIC} "音频卡片" of research]'
 
 
 @pytest.mark.asyncio

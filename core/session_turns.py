@@ -2566,7 +2566,7 @@ class SessionTurnManager:
     ) -> tuple[bool, str | None, bool]:
         """Undo a terminal-claimed successor Turn when a generation/reset/drain/shutdown fence won."""
         try:
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, successor_turn_id)
                 if turn is None or turn["state"] != "starting":
@@ -3050,7 +3050,7 @@ class SessionTurnManager:
         could not be released.
         """
         try:
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, turn_id)
                 if turn is None or turn["state"] == "terminal":
@@ -3676,6 +3676,12 @@ class SessionTurnManager:
         erase a Watch report by stamping it as a user cancellation.
         """
 
+        # The Turn notifies its owner. A requeue or retirement also changes the
+        # room's queue. Coalesce batch members and publish only after commit.
+        if delivery and delivery.get("room_id"):
+            from storage.background_turn_runs import _defer_queue_updated_from_connection
+
+            _defer_queue_updated_from_connection(conn, delivery["room_id"])
         if delivery is None or delivery.get("state") != "retired":
             return []
         from storage.background import (
@@ -4046,6 +4052,57 @@ class SessionTurnManager:
             logger.warning("Could not read where Session=%s stands", leader["session_id"], exc_info=True)
             return None
 
+    @staticmethod
+    def _sender_authorization_context(payload: Mapping[str, Any]):
+        from storage import resource_access_service
+        from vibe.authorization import instance_owner_context
+
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else None
+        if metadata and resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY in metadata:
+            try:
+                return resource_access_service.resource_user_context_from_metadata(metadata)
+            except resource_access_service.ResourceAccessError:
+                return None
+        if payload.get("author_id") == "local":
+            return instance_owner_context()
+        return None
+
+    @classmethod
+    def _input_mentions(
+        cls,
+        conn: Connection,
+        deliveries: list[dict[str, Any]],
+        payloads: list[dict[str, Any]],
+        receiver_session_id: str,
+    ) -> tuple[Any, ...]:
+        from core.mention_resolution import resolve_input_mentions
+
+        seen: set[str] = set()
+        entries: list[Any] = []
+        try:
+            for row, payload in zip(deliveries, payloads):
+                if payload.get("source") != "user" or payload.get("platform") != "avibe":
+                    continue
+                text = str(payload.get("text") or row.get("dispatch_text") or "")
+                if "#<" not in text:
+                    continue
+                sender = cls._sender_authorization_context(payload)
+                if sender is None:
+                    continue
+                for entry in resolve_input_mentions(
+                    conn,
+                    text,
+                    authorization_context=sender,
+                    receiver_session_id=receiver_session_id,
+                ):
+                    if entry.address not in seen:
+                        seen.add(entry.address)
+                        entries.append(entry)
+        except Exception:
+            logger.warning("Could not resolve input mentions for Session=%s", receiver_session_id, exc_info=True)
+            return ()
+        return tuple(entries)
+
     def _hydrate_delivery_batch_context(
         self,
         context: "MessageContext",
@@ -4069,6 +4126,7 @@ class SessionTurnManager:
         context.platform_specific.pop('owner_reply_facts', None)
         context.platform_specific.pop('quoted_words', None)
         context.platform_specific.pop('quotes', None)
+        context.platform_specific.pop('input_mentions', None)
         context.platform_specific.pop('ticked_lines', None)
         if first.get('source') == 'user' and first.get('platform') == 'avibe':
             context.platform_specific['ticked_lines'] = (first.get('metadata') or {}).get(message_reactions.TICKED)
@@ -4123,6 +4181,8 @@ class SessionTurnManager:
                 if slip:
                     plan_lines = self._plan_lines(conn, target_sid, deliveries)
             context.platform_specific["topic_place"] = self._topic_place(conn, leader)
+            if first.get("source") == "user" and first.get("platform") == "avibe":
+                context.platform_specific["input_mentions"] = self._input_mentions(conn, deliveries, payloads, target_sid)
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
@@ -4359,7 +4419,7 @@ class SessionTurnManager:
         delivery_id = str(deliveries[0]["id"])
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
-        self._publish_queue_update(str(deliveries[0]["session_id"]))
+        self._publish_queue_update(room_of(deliveries[0]))
         denied_ids: set[str] | None = set()
         try:
             from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
@@ -5002,7 +5062,7 @@ class SessionTurnManager:
                 )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
-                        self._publish_queue_update(request.session_id)
+                        self._publish_queue_update(room_of(delivery))
                         return replace(live_result, queue_update_published=True)
                     return live_result
                 if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
@@ -5013,7 +5073,7 @@ class SessionTurnManager:
                         None if retry_denial else wake_outcome.turn_id,
                         reason=retry_denial,
                     )
-            self._publish_queue_update(request.session_id)
+            self._publish_queue_update(room_of(delivery))
             if cancelled:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -5445,7 +5505,7 @@ class SessionTurnManager:
                 )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
-                        self._publish_queue_update(request.session_id)
+                        self._publish_queue_update(room_of(delivery))
                         return replace(live_result, queue_update_published=True)
                     return live_result
                 if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
@@ -5455,7 +5515,7 @@ class SessionTurnManager:
                         "claimed",
                         wake_outcome.turn_id,
                     )
-            self._publish_queue_update(request.session_id)
+            self._publish_queue_update(room_of(delivery))
             if cancelled:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -5990,7 +6050,7 @@ class SessionTurnManager:
                     and delivery_id in wake_outcome.claimed_delivery_ids
                 ):
                     return DeliveryResult(delivery_id, None, "claimed", wake_outcome.turn_id)
-            self._publish_queue_update(session_id)
+            self._publish_queue_update(room_of(observed_head))
             if cancelled:
                 rearm_caught_cancellation()
             assert early_result is not None
@@ -6060,6 +6120,7 @@ class SessionTurnManager:
         terminal_target: dict[str, Any] | None = None
         target_turn_id = ""
         session_id = ""
+        observed = None
         caught_cancel = False
         browser = getattr(self, "browser_channel", None)
         accepted_delivery_ids: tuple[str, ...] = ()
@@ -6360,7 +6421,7 @@ class SessionTurnManager:
                     delivery_id,
                 )
             if session_id:
-                self._publish_queue_update(session_id)
+                self._publish_queue_update(room_of(observed) if observed else session_id)
             if caught_cancel:
                 rearm_caught_cancellation()
             return DeliveryResult(
@@ -6421,7 +6482,7 @@ class SessionTurnManager:
         if saved is not None:
             # Publish only after the receipt transaction commits, including
             # recovery refusal: otherwise a viewer stays stuck in confirming.
-            self._publish_queue_update(session_id)
+            self._publish_queue_update(room_of(observed) if observed else session_id)
         if caught_cancel:
             rearm_caught_cancellation()
         if should_drain:
@@ -7536,15 +7597,15 @@ class SessionTurnManager:
         outage_trial = any(delivery_store.is_outage_trial(row, turn_id) for row in deliveries)
         guarded_start = outage_trial or any(delivery_store.no_automatic_unknown_start_replay(row, turn_id) for row in deliveries)
         if outage_trial:
-            def read_route() -> tuple[str, str] | None:
+            def read_route():
                 with self._sqlite_engine().connect() as conn:
-                    return delivery_store.outage_route(conn, deliveries[0])
+                    return delivery_store.outage_route(conn, deliveries[0]), self._held_quota_cut(conn, deliveries[0])
 
-            route = await self._run_off_loop(read_route)
+            route, cut = await self._run_off_loop(read_route)
             inactive_wait = route is None and deliveries[0].get("dedupe_key") == f"quota:{session_id}"
             wait = quota.native_wait(deliveries[0])
             if inactive_wait or quota.deferred(deliveries[0], False) or (route is not None and (
-                not await self._trial_eligible(session_id, route, wait)
+                not await self._trial_eligible(session_id, route, wait, cut)
             )):
                 await self._terminalize_durable_turn_async(
                     turn_id, "not_written", settled_by="pre_write_failure",
@@ -12103,7 +12164,7 @@ class SessionTurnManager:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
     def _outage_candidates(
-        self, route: tuple[str, str], *, defer_quota: bool = False,
+        self, route: tuple[str, str], *, defer_quota: bool = False, eligible=True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
         with self._sqlite_engine().connect() as conn:
             generation = delivery_store.outage_hold_generation(conn, route)
@@ -12118,6 +12179,8 @@ class SessionTurnManager:
                     continue
                 ordering = delivery_store.ordering_head(conn, sid)
                 if ordering is not None and ordering["state"] != "queued":
+                    continue
+                if callable(eligible) and not eligible(self._held_quota_cut(conn, row)):
                     continue
                 candidates.append(row)
             return generation, candidates
@@ -12317,11 +12380,19 @@ class SessionTurnManager:
             self._retire_delivery_not_written(conn, sid, owner["id"], reason="native_binding_changed")
         quota_notices.publish(self._sqlite_engine(), owner["id"], retired_only=True)
 
-    async def _trial_eligible(self, sid, route, wait) -> bool:
+    @staticmethod
+    def _held_quota_cut(conn, owner):
+        if not owner or not delivery_store.is_quota_row(owner) or quota.native_wait(owner):
+            return None
+        # The pre-dispatch read can see its own starting trial.
+        ending = quota.current_ending(conn, owner, for_notice=True)
+        return ending[1] if ending else None
+
+    async def _trial_eligible(self, sid, route, wait, cut) -> bool:
         if wait.get("native_channel") == "direct":
             return await quota.native_selection(self.controller, sid, route, "direct") is True
         return (await self._outage_binding_matches(sid, route)
-                and await self.controller.model_hub_service.route_eligible_for_held_trial(*route))
+                and bool(await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)))
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""
@@ -12333,9 +12404,10 @@ class SessionTurnManager:
             with self._sqlite_engine().connect() as conn:
                 head = (delivery_store.get_delivery(conn, observation.delivery_id)
                         if str(observation.delivery_id).startswith("~quota_") else None)
-                return head, delivery_store.quota_trial_deferred(conn, route)
+                spaced = delivery_store.quota_trial_deferred(conn, route)
+                return head, spaced, None if spaced else self._held_quota_cut(conn, head)
 
-        owner, spaced = await self._run_off_loop(observe)
+        owner, spaced, cut = await self._run_off_loop(observe)
         channel = quota.native_wait(owner or {}).get("native_channel")
         direct = channel == "direct"
         if channel:
@@ -12354,10 +12426,12 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
-        if not direct and ((owner and quota.deferred(owner, spaced))
-                           or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)):
+        if not direct and owner and quota.deferred(owner, spaced):
             return False
-        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
+        eligible = direct or await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)
+        if not eligible:
+            return False
+        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced, eligible=eligible))
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])
@@ -13491,7 +13565,7 @@ class SessionTurnManager:
                     reservation = latest
             if retired:
                 if delivery_store.is_web_composer_input(reservation):
-                    self._publish_queue_update(target_session)
+                    self._publish_queue_update(room_of(reservation))
                 logger.warning(
                     "retired reserved Delivery=%s because it has no resolvable input",
                     reservation["id"],
@@ -13524,7 +13598,7 @@ class SessionTurnManager:
                 )
                 if result.state != "reserved":
                     if not result.queue_update_published and delivery_store.is_web_composer_input(reservation):
-                        self._publish_queue_update(target_session)
+                        self._publish_queue_update(room_of(reservation))
                     recovered.append(target_session)
         with self._sqlite_engine().connect() as conn:
             terminal_run_owners = delivery_store.recoverable_terminal_turn_agent_run_owners(

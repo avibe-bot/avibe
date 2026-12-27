@@ -1041,7 +1041,7 @@ def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkey
     response = client.post(base + "/messages", json=send, headers=headers)
     assert response.status_code == 200
     key = response.get_json()["id"]
-    assert ("queue.updated", {"session_id": hearer(sid)}) in updates
+    assert ("queue.updated", {"session_id": sid}) in updates
     updates.clear()
     with create_sqlite_engine().begin() as conn:
         hidden = _reserve_submission(conn, scope_id=scope, session_id=hearer(sid), text="other producer")
@@ -1056,7 +1056,7 @@ def test_waiting_send_take_back_and_late_result(isolated_state, tmp_path, monkey
         assert item["text"] == "keep this" and item["metadata"]["client_message_id"] == "reserved"
     removed = client.delete(f"{base}/queue/{key}", headers=headers).get_json()["removed"]
     assert removed is (settled != "accepted")
-    assert (("queue.updated", {"session_id": hearer(sid)}) in updates) is removed
+    assert (("queue.updated", {"session_id": sid}) in updates) is removed
     assert not client.get(base + "/queue").get_json()["queued"]
     assert client.post(base + "/messages", json=send, headers=headers).status_code == (409 if removed else 200)
     wake.assert_awaited_once()

@@ -983,6 +983,8 @@ class AnthropicAdapter(ProviderAdapter):
                         ordinary=plain_replay,
                         create_only=replacement,
                     )
+                    if attempt.mode == "continue" and parent is None:
+                        parent_state = "bound"  # the initial checkpoint claimed the chat's verified parent
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire

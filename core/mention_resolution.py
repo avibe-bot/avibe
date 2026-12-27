@@ -535,7 +535,7 @@ def resolve_mentions_in_conn(
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
                 if is_partner_topic(sid):
-                    # Its title is the owner's. Without a known reader (a chat app, a log) it stays a marker.
+                    # Without a known reader never resolve a topic's title.
                     if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
                         continue
                 elif bot_handle is not None and is_bot_session(conn, sid):
@@ -711,6 +711,28 @@ def _session_public_url(session_id: str, config: V2Config | None) -> str | None:
     return workbench_url(f"/chat/{quote(session_id, safe='')}", config=config)
 
 
+def _anonymous_im_topics(text: str, language: str | None, config: V2Config | None) -> str:
+    """No reader in an IM channel. Remove addresses before any lookup, including on failure.
+
+    Use the normal renderer for whole links and code mentions, then cover literal
+    markers even in protected spans that Markdown normally leaves alone.
+    """
+    from vibe.i18n import t
+
+    def address(match: re.Match[str]) -> str:
+        if not match[0].startswith('#'):
+            return ''
+        return match.group('bare_session') or (match.group('inner') or '').strip()
+
+    topics = {sid for match in _AGENT_MENTION_RE.finditer(text) if is_partner_topic(sid := address(match))}
+    if not topics:
+        return text
+    label = t('mention.topic', language or _configured_language(config))
+    anonymous = ResolvedMentions(sessions={sid: ResolvedSession(sid, None, label) for sid in topics})
+    rendered = render_mentions_as_text(text, anonymous)
+    return _AGENT_MENTION_RE.sub(lambda m: label if address(m) in topics else m[0], rendered)
+
+
 def render_im_mentions(
     text: str,
     *,
@@ -728,6 +750,7 @@ def render_im_mentions(
     """
     if not text or not _might_contain_mentions(text, include_bare_sessions=True):
         return text
+    text = _anonymous_im_topics(text, language, config)
     session_ids, bot_handles, agent_names = extract_mention_candidates(
         text, include_bare_sessions=True
     )
@@ -1006,3 +1029,70 @@ def enrich_message_rows_in_conn(
             if changed:
                 content["references"] = updated_refs
                 row["content"] = content
+
+
+def resolve_input_mentions(
+    conn: Connection,
+    text: str,
+    *,
+    authorization_context: AuthorizationContext | Mapping[str, Any] | None,
+    receiver_session_id: str | None = None,
+) -> tuple[Any, ...]:
+    """Resolve bracketed ``#<id>`` mentions in a person's input for the facts line.
+
+    Enforces the sender's own authority via ``resolve_mentions_in_conn`` and fails
+    closed when the sender is unknown or the topic-list switch is off.
+    """
+    from core.agent_input import MentionedEntry
+    from storage import topic_list_setting
+    from storage.workbench_sessions_service import _load_metadata, partner_handles
+
+    if not text or "#<" not in text or authorization_context is None:
+        return ()
+    if not topic_list_setting.enabled(conn):
+        return ()
+    sids, _, _ = extract_mention_candidates(
+        text, include_bare_sessions=False, unwrap_mention_code_spans=True
+    )
+    if not sids:
+        return ()
+    resolved = resolve_mentions_in_conn(
+        conn,
+        session_ids=sids,
+        authorization_context=authorization_context,
+    )
+    ordered = [sid for sid in sids if sid in resolved.sessions]
+    if not ordered:
+        return ()
+
+    topic_ids = [sid for sid in ordered if is_partner_topic(sid)]
+    topic_partners: dict[str, str] = {}
+    if topic_ids:
+        meta_by_sid: dict[str, dict[str, Any]] = {}
+        for offset in range(0, len(topic_ids), _SQL_IN_CHUNK_SIZE):
+            chunk = topic_ids[offset : offset + _SQL_IN_CHUNK_SIZE]
+            for row in conn.execute(
+                select(agent_sessions.c.id, agent_sessions.c.metadata_json).where(
+                    agent_sessions.c.id.in_(chunk)
+                )
+            ):
+                meta_by_sid[str(row.id)] = _load_metadata(row.metadata_json)
+        agent_ids = {
+            aid
+            for meta in meta_by_sid.values()
+            if isinstance((aid := meta.get("partner_agent_id")), str) and aid
+        }
+        handles_by_agent = partner_handles(conn, agent_ids) if agent_ids else {}
+        for sid, meta in meta_by_sid.items():
+            handle = handles_by_agent.get(meta.get("partner_agent_id")) or meta.get("partner")
+            if isinstance(handle, str) and handle.strip():
+                topic_partners[sid] = handle.strip()
+
+    receiver_handle = bot_handle_for_session_id(receiver_session_id or "")
+    entries: list[MentionedEntry] = []
+    for sid in ordered:
+        session = resolved.sessions[sid]
+        owner_handle = topic_partners.get(sid)
+        other_partner = owner_handle if (owner_handle and owner_handle != receiver_handle) else None
+        entries.append(MentionedEntry(address=sid, title=session.title, partner=other_partner))
+    return tuple(entries)

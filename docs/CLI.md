@@ -516,8 +516,8 @@ views described below; they do not create database tables:
 
 | View | Columns | Meaning |
 | --- | --- | --- |
-| `digests` | `session_id`, `title`, `agent_name`, `last_active_at`, `parent_session_id`, `digest_at`, `mind`, `memo`, `now`, `text` | One row per Session that has something to say: what it is about and where it stands. For a Vibey Session that has written a checkpoint, the latest checkpoint's memory, written at `digest_at`: `mind` (for whom and why, goals, key decisions, lessons), `memo` (the user's own words it keeps), and `now` (progress and next steps); `text` holds all three. Otherwise `text` is the Session's first input and latest reply. |
-| `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. |
+| `digests` | `session_id`, `title`, `agent_name`, `last_active_at`, `parent_session_id`, `digest_at`, `mind`, `memo`, `now`, `text`, `backend` | One row per Session that has something to say: what it is about and where it stands. For a Vibey Session that has written a checkpoint, the latest checkpoint's memory, written at `digest_at`: `mind` (for whom and why, goals, key decisions, lessons), `memo` (the user's own words it keeps), and `now` (progress and next steps); `text` holds all three. Otherwise `text` is the Session's first input and latest reply. For a Bot's topic, `agent_name` and `backend` come from the answering Bot. |
+| `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. For a Bot's topic, `agent_name` and `backend` come from the answering Bot. |
 | `transcript` | `session_id`, `at`, `topic`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number`, `context_seq` | Every message with text, in delivery time `at`. A Bot's `session_id` covers its main topic and all others; `topic` says where: `top...`, or its handle for the main one, and `NULL` in an ordinary Session. A topic's own id also works as `session_id`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none; `context_seq` is the place of an input or reply in the Session's context. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
@@ -834,8 +834,9 @@ effort, or speed. Archived sessions are soft-deleted and never surfaced.
 ```bash
 vibe session list                       # active sessions, 20 per page by default, newest activity first
 vibe session list --type slack          # filter by platform (avibe = Web/Workbench)
+vibe session list --q "Release"         # filter by title (case-insensitive substring), including readable Bot topics
 vibe session list --mine                # inside an Agent shell, Sessions exchanged with the caller
-vibe session list --project "Release"  # active Sessions in a Project by display name or id
+vibe session list --project "Release"  # active Sessions and readable Bot topics in a Project by display name or id
 vibe session list --page 2 --limit 50   # request page 2 with 50 rows (at most 100)
 vibe session get                        # inside an Avibe Agent shell, the caller Session
 vibe session get --session-id sesk8m4q2p7x                   # full detail for another Session
@@ -862,7 +863,10 @@ Session and includes Sessions connected by real Agent runs in either direction
 (including result callbacks and background workers), while excluding archived
 Sessions, runtime-owned system Sessions, and Harness-only callback plumbing.
 `--mine` and `--project` are mutually exclusive; either may be combined with
-`--type`. Project targets accept a stable id or an exact display name after
+`--type` or `--q`. `--q TITLE` filters by a case-insensitive title substring.
+With `--project` or `--q` (unless `--mine` is set), active Bot topics the caller
+may read under topic-list rules are included alongside Sessions; `--mine` stays
+unchanged. Project targets accept a stable id or an exact display name after
 normalizing input whitespace; duplicate names resolve by creation order.
 Disabled Projects are rejected, but a working directory is not required to list
 Sessions in a registered Project.
@@ -1284,6 +1288,7 @@ vibe topic new --title 'Voice cards' <<'MSG_END'
 The first two drafts are ready.
 MSG_END
 vibe topic title topk7m2x9qf4c 'Voice cards'
+vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
 vibe topic archive topk7m2x9qf4c
@@ -1301,6 +1306,9 @@ vibe topic restore topk7m2x9qf4c
   opened when the words are refused. Without `--project` the topic stands outside
   of every Project, for those who manage this Avibe; in a Project that other people can
   read, they read the topic too, and the answer says so.
+- `title` names one of the Bot's topics. With `--if-untitled`, it writes only
+  when neither the user nor the Bot has given the topic a title; otherwise it
+  reports no change and shows the preserved title.
 - `archive` ends a topic: it leaves the list and keeps its messages; `restore`
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
@@ -1475,6 +1483,23 @@ another option and stays.
 
 `--close-after` releases the new Session's Agent runtime after the Run settles and
 keeps the Session, transcript, and Run record.
+
+### `vibe project`
+
+List, inspect, create, and update local work Projects.
+
+```bash
+vibe project list
+vibe project show avibe
+vibe project create avibe --path ~/Projects/avibe --description 'Local-first Agent OS'
+vibe project update avibe --description 'Updated description'
+```
+
+- `list` prints active Projects, paginated (`--page`, `--limit`).
+- `show` prints one Project (by name or id) together with up to 10 recent active
+  Sessions and readable Bot topics in `recent_sessions`.
+- `create` registers an existing `--path` or creates `~/Projects/<name>`.
+- `update` changes `--name`, `--path`, or `--description` (empty clears it).
 
 ### `vibe bot`
 
