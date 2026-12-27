@@ -8,6 +8,7 @@ import pytest
 from storage import message_deliveries as store, projects_service, room_numbers, rooms, topic_list_setting, turn_speech
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_bot_prompts import _ROSTER, _context
 from tests.two_rooms import begin, hear, step
 
 
@@ -176,6 +177,10 @@ def test_its_prompt_says_how_to_speak_and_names_no_session():
     spoken, before = text(speaks_by_send=True), text()
     assert T03_SESSION_SECTION in spoken and '<silent>' not in spoken and '<silent>' in before
     assert spoken.partition(T03_SESSION_SECTION)[0] == before.partition('## Silent replies')[0]
+    # With the slip its status line comes from there, so nothing asks it to keep one by command.
+    agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
+    assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)
+    assert '"after": "sesabc1234567/50434"' in text(**agents, slip=True) and '{' + 'handle' not in text(**agents, slip=True)
 
 
 @pytest.mark.parametrize('asked,reached', [

@@ -101,7 +101,7 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
     section = T03_SESSION_SECTION if handle is None else T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
     if slip:
         section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
-    return section.format(handle=str(handle or "").strip())
+    return section.format(handle=str(handle or "sesabc1234567").strip())
 
 
 def asks_for_a_slip(system: str) -> bool:

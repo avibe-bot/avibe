@@ -478,7 +478,7 @@ def build_system_prompt_blocks(
                 enabled_agents_rows=agent_rows,
                 own_work="" if bot is not None else _OWN_WORK,
             )
-            if slip and bot is not None:
+            if slip:
                 block = _without_own_status(block)
             blocks.append(_with_topic_mentions(block) if topics else block)
         if bot is not None and projects is not None:
