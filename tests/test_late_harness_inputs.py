@@ -353,3 +353,15 @@ def test_no_invented_lateness(managers, clock, trigger, source, at):
     manager, _, engine, _, _ = managers
     row = _input(engine, "run", trigger, source, at)
     assert " late" not in _render(manager, [row])
+
+
+def test_a_batch_read_again_after_a_restart_asks_for_each_of_its_letters(managers, clock):
+    """Then one Delivery stands for all of them: the Message kept the Run of each, and only the second came late."""
+    manager, _, engine, _, _ = managers
+    letters = [_agent(engine, "A", "sesabc1234567"), _agent(engine, "C", "ses_news", at="2026-11-29T11:00:00Z")]
+    before = _render(manager, letters)
+    assert "agent run A from #<sesabc1234567>; agent run C from @<bot:news>, written 16:45, 70 minutes late]" in before
+    _accept(engine, letters)
+    with engine.connect() as conn:
+        leader = delivery.get_delivery(conn, "A")
+    assert _render(manager, [leader]).splitlines()[0] == before.splitlines()[0]

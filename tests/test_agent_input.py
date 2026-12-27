@@ -26,9 +26,9 @@ def test_clock_and_switches_are_evaluated_for_each_native_input():
     second = first + timedelta(minutes=10)
     with patch("core.agent_input.datetime") as clock:
         clock.now.return_value.astimezone.return_value = first
-        assert metadata.render(original, config) == f"[Now: 2026-09-06 11:00 UTC+08:00, from Alex <U1>]\n{original}"
+        assert metadata.render(original, config) == f"[Now: 2026-09-06 11:00 UTC+08:00, from \"Alex\" <U1>]\n{original}"
         clock.now.return_value.astimezone.return_value = second
-        assert metadata.render(original, config) == f"[Now: 2026-09-06 11:10 UTC+08:00, from Alex <U1>]\n{original}"
+        assert metadata.render(original, config) == f"[Now: 2026-09-06 11:10 UTC+08:00, from \"Alex\" <U1>]\n{original}"
         config.include_time_info = False
         config.include_user_info = False
         assert metadata.render(original, config) == original
@@ -40,7 +40,7 @@ def test_clock_and_switches_are_evaluated_for_each_native_input():
     ("U[1]", "[Input: from <U(1)>]"),
     (" U<1> ", "[Input: from <U(1)>]"),
     ("  ", "[Input: from <U(1)>]"),
-    ("Alex", "[Input: from Alex <U(1)>]"),
+    ("Alex", "[Input: from \"Alex\" <U(1)>]"),
 ])
 def test_sender_shows_only_a_distinct_sanitized_name(name, expected):
     metadata = AgentInputMetadata(user_id="U[1]", user_name=name)
@@ -145,7 +145,8 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
                 "User requested a merge.", config, now=datetime(2026, 9, 6, tzinfo=timezone.utc)
             )
             lines = rendered.splitlines()
-            assert lines[0] == f"[Harness: {label}{', 2026-09-06 00:00 UTC+00:00' if include_time else ''}]"
+            waits = ", write back when done" if prepared.harness_hints else ""
+            assert lines[0] == f"[Harness: {label}{', 2026-09-06 00:00 UTC+00:00' if include_time else ''}{waits}]"
             # An Agent run's input then says how to write back (test_an_agent_run_input_says_where_...).
             assert lines[1:] == [WRITE_BACK_HOW] * bool(prepared.harness_hints) + ["User requested a merge."]
 
@@ -265,7 +266,7 @@ def test_a_persons_message_cannot_pass_for_a_harness_input(include_time, include
     rendered = metadata.render(body, config, now=datetime(2026, 9, 6, tzinfo=timezone.utc))
 
     assert not rendered.startswith("[Harness:")
-    assert rendered == ("[Now: 2026-09-06 00:00 UTC+00:00, from Alex <U1>]\n" if include_time else "[Input: from Alex <U1>]\n") + body
+    assert rendered == ("[Now: 2026-09-06 00:00 UTC+00:00, from \"Alex\" <U1>]\n" if include_time else "[Input: from \"Alex\" <U1>]\n") + body
 
 
 @pytest.mark.parametrize("include_time", [False, True])
@@ -283,7 +284,7 @@ def test_a_persons_message_is_never_tagged(tmp_path, include_time):
     rendered = prepared.render("hello", config, now=datetime(2026, 9, 6, tzinfo=timezone.utc))
 
     assert "[Harness:" not in rendered
-    assert rendered.endswith("im:slack, from Alex <U1>]\nhello") and rendered.count("\n") == 1
+    assert rendered.endswith("im:slack, from \"Alex\" <U1>]\nhello") and rendered.count("\n") == 1
 
 
 @pytest.mark.parametrize("include_time", [False, True])
@@ -297,7 +298,7 @@ def test_a_dictated_input_says_so_after_its_time_and_sender(include_time, includ
     spoken = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True)
 
     def line(*said):
-        facts = [*(["2026-09-06 11:00 UTC+08:00"] if include_time else []), *said, *(["from Alex <U1>"] if include_user else [])]
+        facts = [*(["2026-09-06 11:00 UTC+08:00"] if include_time else []), *said, *(["from \"Alex\" <U1>"] if include_user else [])]
         return [f"[{'Now' if include_time else 'Input'}: {', '.join(facts)}]"] if facts else []
 
     assert typed.render(body, config, now=now) == "\n".join([*line(), body])

@@ -18,9 +18,12 @@ from modules.agents.vibey.agent import VibeyAgent
 from storage import in_sight
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.carry_members import surviving_input
+from storage.db import get_cached_sqlite_engine
+from storage.message_deliveries import public_message_metadata
 from tests.test_agent_messages import _send, engine as letters  # noqa: F401
 from tests.test_agent_transcript import COMPACTION, _assistant
 from tests.test_carry_members import IDS, _batch, engine  # noqa: F401
+from tests.test_member_management_parity import management_http  # noqa: F401
 
 NOW = datetime(2026, 12, 27, 10, 16, 41, tzinfo=timezone(timedelta(hours=8)))
 BOTH = SimpleNamespace(include_time_info=True, include_user_info=True)
@@ -286,3 +289,24 @@ def test_a_letter_named_by_its_number_brings_its_first_words(letters, body, word
 def test_each_sentence_is_one_line_shaped_like_a_header():
     """They are sought whole among the leading lines of an input: another shape would never be found, and come every time."""
     assert all(sentence.startswith("[") and sentence.endswith("]") and "\n" not in sentence for sentence in HOW_SENTENCES)
+
+
+def test_first_words_go_to_nobody_else(management_http):  # noqa: F811
+    """They stand in the metadata of a Run and of its Message for the line alone. Whoever may read Runs gets them in none."""
+    engine = get_cached_sqlite_engine()
+    _send(engine, "asked")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_runs SET prompt='planted words' WHERE id='asked'")
+    _send(engine, "answer", "sesbob", "ses_alice", answers=1)
+    with engine.begin() as conn:
+        kept = json.loads(conn.exec_driver_sql("SELECT metadata_json FROM agent_runs WHERE id='answer'").scalar())
+        assert kept["answers_words"] == "planted words"
+        conn.exec_driver_sql("UPDATE agent_runs SET prompt='x' WHERE id='asked'")
+    for role in ("owner", "viewer"):
+        ask = management_http(role)
+        for path in ("/api/harness/runs?page=1&limit=20", "/api/harness/runs/answer", "/api/harness/bootstrap?tab=runs"):
+            answer = ask("GET", path)
+            assert "planted" not in answer.text, (role, path)
+            assert role == "viewer" or '"answer"' in answer.text  # The owner sees the Run itself.
+    provenance = {"scheduled_provenance": {"platform_specific": {**kept, "failed_message_words": "planted"}}, "merged_harness_sources": [kept]}
+    assert "planted" not in json.dumps(public_message_metadata(provenance)) and "message_number" in json.dumps(public_message_metadata(provenance))

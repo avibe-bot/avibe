@@ -333,7 +333,7 @@ def test_marked_room_input_headers_prefix_tail_forged_quoting_and_non_owner():
         speaks_by_send=True,
     )
     rendered_maint = meta_maint.render("check this", cfg, now=now)
-    assert rendered_maint == "[Topic product/50433, 2026-12-25 04:15 UTC+00:00, from x <remote:helper>]\ncheck this"
+    assert rendered_maint == "[Topic product/50433, 2026-12-25 04:15 UTC+00:00, from \"x\" <remote:helper>]\ncheck this"
 
     # 3. Topic input keeps recovery prefix AND attachment errors AND [User Attachments] word for word (Finding 3).
     recovery_prefix = (
@@ -732,7 +732,7 @@ def test_ordinary_input_lines_word_for_word(include_time, include_user):
     assert owner.render("hello", config, now=now) == "\n".join([*line("web"), "hello"])
 
     spoken = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True)
-    who = ["from Alex <U1>"] if include_user else []
+    who = ["from \"Alex\" <U1>"] if include_user else []
     assert spoken.render("say", config, now=now) == "\n".join([*line("voice", *who), VOICE_HOW, "say"])
 
     harness = AgentInputMetadata(harness_source="Watch w1", harness_hints=("No reply needed.",))
