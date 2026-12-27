@@ -102,6 +102,38 @@ def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
         assert end(engine, tid)
 
 
+def test_after_an_answer_to_a_script_only_that_the_next_one_is_shown_to_nobody(talk):
+    """Its asker reads nothing but the final message. The earlier ones of the partner were shown to nobody all the same."""
+    from core.agent_input import SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import main_delivery
+
+    engine, _, _ = talk
+
+    def turn(tid, *, script=False):
+        delivery = main_delivery(engine)
+        with engine.begin() as conn:
+            if script:
+                conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                                     "VALUES (?, 'agent_run', 'running', 'ses_main', ?, 'cli', 'n', 'n', '{}')", (tid, delivery['id']))
+        start(engine, [delivery], tid)
+        with engine.begin() as conn:
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is not script
+            told = turn_speech.first_input(conn, delivery['id'])
+            if script:
+                messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
+                                message_type='result', text='An answer for the script')
+        assert end(engine, tid)
+        return told
+
+    # Before it has ever spoken by send the words are true as they are, whoever asked last.
+    assert not turn('s0', script=True) and turn('one') is True and turn('two') is False
+    for tid in ('s1', 's2'):
+        assert not turn(tid, script=True)
+    assert turn('three') == 'again' and turn('four') is False
+    assert SPEAKING_TRANSITION_LINE.startswith(SPEAKING_AGAIN_LINE + ' ') and 'earlier' not in SPEAKING_AGAIN_LINE
+
+
 @pytest.mark.asyncio
 async def test_foreground_shell_only_and_replay_after_expiry(talk, monkeypatch, published):
     engine, _, _ = talk

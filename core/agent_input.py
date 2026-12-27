@@ -478,15 +478,21 @@ def harness_members(spec: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]
     return tuple((str(label), str(hint), str(late)) for label, hint, late in members) if isinstance(members, (list, tuple)) else ()
 
 
-def _owed(hint: str) -> tuple[str, str]:
+#: The label of a letter that answers one of the reader's own (``harness_source``).
+_ANSWERS = re.compile(r"message from \S+/[0-9]+, answers your [0-9]")
+
+
+def _owed(label: str, hint: str) -> tuple[str, str]:
     """What a letter asks of its reader: the fact in its line, and the sentence that explains it.
 
     That somebody waits is a fact: a letter can be in work for hours, and the sentence be condensed away in the meantime.
+    One that answers the reader can be a mere "thank you", for which "when done" made models thank in turn. Or it tells how
+    to go on with a job, and its sender waits for that (Product, 2026-12-27). The record cannot tell the two apart.
     """
     if hint.startswith("No reply needed."):
         return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
     if hint.startswith("Write back with "):
-        return "write back when done", WRITE_BACK_HOW
+        return ("write back if something is asked or still open", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
     return "", ""
 
 
@@ -511,7 +517,11 @@ def harness_label(spec: Mapping[str, Any]) -> str:
 #: Header line forms for owner messages into a partner's room under ``speaks_by_send`` (v5).
 TOPIC_INPUT_LINE = "[Topic {facts}]"
 #: One-time first line prepended to a partner's first marked input when it had prior visible replies (Product 12:49).
-SPEAKING_TRANSITION_LINE = "From now on you speak with `vibe send`. Your earlier final messages were shown."
+#: Told once where the way of speaking has changed, and the first sentence alone after an answer to somebody who reads
+#: nothing but the final message: its earlier ones were shown to nobody (gate deputy, 2026-12-28).
+SPEAKING_AGAIN_LINE = "From now on you speak with `vibe send`."
+SPEAKING_TRANSITION_LINE = f"{SPEAKING_AGAIN_LINE} Your earlier final messages were shown."
+SPEAKING_NEWS = (SPEAKING_TRANSITION_LINE, SPEAKING_AGAIN_LINE)
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
 _SYSTEM_AUTHORED_TRIGGERS = frozenset({"quota_continuation", "mail"})
 _SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation after a quota stop"})
@@ -598,25 +608,25 @@ def resolve_room_input(
 _HOST_PREFIX_TAGS = ("<environment>\n", "<instructions_notice>\n", "<fork>\n")
 
 
-def stamp_speaking_transition(message: Any) -> Any:
-    """Prepend ``SPEAKING_TRANSITION_LINE`` as the first line of the input text block (idempotent)."""
+def stamp_speaking_transition(message: Any, line: str = SPEAKING_TRANSITION_LINE) -> Any:
+    """Prepend ``line`` as the first line of the input text block (idempotent)."""
     from dataclasses import replace
     from core.agent_core.messages import TextBlock
 
     blocks = list(message.content)
-    prefix = SPEAKING_TRANSITION_LINE + "\n"
+    prefix = line + "\n"
     for idx, block in enumerate(blocks):
         if isinstance(block, TextBlock) and block.text:
             if block.text.startswith(_HOST_PREFIX_TAGS):
                 continue
-            if block.text.startswith(prefix) or block.text == SPEAKING_TRANSITION_LINE:
+            if block.text.startswith(prefix) or block.text == line:
                 return message
             blocks[idx] = TextBlock(prefix + block.text)
             new_content = tuple(blocks)
             if hasattr(message, "header") and isinstance(message.header, str):
                 return replace(message, content=new_content, header=prefix + message.header)
             return replace(message, content=new_content)
-    return replace(message, content=(*blocks, TextBlock(SPEAKING_TRANSITION_LINE)))
+    return replace(message, content=(*blocks, TextBlock(line)))
 
 
 def stamp_room_number(message: Any, address: str, number: int | None) -> Any:
@@ -703,6 +713,8 @@ class AgentInputMetadata:
     unread_strangers: int = 0
     #: The room a person's words to a partner were said in, under ``speaks_by_send``; None when the mark is off.
     room: RoomInputEntry | None = None
+    #: In which Project its topic stands, where the Agent does not know it yet (``storage.topic_place``).
+    place: str | None = None
     #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
     quotes: str | None = None
     #: What this person has put on messages here a moment before these words (``core.reactions``), one line each.
@@ -727,7 +739,7 @@ class AgentInputMetadata:
         """The piece of the line that is each letter's own, where there are several. One taken back takes its piece along."""
         if len(self.harness_members) < 2:
             return ()
-        return tuple(", ".join(filter(None, (label, late, _owed(hint)[0]))) for label, hint, late in self.harness_members)
+        return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
 
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
@@ -767,25 +779,25 @@ class AgentInputMetadata:
         if self.room:
             facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
             title = self.room.title if self.room.title and not title_in_sight(self.in_sight, self.room.address, self.room.title) else None
-            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(time, *facts, *waiting)))
+            lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(self.place, time, *facts, *waiting)))
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
         elif self.harness_source:
             reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
-            how.extend(sentence for _, asks, _ in members if (sentence := _owed(asks)[1]))
+            how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
             if any(one.endswith(" late") for _, _, one in members):
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
             if self.harness_source == RETRY_HARNESS_SOURCE:
                 time = ""  # A retry already carries both event times, frozen at the press.
             if letters := self.letters():
-                facts = [joined_letters(letters), time, *waiting]
+                facts = [joined_letters(letters), self.place, time, *waiting]
             else:
                 if label.endswith(_NO_ANSWER):
                     body = ""
-                facts = [label, late, time, _owed(hint)[0], *waiting]
+                facts = [label, self.place, late, time, _owed(label, hint)[0], *waiting]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
@@ -795,7 +807,7 @@ class AgentInputMetadata:
             forged = text.lstrip().startswith((HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,))
             show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
             facts, how = self._facts(config, show_sender=show_sender)
-            facts = [fact for fact in (time, *facts, *waiting) if fact]
+            facts = [fact for fact in (time, self.place, *facts, *waiting) if fact]
             if self.im_origin:
                 lines.append(f"[{', '.join((_im_label(self.im_origin, show_sender=show_sender), *facts))}]")
             elif facts:

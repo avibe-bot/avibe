@@ -485,7 +485,7 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     )
     assert rendered.splitlines()[0] == (
         "[Harness: message from product/50414, write back when done; "
-        "message from sesr3l8q5w2n7/50415, answers your 50412, write back when done; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412, write back if something is asked or still open; "
         "message 50416 from the CLI, 2026-12-24 01:12 UTC+00:00]"
     )
     assert rendered.splitlines()[1] == WRITE_BACK_HOW

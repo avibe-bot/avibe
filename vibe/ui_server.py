@@ -17073,7 +17073,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     return False
 
 
-def _workbench_event_payload_for_context(context, event_type: str, payload: str) -> str | None:
+def _workbench_event_payload_for_context(context, event_type: str, payload: str, *, list_conn=None) -> str | None:
     """Project-filter aggregate payloads whose values depend on the recipient.
 
     Returns ``None`` when the event cannot be projected safely for this
@@ -17175,18 +17175,30 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
-        if not isinstance(data, dict):
-            return payload
-        if 'revision' in data:
+        if not isinstance(data, dict) or not isinstance(data.get('session_id'), str) or not data['session_id'].strip():
+            logger.warning('Dropping Inbox event without a Session')
+            return None
+        if 'revision' in data or 'preview_message_id' in data:
+            # Broker cards contain no sender identity. Rehydrate the visible
+            # winner for this recipient, independently of the preview revision.
             from storage import revision_display, messages_service
-            with _projects_engine().connect() as conn:
-                data = messages_service.get_inbox_session(conn, data['session_id'])
-                if not data:
-                    return None
-                if not manages(context):
-                    for key in (*revision_display.FIELDS, 'message_id'):
-                        data.pop(key, None)
+            try:
+                with (nullcontext(list_conn) if list_conn is not None else _projects_engine().connect()) as conn:
+                    data = messages_service.get_inbox_session(
+                        conn, data['session_id'], authorization_context=context, include_sentence=list_conn is not None,
+                    )
+            except Exception:
+                logger.warning('Dropping unprojectable Inbox card', exc_info=True)
+                return None
+            if not data:
+                return None
+            if not manages(context):
+                for key in (*revision_display.FIELDS, 'message_id'):
+                    data.pop(key, None)
             envelope['data'] = data
+            return json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
+        # Compatibility with preview-only frames.
+        data.pop('sentence', None)
         data.pop("summary", None)
         preview = data.get("preview_text")
         if "preview_text" in data:
@@ -17342,23 +17354,34 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    projected = _workbench_event_payload_for_context(context, event_type, payload)
-    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
-            or not topic_list_setting.events_enabled(_projects_engine())):
-        return projected
-    data = _workbench_event_data(projected)
-    if not data:
-        return projected
+    live_rows = (context is not None and event_type in {'session.activity', 'inbox.session.updated'}
+                 and topic_list_setting.events_enabled(_projects_engine()))
+    if not live_rows:
+        return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = None
+    card = None
     try:
         with _projects_engine().connect() as conn:
+            projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
+            data = _workbench_event_data(projected) if projected else None
+            if not data:
+                return projected
+            card = data if event_type == 'inbox.session.updated' and 'sentence' in data else None
             fields = topic_list.activity_fields(
-                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
-                archived=data.get("event") == "archived",
+                conn, context, data.get('session_id'), card=card,
+                answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
+                archived=data.get('event') == 'archived',
             )
     except Exception:
-        logger.debug("Topic projection unavailable", exc_info=True)
-        return projected
-    if not fields:
+        logger.warning('List projection unavailable', exc_info=True)
+        # Placement is optional; a failed list read must not swallow a
+        # lifecycle event or the independently projected Inbox card.
+        if not projected:
+            return _workbench_event_payload_for_context(context, event_type, payload) if event_type == 'session.activity' else None
+        fields = {}
+    if card is not None:
+        data.pop('sentence')
+    elif not fields:
         return projected
     return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
@@ -18929,7 +18952,7 @@ async def _show_event_response_from_payload(
         return error_response
     if restored := event_payload.pop("restored", None):
         _publish_restored(restored)
-    _publish_show_session_event(event_payload)
+    await asyncio.to_thread(_publish_show_session_event, event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
         # started or queued the turn. Settle the pending transcript row before
@@ -19022,6 +19045,8 @@ def _publish_show_session_event(event_payload: dict[str, Any]) -> None:
         and message.get("type") in messages_service.TRANSCRIPT_TYPES
     ):
         broker.publish("message.new", message)
+        if message.get('type') == messages_service.ANNOTATION_TYPE and event_payload.get('session_id'):
+            _publish_inbox_session_update(event_payload['session_id'])
     broker.publish(
         "session.activity",
         {

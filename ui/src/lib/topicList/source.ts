@@ -542,9 +542,9 @@ export function createTopicListSource() {
       dueRow(id);
       return;
     }
-    // Input, a Show Page event, or output with nobody replying: only the time moved.
+    // Input or a Show Page event, which may be the last words of the chat, or work that nobody sees: no ``sentence``.
     if (!listed || data.sorted_at === undefined) return;
-    change(answerTopic(id, { sortedAt: data.sorted_at }));
+    change(answerTopic(id, { sentence: data.sentence, sortedAt: data.sorted_at }));
     spoke(id, keyOf(place), data.sorted_at);
   };
 

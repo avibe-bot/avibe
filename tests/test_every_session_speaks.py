@@ -75,6 +75,92 @@ async def test_a_chat_that_is_only_called_like_a_partner_is_held_back(chat):
 
 
 @pytest.mark.asyncio
+async def test_a_chat_that_is_only_called_like_a_partner_goes_by_its_own_id(chat, monkeypatch):
+    """Its prompt says that its Session id is its address. To a partner its full id is a letter to itself, as before."""
+    from core.speech_route import send_room
+    from tests.test_speech_route import _request
+    from tests.test_vibey_agent import _insert_session
+
+    engine, owner, wakes, _ = chat
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_vibey', None)
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_name='vibey', visibility='foreground' WHERE id='ses_vibey'")
+    send(owner, 'ses_vibey', 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    asked = f"/{room_numbers.number_for(engine.connect(), 'ses_vibey', rows(engine, 'ses_vibey')[0]['id'])}"
+    for sid, own, letter in (('ses_vibey', ('ses_vibey', 'ses_vibey' + asked, 'vibey' + asked), 'main'), ('ses_main', ('main',), 'ses_main')):
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        # Outside of a tool call nobody speaks, and that is said; what is no room of its own goes on as a letter.
+        assert [send_room(None, _request(address))['code'] for address in own] == [
+            'room_background' if sid == 'ses_vibey' else 'room_no_live_turn'] * len(own)
+        assert send_room(None, _request(letter)) is None
+    _, word = await step(engine, tid, 'a', address='ses_vibey', words='Two things', person='ses_vibey')
+    assert word.destination == 'ses_vibey' and rows(engine, 'ses_vibey')[-1]['text'] == 'Two things'
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_its_full_id_whose_receipt_is_lost_is_sent_once(chat, monkeypatch, capsys):
+    """The command asks again under the same key, and the chat has the words once. A partner's letter to itself is not repeated."""
+    import asyncio
+    import io
+    import sys
+    from types import SimpleNamespace
+
+    from core.agent_core.messages import ToolCallBlock
+    from core.agent_core.tools.base import CallInstance, ToolResult
+    from core.handlers.cli_requests import handle_control_request
+    from core.speech_route import ENV
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant
+    from tests.test_partner_speech import _running
+    from tests.test_speech_route import _tool
+    from tests.test_vibey_agent import _insert_session
+    from vibe import cli, internal_client
+    from vibe.cli_send import cmd_send
+
+    engine, owner, wakes, _ = chat
+    sid, asked = 'ses_vibey', []
+    with engine.begin() as conn:
+        _insert_session(conn, sid, None)
+    send(owner, sid, 'What is left?')
+    tid = await begin(engine, wakes[-1])
+    with engine.connect() as conn:
+        ref = f"{sid}/{room_numbers.number_for(conn, sid, rows(engine, sid)[0]['id'])}"
+    entry = await SQLiteTranscriptStore(engine).append_response(
+        sid, assistant('', calls=(ToolCallBlock('call', 'bash', {'command': 'true'}),)), final=False, turn_id=tid)
+    call, loop = CallInstance(sid, entry.row_id, entry.context_seq, 'call'), asyncio.get_running_loop()
+
+    def service(payload, *, timeout, lost=1):
+        asked.append(payload['arguments'])
+        if payload['arguments']['address'] == 'ses_main':
+            raise internal_client.InternalServerTimeout
+        response = asyncio.run_coroutine_threadsafe(handle_control_request(SimpleNamespace(config=None), payload), loop).result(30)
+        if len(asked) <= lost:
+            raise internal_client.InternalServerTimeout
+        return response
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', service)
+
+    async def say(address):
+        monkeypatch.setattr(sys, 'stdin', io.StringIO('Two things'))
+        return await asyncio.to_thread(cmd_send, cli.build_parser().parse_args(['send', address]))
+
+    async def execute(_, ctx):
+        monkeypatch.setenv(ENV, ctx.env[ENV])
+        monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+        assert await say(ref) == 0
+        return ToolResult(())
+
+    with _running(tid, call):
+        await _tool(tid, call, execute)
+    assert len(asked) == 2 and asked[0] == asked[1] and capsys.readouterr().out.startswith('Sent as vibey/')
+    assert [row['text'] for row in rows(engine, sid)].count('Two things') == 1
+    asked.clear()
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    assert await say('ses_main') == 1 and len(asked) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_session_speaks_to_a_person_only_in_its_own_chat(chat):
     from core.speech import RoomRefused
 
@@ -212,6 +298,18 @@ async def test_a_fork_is_told_what_its_source_was_not(chat):
     late = fork('sesfork4', sid, heard)
     assert pending(late) is None and pending(fork('sesfork5', late, heard)) is None
     assert pending(fork('sesfork6', late, heard - 1))  # Of all it could have taken along this one left earlier.
+    # A silent Turn of its own, in which a final message would have been shown, does not hide what it took along.
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    for session in (early, new):
+        send(owner, session, 'Note this, no answer needed')
+        silent = await begin(engine, wakes[-1], f'turn_{session}')
+        assert end(engine, silent)
+        with engine.connect() as conn:
+            assert not turn_speech.marked(conn, silent)
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+    assert pending(early) and pending(new) is None
     # A word that was sent is no final message that was shown.
     await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
     assert pending(new) is None

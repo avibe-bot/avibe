@@ -3922,7 +3922,8 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
               for b in m.content if isinstance(b, TextBlock)]
     label = 'Watch' if watch_steer else 'Task'
     [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
-    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    place = '' if watch_steer else ', in Project "proj_1"'  # With the first input of a chat, here the starter's.
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly{place}]')
     assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
     assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
     with engine.connect() as conn:

@@ -11,7 +11,7 @@ import { formatRelativeTime } from '../../lib/relativeTime';
 import { useSeenChat } from '../../lib/seenChats';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
-import { CONVERSATION_ROW_SURFACE_CLASS, formatRowPlace, formatRowSummary } from '../../lib/conversationRowSummary';
+import { CONVERSATION_ROW_SURFACE_CLASS, formatRowPlace, formatRowSummary, sameRowSummary } from '../../lib/conversationRowSummary';
 import { ConversationRowBody } from './ConversationRowContent';
 import { RowSign } from './topics/RowSign';
 import { TopicFace } from './topics/TopicFace';
@@ -40,12 +40,6 @@ export type InboxRowProps = {
   onMarkRead?: (sessionId: string) => void;
 };
 
-const sameSummary = (a: InboxSession['summary'], b: InboxSession['summary']): boolean => {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.text === b.text && a.kind === b.kind;
-};
-
 /** Field-by-field row equality, comparing `summary` by content so live refreshes that rebuild
  *  unchanged row objects do not re-render unaffected rows. */
 const sameInboxSession = (a: InboxSession, b: InboxSession): boolean => {
@@ -53,7 +47,7 @@ const sameInboxSession = (a: InboxSession, b: InboxSession): boolean => {
   const keys = Object.keys(a) as (keyof InboxSession)[];
   if (keys.length !== Object.keys(b).length) return false;
   return keys.every((key) =>
-    key === 'summary' ? sameSummary(a.summary, b.summary) : Object.is(a[key], b[key]),
+    key === 'summary' ? sameRowSummary(a.summary, b.summary) : Object.is(a[key], b[key]),
   );
 };
 

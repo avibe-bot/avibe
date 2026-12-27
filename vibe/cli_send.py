@@ -334,13 +334,24 @@ def _is_own_room_target(target_name: str, speech_call: str) -> bool:
     if not speech_call or not target_name:
         return False
     from core.caller_context import caller_context_from_env
-    from storage.agent_session_rows import is_partner_topic
+    from storage.agent_session_rows import is_bot_session, is_partner_topic
+    from storage.db import get_cached_sqlite_engine
     from storage.rooms import spoken_in
 
     if is_partner_topic(target_name):
         return True
     caller = caller_context_from_env()
-    return caller is not None and spoken_in(caller.session_id, target_name) is not None
+    if caller is None or spoken_in(caller.session_id, target_name) is not None:
+        return caller is not None
+    if target_name != caller.session_id:
+        return False
+    # Its own full id, in the partners' namespace: a letter of a partner to itself, or the chat of an ordinary Session
+    # that is only called so, as the service tells them apart. Only what is said in a chat may be sent a second time.
+    try:
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return not is_bot_session(conn, target_name)
+    except Exception:
+        return False
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:

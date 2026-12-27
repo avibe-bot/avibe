@@ -1,6 +1,6 @@
 // The eyes of the chat in a row of the topic list, the Inbox and the desktop sidebar, in the place of the unread count.
 // They say what they say in the chat: the partner has taken in the reader's last message there and has not answered
-// yet. A count wins the place; else the eyes; else nothing.
+// yet. A count wins the place; else the eyes; else nothing. The second line is the last message, here the reader's own.
 import { Route, Routes } from 'react-router-dom';
 
 import { AppShell } from '@/components/AppShell';
@@ -37,7 +37,7 @@ function topic(
   minutes: number,
   title: string,
   said: string,
-  { unread = 0, pinned = false }: { unread?: number; pinned?: boolean } = {},
+  { unread = 0, pinned = false, mine = false }: { unread?: number; pinned?: boolean; mine?: boolean } = {},
 ): Seed {
   const iso = at(minutes);
   const partner = typeof who === 'string' ? null : who;
@@ -63,7 +63,7 @@ function topic(
         pinned,
       }),
       partner: partner?.handle ?? null,
-      sentence: { text: said, message_id: `msg_${id}`, at: iso },
+      sentence: { text: said, message_id: `msg_${id}`, at: iso, ...(mine ? { speaker: { kind: 'you' as const } } : {}) },
       sorted_at: iso,
       capabilities: { can_chat: true, can_move: true, can_edit: true },
     },
@@ -73,7 +73,7 @@ function topic(
 /** The topic whose partner has the reader's last message and has not answered yet. */
 const SEEN = 'ses_eye_notes';
 const root: Seed[] = [
-  topic(SEEN, pm, null, 1, '3.2 的更新说明', '草稿在这里，标题只留两个字'),
+  topic(SEEN, pm, null, 1, '3.2 的更新说明', '标题再短一点，两个字就够', { mine: true }),
   topic('ses_eye_pricing', pm, null, 12, '定价页：先出三版', '三版明早给你，都用真实的套餐数据', { unread: 2 }),
   topic('ses_eye_refunds', cso, null, 40, '把上个季度每个渠道的退款原因按周汇总成一张表，周五前给财务看', '按周汇总好了，一共十三周…'),
   topic('ses_eye_release', mainBot, null, 2 * HOUR, '周五的发布检查', '清单过了一遍，只差桌面端的签名', { unread: 1, pinned: true }),
@@ -112,12 +112,12 @@ const heard = (
   said: string,
   minutes: number,
   unread = 0,
-  who: Pick<InboxSession, 'partner' | 'agent_backend'> = {},
-): InboxSession => inboxRow(id, project, title, said, minutes, unread, { ...who, summary: { text: said } });
+  who: Pick<InboxSession, 'partner' | 'agent_backend' | 'summary'> = {},
+): InboxSession => inboxRow(id, project, title, said, minutes, unread, { summary: { text: said }, ...who });
 /** The partner's main chat: it has the reader's last message and has not answered yet. */
 const SEEN_CHAT = 'ses_pm';
 const conversations: InboxSession[] = [
-  heard(SEEN_CHAT, null, '', '好，记下了', 1),
+  heard(SEEN_CHAT, null, '', '好，记下了', 1, 0, { summary: { text: '周四就发，不等财务', speaker: { kind: 'you' } } }),
   heard('ses_cso', null, '', 'avault 依赖里发现 2 个高危漏洞…', 12, 1),
   heard('ses_in_pr', 'avibe', 'PR #3073 交付', 'CI 失败：unit-tests (2/8)…', 26, 2, { agent_backend: 'codex' }),
   heard('ses_in_pricing', null, '定价页：先出三版', '三版明早给你，都用真实的套餐数据', 52, 0, { partner: 'pm', agent_backend: 'vibey' }),
