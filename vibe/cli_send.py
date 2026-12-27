@@ -702,7 +702,7 @@ _NOT_REACTED = {
     "not_partner": "only a Bot can put an emoji on a message of the user.",
     "not_his": "{ref} is not a message of the user in a topic of yours.",
     "no_numbers": "messages of this chat have no numbers yet.",
-    "eyes": "👀 says that you have seen it, and the page shows that by itself.",
+    "eyes": "👀 says that you have seen it, and the page shows that by itself, so there is nothing to send.",
     "unknown_emoji": "that emoji is not in the set the page can show. Take 👍 ❤️ 😂 🎉 ✅ 👏 🙏 🔥 💯 🤔 or another common one, or say it in words.",
 }
 
