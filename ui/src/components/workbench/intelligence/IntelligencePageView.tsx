@@ -708,21 +708,11 @@ export function IntelligencePageView({
       title={t('intelligence.title')}
       subtitle={stateText}
       actions={
-        onGlobalPrompts || canManageBots ? (
-          <>
-            {onGlobalPrompts ? (
-              <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
-                <FileText className="size-3.5" />
-                <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
-              </Button>
-            ) : null}
-            {canManageBots ? (
-              <Button variant="secondary" size="xs" onClick={onAddPartner}>
-                <Plus />
-                {t('intelligence.add')}
-              </Button>
-            ) : null}
-          </>
+        canManageBots ? (
+          <Button variant="secondary" size="xs" onClick={onAddPartner}>
+            <Plus />
+            {t('intelligence.add')}
+          </Button>
         ) : undefined
       }
     />

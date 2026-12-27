@@ -26,8 +26,10 @@ export interface WaitsPageViewProps {
   onGroupChange: (group: HarnessWaitGroup) => void;
   search: string;
   onSearchChange: (value: string) => void;
-  /** Phone back link to 通讯录 (`/contacts`), hidden on desktop. */
+  /** The way back to the page above, at every width: 通讯录 (`/contacts`), or the partner's card it was opened from. */
   backTo?: string | null;
+  /** Where the way back leads, when not to 通讯录 itself: the partner whose card it was opened from. */
+  backLabel?: string | null;
   /** Active owner/session scope label when ?owner= or ?session= is set. */
   ownerFilterLabel?: string | null;
   onClearOwnerFilter?: () => void;
@@ -100,6 +102,7 @@ export function WaitsPageView({
   search,
   onSearchChange,
   backTo = '/contacts',
+  backLabel = null,
   ownerFilterLabel = null,
   onClearOwnerFilter,
   initialLoading = false,
@@ -144,10 +147,10 @@ export function WaitsPageView({
       {backTo ? (
         <Link
           to={backTo}
-          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground lg:hidden"
+          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
         >
           <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-          <span>{t('waits.backToContacts')}</span>
+          <span>{backLabel ?? t('waits.backToContacts')}</span>
         </Link>
       ) : null}
 

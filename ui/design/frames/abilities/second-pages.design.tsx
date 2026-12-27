@@ -67,6 +67,9 @@ const designFrames = frames([
   // The page behind 通讯录.
   window_('waits-1440', '定时和等待 · 1440 的窗口', 1440, 900, '/harness', waits, <WaitsListFrame group="waiting" mode="waiting" counts={{ waiting: 164, problem: 3, paused: 411, finished: 18551 }} />),
   phone('waits-phone', '定时和等待 · 手机', 844, '/harness', '/harness', waits, <WaitsListFrame group="waiting" mode="waiting" counts={{ waiting: 164, problem: 3, paused: 411, finished: 18551 }} />),
+  // Opened from a partner's card: the way back names that partner and leads to its card.
+  window_('waits-from-card-1440', '定时和等待 · 从伙伴的名片点进来', 1440, 900, '/harness', waits, <WaitsListFrame group="waiting" mode="waiting" from="歪比" counts={{ waiting: 6, problem: 0, paused: 1, finished: 212 }} />),
+  phone('waits-from-card-phone', '定时和等待 · 手机，从伙伴的名片点进来', 844, '/harness', '/harness', waits, <WaitsListFrame group="waiting" mode="waiting" from="歪比" counts={{ waiting: 6, problem: 0, paused: 1, finished: 212 }} />),
 ]);
 
 export default designFrames;

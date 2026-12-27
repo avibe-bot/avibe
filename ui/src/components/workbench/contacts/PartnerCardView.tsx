@@ -49,7 +49,7 @@ function OwnBlock({ own }: { own: PartnerCardOwnLine }) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-1.5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
-      <p className="whitespace-pre-wrap break-words text-base leading-relaxed text-foreground">
+      <p className="whitespace-pre-wrap break-words text-base leading-relaxed text-foreground md:text-sm">
         {own.text}
       </p>
       <span className="text-xs text-muted">
@@ -119,26 +119,32 @@ export function PartnerCardView({
         </div>
       ) : null}
 
-      <div className="flex items-center gap-3.5">
-        <BotAvatar avatar={model.avatar} name={model.displayName} size={56} />
+      {/* Beside the list (md and up) the card has the list's sizes: a face of 40, a name of 16, a line of 12. */}
+      <div className="flex items-center gap-3.5 md:gap-3">
+        <span className="shrink-0 md:hidden">
+          <BotAvatar avatar={model.avatar} name={model.displayName} size={56} />
+        </span>
+        <span className="shrink-0 max-md:hidden">
+          <BotAvatar avatar={model.avatar} name={model.displayName} size={40} />
+        </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2 className="truncate text-xl font-bold leading-tight text-foreground">
+          <h2 className="truncate text-xl font-bold leading-tight text-foreground md:text-base md:font-semibold">
             {model.displayName}
           </h2>
           {model.role ? (
-            <span className="text-sm leading-relaxed text-muted">{model.role}</span>
+            <span className="text-sm leading-relaxed text-muted md:text-xs">{model.role}</span>
           ) : null}
         </div>
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <Button variant="secondary" size="sm" asChild>
+        <Button variant="secondary" size="sm" className="md:h-8 md:px-3 md:text-[12px]" asChild>
           <ContactsActionLink href={model.conversationHref} onNavigate={onNavigate}>
             {t('contacts.card.openConversation')}
           </ContactsActionLink>
         </Button>
         {model.settingsHref ? (
-          <Button variant="secondary" size="sm" asChild>
+          <Button variant="secondary" size="sm" className="md:h-8 md:px-3 md:text-[12px]" asChild>
             <ContactsActionLink href={model.settingsHref} onNavigate={onNavigate}>
               {t('contacts.card.settings')}
             </ContactsActionLink>

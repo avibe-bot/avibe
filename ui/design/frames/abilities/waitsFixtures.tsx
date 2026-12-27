@@ -301,12 +301,15 @@ export function WaitsListFrame({
   counts,
   selectedId = null,
   withDetail = false,
+  from = null,
 }: {
   group: HarnessWaitGroup;
   mode: 'waiting' | 'problem' | 'empty';
   counts: HarnessWaitCounts;
   selectedId?: string | null;
   withDetail?: boolean;
+  /** Opened from a partner's card: only that partner's waits, and the way back names the partner. */
+  from?: string | null;
 }) {
   const { t } = useTranslation();
   const bots = castBots();
@@ -343,6 +346,9 @@ export function WaitsListFrame({
       search=""
       onSearchChange={noop}
       backTo="/contacts"
+      backLabel={from}
+      ownerFilterLabel={from}
+      onClearOwnerFilter={noop}
       hasMore={false}
       onLoadMore={noop}
       selectedKey={selectedId ? waitSelectionKey('task', selectedId) : null}

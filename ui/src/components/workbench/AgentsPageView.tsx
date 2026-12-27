@@ -3,10 +3,12 @@
 // the templates list and returns to it only when removed from Bots.
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import {
   Activity,
   Bot as BotIcon,
   ChevronDown,
+  ChevronLeft,
   FileText,
   Funnel,
   Layers,
@@ -128,13 +130,23 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 py-2">
       <CapabilityTabs />
+      {/* The way back to the page above, as 定时和等待 draws it: these two pages are reached from 智能. */}
+      <div className="flex flex-col gap-4">
+      <Link
+        to="/agents"
+        data-back-to="intelligence"
+        className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+      >
+        <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+        <span>{t('intelligence.title')}</span>
+      </Link>
       <WorkbenchPageHeader
         icon={<BotIcon className="size-5" />}
         title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
         subtitle={t('agents.subtitle', { count: agentCount })}
         actions={
           <>
-            {canEdit && (
+            {canEdit && definitions && (
               // On a phone it keeps its place as an icon: it is the only way to the global prompts.
               <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
                 <FileText className="size-3.5" />
@@ -148,6 +160,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
           </>
         }
       />
+      </div>
 
       {/* Local runtime diagnostics are intentionally unavailable remotely. */}
       <AgentsTabStrip tabs={tabs} active={activeTab} runningCount={runningCount} onSelect={onSelectTab} />
