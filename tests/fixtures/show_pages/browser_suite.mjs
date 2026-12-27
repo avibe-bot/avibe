@@ -385,7 +385,13 @@ async function openRedirectSample(browser, url, contextOptions = {}) {
     }
   })
   try {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+    } catch (err) {
+      // A server-side 302 to synthetic https://backend.test/... cannot resolve DNS in CI;
+      // keep the captured 302 response once we already observed the redirect hop.
+      if (!firstResp || firstResp.status !== 302) throw err
+    }
     if (firstResp?.request) {
       firstReqHeaders = await firstResp.request.allHeaders().catch(() => null)
     }
