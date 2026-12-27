@@ -131,3 +131,236 @@ def test_draft_edit_or_message_keeps_topic_and_promotes_visibility(management_ht
         assert empty_topic.mark_non_empty(conn, sid_msg) is False
     assert member("GET", f"/api/sessions/{sid_msg}").status_code == 200
     assert owner("DELETE", f"/api/sessions/{sid_msg}/empty").get_json() == {"ok": True, "deleted": False}
+
+
+def test_cross_principal_cannot_mutate_private_foreground_and_remote_creator_can_draft_and_patch(
+    management_http, tmp_path
+):
+    """GPT #1 & #2 + Codex #2: other principals cannot PATCH/read draft; remote creator can PUT draft & PATCH."""
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    member = management_http("member")
+
+    # Member (remote principal) opens a private empty foreground Agent session.
+    created = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert created.status_code == 201
+    sid = created.get_json()["id"]
+
+    # Another principal (Owner) cannot PATCH it, cannot read its draft, and cannot publish it.
+    assert owner("PATCH", f"/api/sessions/{sid}", payload={"title": "Hijacked"}).status_code == 404
+    assert owner("GET", f"/api/sessions/{sid}/draft").status_code == 404
+    assert owner("PUT", f"/api/sessions/{sid}/draft", payload={"text": "hijack"}).status_code == 404
+    # Session remains untouched and private to Member.
+    still = member("GET", f"/api/sessions/{sid}")
+    assert still.status_code == 200
+    assert still.get_json().get("title") in (None, "")
+    assert empty_topic.opened_empty_by(still.get_json().get("metadata")) == "remote:member"
+
+    # Remote creator (Member) CAN call PUT /draft (200) and PATCH agent/title (200, passes preflight).
+    put_draft = member("PUT", f"/api/sessions/{sid}/draft", payload={"text": "remote draft"})
+    assert put_draft.status_code == 200, put_draft.get_json()
+    patched = member("PATCH", f"/api/sessions/{sid}", payload={"title": "Member named"})
+    assert patched.status_code == 200, patched.get_json()
+    assert patched.get_json()["title"] == "Member named"
+    # Now visible to Owner after Member named it.
+    assert owner("GET", f"/api/sessions/{sid}").status_code == 200
+
+
+def test_cli_and_partner_topic_directories_filter_private_empty_before_pagination(management_http, tmp_path):
+    """GPT #3: CLI session listings and partner topic_directory._list exclude other principals' empty rows."""
+    from types import SimpleNamespace
+    from core.handlers import topic_directory
+    from storage import project_access_service, workbench_sessions_service
+
+    pid = _enable_topics_and_project(tmp_path)
+    scope_id = project_access_service.project_scope_id(pid)
+    owner = management_http("owner")
+    member = management_http("member")
+
+    # Owner creates private empty foreground session AND private empty partner topic.
+    fg_sid = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+    top_sid = owner(
+        "POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}
+    ).get_json()["id"]
+    # Member creates one visible named topic so directory isn't empty.
+    pub_sid = member("POST", "/api/sessions", payload={"partner": "main", "project_id": pid}).get_json()["id"]
+    assert member("PATCH", f"/api/sessions/{pub_sid}", payload={"title": "Public topic"}).status_code == 200
+
+    member_ctx = AuthorizationContext(instance_role="member", subject="member", is_remote=True)
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
+    with get_cached_sqlite_engine().connect() as conn:
+        proj_rows_member = workbench_sessions_service.list_project_sessions_for_cli(
+            conn, scope_id=scope_id, authorization_context=member_ctx
+        )
+        assert not any(r["id"] == fg_sid for r in proj_rows_member)
+        proj_rows_owner = workbench_sessions_service.list_project_sessions_for_cli(
+            conn, scope_id=scope_id, authorization_context=owner_ctx
+        )
+        assert any(r["id"] == fg_sid for r in proj_rows_owner)
+
+        cli_page_member = workbench_sessions_service.list_sessions_for_cli(
+            conn, authorization_context=member_ctx
+        )
+        assert not any(r["id"] == fg_sid for r in cli_page_member.items)
+
+    # Partner topic directory for Member must NOT raise LookupError on Owner's private empty topic.
+    caller = SimpleNamespace(handle="main", authority=member_ctx)
+    args = SimpleNamespace(bot="main", archived=False, all=False)
+    listed = topic_directory._list(get_cached_sqlite_engine(), caller, args, None)
+    listed_addrs = [row.get("address") for row in listed["topics"]]
+    assert top_sid not in listed_addrs
+    assert pub_sid in listed_addrs
+
+
+def test_show_page_creation_blocks_other_principal_and_promotes_empty_topic(management_http, tmp_path):
+    """GPT #4: ShowPageStore.ensure_active rejects other principals' private empty sessions and promotes creator's."""
+    import pytest
+    from core.show_pages import ShowPageError, ShowPageStore
+
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    sid = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+
+    store = ShowPageStore(get_cached_sqlite_engine())
+    member_ctx = AuthorizationContext(instance_role="member", subject="member", is_remote=True)
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
+
+    with pytest.raises(ShowPageError) as exc_info:
+        store.ensure_active(sid, user_context=member_ctx)
+    assert exc_info.value.code == "session_not_found"
+
+    page, created = store.ensure_active(sid, user_context=owner_ctx)
+    assert created is True and page["session_id"] == sid
+    # Now non-empty: cannot be silently discarded and visible to others.
+    assert owner("DELETE", f"/api/sessions/{sid}/empty").get_json() == {"ok": True, "deleted": False}
+
+
+def test_deferred_mailbox_partner_delivery_and_agent_events_prevent_discard_or_reuse(management_http, tmp_path):
+    """GPT #5: agent_messages (--when later), message_deliveries.room_id, and agent_events block empty discard/reuse."""
+    from storage.models import agent_events, agent_messages, message_deliveries as md_table
+
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
+
+    # 1. Deferred mailbox row referencing a foreground empty session.
+    sid_mail = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            agent_messages.insert().values(
+                sender_session_id="ses_other",
+                receiver_session_id=sid_mail,
+                wished="later",
+                reply_wanted=0,
+                created_at="2026-12-27T00:00:00Z",
+            )
+        )
+        assert empty_topic.is_strictly_empty(conn, sid_mail) is False
+        assert empty_topic.discard_if_empty(conn, owner_ctx, sid_mail)[0] is False
+
+    # 2. Partner topic delivery keyed by room_id.
+    top_deliv = owner(
+        "POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}
+    ).get_json()["id"]
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            md_table.insert().values(
+                id="deliv_room_1",
+                session_id="ses_main",
+                room_id=top_deliv,
+                priority="user",
+                state="queued",
+                snapshot_sha256="0" * 64,
+                dispatch_sha256="0" * 64,
+                submitted_at="2026-12-27T00:00:00Z",
+                updated_at="2026-12-27T00:00:00Z",
+            )
+        )
+        assert empty_topic.is_strictly_empty(conn, top_deliv) is False
+        assert empty_topic.discard_if_empty(conn, owner_ctx, top_deliv)[0] is False
+
+    # 3. agent_events row referencing a foreground empty session.
+    sid_ev = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            agent_events.insert().values(
+                id="ev_1",
+                session_id=sid_ev,
+                platform="avibe",
+                event_type="assistant",
+                visibility="transcript",
+                content_json="{}",
+                metadata_json="{}",
+                created_at="2026-12-27T00:00:00Z",
+                updated_at="2026-12-27T00:00:00Z",
+            )
+        )
+        assert empty_topic.is_strictly_empty(conn, sid_ev) is False
+
+
+def test_empty_token_rotation_prevents_stale_discard_and_explicit_settings_stay_public(management_http, tmp_path):
+    """Claude #5 & GPT #6: reuse rotates opened_empty_token; explicit model/speed stays public and non-discardable."""
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    member = management_http("member")
+
+    first = owner("POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}).get_json()
+    sid = first["id"]
+    tok1 = first["metadata"]["opened_empty_token"]
+    assert isinstance(tok1, str) and tok1
+
+    # Pressing + again in the same place reuses sid and rotates its token.
+    second = owner("POST", "/api/sessions", payload={"partner": "main", "project_id": pid, "reuse_empty": True}).get_json()
+    assert second["id"] == sid
+    tok2 = second["metadata"]["opened_empty_token"]
+    assert isinstance(tok2, str) and tok2 != tok1
+
+    # Stale leave-discard carrying tok1 MUST NOT delete the reused topic.
+    stale = owner("DELETE", f"/api/sessions/{sid}/empty?token={tok1}")
+    assert stale.status_code == 200 and stale.get_json() == {"ok": True, "deleted": False}
+    assert owner("GET", f"/api/sessions/{sid}").status_code == 200
+
+    # Current tok2 deletes it cleanly.
+    fresh = owner("DELETE", f"/api/sessions/{sid}/empty?token={tok2}")
+    assert fresh.status_code == 200 and fresh.get_json() == {"ok": True, "deleted": True}
+
+    # Explicit settings (model / speed) do NOT get marked private empty or discarded.
+    explicit = owner(
+        "POST",
+        "/api/sessions",
+        payload={"project_id": pid, "reuse_empty": True, "model": "claude-opus-5-6"},
+    )
+    assert explicit.status_code == 201
+    esid = explicit.get_json()["id"]
+    assert empty_topic.opened_empty_by(explicit.get_json().get("metadata")) is None
+    assert member("GET", f"/api/sessions/{esid}").status_code == 200
+    assert owner("DELETE", f"/api/sessions/{esid}/empty").get_json() == {"ok": True, "deleted": False}
+
+
+def test_sse_broker_filters_only_user_key_before_queue_fanout():
+    """GPT #7: private SSE burst for one principal never fills or drops another subscriber's bounded queue."""
+    import asyncio
+    from vibe.sse_broker import SSEBroker
+
+    async def exercise():
+        b = SSEBroker()
+        alice_id, alice_q = b.subscribe(user_key="remote:alice")
+        bob_id, bob_q = b.subscribe(user_key="remote:bob")
+        try:
+            for i in range(250):
+                b.publish(
+                    "session.activity",
+                    {"session_id": f"top_{i}", "event": "created", "only_user_key": "remote:alice"},
+                )
+            await asyncio.sleep(0)
+            assert bob_q.qsize() == 0
+            assert b.dropped_count(bob_id) == 0
+            assert alice_q.qsize() > 0
+            ev_type, raw = alice_q.get_nowait()
+            assert ev_type == "session.activity"
+            assert "only_user_key" not in json.loads(raw)["data"]
+        finally:
+            b.unsubscribe(alice_id)
+            b.unsubscribe(bob_id)
+
+    asyncio.run(exercise())

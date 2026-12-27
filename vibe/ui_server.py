@@ -3565,6 +3565,17 @@ def enforce_project_role_capabilities():
                         or (request.method, suffix) == ("POST", "/mark-read")):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
+    if resource is not None and resource[0] == "session":
+        from sqlalchemy import select as _select
+        from storage import empty_topic as _empty_topic
+        from storage.models import agent_sessions as _agent_sessions
+
+        with _projects_engine().connect() as conn:
+            meta_json = conn.scalar(
+                _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
+            )
+        if meta_json is not None and not _empty_topic.visible_to_context(meta_json, context):
+            return jsonify({"ok": False, "error": "not_found", "code": "not_found"}), 404
     if context is None or manages(context):
         return None
 
@@ -12903,10 +12914,18 @@ def sessions_create():
 
     scope_id = None if root else _project_to_scope_id(project_id)
     metadata = dict(payload.get("metadata")) if isinstance(payload.get("metadata"), dict) else {}
-    metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+    empty_topic.strip_client_markers(metadata)
     auth_context = getattr(g, "authorization_context", None)
-    if opened_empty:
-        metadata[empty_topic.OPENED_EMPTY_BY_KEY] = empty_topic.creator_key(auth_context)
+    has_explicit_settings = bool(
+        (payload.get("title") or "").strip()
+        or payload.get("model") is not None
+        or payload.get("reasoning_effort") is not None
+        or payload.get("speed") is not None
+        or payload.get("agent_variant") is not None
+    )
+    allow_empty_lifecycle = opened_empty and not has_explicit_settings
+    if allow_empty_lifecycle:
+        empty_topic.stamp_opened_empty(metadata, auth_context)
     engine = _projects_engine()
     try:
         with engine.begin() as conn:
@@ -12947,7 +12966,7 @@ def sessions_create():
                         403 if isinstance(err, PermissionError) else 500,
                     )
             reused_id = None
-            if reuse_empty and not payload.get("title"):
+            if reuse_empty and allow_empty_lifecycle:
                 from sqlalchemy import select
                 from storage import project_access_service as _pas
                 from storage.models import scopes
@@ -12964,6 +12983,8 @@ def sessions_create():
                     auth_context,
                     scope_id=scope_id,
                     partner_agent_id=None,
+                    agent_id=agent_id,
+                    agent_name=agent_name,
                 )
             if reused_id is not None:
                 session = workbench_sessions_service.get_session(
@@ -13807,9 +13828,11 @@ async def _backend_switch_preflight(engine, session_id: str, requested_backend, 
     from core.services import sessions as workbench_sessions_service
     from vibe import internal_client
 
+    auth_context = getattr(g, "authorization_context", None)
+
     def read_watermark(conn):
         return (
-            workbench_sessions_service.get_session(conn, session_id),
+            workbench_sessions_service.get_session(conn, session_id, authorization_context=auth_context),
             workbench_sessions_service.latest_session_turn_id(conn, session_id),
         )
 
@@ -14101,6 +14124,7 @@ async def sessions_update(session_id: str):
             from storage import empty_topic
             from storage.models import agent_sessions
 
+            auth_context = getattr(g, "authorization_context", None)
             was_empty = (
                 empty_topic.opened_empty_by(
                     conn.scalar(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == session_id))
@@ -14108,7 +14132,7 @@ async def sessions_update(session_id: str):
                 is not None
             )
             previous_session = (
-                workbench_sessions_service.get_session(conn, session_id)
+                workbench_sessions_service.get_session(conn, session_id, authorization_context=auth_context)
                 if {"visibility", "scope_id"}.intersection(updatable)
                 else None
             )
@@ -14116,7 +14140,7 @@ async def sessions_update(session_id: str):
                 conn,
                 session_id,
                 runtime_idle_through_turn=runtime_idle_through_turn,
-                authorization_context=getattr(g, "authorization_context", None),
+                authorization_context=auth_context,
                 **updatable,
             )
             became_non_empty = was_empty and empty_topic.opened_empty_by(session.get("metadata")) is None
@@ -14423,16 +14447,21 @@ async def _partner_topic_archive(session_id: str):
 
 @app.route("/api/sessions/<session_id>/empty", methods=["DELETE"])
 async def sessions_discard_empty(session_id: str):
-    """Silently delete an untouched empty topic opened by the caller; any message or edit wins."""
+    """Silently delete an untouched empty topic opened by the caller; any message, reuse, or edit wins."""
     from storage import empty_topic
     from vibe.sse_broker import broker
 
     context = getattr(g, "authorization_context", None)
+    token = request.args.get("token")
+    if token is None:
+        body = request.get_json(silent=True)
+        if isinstance(body, dict) and isinstance(body.get("token"), str):
+            token = body["token"]
 
     def discard():
         engine = _projects_engine()
         with engine.begin() as conn:
-            return empty_topic.discard_if_empty(conn, context, session_id)
+            return empty_topic.discard_if_empty(conn, context, session_id, token=token)
 
     deleted, scope_id, owner_key = await asyncio.to_thread(discard)
     if deleted:
@@ -16869,11 +16898,19 @@ def _session_draft_payload(draft: dict | None) -> dict:
 @app.route("/api/sessions/<session_id>/draft", methods=["GET"])
 def sessions_draft_get(session_id: str):
     """The session's saved unsent compose text (restored on open / device switch)."""
-    from storage import message_deliveries
+    from sqlalchemy import select
+    from storage import empty_topic, message_deliveries
+    from storage.models import agent_sessions
 
+    auth_context = getattr(g, "authorization_context", None)
     engine = _projects_engine()
     with engine.connect() as conn:
-        draft = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
+        meta_json = conn.scalar(
+            select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == session_id)
+        )
+        if meta_json is not None and not empty_topic.visible_to_context(meta_json, auth_context):
+            return jsonify({"error": f"Session not found: {session_id}"}), 404
+        draft = message_deliveries.get_draft_state(conn, session_id, auth_context)
     return jsonify(_session_draft_payload(draft))
 
 
@@ -16904,7 +16941,9 @@ def sessions_draft_set(session_id: str):
                     conn, session_id, authorization_context=getattr(g, "authorization_context", None), bot_conversation=True,
                 )
             else:
-                session = workbench_sessions_service.get_session(conn, session_id)
+                session = workbench_sessions_service.get_session(
+                    conn, session_id, authorization_context=getattr(g, "authorization_context", None),
+                )
             # Archive is terminal: drop a late/debounced draft save (e.g. the
             # composer flushing as it unmounts right after archive) so it can't
             # recreate a draft on a session whose drafts were just reclaimed.
@@ -17516,7 +17555,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     async def generate():
         nonlocal live_queue, ping_pending
-        sub_id, queue = broker.subscribe()
+        sub_id, queue = broker.subscribe(user_key=_notification_user_key_for_context(authorization_context))
         live_queue = queue
         # Baselined here, before anything can suspend or reach the client. A
         # fresh subscription is owed everything from this instant on, so the

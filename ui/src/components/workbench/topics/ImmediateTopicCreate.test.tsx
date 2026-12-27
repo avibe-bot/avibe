@@ -1,36 +1,62 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { act, render, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import 'fake-indexeddb/auto';
+import React from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes, useLocation } from 'react-router-dom';
 
-import type { ApiContextType, WorkbenchSession } from '@/context/ApiContext';
+vi.hoisted(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn().mockReturnValue({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }),
+  });
+  if (typeof globalThis.EventSource === 'undefined') {
+    class StubEventSource extends EventTarget {
+      readyState = 1;
+      close() {}
+    }
+    (globalThis as unknown as { EventSource: typeof StubEventSource }).EventSource = StubEventSource;
+  }
+});
+
+import '@/i18n';
+import i18n from '@/i18n';
+import { ApiProvider, type ApiContextType, type WorkbenchSession } from '@/context/ApiContext';
 import { ApiContext } from '@/context/apiContextInstance';
+import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { ComposerBridgeContext, type ComposeTarget } from '@/context/ComposerBridgeContext';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { ToastProvider } from '@/context/ToastContext';
+import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
+import { WindowManagerProvider } from '@/context/WindowManagerProvider';
+import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
+import { ApiError } from '@/lib/apiClient/errors';
+import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import {
+  buildPendingUpdatePayload,
   composerKeyForSession,
   discardPendingTopic,
   isPendingTopicId,
   markPendingTopicAdopted,
+  peekAdoptedSession,
   readPendingTopic,
   resetPendingTopicsForTests,
   retryPendingTopicCreate,
   startPendingTopicCreate,
-  takeAdoptedInitialDraft,
   takeAdoptedSession,
+  updatePendingTopicDraft,
+  updatePendingTopicMeta,
+  updatePendingTopicStagedFiles,
 } from '@/lib/pendingTopicCreate';
+import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
+import { ChatPage } from '../ChatPage';
+import { DeferredMentionEditor } from '../deferredMentionEditor';
 import { RedirectNewTopic } from './RedirectNewTopic';
-
-const mocks = vi.hoisted(() => ({
-  topicListEnabled: true,
-  canChat: true,
-}));
-
-vi.mock('@/lib/topicList/useTopicListEnabled', () => ({
-  useTopicListEnabled: () => mocks.topicListEnabled,
-}));
-
-vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_chat: mocks.canChat } }),
-}));
 
 function Where() {
   const { pathname, search } = useLocation();
@@ -48,21 +74,46 @@ const makeSession = (id: string, overrides: Partial<WorkbenchSession> = {}): Wor
     status: 'active',
     pinned: false,
     agent_status: 'idle',
-    metadata: { opened_empty_by: 'local' },
+    metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_initial' },
     created_at: '2026-12-27T00:00:00Z',
     updated_at: '2026-12-27T00:00:00Z',
     last_active_at: '2026-12-27T00:00:00Z',
     ...overrides,
   }) as WorkbenchSession;
 
+const FULL_CAPABILITIES = {
+  can_read_instance: true,
+  can_chat: true,
+  can_manage_instance: true,
+  can_use_show_pages: true,
+  can_use_vault_secrets: false,
+  can_use_system: true,
+  can_manage_access: true,
+  can_change_owner_machine_settings: true,
+  can_manage_instance_binding: true,
+};
+
+const EMPTY_BOTS: BotsState = {
+  bots: [],
+  loaded: true,
+  canManage: true,
+  mainBotUnavailable: false,
+  displayName: (bot) => bot.display_name || bot.handle,
+  botForHandle: () => undefined,
+  botForSession: () => undefined,
+  refresh: async () => undefined,
+};
+
 describe('pendingTopicCreate + RedirectNewTopic', () => {
   beforeEach(() => {
     resetPendingTopicsForTests();
-    mocks.topicListEnabled = true;
-    mocks.canChat = true;
   });
 
-  it('keeps a stable Composer key across pending -> real session adoption and hands off session + draft', async () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('keeps a stable Composer key across pending -> real session adoption and hands off session non-destructively', async () => {
     let resolveCreate!: (s: WorkbenchSession) => void;
     const createSession = vi.fn(
       () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
@@ -78,22 +129,26 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     });
     expect(isPendingTopicId(entry.id)).toBe(true);
     expect(composerKeyForSession(entry.id)).toBe(entry.id);
-    expect(createSession).toHaveBeenCalledWith({ partner: 'main', project_id: 'proj_1', reuse_empty: true });
+    expect(entry.draftText).toBe('"quoted" ');
+    expect(createSession).toHaveBeenCalledWith(
+      { partner: 'main', project_id: 'proj_1', reuse_empty: true },
+      { handleError: false },
+    );
 
     const created = makeSession('top_adopted_1', { project_id: 'proj_1' });
     resolveCreate(created);
     await entry.promise;
 
     expect(composerKeyForSession('top_adopted_1')).toBe(entry.id);
+    expect(peekAdoptedSession('top_adopted_1')?.id).toBe('top_adopted_1');
     expect(takeAdoptedSession('top_adopted_1')?.id).toBe('top_adopted_1');
-    expect(takeAdoptedSession('top_adopted_1')).toBeNull();
-    expect(takeAdoptedInitialDraft('top_adopted_1')).toBe('"quoted" ');
+    expect(peekAdoptedSession('top_adopted_1')).toBeNull();
     markPendingTopicAdopted(entry.id);
     discardPendingTopic(entry.id, api);
     expect(discardEmptySession).not.toHaveBeenCalled();
   });
 
-  it('silently discards a pending empty topic if the user leaves before creation resolves', async () => {
+  it('silently discards an untouched pending empty topic with its token if left before creation resolves', async () => {
     let resolveCreate!: (s: WorkbenchSession) => void;
     const createSession = vi.fn(
       () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
@@ -103,25 +158,74 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
 
     const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
     discardPendingTopic(entry.id, api);
-    resolveCreate(makeSession('ses_abandoned'));
+    resolveCreate(makeSession('ses_abandoned', { metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_ab' } }));
     await entry.promise;
 
-    expect(discardEmptySession).toHaveBeenCalledWith('ses_abandoned', { keepalive: true });
+    expect(discardEmptySession).toHaveBeenCalledWith('ses_abandoned', { keepalive: true, token: 'tok_ab' });
     expect(readPendingTopic(entry.id)).toBeNull();
   });
 
-  it('records failure copy and retries cleanly on send', async () => {
+  it('preserves typed words and title edits if the user leaves before POST resolves instead of discarding', async () => {
+    let resolveCreate!: (s: WorkbenchSession) => void;
+    const createSession = vi.fn(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const cacheSessionDraft = vi.fn();
+    const setSessionDraft = vi.fn(async () => ({ ok: true, draft: { text: '', updated_at: null } }));
+    const updateSession = vi.fn(async () => makeSession('ses_kept'));
+    const api = { createSession, discardEmptySession, cacheSessionDraft, setSessionDraft, updateSession };
+
+    const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
+    updatePendingTopicDraft(entry.id, 'words written before POST landed');
+    updatePendingTopicMeta(entry.id, { title: 'Early title' });
+    expect(buildPendingUpdatePayload(entry)).toEqual({ title: 'Early title' });
+
+    discardPendingTopic(entry.id, api);
+    resolveCreate(makeSession('ses_kept'));
+    await entry.promise;
+
+    expect(discardEmptySession).not.toHaveBeenCalled();
+    expect(cacheSessionDraft).toHaveBeenCalledWith('ses_kept', 'words written before POST landed');
+    expect(setSessionDraft).toHaveBeenCalledWith('ses_kept', 'words written before POST landed');
+    expect(updateSession).toHaveBeenCalledWith('ses_kept', { title: 'Early title' });
+  });
+
+  it('does not discard a pending topic while files are staged', async () => {
+    let resolveCreate!: (s: WorkbenchSession) => void;
+    const createSession = vi.fn(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
+    updatePendingTopicStagedFiles(entry.id, true);
+    discardPendingTopic(entry.id, api);
+    resolveCreate(makeSession('ses_with_file'));
+    await entry.promise;
+
+    expect(discardEmptySession).not.toHaveBeenCalled();
+  });
+
+  it('maps bot_unavailable / unknown_bot to localized partnerGone copy and retries cleanly on send', async () => {
     const createSession = vi
       .fn<ApiContextType['createSession']>()
-      .mockRejectedValueOnce(new Error('Network down'))
+      .mockRejectedValueOnce(new ApiError('bot_unavailable', 409, 'bot_unavailable'))
       .mockResolvedValueOnce(makeSession('ses_retried', { visibility: 'foreground', partner: undefined }));
     const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
     const api = { createSession, discardEmptySession };
 
-    const entry = startPendingTopicCreate({ api, partner: null, projectId: null, fallbackError: 'Create failed' });
+    const entry = startPendingTopicCreate({
+      api,
+      partner: 'gone_bot',
+      projectId: null,
+      fallbackError: 'Create failed',
+      partnerGoneError: 'This Bot is no longer here. Go back and choose again.',
+    });
     await entry.promise;
     expect(readPendingTopic(entry.id)?.status).toBe('failed');
-    expect(readPendingTopic(entry.id)?.error).toBe('Network down');
+    expect(readPendingTopic(entry.id)?.error).toBe('This Bot is no longer here. Go back and choose again.');
 
     const retried = await retryPendingTopicCreate(entry.id, api, 'Create failed');
     expect(retried?.id).toBe('ses_retried');
@@ -133,8 +237,26 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
     const api = { createSession, discardEmptySession } as unknown as ApiContextType;
 
+    const wrap = (topicList: boolean, node: React.ReactNode) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'local',
+          instanceRole: 'owner',
+          capabilities: FULL_CAPABILITIES,
+          readerPrincipal: 'local',
+          topicList,
+          reviseLatest: false,
+          letters: false,
+        }}
+      >
+        <ApiContext.Provider value={api}>{node}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
     const { getByTestId, unmount } = render(
-      <ApiContext.Provider value={api}>
+      wrap(
+        true,
         <MemoryRouter initialEntries={['/topics/new?with=product&project=proj_2']}>
           <Where />
           <Routes>
@@ -142,27 +264,368 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
             <Route path="/chat/:sessionId" element={null} />
             <Route path="/" element={null} />
           </Routes>
-        </MemoryRouter>
-      </ApiContext.Provider>,
+        </MemoryRouter>,
+      ),
     );
 
     await waitFor(() => expect(getByTestId('where').textContent).toMatch(/^\/chat\/__new_/));
-    expect(createSession).toHaveBeenCalledWith({ partner: 'product', project_id: 'proj_2', reuse_empty: true });
+    expect(createSession).toHaveBeenCalledWith(
+      { partner: 'product', project_id: 'proj_2', reuse_empty: true },
+      { handleError: false },
+    );
     unmount();
 
-    mocks.topicListEnabled = false;
     const second = render(
-      <ApiContext.Provider value={api}>
+      wrap(
+        false,
         <MemoryRouter initialEntries={['/topics/new']}>
           <Where />
           <Routes>
             <Route path="/topics/new" element={<RedirectNewTopic />} />
             <Route path="/" element={null} />
           </Routes>
-        </MemoryRouter>
-      </ApiContext.Provider>,
+        </MemoryRouter>,
+      ),
     );
-    await act(async () => undefined);
-    expect(second.getByTestId('where').textContent).toBe('/');
+    await waitFor(() => expect(second.getByTestId('where').textContent).toBe('/'));
+  });
+});
+
+describe('Real ChatPage + Real Composer adoption, staged files, send failure restore, and token-safe leave', () => {
+  const realFetch = globalThis.fetch;
+
+  beforeEach(async () => {
+    vi.useRealTimers();
+    for (const name of ['ResizeObserver', 'IntersectionObserver']) {
+      vi.stubGlobal(name, class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+    }
+    if (!('isContentEditable' in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.closest('[contenteditable="true"]') !== null;
+        },
+      });
+    }
+    Range.prototype.getBoundingClientRect = () => new DOMRect();
+    Range.prototype.getClientRects = () =>
+      ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
+    await DeferredMentionEditor.preload();
+    tellTopicListSwitch(true);
+    setLocalSnapshotPrincipal('local');
+    resetPendingTopicsForTests();
+    document.cookie = 'vibe_csrf_token=test-csrf';
+    await i18n.changeLanguage('en');
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    tellTopicListSwitch(false);
+    resetPendingTopicsForTests();
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  function mountRealChat(initialPath = '/topics/new') {
+    const wrap = (node: React.ReactNode) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'local',
+          instanceRole: 'owner',
+          capabilities: FULL_CAPABILITIES,
+          readerPrincipal: 'local',
+          topicList: true,
+          reviseLatest: false,
+          letters: false,
+        }}
+      >
+        <UnsavedChangesProvider>{node}</UnsavedChangesProvider>
+      </InstanceAuthorizationContext.Provider>
+    );
+    const router = createMemoryRouter(
+      [
+        { path: '/projects', element: <div>Projects</div> },
+        { path: '/topics/new', element: wrap(<RedirectNewTopic />) },
+        { path: '/chat/:sessionId', element: wrap(<ChatPage />) },
+      ],
+      { initialEntries: ['/projects', initialPath], initialIndex: 1 },
+    );
+    const emptyInbox = {
+      unreadBySession: {},
+      totalUnread: 0,
+      inboxSessions: [],
+      markSessionReadLocal: vi.fn(),
+      seedSessionUnread: vi.fn(),
+    } as unknown as InboxState;
+    let latestCompose: ComposeTarget | null = null;
+    const bridge = {
+      target: null,
+      setTarget: vi.fn(),
+      compose: null,
+      setCompose: (next: ComposeTarget | null) => {
+        latestCompose = next;
+      },
+    };
+    const rendered = render(
+      <ToastProvider>
+        <ApiProvider>
+          <WindowManagerProvider>
+            <WorkbenchProjectsProvider>
+              <WorkbenchInboxContext.Provider value={emptyInbox}>
+                <BotsContext.Provider value={EMPTY_BOTS}>
+                  <ComposerBridgeContext.Provider value={bridge}>
+                    <RouterProvider router={router} />
+                  </ComposerBridgeContext.Provider>
+                </BotsContext.Provider>
+              </WorkbenchInboxContext.Provider>
+            </WorkbenchProjectsProvider>
+          </WindowManagerProvider>
+        </ApiProvider>
+      </ToastProvider>,
+    );
+    return { router, rendered, getCompose: () => latestCompose };
+  }
+
+  it('keeps the exact same Composer textbox DOM node and staged file across pending -> real adoption and uploads on Send', async () => {
+    let resolveCreate!: (res: Response) => void;
+    const uploadedTo: string[] = [];
+    const sentMessages: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const createdRow = makeSession('ses_adopted_dom', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_dom_1' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_adopted_dom/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_adopted_dom/attachments') && method === 'POST') {
+        uploadedTo.push(url);
+        return new Response(
+          JSON.stringify({
+            token: 'att_tok_1',
+            url: '/api/media/att_tok_1',
+            kind: 'file',
+            mime: 'text/plain',
+            size: 7,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_adopted_dom/messages') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentMessages.push({ url, body });
+        return new Response(
+          JSON.stringify({ ok: true, id: 'msg_1', session_id: 'ses_adopted_dom', text: body.text }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const pendingBox = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+    expect(router.state.location.pathname).toMatch(/^\/chat\/__new_/);
+
+    // Type words and stage a file BEFORE POST /api/sessions resolves.
+    act(() => {
+      expect(getCompose()!.appendLine('keep this node alive')).toBe(true);
+    });
+    await waitFor(() => expect(pendingBox.textContent ?? '').toContain('keep this node alive'));
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['payload'], 'spec.txt', { type: 'text/plain' })] },
+    });
+    await screen.findByText('spec.txt');
+
+    // Now resolve POST /api/sessions -> ChatPage adopts /chat/ses_adopted_dom.
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_adopted_dom'));
+
+    // Exact same DOM node (Composer NEVER unmounted!), words and staged file both intact!
+    const adoptedBox = screen.getByRole('textbox');
+    expect(adoptedBox).toBe(pendingBox);
+    expect(adoptedBox.textContent ?? '').toContain('keep this node alive');
+    expect(screen.getByText('spec.txt')).toBeTruthy();
+
+    // Clicking Send uploads the staged file to ses_adopted_dom and submits the message with its token.
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(uploadedTo.length).toBe(1));
+    await waitFor(() => expect(sentMessages.length).toBe(1));
+    expect(sentMessages[0].body.text).toBe('keep this node alive');
+  });
+
+  it('restores words and attachments when a message submitted while pending fails on POST /messages', async () => {
+    let resolveCreate!: (res: Response) => void;
+    const createdRow = makeSession('ses_send_fail', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_sf_1' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_send_fail/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_send_fail/attachments') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            token: 'att_fail_1',
+            url: '/api/media/att_fail_1',
+            kind: 'file',
+            mime: 'text/plain',
+            size: 4,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_send_fail/messages') && method === 'POST') {
+        return new Response(JSON.stringify({ error: 'backend_down' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+
+    act(() => {
+      expect(getCompose()!.appendLine('must survive failed send')).toBe(true);
+    });
+    await waitFor(() => expect(box.textContent ?? '').toContain('must survive failed send'));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['data'], 'keep.txt', { type: 'text/plain' })] },
+    });
+    await screen.findByText('keep.txt');
+
+    // Submit while POST /api/sessions is still in flight, then resolve create.
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_send_fail'));
+    // Because POST /messages returned 500, Composer restores BOTH words and the attachment chip!
+    await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain('must survive failed send'));
+    expect(screen.getByText('keep.txt')).toBeTruthy();
+  });
+
+  it('passes opened_empty_token when leaving an untouched empty topic so a concurrent reuse cannot be deleted', async () => {
+    const discardUrls: string[] = [];
+    const createdRow = makeSession('ses_tok_leave', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_keep_safe' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Response(JSON.stringify(createdRow), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/ses_tok_leave/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_tok_leave/empty') && method === 'DELETE') {
+        discardUrls.push(url);
+        return new Response(JSON.stringify({ ok: true, deleted: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router } = mountRealChat();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_tok_leave'));
+    await screen.findByRole('textbox');
+
+    // Leave untouched to /projects -> DELETE /empty carries ?token=tok_keep_safe.
+    await act(async () => {
+      await router.navigate('/projects');
+    });
+    await waitFor(() => expect(discardUrls.length).toBe(1));
+    expect(discardUrls[0]).toContain('token=tok_keep_safe');
   });
 });

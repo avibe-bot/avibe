@@ -4,40 +4,65 @@
  * When a user picks a partner or temporary Agent from `+`, we navigate straight to
  * `ChatPage` at `/chat/__new_<n>` at 0 ms while `POST /api/sessions` runs in flight.
  * Once the server returns the real session id, `ChatPage` replaces the URL with
- * `/chat/<id>` while keeping the exact same Composer mount key (`adoptedComposerKey`)
- * so zero typed characters, IME compositions, attachments, voice holds, or carried
- * phone keyboards are lost.
+ * `/chat/<id>` while reading the adopted session synchronously during render and
+ * keeping the exact same Composer mount key (`composerKeyForSession`) so `<Compose>`
+ * never unmounts and zero typed characters, IME compositions, staged files, voice
+ * recordings, or carried phone keyboards are lost.
  *
- * If creation fails, typed text stays in `ChatPage`'s Composer and the user can retry.
- * If the user leaves untouched while creation is still in flight, the resolved empty
- * topic is silently discarded via `DELETE /api/sessions/<id>/empty`.
+ * Live unsent state (draftText, hasStagedFiles, room title/pinned edits, temporary
+ * Agent route overrides, sending lock) is tracked on the entry itself so passive
+ * unmount cleanup never drops user work when `composerRef.current` is already null.
  */
-import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate } from '@/context/ApiContext';
+import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, WorkbenchSessionUpdate } from '@/context/ApiContext';
+import { ApiError } from '@/lib/apiClient/errors';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
 
 export const PENDING_TOPIC_PREFIX = '__new_';
 
 export type PendingTopicStatus = 'creating' | 'resolved' | 'failed';
 
+export type PendingRoomMeta = {
+  title?: string | null;
+  pinned?: boolean;
+};
+
 export interface PendingTopicEntry {
   id: string;
   partner: string | null;
   projectId: string | null;
   initialDraft: string | null;
+  /** Live unsent composer text while on `/chat/__new_<n>`. */
+  draftText: string;
+  /** Whether the composer currently holds any staged attachment. */
+  hasStagedFiles: boolean;
+  /** Room-owned edits made before creation resolved (never forwarded to partner main session). */
+  pendingMeta: PendingRoomMeta | null;
+  /** Temporary-Agent route edits made before creation resolved. */
+  pendingRoute: Partial<WorkbenchSession> | null;
+  /** True while `handleComposerSend` is retrying/uploading/sending on this pending id. */
+  sending: boolean;
   status: PendingTopicStatus;
   session: WorkbenchSession | null;
   error: string | null;
+  partnerGoneError: string | null;
   discarded: boolean;
   adopted: boolean;
   promise: Promise<WorkbenchSession | null>;
 }
 
+type PendingCreateApi = Pick<
+  ApiContextType,
+  'createSession' | 'discardEmptySession'
+> &
+  Partial<Pick<ApiContextType, 'cacheSessionDraft' | 'setSessionDraft' | 'updateSession'>>;
+
 interface StartOptions {
-  api: Pick<ApiContextType, 'createSession' | 'discardEmptySession'>;
+  api: PendingCreateApi;
   partner: string | null;
   projectId: string | null;
   initialDraft?: string | null;
   fallbackError?: string;
+  partnerGoneError?: string | null;
 }
 
 let seq = 0;
@@ -45,7 +70,6 @@ let version = 0;
 const entries = new Map<string, PendingTopicEntry>();
 const adoptedKeyBySessionId = new Map<string, string>();
 const adoptedSessionBySessionId = new Map<string, WorkbenchSession>();
-const initialDraftBySessionId = new Map<string, string>();
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -77,16 +101,89 @@ export function composerKeyForSession(sessionId: string | undefined | null): str
   return adoptedKeyBySessionId.get(sessionId) ?? sessionId;
 }
 
-export function takeAdoptedInitialDraft(sessionId: string): string | null {
-  const draft = initialDraftBySessionId.get(sessionId) ?? null;
-  if (draft !== null) initialDraftBySessionId.delete(sessionId);
-  return draft;
+/** Non-destructive read during render so `/chat/<realId>` paints `ready` on frame 0 without unmounting `<Compose>`. */
+export function peekAdoptedSession(sessionId: string | undefined | null): WorkbenchSession | null {
+  if (!sessionId) return null;
+  return adoptedSessionBySessionId.get(sessionId) ?? null;
+}
+
+export function clearAdoptedSession(sessionId: string): void {
+  adoptedSessionBySessionId.delete(sessionId);
 }
 
 export function takeAdoptedSession(sessionId: string): WorkbenchSession | null {
   const session = adoptedSessionBySessionId.get(sessionId) ?? null;
   if (session !== null) adoptedSessionBySessionId.delete(sessionId);
   return session;
+}
+
+export function openedEmptyTokenOf(session: WorkbenchSession | null | undefined): string | undefined {
+  const meta = session?.metadata as Record<string, unknown> | undefined;
+  return typeof meta?.opened_empty_token === 'string' && meta.opened_empty_token.length > 0
+    ? meta.opened_empty_token
+    : undefined;
+}
+
+export function hasPendingUserState(entry: PendingTopicEntry | null | undefined): boolean {
+  if (!entry) return false;
+  if (entry.sending) return true;
+  if (entry.draftText.trim().length > 0) return true;
+  if (entry.hasStagedFiles) return true;
+  if (entry.pendingMeta && Object.keys(entry.pendingMeta).length > 0) return true;
+  if (entry.pendingRoute && Object.keys(entry.pendingRoute).length > 0) return true;
+  return false;
+}
+
+export function updatePendingTopicDraft(pendingId: string, text: string): void {
+  const entry = entries.get(pendingId);
+  if (!entry) return;
+  entry.draftText = text;
+}
+
+export function updatePendingTopicStagedFiles(pendingId: string, hasFiles: boolean): void {
+  const entry = entries.get(pendingId);
+  if (!entry) return;
+  entry.hasStagedFiles = hasFiles;
+}
+
+export function updatePendingTopicMeta(pendingId: string, changes: PendingRoomMeta): void {
+  const entry = entries.get(pendingId);
+  if (!entry) return;
+  entry.pendingMeta = { ...(entry.pendingMeta ?? {}), ...changes };
+  notify();
+}
+
+export function updatePendingTopicRoute(pendingId: string, changes: Partial<WorkbenchSession>): void {
+  const entry = entries.get(pendingId);
+  if (!entry) return;
+  entry.pendingRoute = { ...(entry.pendingRoute ?? {}), ...changes };
+  notify();
+}
+
+export function setPendingTopicSending(pendingId: string, sending: boolean): void {
+  const entry = entries.get(pendingId);
+  if (!entry) return;
+  entry.sending = sending;
+  notify();
+}
+
+export function buildPendingUpdatePayload(entry: PendingTopicEntry): Partial<WorkbenchSessionUpdate> {
+  const out: Partial<WorkbenchSessionUpdate> = {};
+  if (entry.pendingMeta) {
+    if (entry.pendingMeta.title !== undefined) out.title = entry.pendingMeta.title;
+    if (entry.pendingMeta.pinned !== undefined) out.pinned = entry.pendingMeta.pinned;
+  }
+  if (entry.pendingRoute && entry.partner === null) {
+    const r = entry.pendingRoute;
+    if (r.agent_id !== undefined) out.agent_id = r.agent_id;
+    if (r.agent_name !== undefined) out.agent_name = r.agent_name;
+    if (r.agent_backend !== undefined) out.agent_backend = r.agent_backend ?? undefined;
+    if (r.agent_variant !== undefined) out.agent_variant = r.agent_variant ?? undefined;
+    if (r.model !== undefined) out.model = r.model;
+    if (r.reasoning_effort !== undefined) out.reasoning_effort = r.reasoning_effort;
+    if (r.speed !== undefined) out.speed = r.speed;
+  }
+  return out;
 }
 
 function buildPayload(partner: string | null, projectId: string | null): WorkbenchSessionCreate {
@@ -96,17 +193,44 @@ function buildPayload(partner: string | null, projectId: string | null): Workben
   return { project_id: projectId, reuse_empty: true };
 }
 
+function formatCreateError(err: unknown, fallbackError: string, partnerGoneError: string | null): string {
+  const rejection = parseServerLocalizedRejection(err);
+  const code = rejection?.code ?? (err instanceof ApiError ? err.code : null);
+  if ((code === 'bot_unavailable' || code === 'unknown_bot') && partnerGoneError) {
+    return partnerGoneError;
+  }
+  const serverMessage = serverLocalizedRejectionMessage(rejection);
+  if (serverMessage) return serverMessage;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  return fallbackError;
+}
+
+function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSession, api: PendingCreateApi): void {
+  if (entry.draftText.trim().length > 0) {
+    api.cacheSessionDraft?.(session.id, entry.draftText);
+    void api.setSessionDraft?.(session.id, entry.draftText)?.catch(() => undefined);
+  }
+  const patch = buildPendingUpdatePayload(entry);
+  if (Object.keys(patch).length > 0) {
+    void api.updateSession?.(session.id, patch)?.catch(() => undefined);
+  }
+}
+
 function runCreate(
   entry: PendingTopicEntry,
-  api: Pick<ApiContextType, 'createSession' | 'discardEmptySession'>,
+  api: PendingCreateApi,
   fallbackError: string,
 ): Promise<WorkbenchSession | null> {
   const payload = buildPayload(entry.partner, entry.projectId);
   const promise = api
-    .createSession(payload)
+    .createSession(payload, { handleError: false })
     .then((session) => {
       if (entry.discarded) {
-        void api.discardEmptySession(session.id, { keepalive: true });
+        if (hasPendingUserState(entry)) {
+          persistAbandonedEdits(entry, session, api);
+        } else {
+          void api.discardEmptySession(session.id, { keepalive: true, token: openedEmptyTokenOf(session) });
+        }
         entries.delete(entry.id);
         notify();
         return null;
@@ -116,9 +240,6 @@ function runCreate(
       entry.error = null;
       adoptedKeyBySessionId.set(session.id, entry.id);
       adoptedSessionBySessionId.set(session.id, session);
-      if (entry.initialDraft) {
-        initialDraftBySessionId.set(session.id, entry.initialDraft);
-      }
       notify();
       return session;
     })
@@ -128,12 +249,8 @@ function runCreate(
         notify();
         return null;
       }
-      const serverMessage = serverLocalizedRejectionMessage(parseServerLocalizedRejection(err));
-      const message =
-        serverMessage
-        ?? (err instanceof Error && err.message.trim() ? err.message : fallbackError);
       entry.status = 'failed';
-      entry.error = message;
+      entry.error = formatCreateError(err, fallbackError, entry.partnerGoneError);
       notify();
       return null;
     });
@@ -147,16 +264,24 @@ export function startPendingTopicCreate({
   projectId,
   initialDraft = null,
   fallbackError = 'Failed to start chat',
+  partnerGoneError = null,
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
+  const seededDraft = initialDraft && initialDraft.length > 0 ? initialDraft : null;
   const entry: PendingTopicEntry = {
     id,
     partner,
     projectId,
-    initialDraft: initialDraft && initialDraft.length > 0 ? initialDraft : null,
+    initialDraft: seededDraft,
+    draftText: seededDraft ?? '',
+    hasStagedFiles: false,
+    pendingMeta: null,
+    pendingRoute: null,
+    sending: false,
     status: 'creating',
     session: null,
     error: null,
+    partnerGoneError,
     discarded: false,
     adopted: false,
     promise: Promise.resolve(null),
@@ -169,7 +294,7 @@ export function startPendingTopicCreate({
 
 export function retryPendingTopicCreate(
   pendingId: string,
-  api: Pick<ApiContextType, 'createSession' | 'discardEmptySession'>,
+  api: PendingCreateApi,
   fallbackError = 'Failed to start chat',
 ): Promise<WorkbenchSession | null> {
   const entry = entries.get(pendingId);
@@ -190,18 +315,35 @@ export function markPendingTopicAdopted(pendingId: string): void {
 
 export function discardPendingTopic(
   pendingId: string,
-  api: Pick<ApiContextType, 'discardEmptySession'>,
+  api: PendingCreateApi,
   expectedEntry?: PendingTopicEntry | null,
 ): void {
   const entry = entries.get(pendingId);
-  if (!entry || entry.adopted) return;
+  if (!entry || entry.adopted || entry.sending) return;
   if (expectedEntry && entry !== expectedEntry) return;
   entry.discarded = true;
+  if (hasPendingUserState(entry)) {
+    if (entry.status === 'resolved' && entry.session) {
+      persistAbandonedEdits(entry, entry.session, api);
+      adoptedKeyBySessionId.delete(entry.session.id);
+      adoptedSessionBySessionId.delete(entry.session.id);
+      entries.delete(pendingId);
+    }
+    // If still creating, runCreate().then() will persistAbandonedEdits instead of discarding.
+    // If failed, drop the pending entry cleanly (no server row exists).
+    else if (entry.status === 'failed') {
+      entries.delete(pendingId);
+    }
+    notify();
+    return;
+  }
   if (entry.status === 'resolved' && entry.session) {
     adoptedKeyBySessionId.delete(entry.session.id);
     adoptedSessionBySessionId.delete(entry.session.id);
-    initialDraftBySessionId.delete(entry.session.id);
-    void api.discardEmptySession(entry.session.id, { keepalive: true });
+    void api.discardEmptySession(entry.session.id, {
+      keepalive: true,
+      token: openedEmptyTokenOf(entry.session),
+    });
     entries.delete(pendingId);
   } else if (entry.status === 'failed') {
     entries.delete(pendingId);
@@ -213,6 +355,5 @@ export function resetPendingTopicsForTests(): void {
   entries.clear();
   adoptedKeyBySessionId.clear();
   adoptedSessionBySessionId.clear();
-  initialDraftBySessionId.clear();
   notify();
 }

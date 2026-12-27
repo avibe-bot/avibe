@@ -491,10 +491,13 @@ def list_project_sessions_for_cli(
     project_id = project_access_service.project_id_from_scope_id(scope_id)
     if project_id is None or not project_access_service.can_read_project(conn, context, project_id):
         return []
+    from storage import empty_topic
+
     query = select(agent_sessions).where(
         agent_sessions.c.scope_id == scope_id,
         agent_sessions.c.visibility != "topic",
         _not_bot_session(conn),
+        empty_topic.sql_visible_to(context),
     )
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
@@ -763,9 +766,12 @@ def list_sessions_page(
         if mine_session_id
         else agent_sessions.c.visibility == "foreground"
     )
+    from storage import empty_topic
+
     query = select(agent_sessions).where(
         agent_sessions.c.status == "active",
         visibility_filter,
+        empty_topic.sql_visible_to(context),
     )
     # Keep the CLI's existing owner roster: the Web conversation grant is not
     # authority to discover Bots through ordinary Sessions browsing.
@@ -840,7 +846,8 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     now = _utc_now_iso()
     metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
                 **({"title_source": title_source} if title_source else {}),
-                **({empty_topic.OPENED_EMPTY_BY_KEY: opened_empty_by} if opened_empty_by else {})}
+                **({empty_topic.OPENED_EMPTY_BY_KEY: opened_empty_by,
+                    empty_topic.OPENED_EMPTY_TOKEN_KEY: empty_topic.new_empty_token()} if opened_empty_by else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",
@@ -1649,6 +1656,10 @@ def update_session(
     ).first()
     if existing is None:
         raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, authorization):
+        raise LookupError(f"Session not found: {session_id}")
     # THIS READ IS A FAST PATH, NOT THE GUARD. It reserves nothing — pysqlite
     # opens no transaction for a bare SELECT, so SQLite only takes the write lock
     # at the UPDATE below — meaning an archive can commit after it and before the
@@ -1896,9 +1907,10 @@ def update_session(
         if not isinstance(pinned, bool):
             raise ValueError("pinned must be a boolean")
         values["pinned"] = int(pinned)
-    from storage import empty_topic
-
-    if existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None) is not None:
+    if (
+        existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None) is not None
+        or existing_metadata.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None) is not None
+    ):
         values["metadata_json"] = _dumps_metadata(existing_metadata)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None

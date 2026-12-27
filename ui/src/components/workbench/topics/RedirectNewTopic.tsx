@@ -33,6 +33,7 @@ export const RedirectNewTopic: React.FC = () => {
       partner,
       projectId,
       fallbackError: t('newSession.createFailed'),
+      partnerGoneError: t('topics.new.partnerGone'),
     });
     navigate(`/chat/${encodeURIComponent(entry.id)}`, { replace: true });
   }, [allowed, api, navigate, partner, projectId, t]);

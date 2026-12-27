@@ -107,6 +107,7 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
             partner,
             projectId: project?.id ?? null,
             fallbackError: t('newSession.createFailed'),
+            partnerGoneError: t('topics.new.partnerGone'),
           }).id)}`
         : newTopicPath({ partner, projectId: project?.id ?? null });
       authorization.runNavigation(() => navigate(target));

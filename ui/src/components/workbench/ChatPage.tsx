@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, UploadCloud } from 'lucide-react';
 import clsx from 'clsx';
-import { useApi, type WorkbenchSessionUpdate } from '../../context/ApiContext';
+import { useApi } from '../../context/ApiContext';
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
@@ -87,17 +87,25 @@ import { usePartnerRoute } from './bots/usePartnerRoute';
 import { takeCarriedKeyboard } from '../../lib/softKeyboard';
 import { uploadWorkbenchAttachment } from '../../lib/workbenchUpload';
 import {
+  buildPendingUpdatePayload,
+  clearAdoptedSession,
   composerKeyForSession,
   discardPendingTopic,
+  hasPendingUserState,
   isPendingTopicId,
   markPendingTopicAdopted,
+  openedEmptyTokenOf,
+  peekAdoptedSession,
   pendingTopicVersion,
   readPendingTopic,
   retryPendingTopicCreate,
+  setPendingTopicSending,
   startPendingTopicCreate,
   subscribePendingTopic,
-  takeAdoptedInitialDraft,
-  takeAdoptedSession,
+  updatePendingTopicDraft,
+  updatePendingTopicMeta,
+  updatePendingTopicRoute,
+  updatePendingTopicStagedFiles,
 } from '../../lib/pendingTopicCreate';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
@@ -395,8 +403,9 @@ export const ChatPage: React.FC = () => {
   const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
   const pendingPartner = pendingTopic?.partner ? botForHandle(pendingTopic.partner) ?? null : null;
   const pendingPartnerRoute = usePartnerRoute(isPendingCreate && pendingPartner ? pendingPartner.session_id : null);
+  const adoptedOnRender = sessionId && !isPendingCreate ? peekAdoptedSession(sessionId) : null;
   const [sessionCanChat, setSessionCanChat] = useState(false);
-  const canChat = capabilities.can_chat && (isPendingCreate || sessionCanChat);
+  const canChat = capabilities.can_chat && (isPendingCreate || adoptedOnRender !== null || sessionCanChat);
   const canUseShowPages = capabilities.can_use_show_pages;
   const canCreateShowPage = canUseShowPages && canChat;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
@@ -445,7 +454,6 @@ export const ChatPage: React.FC = () => {
   // scope — see ``useChatSessionRow``.
   const { session: loadedSession, installFromServer: installServerSession, applyLocal: applyLocalSession } =
     useChatSessionRow<WorkbenchSession>();
-  const [pendingRouteOverride, setPendingRouteOverride] = useState<Partial<WorkbenchSession> | null>(null);
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const pendingDefaultAgent = useMemo(() => {
@@ -461,12 +469,14 @@ export const ChatPage: React.FC = () => {
   const optimisticPendingSession = useMemo<WorkbenchSession | null>(() => {
     if (!isPendingCreate || !pendingTopic || !sessionId) return null;
     const now = new Date().toISOString();
+    const pendingTitle = pendingTopic.pendingMeta?.title ?? null;
+    const pendingPinned = pendingTopic.pendingMeta?.pinned ?? false;
     if (pendingTopic.partner !== null) {
       return {
         id: sessionId,
         scope_id: pendingTopic.projectId ? `avibe::project::${pendingTopic.projectId}` : null,
         project_id: pendingTopic.projectId,
-        title: null,
+        title: pendingTitle,
         visibility: 'topic',
         partner: pendingTopic.partner,
         person_id: pendingPartner?.session_id ?? null,
@@ -479,7 +489,7 @@ export const ChatPage: React.FC = () => {
           pendingPartnerRoute.session?.reasoning_effort ?? pendingPartnerRoute.agent?.reasoning_effort ?? null,
         speed: pendingPartnerRoute.session?.speed ?? null,
         status: 'active',
-        pinned: false,
+        pinned: pendingPinned,
         agent_status: 'idle',
         workdir: null,
         native_session_id: null,
@@ -489,21 +499,22 @@ export const ChatPage: React.FC = () => {
         metadata: { partner: pendingTopic.partner, opened_empty_by: 'pending' },
       };
     }
+    const route = pendingTopic.pendingRoute;
     return {
       id: sessionId,
       scope_id: pendingTopic.projectId ? `avibe::project::${pendingTopic.projectId}` : null,
       project_id: pendingTopic.projectId,
-      title: null,
+      title: pendingTitle,
       visibility: 'foreground',
-      agent_id: pendingRouteOverride?.agent_id ?? pendingDefaultAgent?.id ?? null,
-      agent_name: pendingRouteOverride?.agent_name ?? pendingDefaultAgent?.name ?? null,
-      agent_backend: pendingRouteOverride?.agent_backend ?? pendingDefaultAgent?.backend ?? null,
-      agent_variant: pendingRouteOverride?.agent_variant ?? pendingDefaultAgent?.backend ?? null,
-      model: pendingRouteOverride?.model ?? pendingDefaultAgent?.model ?? null,
-      reasoning_effort: pendingRouteOverride?.reasoning_effort ?? pendingDefaultAgent?.reasoning_effort ?? null,
-      speed: pendingRouteOverride?.speed ?? null,
+      agent_id: route?.agent_id ?? pendingDefaultAgent?.id ?? null,
+      agent_name: route?.agent_name ?? pendingDefaultAgent?.name ?? null,
+      agent_backend: route?.agent_backend ?? pendingDefaultAgent?.backend ?? null,
+      agent_variant: route?.agent_variant ?? pendingDefaultAgent?.backend ?? null,
+      model: route?.model ?? pendingDefaultAgent?.model ?? null,
+      reasoning_effort: route?.reasoning_effort ?? pendingDefaultAgent?.reasoning_effort ?? null,
+      speed: route?.speed ?? null,
       status: 'active',
-      pinned: false,
+      pinned: pendingPinned,
       agent_status: 'idle',
       workdir: null,
       native_session_id: null,
@@ -518,18 +529,22 @@ export const ChatPage: React.FC = () => {
     pendingPartner,
     pendingPartnerRoute.agent,
     pendingPartnerRoute.session,
-    pendingRouteOverride,
     pendingTopic,
     sessionId,
   ]);
-  const session = isPendingCreate ? optimisticPendingSession : loadedSession;
+  const session = isPendingCreate ? optimisticPendingSession : (loadedSession ?? adoptedOnRender);
   const editedSessionIdRef = useRef<string | null>(null);
+  const pendingAdoptedPatchRef = useRef<{
+    sessionId: string;
+    changes: Partial<WorkbenchSession>;
+  } | null>(null);
   const pendingImmediateSendRef = useRef<{
     sessionId: string;
     text: string;
     attachments: ComposerAttachment[];
     references?: MentionReference[];
     metadata?: Record<string, unknown>;
+    resolve: (ok: boolean) => void;
   } | null>(null);
   const sessionRowRefreshGateRef = useRef(createSessionRowRefreshGate());
   // Archive is terminal: an archived transcript stays fully readable (search's
@@ -674,7 +689,7 @@ export const ChatPage: React.FC = () => {
     }
   }, [api]);
   useEffect(() => {
-    if (!sessionId || !canUseShowPages) return undefined;
+    if (!sessionId || !canUseShowPages || isPendingTopicId(sessionId)) return undefined;
     void probeShowPageAccess(sessionId);
     return () => {
       showPageAccessProbeGenerationRef.current += 1;
@@ -768,6 +783,7 @@ export const ChatPage: React.FC = () => {
           projectId: askedProjectId,
           initialDraft: quoteText(text) + ' ',
           fallbackError: t('newSession.createFailed'),
+          partnerGoneError: t('topics.new.partnerGone'),
         });
         navigate(`/chat/${encodeURIComponent(entry.id)}`);
         return;
@@ -2332,7 +2348,11 @@ export const ChatPage: React.FC = () => {
   // network cannot lose it. Cloud persistence remains debounced and serialized.
   const onDraftChange = useCallback(
     (text: string) => {
-      if (!sessionId || isPendingTopicId(sessionId)) return;
+      if (!sessionId) return;
+      if (isPendingTopicId(sessionId)) {
+        updatePendingTopicDraft(sessionId, text);
+        return;
+      }
       api.cacheSessionDraft(sessionId, text);
       // Tag the pending save with THIS session so the timer (and the
       // session-change flush) save to the right session even if the user has
@@ -2980,7 +3000,10 @@ export const ChatPage: React.FC = () => {
     setRuntimeState(resetRuntime);
     setQueue([]);
     setSendingQueueNow(false);
-    setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
+    const adoptedSession = sessionId && !isPendingTopicId(sessionId) ? peekAdoptedSession(sessionId) : null;
+    if (!adoptedSession) {
+      setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
+    }
     // Clear all Agent Activity state so the previous session's groups / live buffer
     // never leak into the new chat (refresh re-reads the toggle + summary).
     setActivityGroups([]);
@@ -3003,21 +3026,15 @@ export const ChatPage: React.FC = () => {
     // Drop any pending grace-resync so it can't fire against the new session.
     clearGraceResync();
     if (sessionId && isPendingTopicId(sessionId)) {
-      setPendingRouteOverride(null);
       const pending = readPendingTopic(sessionId);
       if (pending?.initialDraft) setInitialDraft(pending.initialDraft);
       return;
     }
-    const adoptedSession = sessionId ? takeAdoptedSession(sessionId) : null;
     if (adoptedSession) {
       installServerSession(adoptedSession);
       setSessionCanChat(capabilities.can_chat);
       setHydratedTranscriptSessionId(adoptedSession.id);
-      const adoptedDraft = takeAdoptedInitialDraft(adoptedSession.id);
-      if (adoptedDraft !== null) {
-        setInitialDraft(adoptedDraft);
-        api.cacheSessionDraft(adoptedSession.id, adoptedDraft);
-      }
+      clearAdoptedSession(adoptedSession.id);
       return;
     }
     paintKnownChatSnapshot();
@@ -3040,33 +3057,32 @@ export const ChatPage: React.FC = () => {
 
   // Adopt the server-created session seamlessly without remounting Composer.
   useEffect(() => {
-    if (!isPendingCreate || !sessionId || !pendingTopic || pendingTopic.status !== 'resolved' || !pendingTopic.session) {
+    if (
+      !isPendingCreate
+      || !sessionId
+      || !pendingTopic
+      || pendingTopic.status !== 'resolved'
+      || !pendingTopic.session
+      || pendingTopic.adopted
+      || pendingTopic.sending
+    ) {
       return;
     }
-    if (pendingTopic.adopted) return;
     const created = pendingTopic.session;
-    const typed = composerRef.current?.readText() ?? '';
-    const draftToKeep = typed || pendingTopic.initialDraft || '';
-    if (draftToKeep.length > 0) api.cacheSessionDraft(created.id, draftToKeep);
-    const routePatch = pendingRouteOverride;
-    markPendingTopicAdopted(sessionId);
-    if (routePatch && Object.keys(routePatch).length > 0) {
-      editedSessionIdRef.current = created.id;
-      const updatePayload: Partial<WorkbenchSessionUpdate> = {
-        ...(routePatch.agent_id !== undefined ? { agent_id: routePatch.agent_id } : {}),
-        ...(routePatch.agent_name !== undefined ? { agent_name: routePatch.agent_name } : {}),
-        ...(routePatch.agent_backend !== undefined ? { agent_backend: routePatch.agent_backend ?? undefined } : {}),
-        ...(routePatch.agent_variant !== undefined ? { agent_variant: routePatch.agent_variant ?? undefined } : {}),
-        ...(routePatch.model !== undefined ? { model: routePatch.model } : {}),
-        ...(routePatch.reasoning_effort !== undefined ? { reasoning_effort: routePatch.reasoning_effort } : {}),
-        ...(routePatch.speed !== undefined ? { speed: routePatch.speed } : {}),
-      };
-      if (Object.keys(updatePayload).length > 0) {
-        void api.updateSession(created.id, updatePayload).catch(() => undefined);
-      }
+    const typed = composerRef.current?.readText() ?? pendingTopic.draftText;
+    if (typed.trim().length > 0) {
+      api.cacheSessionDraft(created.id, typed);
     }
-    navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
-  }, [api, isPendingCreate, navigate, pendingRouteOverride, pendingTopic, sessionId]);
+    const pendingPatch = buildPendingUpdatePayload(pendingTopic);
+    if (Object.keys(pendingPatch).length > 0) {
+      editedSessionIdRef.current = created.id;
+      pendingAdoptedPatchRef.current = { sessionId: created.id, changes: pendingPatch };
+    }
+    markPendingTopicAdopted(sessionId);
+    if (sessionIdRef.current === sessionId) {
+      navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+    }
+  }, [api, isPendingCreate, navigate, pendingTopic, sessionId]);
 
   // Hand off a phone keyboard raised inside the `+` tap directly to the chat Composer.
   useEffect(() => {
@@ -4811,10 +4827,24 @@ export const ChatPage: React.FC = () => {
     (changes: Partial<WorkbenchSession>) => {
       if (!session) return;
       if (isPendingTopicId(session.id)) {
-        if (pendingTopic?.partner !== null && pendingPartner) {
-          pendingPartnerRoute.change(changes as Parameters<typeof pendingPartnerRoute.change>[0]);
-        } else {
-          setPendingRouteOverride((prev) => ({ ...(prev ?? {}), ...changes }));
+        const roomMeta: { title?: string | null; pinned?: boolean } = {};
+        if ('title' in changes) roomMeta.title = changes.title ?? null;
+        if ('pinned' in changes && typeof changes.pinned === 'boolean') roomMeta.pinned = changes.pinned;
+        if (Object.keys(roomMeta).length > 0) {
+          updatePendingTopicMeta(session.id, roomMeta);
+        }
+        const routeChanges: Partial<WorkbenchSession> = {};
+        for (const key of ['agent_id', 'agent_name', 'agent_backend', 'agent_variant', 'model', 'reasoning_effort', 'speed'] as const) {
+          if (key in changes) {
+            (routeChanges as Record<string, unknown>)[key] = changes[key];
+          }
+        }
+        if (Object.keys(routeChanges).length > 0) {
+          if (pendingTopic?.partner !== null && pendingPartner) {
+            pendingPartnerRoute.change(routeChanges as Parameters<typeof pendingPartnerRoute.change>[0]);
+          } else {
+            updatePendingTopicRoute(session.id, routeChanges);
+          }
         }
         return;
       }
@@ -5021,7 +5051,7 @@ export const ChatPage: React.FC = () => {
   // A direct session→session switch reuses this ChatPage instance. Until the
   // current row arrives, the state can still hold the previous row or be empty
   // while a newer recovery read supersedes bootstrap. Neither means not-found.
-  const viewState = isPendingCreate
+  const viewState = isPendingCreate || adoptedOnRender !== null
     ? 'ready'
     : chatSessionViewState({
         routeSessionId: sessionId ?? '',
@@ -5214,26 +5244,55 @@ export const ChatPage: React.FC = () => {
       metadata: Parameters<typeof sendMessage>[2],
     ) => {
       if (isPendingTopicId(sessionId)) {
-        const created = await retryPendingTopicCreate(sessionId, api, t('newSession.createFailed'));
-        if (!created) return false;
+        const pendingId = sessionId;
+        setPendingTopicSending(pendingId, true);
+        const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
+        if (!created) {
+          setPendingTopicSending(pendingId, false);
+          return false;
+        }
         const uploadedAttachments = await uploadStagedAttachments(created.id, attachments);
-        if (uploadedAttachments === null) return false;
+        if (uploadedAttachments === null) {
+          showToast(t('chat.compose.attachmentFailed'), 'error');
+          setPendingTopicSending(pendingId, false);
+          return false;
+        }
+        const entry = readPendingTopic(pendingId);
+        const pendingPatch = entry ? buildPendingUpdatePayload(entry) : {};
+        if (Object.keys(pendingPatch).length > 0) {
+          pendingAdoptedPatchRef.current = { sessionId: created.id, changes: pendingPatch };
+        }
         editedSessionIdRef.current = created.id;
-        pendingImmediateSendRef.current = {
-          sessionId: created.id,
-          text,
-          attachments: uploadedAttachments,
-          references,
-          metadata,
-        };
-        markPendingTopicAdopted(sessionId);
+        markPendingTopicAdopted(pendingId);
+        setPendingTopicSending(pendingId, false);
+        if (sessionIdRef.current !== pendingId) {
+          // User already left for another chat while creation/upload ran: never pull them back.
+          if (text.trim().length > 0) {
+            api.cacheSessionDraft(created.id, text);
+            void api.setSessionDraft(created.id, text).catch(() => undefined);
+          }
+          return false;
+        }
+        const sendOutcome = new Promise<boolean>((resolve) => {
+          pendingImmediateSendRef.current = {
+            sessionId: created.id,
+            text,
+            attachments: uploadedAttachments,
+            references,
+            metadata,
+            resolve,
+          };
+        });
         navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
-        return true;
+        return await sendOutcome;
       }
       let sendAttachments = attachments;
       if (sessionId && attachments?.some((item) => item.status === 'staged' && item.file)) {
         const uploaded = await uploadStagedAttachments(sessionId, attachments);
-        if (uploaded === null) return false;
+        if (uploaded === null) {
+          showToast(t('chat.compose.attachmentFailed'), 'error');
+          return false;
+        }
         sendAttachments = uploaded;
       }
       const reader = sessionDraftQuotes.reader();
@@ -5262,16 +5321,37 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [api, navigate, sendMessage, sessionId, setDraftQuote, t, uploadStagedAttachments],
+    [api, navigate, sendMessage, sessionId, setDraftQuote, showToast, t, uploadStagedAttachments],
   );
 
-  // Flush a message submitted while the new topic was still being created once its real route mounts.
+  // Flush any title/pinned/route edits made while pending through the regular row-refresh-gated patch() writer.
+  useEffect(() => {
+    const pendingPatch = pendingAdoptedPatchRef.current;
+    if (!pendingPatch || !session || session.id !== pendingPatch.sessionId) return;
+    pendingAdoptedPatchRef.current = null;
+    patch(pendingPatch.changes);
+  }, [patch, session]);
+
+  // Flush a message submitted while the new topic was still being created once its real route mounts,
+  // resolving back to handleComposerSend so Composer restores text & attachments if the send fails.
   useEffect(() => {
     const queued = pendingImmediateSendRef.current;
     if (!queued || !sessionId || queued.sessionId !== sessionId || !writable) return;
     pendingImmediateSendRef.current = null;
-    void sendMessage(queued.text, queued.attachments, queued.metadata, queued.references, { fromComposer: true });
+    void sendMessage(queued.text, queued.attachments, queued.metadata, queued.references, { fromComposer: true }).then(
+      (outcome) => queued.resolve(outcome !== false),
+      () => queued.resolve(false),
+    );
   }, [sendMessage, sessionId, writable]);
+
+  const handleComposerAttachmentsChange = useCallback(
+    (items: ComposerAttachment[]) => {
+      if (sessionId && isPendingTopicId(sessionId)) {
+        updatePendingTopicStagedFiles(sessionId, items.length > 0);
+      }
+    },
+    [sessionId],
+  );
 
   // Leaving an untouched empty topic silently deletes it on the server; unsent text, attachments,
   // voice capture, quotes, messages, or any edit keep it. Deferred via a 0ms timer cancelled on
@@ -5294,7 +5374,6 @@ export const ChatPage: React.FC = () => {
     }
     return () => {
       if (!leavingId) return;
-      const hasComposerContent = Boolean(composerRef.current?.hasUnsentContent());
       const snapshot = emptyLeaveStateRef.current;
       const editedHere = editedSessionIdRef.current === leavingId;
       const leavingPendingEntry = isPendingTopicId(leavingId) ? readPendingTopic(leavingId) : null;
@@ -5302,13 +5381,15 @@ export const ChatPage: React.FC = () => {
         scheduledEmptyTopicDiscards.delete(leavingId);
         if (isPendingTopicId(leavingId)) {
           const current = readPendingTopic(leavingId);
-          if (current && current === leavingPendingEntry && !current.adopted && !hasComposerContent && !snapshot.hasDraftQuote) {
+          if (current && current === leavingPendingEntry && !current.adopted && !current.sending) {
+            if (snapshot.hasDraftQuote) return;
             discardPendingTopic(leavingId, api, leavingPendingEntry);
           }
           return;
         }
         const meta = snapshot.session?.id === leavingId ? (snapshot.session.metadata as Record<string, unknown> | undefined) : undefined;
         const openedEmpty = typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0;
+        const token = openedEmptyTokenOf(snapshot.session);
         if (
           openedEmpty
           && snapshot.messagesCount === 0
@@ -5316,10 +5397,9 @@ export const ChatPage: React.FC = () => {
           && snapshot.pendingCount === 0
           && !snapshot.hasDraftQuote
           && !editedHere
-          && !hasComposerContent
           && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
         ) {
-          void api.discardEmptySession(leavingId, { keepalive: true });
+          void api.discardEmptySession(leavingId, { keepalive: true, token });
         }
       }, 0);
       scheduledEmptyTopicDiscards.set(leavingId, timer);
@@ -5884,6 +5964,7 @@ export const ChatPage: React.FC = () => {
           busy={shownWorking}
           sessionId={isPendingCreate ? undefined : (sessionId ?? undefined)}
           stageMedia={isPendingCreate}
+          onAttachmentsChange={handleComposerAttachmentsChange}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
           onSearchAgents={searchAgents}

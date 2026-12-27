@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import secrets
 from typing import Any
 
 from sqlalchemy import case, delete, func, or_, select, update
@@ -10,6 +11,8 @@ from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
+    agent_events,
+    agent_messages,
     agent_runs,
     agent_sessions,
     media_object_references,
@@ -25,6 +28,7 @@ from storage.models import (
 )
 
 OPENED_EMPTY_BY_KEY = "opened_empty_by"
+OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
 
 
 def creator_key(context: Any) -> str:
@@ -32,6 +36,11 @@ def creator_key(context: Any) -> str:
     if context is not None and getattr(context, "is_remote", False) and getattr(context, "subject", None):
         return f"remote:{context.subject}"
     return "local"
+
+
+def new_empty_token() -> str:
+    """Per-open generation token rotated on reuse so an older leave-discard cannot delete a reused topic."""
+    return secrets.token_hex(8)
 
 
 def _parse_metadata(raw: dict[str, Any] | str | None) -> dict[str, Any]:
@@ -49,6 +58,25 @@ def _parse_metadata(raw: dict[str, Any] | str | None) -> dict[str, Any]:
 def opened_empty_by(metadata: dict[str, Any] | str | None) -> str | None:
     value = _parse_metadata(metadata).get(OPENED_EMPTY_BY_KEY)
     return value if isinstance(value, str) and value else None
+
+
+def opened_empty_token(metadata: dict[str, Any] | str | None) -> str | None:
+    value = _parse_metadata(metadata).get(OPENED_EMPTY_TOKEN_KEY)
+    return value if isinstance(value, str) and value else None
+
+
+def stamp_opened_empty(metadata: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Stamp server-owned creator + fresh token onto metadata in place."""
+    metadata[OPENED_EMPTY_BY_KEY] = creator_key(context)
+    metadata[OPENED_EMPTY_TOKEN_KEY] = new_empty_token()
+    return metadata
+
+
+def strip_client_markers(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Remove server-owned empty markers from any client-supplied metadata dict."""
+    metadata.pop(OPENED_EMPTY_BY_KEY, None)
+    metadata.pop(OPENED_EMPTY_TOKEN_KEY, None)
+    return metadata
 
 
 def visible_to_context(metadata: dict[str, Any] | str | None, context: Any) -> bool:
@@ -99,7 +127,7 @@ def _has_draft_quote(conn: Connection, session_id: str, stamp: str | None) -> bo
 
 
 def is_strictly_empty(conn: Connection, session_id: str) -> bool:
-    """True only when no words, drafts, files, settings, turns, pages, or runs exist for ``session_id``."""
+    """True only when no words, drafts, files, settings, turns, pages, mail, or runs exist for ``session_id``."""
     row = conn.execute(
         select(
             agent_sessions.c.status,
@@ -123,7 +151,7 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
 
     for table in (
         messages,
-        message_deliveries,
+        agent_events,
         session_turns,
         session_envelopes,
         show_pages,
@@ -133,6 +161,23 @@ def is_strictly_empty(conn: Connection, session_id: str) -> bool:
     ):
         if conn.scalar(select(1).select_from(table).where(table.c.session_id == session_id).limit(1)) is not None:
             return False
+
+    # Partner topic deliveries are keyed by room_id in addition to session_id.
+    delivery_match = or_(
+        message_deliveries.c.session_id == session_id,
+        message_deliveries.c.room_id == session_id,
+    )
+    if conn.scalar(select(1).select_from(message_deliveries).where(delivery_match).limit(1)) is not None:
+        return False
+
+    # Protect deferred Agent mailbox messages (--when later) referencing this session.
+    mail_match = or_(
+        agent_messages.c.sender_session_id == session_id,
+        agent_messages.c.receiver_session_id == session_id,
+    )
+    if conn.scalar(select(1).select_from(agent_messages).where(mail_match).limit(1)) is not None:
+        return False
+
     if _has_restore_points(conn, session_id) or _has_draft_quote(conn, session_id, row.composer_draft_updated_at):
         return False
     return True
@@ -144,9 +189,11 @@ def find_reusable(
     *,
     scope_id: str | None,
     partner_agent_id: str | None,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
     now_iso: str | None = None,
 ) -> str | None:
-    """Return and bump an abandoned empty topic for the same person and ``(partner, scope)`` place."""
+    """Return, bump, and rotate token on an abandoned empty topic for the same person and place."""
     if now_iso is None:
         now_iso = datetime.now(timezone.utc).isoformat()
     c = agent_sessions.c
@@ -162,28 +209,39 @@ def find_reusable(
     if partner_agent_id is not None:
         partner_expr = func.json_extract(case((func.json_valid(c.metadata_json), c.metadata_json)), "$.partner_agent_id")
         filters.append(partner_expr == partner_agent_id)
-    candidates = conn.scalars(
-        select(c.id).where(*filters).order_by(c.updated_at.desc(), c.id.desc()).limit(10)
+    else:
+        filters.append(c.agent_id == agent_id if agent_id is not None else c.agent_id.is_(None))
+        filters.append(c.agent_name == agent_name if agent_name is not None else c.agent_name.is_(None))
+    candidates = conn.execute(
+        select(c.id, c.metadata_json).where(*filters).order_by(c.updated_at.desc(), c.id.desc()).limit(10)
     ).all()
-    for sid in candidates:
+    for row in candidates:
+        sid = row.id
         if is_strictly_empty(conn, sid):
+            meta = dict(_parse_metadata(row.metadata_json))
+            meta[OPENED_EMPTY_TOKEN_KEY] = new_empty_token()
             conn.execute(
                 update(agent_sessions)
                 .where(c.id == sid)
-                .values(updated_at=now_iso, last_active_at=now_iso)
+                .values(
+                    updated_at=now_iso,
+                    last_active_at=now_iso,
+                    metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
             )
             return sid
     return None
 
 
 def mark_non_empty(conn: Connection, session_id: str) -> bool:
-    """Clear ``opened_empty_by`` once content or an explicit setting lands. Returns True on first transition."""
+    """Clear ``opened_empty_by`` / token once content or an explicit setting lands. Returns True on first transition."""
     c = agent_sessions.c
     raw = conn.scalar(select(c.metadata_json).where(c.id == session_id))
     if opened_empty_by(raw) is None:
         return False
     meta = dict(_parse_metadata(raw))
     meta.pop(OPENED_EMPTY_BY_KEY, None)
+    meta.pop(OPENED_EMPTY_TOKEN_KEY, None)
     conn.execute(
         update(agent_sessions)
         .where(c.id == session_id)
@@ -192,10 +250,18 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
     return True
 
 
-def discard_if_empty(conn: Connection, context: Any, session_id: str) -> tuple[bool, str | None, str | None]:
+def discard_if_empty(
+    conn: Connection,
+    context: Any,
+    session_id: str,
+    *,
+    token: str | None = None,
+) -> tuple[bool, str | None, str | None]:
     """Delete an untouched empty topic if it still belongs to ``context`` and remains strictly empty.
 
-    Runs under SQLite's writer lock so any concurrent message or edit commits first and wins.
+    Runs under SQLite's writer lock so any concurrent message, reuse, or edit commits first and wins.
+    When ``token`` is provided, it must match ``metadata.opened_empty_token`` so an older leave timer
+    cannot delete a topic just reused by a newer `+` tap.
     Returns ``(deleted, scope_id, owner_user_key)``.
     """
     reserve_write_lock(conn)
@@ -205,6 +271,8 @@ def discard_if_empty(conn: Connection, context: Any, session_id: str) -> tuple[b
         return False, None, None
     owner = opened_empty_by(row.metadata_json)
     if owner is None or owner != creator_key(context):
+        return False, None, None
+    if token is not None and opened_empty_token(row.metadata_json) != token:
         return False, None, None
     if not is_strictly_empty(conn, session_id):
         return False, None, None

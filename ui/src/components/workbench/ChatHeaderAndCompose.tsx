@@ -67,9 +67,11 @@ export interface ComposeProps {
   above?: React.ReactNode;
   /** Keep attachments staged client-side while a brand-new topic is still being created. */
   stageMedia?: boolean;
+  /** Observe live attachment list changes. */
+  onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -87,6 +89,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         busy={busy}
         sessionId={sessionId}
         stageMedia={stageMedia}
+        onAttachmentsChange={onAttachmentsChange}
         initialDraft={initialDraft}
         onDraftChange={onDraftChange}
         onSearchAgents={onSearchAgents}

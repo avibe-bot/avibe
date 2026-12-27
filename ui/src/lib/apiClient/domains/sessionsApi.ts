@@ -104,8 +104,11 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    createSession: (payload: WorkbenchSessionCreate): Promise<WorkbenchSession> =>
-      postJson('/api/sessions', payload),
+    createSession: (
+      payload: WorkbenchSessionCreate,
+      options?: { handleError?: boolean },
+    ): Promise<WorkbenchSession> =>
+      postJson('/api/sessions', payload, options),
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
     getSession: async (
@@ -240,9 +243,10 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     discardEmptySession: async (
       sessionId: string,
-      options?: { keepalive?: boolean },
+      options?: { keepalive?: boolean; token?: string | null },
     ): Promise<{ ok: boolean; deleted: boolean }> => {
-      const path = `/api/sessions/${encodeURIComponent(sessionId)}/empty`;
+      const qs = options?.token ? `?token=${encodeURIComponent(options.token)}` : '';
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/empty${qs}`;
       try {
         const { res, payloadJson } = await requestJson<{ ok?: boolean; deleted?: boolean }>(
           path,

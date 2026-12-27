@@ -1,8 +1,8 @@
 # First-send contract of a new chat
 
-The home that chose a project and an Agent is gone (2026-12): everybody's home is the main partner's chat. The
-contract below holds on the page of a new topic (`/topics/new`), which the fixture mounts, and in the new-session
-sheet. On that page a send that has begun is finished while Settings is open; the sheet suspends it.
+The home that chose a project and an Agent is gone (2026-12): everybody's home is the main partner's chat. New topics
+now open straight into `/chat/<id>` on `+`; the contract below holds in the new-session sheet (and in this fixture's
+compatibility harness) while Settings is open.
 
 Lane B of the approved desktop alignment: external committed contract
 `9ff92b7f02ad950723d0ccf73218052ad2f7c7d3`,
@@ -41,11 +41,10 @@ npx tsc -p e2e/home-media/tsconfig.json --noEmit
 npx playwright test --config playwright.home-media.config.ts
 ```
 
-The fixture mounts the real NewTopicPage, Composer, AgentRoutePicker,
-FolderBrowser, NewProjectDialog, API/project providers and retained Settings
-route boundary under StrictMode. It intercepts all fetches in memory; external
-network traffic is refused. Audio capture uses Chromium's fake microphone with
-the real MediaRecorder/recording pipeline and HTTP transcription boundary.
+The fixture mounts the real Composer, AgentRoutePicker, FolderBrowser, NewProjectDialog, NewSessionSheet, API/project
+providers and retained Settings route boundary under StrictMode. It intercepts all fetches in memory; external network
+traffic is refused. Audio capture uses Chromium's fake microphone with the real MediaRecorder/recording pipeline and
+HTTP transcription boundary.
 No Avibe service, credentials, user browser profile or real project is accessed.
 The conversation destination records router state: the lane intentionally does
 not replace ChatPage or modify its queued attachment behavior.

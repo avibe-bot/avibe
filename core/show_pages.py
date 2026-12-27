@@ -1494,27 +1494,31 @@ class ShowPageStore:
         now = _utc_now_iso()
         with config_file_lock():
             with self.engine.begin() as conn:
+                from storage import empty_topic
+                from storage.agent_session_rows import reserve_write_lock
+
+                reserve_write_lock(conn)
                 existing = self._existing_page_for_use(conn, session_id, context, ownership)
                 if existing is not None:
                     return existing, False
                 self._require_project_edit_access(conn, session_id, context)
                 self._require_create_access(context)
-                status = conn.execute(
-                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
-                ).scalar_one_or_none()
-                if status is None:
-                    # Unknown session — don't create an orphan page row not tied to any
-                    # session lifecycle/archive cleanup (other session-scoped APIs also
-                    # treat a missing session as absent).
+                session_row = conn.execute(
+                    select(agent_sessions.c.status, agent_sessions.c.metadata_json).where(agent_sessions.c.id == session_id)
+                ).first()
+                if session_row is None or not empty_topic.visible_to_context(session_row.metadata_json, context):
+                    # Unknown or another principal's private empty session — don't create an orphan page row.
                     raise ShowPageError(
                         "Cannot create a Show Page for an unknown session.",
                         code="session_not_found",
                     )
+                status = session_row.status
                 if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot create a Show Page for an archived session.",
                         code="session_archived",
                     )
+                empty_topic.mark_non_empty(conn, session_id)
                 created = False
                 row = None
                 for _ in range(20):

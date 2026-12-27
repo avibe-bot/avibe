@@ -529,6 +529,8 @@ export interface ComposerProps {
   sessionId?: string;
   /** Home drafts stage local files and transcribe voice without a server session. */
   stageMedia?: boolean;
+  /** Observe live attachment list changes (e.g. keeping a pending topic alive while files are staged). */
+  onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
   /** What stands above the box and goes with the message: the quote he chose. */
   above?: React.ReactNode;
   /** Focus the textarea on mount (desktop only — skipped on touch devices so it
@@ -645,6 +647,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   actions,
   sessionId,
   stageMedia = false,
+  onAttachmentsChange,
   above,
   autoFocus = false,
   onSearchAgents,
@@ -659,7 +662,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const { showToast } = useToast();
   const [value, setValue] = useState('');
   const [homeVoiceKey] = useState(() => `draft:${newLocalId()}`);
-  const voiceKey = sessionId ?? (stageMedia ? homeVoiceKey : undefined);
+  const prevSessionIdRef = useRef<string | undefined>(sessionId);
+  // Keep an in-progress voice capture pinned to homeVoiceKey if a pending topic
+  // adopts its real sessionId mid-recording so the active take is never orphaned.
+  const voiceKey = voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))
+    ? homeVoiceKey
+    : (sessionId ?? (stageMedia ? homeVoiceKey : undefined));
   const currentVoiceKey = useRef(voiceKey);
   useEffect(() => { currentVoiceKey.current = voiceKey; }, [voiceKey]);
   // Where a take spoken here is kept until its words land (lib/voiceTakeStore): this Session, or
@@ -899,9 +907,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // Restore only durable ready chips when the session changes. In-flight uploads
   // intentionally stay in this mount's state and disappear on navigation.
+  // When a pending topic adopts its real sessionId on the same mounted Composer
+  // (undefined -> realId), preserve in-memory staged attachments instead of wiping them.
   useEffect(() => {
+    const prevSessionId = prevSessionIdRef.current;
+    prevSessionIdRef.current = sessionId;
+    const adoptedFromPending = prevSessionId === undefined && sessionId !== undefined;
     attachmentsHydratedRef.current = false;
-    attachmentFilesRef.current.clear();
+    if (!adoptedFromPending) {
+      attachmentFilesRef.current.clear();
+    }
     const restored = sessionId
       ? sessionDraftAttachmentsCache.read(sessionId).map((attachment): ComposerAttachment => ({
         ...attachment,
@@ -909,14 +924,27 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         status: 'ready',
       }))
       : [];
-    setAttachments(restored);
+    if (adoptedFromPending) {
+      setAttachments((cur) => {
+        const keptStaged = cur.filter((item) => item.status === 'staged' || item.status === 'uploading');
+        return keptStaged.length > 0 ? [...restored, ...keptStaged] : restored;
+      });
+    } else {
+      setAttachments(restored);
+    }
     attachmentsHydratedRef.current = true;
     setRealtimeAnnouncement('');
-    setVoiceRetainedSession(null);
-    setRestoringRecording(
-      voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
-    );
-  }, [sessionId, voiceKey]);
+    if (!adoptedFromPending || !voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))) {
+      setVoiceRetainedSession(null);
+      setRestoringRecording(
+        voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
+      );
+    }
+  }, [homeVoiceKey, sessionId, voiceKey]);
+
+  useEffect(() => {
+    onAttachmentsChange?.(attachments);
+  }, [attachments, onAttachmentsChange]);
 
   // Attachment persistence is independent from text draft CAS. It also covers
   // image-only/file-only drafts, where the text callback never fires.
