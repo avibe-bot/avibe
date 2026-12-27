@@ -34,12 +34,11 @@ vi.mock('../../routePages', () => ({
       {detail ? <div data-testid="intelligence-detail-slot">{detail}</div> : <div data-testid="intelligence-right-default">quota-balance-gateway</div>}
     </div>
   ),
-  AgentsPage: ({ hidePartners }: { hidePartners?: boolean }) => {
+  AgentsPage: () => {
     const loc = useLocation();
     return (
       <div
         data-testid="agents-page"
-        data-hide-partners={String(Boolean(hidePartners))}
         data-search={loc.search}
       />
     );
@@ -196,12 +195,10 @@ describe('P5 turn-over: /agents routing', () => {
     r1.unmount();
 
     const r2 = renderRoutes(['/agents?tab=definitions']);
-    expect(screen.getByTestId('agents-page').getAttribute('data-hide-partners')).toBe('true');
     expect(screen.getByTestId('agents-page').getAttribute('data-search')).toBe('?tab=definitions');
     r2.unmount();
 
     const r3 = renderRoutes(['/agents?agent=vibey']);
-    expect(screen.getByTestId('agents-page').getAttribute('data-hide-partners')).toBe('true');
     expect(screen.getByTestId('agents-page').getAttribute('data-search')).toBe('?agent=vibey');
     r3.unmount();
 

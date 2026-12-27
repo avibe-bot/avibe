@@ -12,8 +12,10 @@ from shutil import disk_usage
 import time
 from threading import Event
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql.selectable import Subquery
 
 from core.read_attribution import track_read_op
 from storage.db import _is_sqlite_busy
@@ -71,6 +73,20 @@ def run_batch(engine: Engine) -> str:
                 if _is_sqlite_busy(exc):
                     return "busy"
                 raise
+
+
+def messages_with(conn: Connection, like_pattern: str) -> Subquery | None:
+    """The messages that have a word, found in the copy; None while it is not full. Who may see them is the caller's part."""
+    from storage.models import messages
+
+    if not _has_table(conn, "message_search_words_state") or not conn.exec_driver_sql(READY_SQL).first():
+        return None
+    # CROSS JOIN keeps the order: the words first. What the message says decides, not the copy.
+    return text("""
+        SELECT messages.* FROM message_search_words AS w
+        CROSS JOIN messages ON messages.id = w.message_id AND messages.content_text = w.text
+        WHERE w.text LIKE :word_pattern ESCAPE '\\'
+    """).bindparams(word_pattern=like_pattern).columns(*messages.c).subquery("search_messages")
 
 
 @track_read_op("fts_maintenance")

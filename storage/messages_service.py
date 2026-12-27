@@ -831,6 +831,7 @@ def search_messages(
         .where(*access)
         .cte("eligible")
     )
+    from storage import message_search_words
     from storage.message_search_index import probe_candidates
 
     index_attempt = False
@@ -913,6 +914,10 @@ def search_messages(
                 index_attempt = True
                 return run_sql_query(indexed_source)
             index_attempt = False
+            # A rare word that the index cannot find, such as one of two letters: read the words, not whole messages.
+            # SQLite ends a pattern at a NUL, and then it can match an empty message, which has no words.
+            if "\x00" not in like_pattern and (having := message_search_words.messages_with(conn, like_pattern)) is not None:
+                return run_sql_query(having)
             with try_read_index(_SEARCH_TYPE_INDEX):
                 return exhaustive_search(f"INDEXED BY {_SEARCH_TYPE_INDEX}")
             return exhaustive_search("")

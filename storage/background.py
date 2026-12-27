@@ -2938,6 +2938,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     )
                 ):
                     return None
+                if scheduled_one_shot and expected_run_at is not None and '"plan"' in (definition["metadata_json"] or ""):
+                    from core.session_plans import PLAN, aside, put_off
+
+                    plan = _json_loads(definition["metadata_json"], {}).get(PLAN)
+                    late = False
+                    if isinstance(plan, dict) and definition["session_id"]:
+                        with aside(conn, definition["session_id"]):
+                            late = put_off(conn, definition["session_id"], definition_id)
+                    if late:
+                        return None  # The caller schedules it again.
 
                 current_name = str(definition["agent_name"] or "").strip() or None
                 identity = _resolve_agent_identity_by_name(conn, current_name)

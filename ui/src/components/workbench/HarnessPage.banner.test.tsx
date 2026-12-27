@@ -50,7 +50,7 @@ const makeApi = (bannerEnabled = true): FakeApi => ({
     .mockImplementation(async (next: boolean) => ({ background_work_banner_enabled: next })),
   getHarnessBootstrap: vi.fn().mockResolvedValue({
     counts: emptyCounts,
-    page: { tasks: [], counts: {}, has_more: false },
+    page: { runs: [], counts: {}, has_more: false },
   }),
   listVibeAgents: vi.fn().mockResolvedValue({ ok: true, agents: [], default_agent_name: null }),
   connectWorkbenchEvents: vi.fn().mockReturnValue(() => {}),
@@ -72,7 +72,7 @@ const renderAsRole = (
           capabilities,
         }}
       >
-        <MemoryRouter initialEntries={['/harness']}>
+        <MemoryRouter initialEntries={['/harness?tab=runs']}>
           <HarnessPage />
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
@@ -140,7 +140,7 @@ describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-pr
             capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
           }}
         >
-          <MemoryRouter initialEntries={['/harness']}>
+          <MemoryRouter initialEntries={['/harness?tab=runs']}>
             <HarnessPage />
           </MemoryRouter>
         </InstanceAuthorizationContext.Provider>
