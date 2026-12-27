@@ -42,9 +42,10 @@ Exit 75: nothing yet. In a Watch this goes on by itself:
 example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
 
 _HELP["inbox.fetch"] = """usage: vibe inbox fetch ADDRESS/NUMBER
-Bring the larger files of an ordinary mail here. They wait at avibe.bot for 6 days.
+Bring the larger files of an ordinary mail here. They wait at avibe.bot, for 6 days at most.
   ADDRESS/NUMBER  the letter, or its NUMBER alone
-Exit 0: they are here, with the path of each. Exit 75: not all of them yet; the same command goes on waiting.
+Exit 0: nothing more is on its way. It prints the path of each file that is here, and says which cannot be had any more.
+Exit 75: some are still on their way; the same command goes on waiting.
 example: vibe inbox fetch li@acme.example/50414\n"""
 
 _HELP_MAILBOX = {

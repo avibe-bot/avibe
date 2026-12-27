@@ -11214,6 +11214,7 @@
         "fetching": "正在取…",
         "fetchGone": "已经取不到了",
         "fetchFailed": "没取成，再试一次。",
+        "fetchUntilToday": "不到一天就取不到了。",
         "fetchUntil_one": "{{count}} 天后就取不到了。",
         "fetchUntil_other": "{{count}} 天后就取不到了。"
       }

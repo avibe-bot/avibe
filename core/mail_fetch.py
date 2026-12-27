@@ -30,16 +30,21 @@ logger = logging.getLogger(__name__)
 KEPT = timedelta(days=6)  # Theirs goes after seven at the latest. What is offered here is still there.
 PER_DAY = 500 << 20  # What comes without anybody asking.
 _BUDGET = _WORK = dict(backend_origin="", local_instance_id="", kind="fetch")
-_SECONDS, _SLOWEST, _NOT_READY, _TRIES = 60.0, 600, 30, 3
+_SECONDS, _SLOWEST, _TRIES = 60.0, 600, 3
 
 
 class _Bad(Exception):
     """What came is not what the letter promised."""
 
 
-def noted(later, place: str, letter_id: str, now: datetime) -> dict:
-    """In the letter's row, for as long as something of it is not here."""
-    return dict(letter=letter_id, place=place, until=(now + KEPT).isoformat(), files=[dict(item, n=n) for n, item in enumerate(later)])
+def noted(letter, letter_id: str, now: datetime) -> dict:
+    """In the letter's row, for as long as something of it is not here. The days count from when the pieces were left there."""
+    left = min(now, datetime.fromisoformat(letter.left_at[:19] + "+00:00"))
+    return dict(letter=letter_id, place=letter.place, until=(left + KEPT).isoformat(), files=[dict(item, n=n) for n, item in enumerate(letter.later)])
+
+
+def _tries(wanted: dict, n: int) -> int:
+    return wanted["tries"].get(str(n), 0)
 
 
 def _open(facts: dict, now: datetime) -> dict[int, dict]:
@@ -55,7 +60,8 @@ def _wanted(conn, uid: str) -> dict | None:
 def want(conn, uid: str, ns: list[int], now: datetime) -> None:
     """Somebody asks for these, or the letter is from a person he knows."""
     have = _wanted(conn, uid)
-    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), tries=0))
+    # Whoever asks does not wait for what went wrong before.
+    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), tries={}))
     if have is None:
         conn.execute(work.insert().values(**_WORK, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
     else:
@@ -82,7 +88,8 @@ def states(conn, uid: str, facts: dict) -> list[dict]:
     later = facts.get("later")
     if not later:
         return []
-    there, wanted = _open(facts, mail._now()), (_wanted(conn, uid) or {}).get("want", ())
+    # Without an open mailbox no key opens anything: what was wanted waits until there is one again.
+    there, wanted = _open(facts, mail._now()), (_wanted(conn, uid) or {}).get("want", ()) if mail_names.open_generation(conn) is not None else ()
     return [dict(n=item["n"], name=item["name"], size=item["size"],
                  state="gone" if item["n"] not in there else "coming" if item["n"] in wanted else "waits") for item in later["files"]]
 
@@ -97,7 +104,7 @@ class LargeFiles:
         exchange.large_files = self
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
-        if occupied or cursor or self.exchange.stopped:
+        if occupied or cursor or not self._ready():
             return [], False
         with self.engine.connect() as conn:
             if not mail_names.outside_released(conn) or not conn.scalar(self._due(work.c.slot)):
@@ -106,7 +113,9 @@ class LargeFiles:
 
     @staticmethod
     def _due(*columns):
-        return select(*columns).filter_by(**_WORK).where(work.c.due_at <= mail._now().isoformat()).order_by(work.c.due_at).limit(1)
+        now = mail._now()  # Nothing is ever put off for longer than this: a later time comes from a clock that was set back.
+        return select(*columns).filter_by(**_WORK).where(
+            (work.c.due_at <= now.isoformat()) | (work.c.due_at > (now + timedelta(seconds=2 * _SLOWEST)).isoformat())).order_by(work.c.due_at).limit(1)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         await self.exchange.supervisor.run_sync(self.step)
@@ -142,15 +151,13 @@ class LargeFiles:
             if not row:
                 return
             uid, raw = row.slot, conn.scalar(select(letters.c.outside).where(letters.c.id == row.slot))
-        facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)["want"]
-        item = next((item for n, item in _open(facts, mail._now()).items() if n in wanted), None)
+        facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)
+        # The one that went wrong least often: a file that never works does not hold up the others.
+        item = min((item for n, item in _open(facts, mail._now()).items() if n in wanted["want"]), key=lambda item: (_tries(wanted, item["n"]), item["n"]), default=None)
         if item is None:
             self._write(uid, lambda facts, wanted: 0)
             for beside in self._beside(uid, 0).parent.glob(".coming-*"):
                 beside.unlink(missing_ok=True)
-            return
-        if not self._ready():
-            self._write(uid, lambda facts, wanted: _NOT_READY)
             return
         try:
             self._piece(uid, facts["later"], item)
@@ -165,11 +172,14 @@ class LargeFiles:
             if not isinstance(exc, RelayError):
                 logger.warning("A large file of a letter waits: %s", type(exc).__name__)
 
-            def later(facts, wanted):
-                wanted["tries"] = min(wanted.get("tries", 0) + 1, 10)
-                return max(getattr(exc, "retry_after", 0), min(_SLOWEST, 15 * 2 ** wanted["tries"]))
+            self._write(uid, lambda facts, wanted: max(getattr(exc, "retry_after", 0), self._failed(facts, wanted, item["n"])))
 
-            self._write(uid, later)
+    @staticmethod
+    def _failed(facts, wanted, n: int) -> float:
+        """One more for this file. The next one has its turn at once, if it went better so far."""
+        wanted["tries"] = dict(wanted["tries"], **{str(n): min(_tries(wanted, n) + 1, 10)})
+        least = min((_tries(wanted, other) for other in wanted["want"] if other in _open(facts, mail._now())), default=0)
+        return min(_SLOWEST, 15 * 2 ** least) if least else 0
 
     def _lost(self, uid: str, n: int, *, once=False) -> None:
         """Gone for good; `once`: only when it has happened a few times, for a fault may have been on the way."""
@@ -178,7 +188,7 @@ class LargeFiles:
                 if item["n"] == n:
                     item["bad"] = item.get("bad", 0) + 1
                     item["gone"] = not once or item["bad"] >= _TRIES
-            return _NOT_READY
+            return self._failed(facts, wanted, n)
 
         self._write(uid, gone)
         with self.engine.connect() as conn:
@@ -203,7 +213,7 @@ class LargeFiles:
             file.seek(piece * PIECE)
             file.write(self._fetched(later, item, piece))
             if piece + 1 < len(pieces):
-                self._write(uid, lambda facts, wanted: wanted.update(tries=0))
+                self._write(uid, lambda facts, wanted: wanted["tries"].pop(str(item["n"]), None) and 0)
                 return
             file.flush()
             os.fsync(file.fileno())
@@ -216,17 +226,23 @@ class LargeFiles:
         self._drop(later, pieces)
 
     def _keep(self, uid: str, item: dict, path) -> None:
+        places = []
+
         def keep(facts, wanted):
             left = [i for i in facts["later"]["files"] if i["n"] != item["n"]]
             if len(left) == len(facts["later"]["files"]):
                 return
-            place = mail_files.join(uid, item["name"], path)
+            places.append(mail_files.join(uid, item["name"], path))
             facts["later"]["files"] = left
-            facts["files"].append(dict(name=item["name"] or "file", type=item["type"], size=item["size"], path=str(place)))
-            facts["disk"] += item["size"]
-            wanted["tries"] = 0
+            # Not counted against the box: somebody wanted it, and it goes with its letter. Else it would push other letters out.
+            facts["files"].append(dict(name=item["name"] or "file", type=item["type"], size=item["size"], path=str(places[0])))
 
-        self._write(uid, keep)
+        try:
+            self._write(uid, keep)
+        except BaseException:
+            for place in places:
+                os.replace(place, path)  # No letter names it. The next try takes it from where it was.
+            raise
 
     def _ready(self) -> bool:
         service = self.exchange.service
@@ -264,7 +280,7 @@ class LargeFiles:
         try:
             if isinstance(opened, custody.MailOpenRejected) or opened.kind != 2 or opened.sender_id != GATEWAY or opened.sender_sign_key not in GATEWAY_KEYS:
                 raise ValueError
-            return parse_piece(opened.content, later["letter"], item["n"], piece, item["size"] - piece * PIECE if last else PIECE)
+            return parse_piece(opened.content, later["letter"], item["sha256"], piece, item["size"] - piece * PIECE if last else PIECE)
         except (ValueError, TypeError, RecursionError):
             raise _Bad from None  # Sealed for a key that is gone, or not the piece that was asked for.
 

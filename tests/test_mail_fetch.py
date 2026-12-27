@@ -5,13 +5,15 @@ import hashlib
 import json
 import os
 import random
+from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
-from core import mail_fetch, mail_files, mail_outside, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_outside, mail_quiet
 from core.mail_exchange import State
 from core.mail_outside import parse_outside, parse_piece
 from storage import models
@@ -55,13 +57,14 @@ def lane(homes, monkeypatch):  # noqa: F811
 @pytest.fixture
 def large(homes, post):  # noqa: F811
     """What the gateway does with a mail whose files do not fit: the pieces first, then the letter that names them."""
-    def leave(*files, sender="li@acme.example", change=None, bad=(), **head):
+    def leave(*files, sender="li@acme.example", change=None, bad=(), left_at=None, **head):
         letter_id, later = uid(), []
         for n, (name, data) in enumerate(files):
+            digest = _b64(hashlib.sha256(data).digest())
             pieces = [data[at:at + mail_outside.PIECE] for at in range(0, len(data), mail_outside.PIECE)]
             ids = [uid() for _ in pieces]
             for k, (piece, bytes_) in enumerate(zip(ids, pieces)):
-                inner = json.dumps(dict(v=1, type="piece", letter=letter_id, file=n, piece=k)).encode()
+                inner = json.dumps(dict(v=1, type="piece", letter=letter_id, file=digest, piece=k)).encode()
                 content = len(inner).to_bytes(4, "big") + inner + bytes_
                 sealed = _b64(os.urandom(4144))
                 result = dict(status="opened", kind=2, sender_id="smtp.avibe.email", sender_seal_key=None, sender_sign_key=KEY, sender_key_id=KEY,
@@ -70,8 +73,9 @@ def large(homes, post):  # noqa: F811
                     result = change(result, content)
                 homes.pipes.letters[sealed] = homes.relay.keys["Two"].key_id, piece, result
                 homes.relay.pieces["Two", PLACE, piece] = sealed
-            later.append(dict(name=name, type="image/jpeg", size=len(data), sha256=_b64(hashlib.sha256(data).digest()), pieces=ids))
-        post(letter_id=letter_id, later=later, place=PLACE if later else None, **{"from": sender}, **head)
+            later.append(dict(name=name, type="image/jpeg", size=len(data), sha256=digest, pieces=ids))
+        left = (left_at or homes.relay.now).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        post(letter_id=letter_id, later=later, place=PLACE, left_at=left, **{"from": sender}, **head)
         return _last(homes)
 
     return leave
@@ -126,7 +130,7 @@ def test_from_somebody_he_knows_they_come_by_themselves_after_the_letter_has_wok
     facts = _facts(homes, row.id)
     assert "later" not in facts and [(f["name"], f["size"], Path(f["path"]).read_bytes()) for f in facts["files"]] == [
         ("IMG_1.jpg", 3500, photo), ("b.jpg", 1000, second)]
-    assert facts["disk"] == 4500 and not homes.relay.pieces and not _works(homes)
+    assert not homes.relay.pieces and not _works(homes)
     assert sorted(p.name for p in (mail_files.root() / row.id).iterdir()) == ["IMG_1.jpg", "b.jpg"]
     if os.name != "nt":
         assert all(p.stat().st_mode & 0o777 == 0o600 for p in (mail_files.root() / row.id).iterdir())
@@ -200,7 +204,7 @@ def _swap(**changes):
     _swap(kind=1, sender_id="One", sender_seal_key=KEY),
     _swap(content=lambda content: _b64(content + b"x")), _swap(content=lambda content: _b64(content[:-1])),
     _swap(content=lambda content: _b64(content.replace(b'"piece": 1', b'"piece": 0'))),
-    _swap(content=lambda content: _b64(content.replace(b'"file": 0', b'"file": 1'))),
+    _swap(content=lambda content: _b64(content.replace(b'"file": "', b'"file": "x'))),
     _swap(content=lambda content: _b64(content.replace(b'"v": 1', b'"v": 1.0'))),
     _swap(content=lambda content: _b64(LETTERS["plain"])),
 ], ids=["key-gone", "other-seal", "from-an-avibe", "longer", "shorter", "other-piece", "other-file", "float", "a-letter"])
@@ -208,7 +212,7 @@ def test_a_wrong_piece_is_tried_again_and_then_given_up_and_said(homes, post, la
     _contact(homes, "li@acme.example")
     row = large(("a.bin", _data(1700)), ("b.bin", _data(300, 2)), change=change, bad={(0, 1)})
     lane.run()
-    assert _states(homes, row.id) == ["coming", "coming"]  # A fault on the way would be over next time.
+    assert _states(homes, row.id) == ["coming"]  # A fault on the way would be over next time, and the other file did not wait.
     assert (mail_files.root() / row.id / ".coming-0").stat().st_size == 1000  # And what was right is not asked for again.
     for _ in range(4):
         homes.relay.advance(60)
@@ -249,9 +253,8 @@ def test_while_the_exchange_is_not_ready_nothing_is_tried_and_nothing_lost(homes
     _contact(homes, "li@acme.example")
     row = large(("a.bin", _data(700)))
     homes.use("Two").state = State.KEYCHAIN
-    assert lane.run() == 1 and homes.relay.calls["strangers/piece"] == 0
+    assert lane.run() == 0 and homes.relay.calls["strangers/piece"] == 0
     homes.use("Two").state = State.READY
-    homes.relay.advance(31)
     assert lane.run() == 1 and "later" not in _facts(homes, row.id)
 
 
@@ -304,46 +307,144 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     assert shell("Two", "inbox", "fetch", "999")[0] == 1
 
 
+def test_a_fetched_file_pushes_no_other_letter_out(homes, post, large, lane, monkeypatch):  # noqa: F811
+    """What somebody asked for goes with its letter. Counted against the box, five photos would empty it of everything else."""
+    trims = []
+    monkeypatch.setattr(mail_quiet, "trim", lambda conn, real=mail_quiet.trim: (trims.append(1), real(conn))[1])
+    small = [large(("a.bin", _data(100)), sender=f"x{n}@other.example", spam="fail").id for n in range(6)]
+    row = large(("photo.jpg", _data(3000)), sender="y@other.example", spam="fail")
+    _api(homes, "Two", "fetch", id=row.id, n="0")
+    lane.run()
+    engine = homes.use("Two").engine
+    with engine.begin() as conn:
+        facts = _facts(homes, row.id)
+        assert len(facts["files"]) == 1 and facts["disk"] == 0
+        conn.execute(models.mail_letters.update().where(c.id == row.id).values(outside=json.dumps(dict(facts, files=[dict(facts["files"][0], size=120 << 20)]))))
+        mail_quiet.trim(conn)
+    assert {row.id, *small} <= {r.id for r in _rows(homes, "Two")}
+
+
+def test_the_days_count_from_when_the_pieces_were_left_there(homes, post, large, lane):  # noqa: F811
+    now = homes.relay.now
+    row = large(("a.bin", _data(700)), sender="x@other.example", left_at=now - timedelta(days=5))
+    assert _api(homes, "Two", "stranger", id=row.id)["later_until"][:10] == (now + timedelta(days=1)).isoformat()[:10]
+    assert _states(homes, large(("b.bin", _data(700)), sender="x@other.example", left_at=now - timedelta(days=6, hours=1)).id) == ["gone"]
+    ahead = large(("c.bin", _data(700)), sender="x@other.example", left_at=now + timedelta(days=30))
+    assert _facts(homes, ahead.id)["later"]["until"][:10] == (homes.relay.now + timedelta(days=6)).isoformat()[:10]
+
+
+def test_a_file_that_never_works_does_not_hold_up_the_others(homes, post, large, lane, monkeypatch):  # noqa: F811
+    _contact(homes, "li@acme.example")
+    row = large(("a.bin", _data(1500)), ("b.bin", _data(1500, 2)), ("c.bin", _data(500, 3)))
+    first = _facts(homes, row.id)["later"]["files"][0]["pieces"][1]
+    real = mail_fetch.LargeFiles._fetched
+
+    def fetched(self, later, item, piece):
+        if item["pieces"][piece] == first:
+            raise OSError
+        return real(self, later, item, piece)
+
+    monkeypatch.setattr(mail_fetch.LargeFiles, "_fetched", fetched)
+    lane.run()
+    assert [f["name"] for f in _facts(homes, row.id)["files"]] == ["b.bin", "c.bin"] and _states(homes, row.id) == ["coming"]
+
+
+def test_a_clock_that_was_set_back_stops_nothing(homes, post, large, lane):  # noqa: F811
+    _contact(homes, "li@acme.example")
+    homes.relay.override["strangers/piece"] = 503, {"error": "unavailable"}
+    row = large(("a.bin", _data(700)))
+    lane.run()
+    homes.relay.override.clear()
+    homes.relay.advance(-3 * 86400)
+    assert lane.run() == 1 and "later" not in _facts(homes, row.id)
+
+
+def test_with_every_mailbox_closed_nothing_is_promised(homes, post, large, lane):  # noqa: F811
+    row = large(("a.bin", _data(700)), sender="x@other.example")
+    _api(homes, "Two", "fetch", id=row.id, n="0")
+    with homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().values(closed_at="2026-01-01"))
+    assert _states(homes, row.id) == ["waits"]
+    assert _api(homes, "Two", "fetch", 409, id=row.id, n="0") == dict(error="no_own_mailbox")
+
+
+def test_a_late_file_never_takes_the_place_of_another(tmp_path, monkeypatch):
+    """Also on a disk that takes two spellings for one name and gives back another than it was given."""
+    real = os.open
+    monkeypatch.setattr(mail_files.os, "open", lambda path, *a: real(Path(path).with_name(Path(path).name.replace("\u00fc", "ue")), *a))
+    (tmp_path / "Buero.pdf").write_bytes(b"first")
+    (tmp_path / ".coming-0").write_bytes(b"second")
+    place = mail_files.join("A", "B\u00fcro.pdf", tmp_path / ".coming-0")
+    assert place.name == "B\u00fcro-2.pdf" and (tmp_path / "Buero.pdf").read_bytes() == b"first" and place.read_bytes() == b"second"
+
+
+def test_when_the_row_cannot_be_written_the_file_goes_back_and_is_not_fetched_again(homes, post, large, lane, monkeypatch):  # noqa: F811
+    _contact(homes, "li@acme.example")
+    data = _data(2500)
+    row = large(("a.bin", data))
+    lane.run(2)
+    real, broken = mail.transaction, [True]
+
+    @contextmanager
+    def transaction(engine, **options):
+        with real(engine, **options) as conn:
+            yield conn
+            if broken and (mail_files.root() / row.id / "a.bin").exists():
+                broken.clear()
+                raise OSError("disk full")
+
+    monkeypatch.setattr(mail, "transaction", transaction)
+    lane.run(1)
+    assert [p.name for p in (mail_files.root() / row.id).iterdir()] == [".coming-0"] and not broken
+    homes.relay.advance(60)
+    assert lane.run() == 1
+    assert [(p.name, p.read_bytes()) for p in (mail_files.root() / row.id).iterdir()] == [("a.bin", data)]
+
+
 GOOD = dict(name="a", type="image/png", size=2000, sha256="A" * 43, pieces=[uid(), uid()])
 TWICE = uid()
 
 
-@pytest.mark.parametrize("later,place", [
-    ([GOOD], None), ([], PLACE), ([GOOD], "x" * 16), ([GOOD], PLACE[:15]), ([GOOD], 7), ({}, None), ("", None),
-    ([GOOD | dict(size=2001)], PLACE), ([GOOD | dict(size=1000)], PLACE), ([GOOD | dict(size=0, pieces=[])], PLACE), ([GOOD | dict(size=True)], PLACE),
-    ([GOOD | dict(pieces=[TWICE, TWICE])], PLACE), ([GOOD | dict(pieces=[uid(), "../../x"])], PLACE), ([GOOD | dict(pieces="ab")], PLACE),
-    ([GOOD | dict(pieces=[uid(), uid().upper()])], PLACE), ([GOOD, GOOD], PLACE), ([GOOD | dict(sha256="A" * 42)], PLACE), ([GOOD | dict(sha256=None)], PLACE),
-    ([GOOD | dict(type="png")], PLACE), ([GOOD | dict(more=1)], PLACE), ([GOOD | dict(name=7)], PLACE), ([None], PLACE),
-    ([dict(GOOD, size=100, pieces=[uid()]) for _ in range(11)], PLACE)])
-def test_a_letter_that_promises_nonsense_is_dropped(later, place, monkeypatch):
+AT = "2026-12-26T01:02:03.004Z"
+
+
+@pytest.mark.parametrize("change", [
+    dict(later=[]), dict(later={}), dict(later=""), dict(later=None), dict(place=None), dict(place="x" * 16), dict(place=PLACE[:15]), dict(place=7),
+    dict(left_at=None), dict(left_at="2026-12-26"), dict(left_at="2026-13-26T01:02:03Z"), dict(left_at=7), dict(later=[None]), dict(later=[GOOD, GOOD]),
+    *(dict(later=[GOOD | wrong]) for wrong in (
+        dict(size=2001), dict(size=1000), dict(size=0, pieces=[]), dict(size=True), dict(pieces=[TWICE, TWICE]), dict(pieces=[uid(), "../../x"]), dict(pieces="ab"),
+        dict(pieces=[uid(), uid().upper()]), dict(sha256="A" * 42), dict(sha256=None), dict(type="png"), dict(more=1), dict(name=7))),
+    dict(later=[dict(GOOD, size=100, pieces=[uid()]) for _ in range(11)])])
+def test_a_letter_that_promises_nonsense_is_dropped(change, monkeypatch):
     monkeypatch.setattr(mail_outside, "PIECE", 1000)
-    assert parse_outside(_change(LETTERS["plain"], later=[GOOD], place=PLACE)).later == (GOOD,)
-    assert parse_outside(_change(LETTERS["plain"], later=[], place=None)).later == ()
+    good = dict(later=[GOOD], place=PLACE, left_at=AT)
+    assert parse_outside(_change(LETTERS["plain"], **good)).later == (GOOD,) and parse_outside(LETTERS["plain"]).later == ()
     with pytest.raises((ValueError, TypeError)):
-        parse_outside(_change(LETTERS["plain"], later=later, place=place))
-
-
-def test_all_files_together_have_one_bound_and_one_field_alone_is_none(monkeypatch):
-    size = mail_outside.LARGE
-    item = dict(GOOD, size=size, pieces=[uid() for _ in range(-(-size // mail_outside.PIECE))])
-    assert parse_outside(_change(LETTERS["plain"], later=[item], place=PLACE)).later[0]["size"] == size
-    with pytest.raises(ValueError):
-        parse_outside(_change(LETTERS["files"], later=[item], place=PLACE))  # With 350 bytes that came in the letter.
-    for alone in (dict(later=[]), dict(place=None)):
+        parse_outside(_change(LETTERS["plain"], **(good | change)))
+    for field in good:
         with pytest.raises(ValueError):
-            parse_outside(_change(LETTERS["plain"], **alone))
+            parse_outside(_change(LETTERS["plain"], **{k: v for k, v in good.items() if k != field}))
+
+
+def test_all_large_files_together_have_one_bound():
+    def item(size):
+        return dict(GOOD, size=size, pieces=[uid() for _ in range(-(-size // mail_outside.PIECE))])
+    assert parse_outside(_change(LETTERS["files"], later=[item(mail_outside.LARGE)], place=PLACE, left_at=AT)).later[0]["size"] == 25_165_824
+    for wrong in ([item(mail_outside.LARGE + 1)], [item(mail_outside.LARGE), item(1)]):
+        with pytest.raises(ValueError):
+            parse_outside(_change(LETTERS["plain"], later=wrong, place=PLACE, left_at=AT))
 
 
 def test_a_piece_is_no_letter_and_a_letter_no_piece(homes, post, large, lane):  # noqa: F811
     letter = uid()
-    head = json.dumps(dict(v=1, type="piece", letter=letter, file=0, piece=0)).encode()
+    head = json.dumps(dict(v=1, type="piece", letter=letter, file="A" * 43, piece=0)).encode()
     piece = len(head).to_bytes(4, "big") + head + b"x"
-    assert parse_piece(piece, letter, 0, 0, 1) == b"x"
+    assert parse_piece(piece, letter, "A" * 43, 0, 1) == b"x"
     with pytest.raises(ValueError):
         parse_outside(piece)
     before = len(_rows(homes, "Two"))
     post(piece)
     assert len(_rows(homes, "Two")) == before and not homes.relay.strangers
     own = uid()
-    post(letter_id=own, later=[GOOD | dict(pieces=[own, uid()])], place=PLACE)
+    post(letter_id=own, later=[GOOD | dict(pieces=[own, uid()])], place=PLACE, left_at=AT)
     assert len(_rows(homes, "Two")) == before

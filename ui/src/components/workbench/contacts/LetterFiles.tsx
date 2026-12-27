@@ -16,17 +16,19 @@ import { formatBytes } from '@/lib/formatBytes';
 
 import { sanitizeDisplayText } from './friendsModel';
 
-/** Points of all the pictures drawn at once. What is beyond is looked at one by one, or one letter could take the page down. */
-const AT_ONCE = 100_000_000;
+/** Points and bytes of all the pictures drawn at once. What is beyond is looked at one by one: one letter must not take
+ *  the page down, nor load for minutes over a phone's connection before anybody asked. */
+const AT_ONCE = { points: 100_000_000, bytes: 20 * 1024 * 1024 };
 
 const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
 
 function drawnAtOnce(files: LetterFile[]) {
-  let room = AT_ONCE;
+  let { points, bytes } = AT_ONCE;
   return files.filter((file) => {
     if (!file.picture) return false;
-    room -= file.picture.width * file.picture.height;
-    return room >= 0;
+    points -= file.picture.width * file.picture.height;
+    bytes -= file.size;
+    return points >= 0 && bytes >= 0;
   });
 }
 
@@ -98,7 +100,8 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
     }
   };
 
-  const days = until ? Math.max(1, Math.ceil((Date.parse(until) - openedAt) / DAY)) : null;
+  // Whole days that are left for certain. 0: less than one.
+  const days = until ? Math.floor((Date.parse(until) - openedAt) / DAY) : null;
   return (
     <>
       {rows.map((file) => (
@@ -110,8 +113,8 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
             <bdi className="truncate text-[13px] font-semibold text-foreground">{sanitizeDisplayText(file.name)}</bdi>
             <span className="font-mono text-[10px] text-muted">{formatBytes(file.size)}</span>
           </span>
-          {file.state === 'waits' && letterId ? (
-            <Button type="button" variant="secondary" size="xs" className="shrink-0" onClick={() => void bring(file.n)}>
+          {file.state === 'waits' ? (
+            <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={!letterId} onClick={() => void bring(file.n)}>
               {t('contacts.mailFriends.paper.fetch')}
             </Button>
           ) : (
@@ -124,8 +127,10 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
       {failed ? (
         <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{t('contacts.mailFriends.paper.fetchFailed')}</p>
       ) : null}
-      {days && rows.some((file) => file.state === 'waits') ? (
-        <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.paper.fetchUntil', { count: days })}</p>
+      {days !== null && rows.some((file) => file.state === 'waits') ? (
+        <p className="text-xs leading-relaxed text-muted">
+          {days > 0 ? t('contacts.mailFriends.paper.fetchUntil', { count: days }) : t('contacts.mailFriends.paper.fetchUntilToday')}
+        </p>
       ) : null}
     </>
   );

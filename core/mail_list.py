@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
-from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_people, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
@@ -118,6 +118,8 @@ def file(conn, book, token, *, strangers=True) -> dict:
 def fetch(conn, book, uid, n, *, strangers=True) -> dict:
     """He wants a large file that still waits at avibe.bot."""
     facts = _whole(conn, book, uid, strangers)
+    if mail_names.open_generation(conn) is None:
+        raise MailError("no_own_mailbox")
     if {"n": n, "state": "waits"}.items() <= next((item for item in mail_fetch.states(conn, uid, facts) if item["n"] == n), {}).items():
         mail_fetch.want(conn, uid, [n], mail._now())
     return dict(later=mail_fetch.states(conn, uid, facts))

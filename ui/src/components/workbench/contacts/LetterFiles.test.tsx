@@ -65,6 +65,9 @@ describe('LetterFiles', () => {
     show(wire(...[0, 1, 2, 3].map((n) => ({ name: `${n}.png`, size: 9, id: id(n), width: 7000, height: 7000 }))));
     expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
     expect(screen.getAllByRole('button')).toHaveLength(2);
+    cleanup();
+    show(wire(...[0, 1, 2].map((n) => ({ name: `${n}.jpg`, size: 9 * 1024 * 1024, id: id(n), width: 40, height: 30 }))));
+    expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
   });
 
   it('makes an address only of an id of ours, and says a file that is gone by its name alone', () => {
@@ -81,13 +84,18 @@ describe('LetterFiles', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     answers({ later: [large('coming')] });
     const again = vi.fn();
-    const letter = (state: string) => parseLetterAttachments({ later: [large(state)], later_until: new Date(Date.now() + 5.5 * 86_400_000).toISOString() });
-    const view = (state: string) => {
-      const { files, later, laterUntil } = letter(state);
+    const letter = (state: string, days = 5.5) => parseLetterAttachments({ later: [large(state)], later_until: new Date(Date.now() + days * 86_400_000).toISOString() });
+    const view = (state: string, days?: number) => {
+      const { files, later, laterUntil } = letter(state, days);
       return <LetterFiles files={files} later={later} until={laterUntil} letterId="01KDHV00000000000000000000" onChanged={again} />;
     };
+    render(view('waits'));
+    expect(screen.getByText('5 天后就取不到了。')).toBeTruthy();
+    cleanup();
+    render(view('waits', 0.5));
+    expect(screen.getByText('不到一天就取不到了。')).toBeTruthy();
+    cleanup();
     const { rerender } = render(view('waits'));
-    expect(screen.getByText('6 天后就取不到了。')).toBeTruthy();
     await vi.advanceTimersByTimeAsync(7000);
     expect(again).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '取回来' }));

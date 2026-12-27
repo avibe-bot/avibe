@@ -1369,12 +1369,14 @@ vibe inbox fetch li@acme.example/50414
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
   number says why. None can be written to such an address yet, and nobody outside is told
   when a mail went to a name nobody has here.
-- A file too large for the letter waits at avibe.bot, sealed for this Avibe, for
-  6 days. From people in Contacts it comes by itself, up to 500 MB a day, after
-  the letter; from anybody else only when somebody wants it. `vibe inbox read`
-  names such files with their state. `vibe inbox fetch ADDRESS/NUMBER` brings
-  them: exit 0 with the path of each, exit 75 while some are still on their way,
-  so the same command goes on waiting.
+- A file too large for the letter can wait at avibe.bot, sealed for this Avibe,
+  for 6 days at most (25 MB and ten files in one mail; what found no room there
+  is named as left behind). With a letter that wakes you such files come by
+  themselves, up to 500 MB a day; with any other only when somebody wants them.
+  `vibe inbox read` names them with their state. `vibe inbox fetch
+  ADDRESS/NUMBER` brings them: exit 0 when nothing more is on its way, with the
+  path of each that is here and a word about each that can no longer be had;
+  exit 75 while some are still coming, so the same command goes on waiting.
 - `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
   and at most an hour old, such as a code. Exit 0 and one line for each when
   there is one, a stranger's or one in Junk included, never one of a blocked
