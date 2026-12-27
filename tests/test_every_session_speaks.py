@@ -205,8 +205,8 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
     finally:
         pages.close()
     said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert [(row['author'], row['text']) for row in said] == [
-        ('user', 'Why this part?'), ('agent', 'Because'), ('agent', 'I changed two parts.')]
+    assert [(row['type'], row['text']) for row in said] == [
+        ('annotation', 'Why this part?'), ('annotation', 'Because'), ('result', 'I changed two parts.')]
 
 
 @pytest.mark.asyncio
