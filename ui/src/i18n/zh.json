@@ -1241,6 +1241,7 @@
       "installing": "安装中…",
       "installed": "{{name}} 已就绪。",
       "installFailed": "安装失败。",
+      "emojiCredit": "表情图 <set>Noto Emoji</set> · Google · <license>CC BY 4.0</license> · 有改动",
       "backendsTitle": "Agent 后端",
       "backendsDetail": "Claude · OpenCode · Codex · Antigravity —— 在 Backends 标签页管理。",
       "manageBackends": "前往 Backends",
@@ -4009,13 +4010,13 @@
         "ownedPointerFile": "这块来自说明文件，这里只能看。要改，直接编辑这个文件。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
         "ownedPointerSkills": "这块是已安装技能的目录，这里只能看。要改它，去「技能」页面安装或停用技能。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
         "ownedPointerMcp": "这块是 MCP 服务的目录，这里只能看。要改它，去 MCP 设置里增减服务。这段对话停下约半小时后，或对话被压缩时，这里才会更新。",
-        "ownedPointerAgent": "这块是这个 Agent 的自定义说明，这里只能看。要改它，去 Agent 设置里改，下一轮起生效。",
+        "ownedPointerAgent": "这块是这个 Agent 的自定义说明，这里只能看。要改它，去「智能」里打开它的设置，下一轮起生效。",
         "copyPath": "复制路径",
         "pathCopied": "已复制",
         "openFile": "打开文件",
         "openSkillsPage": "打开技能页面",
         "openMcpPage": "打开 MCP 设置",
-        "openAgentsPage": "打开 Agent 设置",
+        "openAgentsPage": "打开「智能」",
         "insertTitle": "添加消息",
         "insertDraftEmpty": "输入要插入的消息文字…",
         "insertAfterHeading": "插在「{{label}}」之后",
@@ -5058,7 +5059,7 @@
           "ask": "把本周的项目进展画成一个页面"
         },
         "tasks": {
-          "title": "定时任务和监听",
+          "title": "定时和等待",
           "why": "到点自动做，或等某件事发生再做。",
           "ask": "每天早上 9 点把昨天各项目的进展总结给我"
         },
@@ -5179,7 +5180,7 @@
     "sessionFork": "复刻会话",
     "sessionForkUnavailable": "此会话还没有可复刻的原生 Agent 会话。",
     "sessionHideToBackground": "隐藏到后台",
-    "sessionHiddenToast": "已隐藏到后台 · 可在 Agents→Runs 找回",
+    "sessionHiddenToast": "已隐藏到后台 · 可在「智能」的「运行中」找回",
     "sessionShowInForeground": "显示到前台",
     "sessionShownToast": "已显示到前台",
     "sessionArchive": "归档会话",
@@ -6251,8 +6252,8 @@
     "remoteReadOnly": "只读",
     "remoteReadOnlyHint": "远程模式下此资源为只读。",
     "tabs": {
-      "definitions": "定义",
-      "running": "运行"
+      "definitions": "模板",
+      "running": "运行中"
     },
     "onboarding": {
       "title": "组织访问",
@@ -6350,7 +6351,7 @@
         "watchActiveLabel": "监视中",
         "enabledToast": "已启用",
         "disabledToast": "已禁用",
-        "openInHarness": "在 Harness 中打开",
+        "openInHarness": "在「定时和等待」里打开",
         "toggleFailed": "更新失败,请重试。"
       },
       "search": {
@@ -6399,7 +6400,7 @@
           "skipped": "已跳过"
         },
         "runsTitle": "RUNS · 本会话",
-        "viewAllInHarness": "在 Harness 查看全部",
+        "viewAllInHarness": "查看全部运行记录",
         "openChat": "打开会话 · 查看 Chat 记录",
         "toForeground": "移到前台",
         "toBackground": "隐藏",
@@ -6429,7 +6430,7 @@
     "noSearchMatchWithBots": "没有匹配的伙伴或 Agent。",
     "selectPrompt": "选择一个 Agent 查看配置。",
     "makeDefault": "设为默认",
-    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从 Agent 列表中消失，但已有会话和自动化仍会使用已保存的配置。",
+    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从「Agent 模板」里消失，但已有会话和自动化仍会使用已保存的配置。",
     "detail": {
       "enabled": "已启用",
       "on": "启用",
@@ -6501,7 +6502,7 @@
     "removeFailed": "未能移出这个伙伴",
     "removeConfirm": {
       "title": "把{{name}}移出伙伴？",
-      "body": "对话和记忆都会保留，它回到 Agents 列表里；之后重新设为伙伴，就能接着聊。",
+      "body": "对话和记忆都会保留，它回到「Agent 模板」里；之后重新设为伙伴，就能接着聊。",
       "stops": {
         "waits_one": "它约的 {{count}} 件定时和等待会停下",
         "waits_other": "它约的 {{count}} 件定时和等待会停下",
@@ -6787,14 +6788,14 @@
       "done": "完成",
       "empty": "没有匹配你搜索的技能。"
     },
-    "pageTitle": "Skills",
+    "pageTitle": "技能",
     "tabSkills": "技能",
     "tabMcp": "MCP",
     "sectionHint": "· {{hint}}"
   },
   "harness": {
     "title": "Harness",
-    "subtitle": "定时任务、Watch 及其运行历史。",
+    "subtitle": "定时、等待，和每一次运行的记录。",
     "create": "创建",
     "searchPlaceholder": "搜索…",
     "searchRunsPlaceholder": "搜索运行记录…",
@@ -6850,9 +6851,9 @@
     "unknownSchedule": "未知计划",
     "pageLabel": "第 {{page}} 页",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "定时",
+      "watches": "等一件事",
+      "runs": "运行记录"
     },
     "detail": {
       "schedule": "计划",
@@ -6877,7 +6878,7 @@
       "session": "关联会话",
       "sessionPolicy": "会话模式",
       "delivery": "投递目标",
-      "openInAgents": "在 Agents 打开",
+      "openInAgents": "在「Agent 模板」里打开",
       "agentInherit": "继承默认 Agent",
       "sessionNone": "未绑定会话",
       "sessionDeleted": "会话已删除",
@@ -7339,6 +7340,12 @@
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
     "seen": "已看到",
+    "reactionTimes": "{{emoji}} {{times}}",
+    "react": {
+      "more": "更多表情",
+      "failed": "表情没有放上，请重试。",
+      "changed": "这条消息刚刚改过，请看过新的再回应。"
+    },
     "quote": {
       "withdrawn": "已撤回",
       "picture": "图片",
@@ -7581,8 +7588,8 @@
       "running": "后台任务 · {{count}}",
       "delivering": "正在投递后台输出 · {{count}}",
       "toggle": "展开后台任务",
-      "manageInHarness": "在 Harness 中管理",
-      "openHarness": "在 Harness 中打开 · {{kind}}",
+      "manageInHarness": "在「定时和等待」里管理",
+      "openHarness": "打开 · {{kind}}",
       "status": {
         "running": "运行中"
       },
@@ -7941,7 +7948,7 @@
       }
     },
     "remoteReadOnly": "只读",
-    "remoteReadOnlyHint": "远程模式下 Vaults 为只读。",
+    "remoteReadOnlyHint": "远程模式下，保险库只读。",
     "title": "保险库",
     "subtitle": "为你的 AI Agent 提供密钥，永不进入上下文。",
     "add": "添加密钥",
@@ -7990,7 +7997,7 @@
       "empty": "没有匹配的密钥",
       "reset": "清除搜索和筛选",
       "tags": "标签",
-      "skills": "Skills",
+      "skills": "技能",
       "tagsByUsage": "标签 · 按使用次数",
       "selectedTags": "标签（{{count}}）",
       "entry": "{{name}} · {{count}}",
@@ -8271,8 +8278,8 @@
       "addressTitle": "当前地址无法使用受保护的 Vault",
       "browserTitle": "当前浏览器环境无法使用受保护的 Vault",
       "browserHelp": "此地址受支持，但当前浏览器环境缺少安全访问条件或 Web Crypto。请在最新的兼容浏览器中直接打开 Avibe，而不是在其他网页或内嵌浏览器中打开。",
-      "ownerHelp": "前往「设置 → 设备」，按需开启远程访问，再通过其中的 HTTPS 地址重新打开 Vaults。不会自动更改任何设置。",
-      "memberHelp": "请联系实例所有者启用远程访问，并提供对应的 HTTPS 地址，然后通过该地址重新打开 Vaults。",
+      "ownerHelp": "前往「设置 → 设备」，按需开启远程访问，再通过其中的 HTTPS 地址重新打开保险库。不会自动更改任何设置。",
+      "memberHelp": "请联系实例所有者启用远程访问，并提供对应的 HTTPS 地址，然后通过该地址重新打开保险库。",
       "draftWarning": "打开设置会清除此对话框中尚未保存的输入。",
       "remoteAccess": "打开「设备」"
     },
@@ -8296,7 +8303,7 @@
       "cancel": "取消",
       "passkeyUnrecoverableWarning": "这个 passkey 就是唯一的钥匙,丢了它,保护档里的密钥就再也找不回来了(没有备用恢复方式)。",
       "passkeyAck": "我明白:一旦丢失 passkey,这些密钥无法找回。",
-      "unlockUnavailableHere": "请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开 Vaults；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。",
+      "unlockUnavailableHere": "请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开保险库；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。",
       "browserNote": "这个版本的桌面端还不能直接使用 Passkey，请在浏览器中继续（同一个 Avibe），在那里填写这个密钥。",
       "browserFallbackNote": "这一步的 passkey 没能在桌面端完成，请在浏览器中继续（同一个 Avibe），在那里填写这个密钥。",
       "browserPrfFallbackNote": "这把 passkey 不能在桌面端解锁保护档，请在浏览器中继续（同一个 Avibe）。",
@@ -8541,7 +8548,7 @@
       "denyTitle": "拒绝这次填写请求？",
       "denyDescription": "Agent 会收到拒绝结果并停止等待，这个操作无法撤销。",
       "saveAndWake": "保存并让 AI 继续",
-      "ambiguousProvision": "有多个待处理请求都需要这个密钥。请在 Vaults 里打开对应请求的填写行，这样才能保留请求里的详细设置。",
+      "ambiguousProvision": "有多个待处理请求都需要这个密钥。请在保险库里打开对应请求的填写行，这样才能保留请求里的详细设置。",
       "saveFailed": "保存失败，请重试。"
     },
     "temp": {

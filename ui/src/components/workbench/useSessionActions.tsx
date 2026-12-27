@@ -196,7 +196,7 @@ export const useSessionActions = ({
     }
   }, [target, ownerProjectId, forkSession, onOpenSession, authorizeNavigation]);
 
-  // A background session is reachable only by id (Agents → Runs, a link), and the
+  // A background session is reachable only by id (智能 → 运行中, a link), and the
   // chat header is where it is then read — so the row offers the way back instead
   // of a second hide.
   const inBackground = target?.visibility === 'background';

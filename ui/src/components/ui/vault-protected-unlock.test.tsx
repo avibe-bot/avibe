@@ -75,7 +75,7 @@ const locales = [
     title: '当前浏览器环境无法使用受保护的 Vault',
     setup: '添加 passkey',
     unlock: '用 passkey 解锁',
-    guidance: '请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开 Vaults；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。',
+    guidance: '请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开保险库；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。',
   },
 ] as const;
 

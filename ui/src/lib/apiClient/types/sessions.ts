@@ -294,6 +294,9 @@ export type WorkbenchEventHandlers = {
   onError?: (err: Event) => void;
 };
 
+/** `by`: the partner whose chat it is, or a person. `mine`: this reader's own. */
+export type MessageReaction = { emoji: string; by: 'agent' | 'user'; mine?: boolean };
+
 /** The message another one points at, as this reader may see it now. */
 export type MessageQuote = {
   message_id: string;
@@ -330,6 +333,10 @@ export type WorkbenchMessage = {
   delivery_pending?: boolean;
   /** When it went out to the model: on the last message of its chat that did, on no other. */
   seen_at?: string;
+  /** Emojis put on it, in the order they came. */
+  reactions?: MessageReaction[];
+  /** How often they have changed. The higher one is the later one, whichever comes in last. */
+  reactions_count?: number;
   /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
   removed?: boolean;
   scope_id: string | null;

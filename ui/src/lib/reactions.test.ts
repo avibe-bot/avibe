@@ -1,0 +1,109 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type { MessageReaction, WorkbenchMessage } from '../context/ApiContext';
+import { applyMessageUpdateById, fenceWindowAgainstHeld, inPlaceOf, patchReadProvenance, withStanding } from './messageRevision';
+import { ReactionTaps, type Stands } from './reactions';
+import { mergeById } from './transcriptOrder';
+
+const his = (emoji: string): MessageReaction => ({ emoji, by: 'user', mine: true });
+const partners: MessageReaction = { emoji: '🎉', by: 'agent' };
+const settle = () => new Promise((done) => { setTimeout(done); });
+
+/** A message on the page, and an instance that answers when it is told to. */
+function chat() {
+  const taps = new ReactionTaps();
+  let row = { id: 'm' } as WorkbenchMessage;
+  let over: MessageReaction[] | null = null;
+  const sent: Array<string | null> = [];
+  const answer: Array<{ ok: (stands: Stands) => void; no: (error: Error) => void }> = [];
+  const failed = vi.fn();
+  const seen = () => (over ?? row.reactions ?? []).map((each) => each.emoji).join(' ');
+  return {
+    seen, sent, failed,
+    tap: async (emoji: string) => {
+      taps.put({ ...row, reactions: over ?? row.reactions }, emoji, {
+        send: (mine) => { sent.push(mine); return new Promise((ok, no) => { answer.push({ ok, no }); }); },
+        show: (reactions) => { over = reactions; },
+        saved: (stands) => { row = withStanding(row, stands); },
+        failed,
+      });
+      await settle();
+    },
+    comes: (reactions: MessageReaction[], reactions_count: number) => { row = inPlaceOf(row, { ...row, reactions, reactions_count }); },
+    ok: async (at: number, reactions: MessageReaction[], reactions_count: number) => { answer[at].ok({ reactions, reactions_count }); await settle(); },
+    no: async (at: number) => { answer[at].no(new Error('busy')); await settle(); },
+  };
+}
+
+describe('his taps on one message', () => {
+  it('go out one after the other, and of those tapped meanwhile only the last', async () => {
+    const page = chat();
+    await page.tap('✅');
+    await page.tap('👍'); await page.tap('❤️'); await page.tap('❤️');
+    expect(page.sent).toEqual(['✅']);
+    expect(page.seen()).toBe('');
+    await page.ok(0, [his('✅')], 1);
+    expect(page.sent).toEqual(['✅', null]);
+    expect(page.seen()).toBe('');
+    await page.ok(1, [], 2);
+    expect(page.seen()).toBe('');
+    await page.tap('👍');
+    expect(page.sent).toEqual(['✅', null, '👍']);
+  });
+
+  it('go on standing there while something comes in that tells of the time before', async () => {
+    const page = chat();
+    await page.tap('✅'); await page.tap('👍');
+    page.comes([his('✅')], 1);
+    expect(page.seen()).toBe('👍');
+    await page.ok(0, [his('✅')], 1);
+    await page.ok(1, [partners, his('👍')], 3);
+    expect(page.seen()).toBe('🎉 👍');
+    // Asked before the tap, and answered only now.
+    page.comes([his('✅')], 1);
+    page.comes([], 0);
+    expect(page.seen()).toBe('🎉 👍');
+    page.comes([partners], 4);
+    expect(page.seen()).toBe('🎉');
+  });
+
+  it('fall back to what the instance told last when the last one fails, and he is told once', async () => {
+    const page = chat();
+    await page.tap('✅'); await page.tap('👍');
+    await page.ok(0, [his('✅')], 1);
+    page.comes([his('✅'), partners], 2);
+    expect(page.seen()).toBe('👍');
+    await page.no(1);
+    expect(page.seen()).toBe('✅ 🎉');
+    expect(page.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it('go on after one that failed, without a word about it', async () => {
+    const page = chat();
+    await page.tap('✅'); await page.tap('👍');
+    await page.no(0);
+    expect(page.sent).toEqual(['✅', '👍']);
+    await page.ok(1, [his('👍')], 1);
+    expect(page.seen()).toBe('👍');
+    expect(page.failed).not.toHaveBeenCalled();
+  });
+});
+
+describe.each([['its words may change', 1], ['a message of his', null]])('a copy of a row from before a change, %s', (_kind, revision) => {
+  const row = (reactions: MessageReaction[], reactions_count?: number, over: Partial<WorkbenchMessage> = {}) => ({
+    id: 'm', session_id: 's', author: 'agent', type: 'result', text: 'Now?', content: {}, metadata: {}, created_at: '2026-12-27T01:00:00Z', reactions, reactions_count, ...over,
+  }) as unknown as WorkbenchMessage;
+  const same = (revision === null ? { author: 'user', type: 'user' } : { revision }) as Partial<WorkbenchMessage>;
+  const held = row([his('✅')], 3, same);
+  it.each<[string, (next: WorkbenchMessage) => WorkbenchMessage]>([
+    ['an event', (next) => applyMessageUpdateById([held], next)[0]],
+    ['a read', (next) => mergeById([held], [next])[0]],
+    ['what a read adds', (next) => patchReadProvenance(held, next)],
+    ['a window swapped in', (next) => fenceWindowAgainstHeld([held], [next])[0]],
+  ])('brings no emoji back and takes none away: %s', (_, put) => {
+    for (const old of [row([], undefined, same), row([his('👍')], 2, same)]) expect(put(old)).toMatchObject({ reactions: [his('✅')], reactions_count: 3 });
+    expect(put(row([], 4, same)).reactions).toEqual([]);
+    // Nothing changed but the count: a copy older than that one is still told apart.
+    expect(put(row([his('✅')], 5, same)).reactions_count).toBe(5);
+  });
+});

@@ -165,6 +165,8 @@ def pending_person(conn: Connection, sid: str, topic: str | None, after: str) ->
             if n == 500:
                 return True
             row = json.loads(snapshot)
+            if json.loads(row['metadata_json'] or '{}').get('reaction') is True:
+                continue  # An emoji on a message is not a word below this one.
             if _person_row(row['author'], row.get('author_name'), row['metadata_json']):
                 return True
     return False
