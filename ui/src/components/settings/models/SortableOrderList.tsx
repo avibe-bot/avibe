@@ -224,11 +224,7 @@ export function SortableOrderList<Row>({
   children: (row: Row, index: number, handle: OrderDragHandle) => React.ReactNode;
 }) {
   const { t } = useTranslation();
-  const dragLostRef = React.useRef(false);
-  const dragCursor = useWindowDragCursor(() => {
-    dragLostRef.current = true;
-    cancelActivePointerSensors();
-  });
+  const dragCursor = useWindowDragCursor(cancelActivePointerSensors);
   const sensors = useSensors(
     useSensor(CancelableMouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(CancelableTouchSensor, { activationConstraint: { delay: 300, tolerance: 8 } }),
@@ -274,19 +270,10 @@ export function SortableOrderList<Row>({
           onDragCancel: ({ active }) => t('settings.models.tools.order.dragCancelled', { source: name(active.id) }),
         },
       }}
-      onDragStart={() => {
-        dragLostRef.current = false;
-        dragCursor.start();
-      }}
-      onDragCancel={() => {
-        dragLostRef.current = false;
-        dragCursor.end();
-      }}
+      onDragStart={() => dragCursor.start()}
+      onDragCancel={() => dragCursor.end()}
       onDragEnd={({ active, over }) => {
-        const lost = dragLostRef.current;
-        dragLostRef.current = false;
         dragCursor.end();
-        if (lost) return;
         const from = ids.indexOf(String(active.id));
         const to = ids.indexOf(String(over?.id));
         if (from < 0 || to < 0 || from === to) return;

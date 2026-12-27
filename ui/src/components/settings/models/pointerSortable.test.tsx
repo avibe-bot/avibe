@@ -3,6 +3,7 @@
 // order after drop, Escape restores order and keeps dialogs open, one reorder per drag,
 // disabled/inert states never drag, and root data-dragging clears on all four ends.
 import * as React from 'react';
+import { useDndMonitor } from '@dnd-kit/core';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -86,15 +87,22 @@ describe('PointerSortableList drag lifecycle', () => {
     mockStackedRows('[data-test-row]');
   });
 
+  function DragCancelSpy({ onCancel }: { onCancel: () => void }) {
+    useDndMonitor({ onDragCancel: onCancel });
+    return null;
+  }
+
   function Harness({
     initial = ['a', 'b', 'c'],
     disabled = false,
     onReorder,
+    onDragCancel,
     draggingRef,
   }: {
     initial?: string[];
     disabled?: boolean;
     onReorder: (from: number, to: number) => void;
+    onDragCancel?: () => void;
     draggingRef?: React.MutableRefObject<boolean>;
   }) {
     const [items, setItems] = React.useState(initial);
@@ -111,6 +119,7 @@ describe('PointerSortableList drag lifecycle', () => {
           });
         }}
       >
+        {onDragCancel && <DragCancelSpy onCancel={onDragCancel} />}
         <ul>
           {items.map((id) => (
             <PointerSortableRow key={id} id={id} disabled={disabled} rowAttrs={{ 'data-test-row': id }}>
@@ -173,10 +182,11 @@ describe('PointerSortableList drag lifecycle', () => {
 
   it('cancels the drag and clears data-dragging on window blur without firing visibilitychange on window', () => {
     const onReorder = vi.fn();
+    const onDragCancel = vi.fn();
     const windowVisibility = vi.fn();
     window.addEventListener('visibilitychange', windowVisibility, true);
     try {
-      render(<Harness onReorder={onReorder} />);
+      render(<Harness onReorder={onReorder} onDragCancel={onDragCancel} />);
 
       startMouseDrag(screen.getByRole('button', { name: 'a' }), 0);
       moveMouseToRow(2);
@@ -185,6 +195,7 @@ describe('PointerSortableList drag lifecycle', () => {
       act(() => {
         window.dispatchEvent(new Event('blur'));
       });
+      expect(onDragCancel).toHaveBeenCalledTimes(1);
       expect(document.documentElement.hasAttribute(DRAGGING_ATTRIBUTE)).toBe(false);
       expect(windowVisibility).not.toHaveBeenCalled();
 
