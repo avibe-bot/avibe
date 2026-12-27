@@ -953,6 +953,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
   }, [showToast, t]);
 
+  const onDraftChangeRef = useLatestRef(onDraftChange);
   const attachmentsRef = useLatestRef(attachments);
   // Reset attachments on navigation; when adopting a newly created topic from pending
   // (undefined -> realId), promote in-memory staged attachments into the normal upload-and-cache
@@ -1281,7 +1282,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (session.abortController.signal.aborted) return;
     const activeHere = (
       !unmountedRef.current
-      && voiceKey === session.sessionId
+      && currentVoiceKey.current === session.sessionId
       && voiceSessionsById.get(session.sessionId) === session
     );
     if (session.status === 'ready' && session.transcript) {
@@ -1311,10 +1312,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       retainSettledVoiceSession(session);
       showToast(t(voiceErrorTranslationKey(session)), 'error');
     }
-  }, [insertVoiceTranscript, retainSettledVoiceSession, voiceKey, showToast, t]);
+  }, [insertVoiceTranscript, retainSettledVoiceSession, showToast, t]);
+  const presentVoiceSessionRef = useLatestRef(presentVoiceSession);
 
   const finishVoiceSession = async (session: VoiceRecordingSession) => {
-    const activeHere = !unmountedRef.current && voiceKey === session.sessionId;
+    const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
       transcribingRef.current = true;
       setTranscribing(true);
@@ -1322,7 +1324,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
     try {
       await finalizeVoiceSession(session);
-      presentVoiceSession(session);
+      presentVoiceSessionRef.current(session);
     } finally {
       session.stopWatchingLock?.();
       if (recordingSessionRef.current === session) recordingSessionRef.current = null;
@@ -1334,7 +1336,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   };
 
   const finishRealtimeVoiceSession = async (session: VoiceRecordingSession) => {
-    const activeHere = !unmountedRef.current && voiceKey === session.sessionId;
+    const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
       transcribingRef.current = true;
       setTranscribing(true);
@@ -1370,7 +1372,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     })();
     try {
       await session.finalization;
-      presentVoiceSession(session);
+      presentVoiceSessionRef.current(session);
     } finally {
       session.stopWatchingLock?.();
       if (recordingSessionRef.current === session) recordingSessionRef.current = null;
@@ -2490,6 +2492,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         started = false;
       }
       if (started === false) {
+        const adoptedNow = sessionId === undefined && prevSessionIdRef.current !== undefined;
+        const adoptedId = adoptedNow ? prevSessionIdRef.current : undefined;
         if (sessionId && sendGeneration !== undefined) {
           sessionDraftAttachmentsCache.writeIfGeneration(
             sessionId,
@@ -2498,7 +2502,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           );
         }
         if (!unmountedRef.current) {
-          setAttachments((cur) => (cur.length ? cur : sent));
+          const restoredFromCache = adoptedId
+            ? sessionDraftAttachmentsCache.read(adoptedId).map((attachment): ComposerAttachment => ({
+              ...attachment,
+              localId: newLocalId(),
+              status: 'ready',
+            }))
+            : [];
+          const restoredAttachments = restoredFromCache.length > 0 ? restoredFromCache : sent;
+          setAttachments((cur) => (cur.length ? cur : restoredAttachments));
         }
         if (!valueRef.current.trim()) {
           // Only restore when the user hasn't started a new draft during the
@@ -2520,7 +2532,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               mentionRef.current?.setText(submitted, { focus: !closeKeyboard });
             }
           }
-          onDraftChange?.(submitted);
+          const notifyDraft = adoptedNow ? onDraftChangeRef.current : onDraftChange;
+          notifyDraft?.(submitted);
         }
       } else {
         void nativeHapticImpact('light');
