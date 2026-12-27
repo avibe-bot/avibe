@@ -9,6 +9,7 @@ import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
 
 const SIZE = 24;
 const SLIDE_MS = 390;
+const LEAVE_MS = 380;
 export const SEEN_EYES = '👀';
 /** What the sign stands in, on its bubble and on its way. */
 export const SEEN_PILL = 'flex h-6 min-w-6 items-center justify-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
@@ -17,13 +18,13 @@ const hasFace = (message: WorkbenchMessage) => ['agent', 'boundary', 'agentNotic
 
 /** The last message that went out, and the first words that came after it did. Words that stand below it but were
  *  written before it went out answer something else: the partner was still at them when it was sent. */
-export function seenIn(messages: readonly WorkbenchMessage[]): { id: string; answer: string | null } | null {
+export function seenIn(messages: readonly WorkbenchMessage[]): { id: string; answer: string | null; over: boolean } | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const { id, seen_at: seenAt } = messages[index];
+    const { id, seen_at: seenAt, seen_over: over = false } = messages[index];
     if (!seenAt) continue;
     const at = timestampOrderTimeMs(seenAt);
     const answer = messages.slice(index + 1).find((each) => hasFace(each) && timestampOrderTimeMs(each.created_at) >= at);
-    return { id, answer: answer?.id ?? null };
+    return { id, answer: answer?.id ?? null, over };
   }
   return null;
 }
@@ -40,18 +41,36 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
   return at === home ? { x: x + el.offsetWidth / 2, y: y + el.offsetHeight / 2 } : null;
 }
 
-/** The eyes leave their corner and become the face. They travel inside the column, so they go with it when it
- *  scrolls. `there`: the face stood there before (the working bubble's), so it is not hidden until they arrive.
- *  Returns how to end it at once. */
-function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, face: HTMLElement, there: boolean): () => void {
-  const to = placeIn(face, column);
-  if (!to || !canAnimate(face) || prefersReducedMotion()) return () => undefined;
+/** The eyes as they were, on their own inside the column. */
+function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
   const ghost = document.createElement('span');
   ghost.className = `pointer-events-none absolute z-20 ${SEEN_PILL}`;
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
   ghost.append(...Array.from((sign.querySelector('[data-eyes]') ?? sign).childNodes, (node) => node.cloneNode(true)));
+  return ghost;
+}
+
+/** Nothing came of the message: they blink once and are gone. */
+function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement): () => void {
+  if (!canAnimate(column) || prefersReducedMotion() || sign.querySelector('[data-reaction]')) return () => undefined;
+  const ghost = ghostOf(sign, from);
+  column.appendChild(ghost);
+  const eyes = ghost.firstElementChild;
+  eyes?.animate([{ transform: 'none' }, { transform: 'scaleY(0.08)' }, { transform: 'none' }], { duration: 170, easing: 'ease-in-out' });
+  const run = ghost.animate([{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0 }], { duration: LEAVE_MS, fill: 'forwards' });
+  void run.finished.then(() => ghost.remove(), () => ghost.remove());
+  return () => ghost.remove();
+}
+
+/** The eyes leave their corner and become the face. They travel inside the column, so they go with it when it
+ *  scrolls. `there`: the face stood there before (the working bubble's), so it is not hidden until they arrive.
+ *  Returns how to end it at once. */
+function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, face: HTMLElement, there: boolean): () => void {
+  const to = placeIn(face, column);
+  if (!to || !canAnimate(face) || prefersReducedMotion()) return () => undefined;
+  const ghost = ghostOf(sign, from);
   column.appendChild(ghost);
   const arrived = `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${face.offsetWidth / SIZE || 1})`;
   // The face comes as the eyes arrive, and so does the name beside it, whose place they cross.
@@ -86,7 +105,7 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
   columnRef: RefObject<HTMLElement | null>;
 }): { id: string | null; live: boolean } {
   const seen = toTheEnd ? seenIn(messages) : null;
-  const open = seen && !seen.answer ? seen.id : null;
+  const open = seen && !seen.answer && !seen.over ? seen.id : null;
   // A working bubble that comes after the eyes takes them in, for as long as it stands.
   const [bubble, setBubble] = useState<{ session: string; working: boolean; took: string | null }>({ session: sessionId, working, took: null });
   if (bubble.session !== sessionId || bubble.working !== working) {
@@ -97,6 +116,7 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
   // What the last commit showed: the sign, the bubble it stood on, and whether the working bubble's face was there.
   const shown = useRef<{ session: string; id: string | null; sign: HTMLElement | null; bubble: HTMLElement | null; working: boolean } | null>(null);
   const answer = seen?.answer ?? null;
+  const over = seen?.over ? seen.id : null;
   const endSlide = useRef<() => void>(() => undefined);
   // The column outlives a switch to another chat; what travels in it does not.
   useLayoutEffect(() => () => endSlide.current(), [sessionId]);
@@ -112,10 +132,15 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
     else if (bubble.took === before.id) goal = column.querySelector(`[${WORKING_ATTRIBUTE}]`);
     const face = goal?.querySelector(`[${HEAD_ATTRIBUTE}]`)?.firstElementChild;
     const middle = placeIn(before.bubble, column);
-    if (!(face instanceof HTMLElement) || !middle) return;
+    const gone = !goal && over === before.id;
+    if (!(gone || face instanceof HTMLElement) || !middle) return;
     const corner = { x: middle.x - before.bubble.offsetWidth / 2 + 14 - SIZE / 2, y: middle.y - before.bubble.offsetHeight / 2 };
     endSlide.current();
+    if (!(face instanceof HTMLElement)) {
+      endSlide.current = leave(column, corner, before.sign);
+      return;
+    }
     endSlide.current = slide(column, corner, before.sign, face, answer !== null && before.working);
-  }, [sessionId, id, answer, working, bubble.took, isLive, columnRef]);
+  }, [sessionId, id, answer, over, working, bubble.took, isLive, columnRef]);
   return { id, live: id !== null && isLive(id) };
 }
