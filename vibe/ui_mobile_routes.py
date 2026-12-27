@@ -8,7 +8,8 @@ import re
 import time
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
+from core.json_response import JSONResponse
 from core.handlers.mobile_health import current_identity, request_metadata, context_is_owner, owner_error_details
 from core.mobile_health_contract import (
     MAX_BODY_BYTES, MobileError, integer, object_fields, text,

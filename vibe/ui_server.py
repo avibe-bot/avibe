@@ -34,7 +34,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlspli
 
 import psutil
 from fastapi import Request as FastAPIRequest, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response as FastAPIResponse
+from fastapi.responses import Response as FastAPIResponse
 from fastapi.exception_handlers import http_exception_handler
 from starlette.datastructures import MutableHeaders, UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
@@ -17571,7 +17572,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         )
                     frame = f"event: {event_type}\ndata: {payload}\n\n"
                     await check()
-                    yield frame
+                    yield event_chunk(frame)
                 except asyncio.TimeoutError:
                     # Nothing to forward. Loop round so the heartbeat is emitted
                     # by the one branch that owns it, after a fresh auth check.
@@ -19452,10 +19453,10 @@ async def _show_events_stream(
         finally:
             broker.unsubscribe(sub_id)
 
-    def _sse_frame(event_type: str, data: Any) -> str:
+    def _sse_frame(event_type: str, data: Any) -> str | bytes:
         event_id = data.get("id") if isinstance(data, dict) else None
         prefix = f"id: {event_id}\n" if isinstance(event_id, str) and event_id else ""
-        return f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        return event_chunk(f"{prefix}event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n")
 
     async def check_accept():
         try:
