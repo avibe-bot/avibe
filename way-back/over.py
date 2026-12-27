@@ -36,20 +36,18 @@ def answer(who, messages):
             if to == "SYNC":
                 return f"vibe agent run --agent vibey --model {MODEL} --sync --title waited --message 'Please do this. JOB-{name}'"
             if to == "GONE":
-                return ("vibe agent run --agent vibey --sync --message x; echo exit $?; vibe agent run --bot main --queue --message x; echo exit $?; "
-                        "vibe agent run --agent vibey --no-reply --message x; echo exit $?")
+                return (f"(vibe agent run --agent vibey --sync --message x; echo exit $?; vibe agent run --bot main --queue --message x; echo exit $?; "
+                        f"vibe agent run --agent vibey --no-reply --message x; echo exit $?) > {WORK}/gone.txt 2>&1")
             return f"vibe send {to} <<'M'\nPlease do this. JOB-{name}\nM"
         return {"final": "Given."}
     for name in reversed(re.findall(r"JOB-(\w+)", "\n".join(said))):
-        if name.startswith("late") and late.is_set():
-            return 400
+        if name.startswith("breaks") or name.startswith("late") and late.is_set():
+            return 400  # Also when it is asked again.
         if (who, name) in done:
             continue
         done.add((who, name))
         if name.startswith("late"):
             return "sleep 100"
-        if name.startswith("breaks"):
-            return 400
         if name.startswith("answers"):
             letter = re.findall(r"message from (ses\w+/\d+)", "\n".join(said))[-1]
             return f"vibe send {letter} <<'M'\nIt is done.\nM"
@@ -161,7 +159,7 @@ def main():
     [line] = told(chats["silent2"])
     must(re.fullmatch(rf'\[Harness: {chats["silent2"]} is idle, your \d+ "Please do this\. JOB-silent3" has no answer, \d{{4}}-\d\d-\d\d \d\d:\d\d UTC\S*\]', line),
          f"on the new version, word for word: {line}")
-    must(not any("opinion" in text for text in heard[chats["giver"]]), "no word of the other one stands anywhere in what the giver reads")
+    must(sum(text.count("I have an opinion") for text in heard[chats["giver"]]) == sum("its last reply is below" in line for line in told(chats["silent"])), "no word of the other one stands in what the giver reads, but for a receipt of the old version")
     give("breaks1", chats["breaks"], wait=False)
     once(chats["breaks"], "one that breaks", "did not complete")
     give("answers2", chats["answers"])
@@ -183,9 +181,9 @@ def main():
 
     api(f"sessions/{chats['giver']}/messages", {"text": "GIVE-gone TO GONE", "metadata": {"client_message_id": "gone"}})
     until(lambda: (chats["giver"], "gone") in done and quiet(chats["giver"]), 90, "the gone forms are tried")
-    said = rows("SELECT content_json FROM messages WHERE session_id=? AND content_json LIKE '%exit 2%' ORDER BY created_at DESC LIMIT 1", chats["giver"])
-    said = said[0][0] if said else ""
-    must(said.count("exit 2") == 3 and "vibe send main --when next" in said and "--no-reply is gone" in said, f"the gone forms: {said[:900]}")
+    said = until(lambda: (WORK / "gone.txt").exists() and (WORK / "gone.txt").read_text(), 30, "their answers")
+    must(said.count("exit 2") == 3 and "vibe send main --when next" in said and "--no-reply is gone" in said, f"the gone forms, each with the command to use now:\n{said}")
+    must(rows("SELECT count(*) FROM agent_runs WHERE coalesce(message,prompt)='x'") == [(0,)], "and nothing of them was started")
 
     vibe(NEW, "stop")
     up(NEW, "new, started again")
