@@ -11,7 +11,7 @@ import json
 from sqlalchemy.engine import Connection
 
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.revision_reply_lines import first_words
+from core.revision_reply_lines import first_line_quote
 from storage import message_deliveries as deliveries, message_quotes, message_reactions as reactions
 from storage.agent_session_rows import is_bot_session
 from storage.messages_service import canonical_message_timestamp
@@ -58,7 +58,7 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
 def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str | None) -> str:
     number = number_for(conn, chat, row["id"])
     message = ("your" if row["author"] == "agent" else "the user's") + " message" + (f" {number}" if number else "")
-    words = first_words(message_quotes.shown(row))
+    words = first_line_quote(message_quotes.shown(row))
     done = f"put {emoji} on" if emoji else f"took {before} back from"
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 
