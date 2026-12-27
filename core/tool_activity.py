@@ -62,11 +62,17 @@ _SAYS = re.compile(
     (?:(?:\ --text-file\ |\ *<\ *)[\w./~-]+{_CUT}\s*|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q){_CUT}\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end)\s*)""", re.X)
 
 
+#: What ``says_to`` answers for a command that may say something among other things.
+SAYS_AND_MORE = "?"
+
+
 def says_to(name: str, arguments: Mapping[str, Any]) -> str | None:
-    """The address, where a command does nothing but say something there."""
+    """The address, where a command does nothing but say something there; None where it says nothing at all."""
     command = arguments.get("command") if name in ("bash", "powershell") else None
-    said = _SAYS.fullmatch(command) if isinstance(command, str) else None
-    return said["to"] if said else None
+    if not isinstance(command, str) or "vibe" not in command or "send" not in command:
+        return None
+    said = _SAYS.fullmatch(command)
+    return said["to"] if said else SAYS_AND_MORE
 
 
 def _reject_nonfinite_json(token: str) -> Any:

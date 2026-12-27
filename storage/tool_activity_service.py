@@ -13,7 +13,7 @@ from urllib.parse import unquote
 from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.bots import bot_handle_for_session_id
-from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
+from core.tool_activity import PROJECTION_KEY, SAYS_AND_MORE, capability, linked_step, object_value, project_response
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
@@ -189,24 +189,29 @@ OWN_WORDS = "own_words"
 def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:
     """The steps that did nothing but say something in this chat, and did: the word is on record with its Turn and response.
 
+    The pluses keep SQLite on the few words of these Turns instead of all that was ever said here.
+
     One that failed has no word and stays a step, and so does one that went elsewhere: nothing below the line shows it
     (Product, 2026-12-27). While the command still runs it is not shown either, or every answer would begin with a flicker.
     """
-    here = {session_id, bot_handle_for_session_id(session_id)}
+    here = {session_id, bot_handle_for_session_id(session_id) or session_id}
     by_response: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    mixed = set()  # Responses in which another command may have said something too: a word there can be its.
     for step in steps:
-        if step.get("says_to") in here and step.get("turn_id"):
+        if (address := step.get("says_to")) in here and step.get("turn_id"):
             by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
+        elif address == SAYS_AND_MORE:
+            mixed.add(step["response_id"])
     if not by_response:
         return set()
     turns = {step["turn_id"] for group in by_response.values() for step in group}
     words = Counter(conn.execute(text("""
         SELECT w.call_seq FROM json_each(:turns) t CROSS JOIN agent_messages w ON w.sender_turn_id = t.value
-        WHERE w.receiver_session_id = :sid AND w.sender_session_id = :sid AND w.room_message_id IS NOT NULL"""),
+        WHERE +w.receiver_session_id = :sid AND +w.sender_session_id = :sid AND +w.room_message_id IS NOT NULL"""),
         {"turns": json.dumps(sorted(turns)), "sid": session_id}).scalars())
     own, open_ = set(), {}
     for (response_id, seq), group in by_response.items():
-        if words[seq] >= len(group):
+        if words[seq] >= len(group) and response_id not in mixed:
             own.update(step["id"] for step in group)
         else:
             open_[response_id] = group

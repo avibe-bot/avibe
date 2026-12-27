@@ -9,7 +9,7 @@ from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
 from core.agent_core.tools.jobs import CallInstance
 from core.workbench_media import prepare_reply_media
 from core.speech import speak
-from core.tool_activity import says_to
+from core.tool_activity import SAYS_AND_MORE, says_to
 from storage import agent_activity_service as activity, tool_activity_service
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.background import run_update_event_transaction
@@ -39,7 +39,8 @@ def says(address, words="Two things.", more=""):
     ("vibe send main --when later <<'M'\nhi\nM", None), ("vibe send main --text-file $(make)", None), ("vibe send main", None), ("echo vibe send main", None),
 ])
 def test_only_a_command_that_does_nothing_else_counts_as_words(command, to):
-    assert says_to("bash", {"command": command}) == to
+    assert says_to("bash", {"command": command}) == (to or SAYS_AND_MORE)
+    assert says_to("bash", {"command": "make test"}) is None
     assert says_to("read", {"command": command}) is None and says_to("bash", {"command": None}) is None
 
 
@@ -107,12 +108,14 @@ async def test_a_sending_that_failed_or_went_elsewhere_stays(chat):
     await call(engine, tid, says("sesk8m4q2p7x"), told="Sent as sesk8m4q2p7x/12.")
     # Two in one response, one of them refused: only the one that stands in the chat is left out.
     await call(engine, tid, says("main/1", "first"), says("main/99", "second"), spoken={0: "main"}, told=("Sent as main/9.", "Not sent: no."))
+    # The word in the chat is that of the command that did more than say it.
+    await call(engine, tid, "make && " + says("main/1", "fifth"), says("main/97", "sixth"), spoken={0: "main"}, told=("Sent as main/11.", "Not sent: no."))
     # The word that did stand somewhere stands in the other room.
     await call(engine, tid, says("main/98", "third"), says(topic, "fourth"), spoken={1: topic}, told=("Not sent: no.", f"Sent as {topic}/10."))
     end(engine, tid)
     left = steps(engine)
-    assert len(left) == 6
-    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second", "third", "fourth"), left):
+    assert len(left) == 8
+    for words, line in zip(("main/99", topic, "sesk8m4q2p7x", "second", "fifth", "sixth", "third", "fourth"), left):
         assert words in line
 
 
@@ -154,3 +157,39 @@ async def test_no_look_at_the_words_where_nobody_said_anything(chat, monkeypatch
         assert steps_ == []
         monkeypatch.setattr(conn, "execute", lambda *_: (_ for _ in ()).throw(AssertionError("a read")))
         assert tool_activity_service.own_words(conn, ME, [{"says_to": "top8w9dtxqmbt", "turn_id": tid}, {"says_to": None, "turn_id": tid}]) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_is_no_partner_keeps_its_steps(chat, tmp_path):
+    """It has no handle, and a tool that says nothing has no address: the two are not the same."""
+    from storage import projects_service
+
+    engine, owner, wakes = chat
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path), "Work")
+    sid = owner("POST", "/api/sessions", payload={"agent_backend": "vibey", "project_id": project["id"]}).get_json()["id"]
+    send(owner, sid, "Do it")
+    tid = await begin(engine, wakes[-1], "turn_ordinary")
+    await call(engine, tid, "make test", told=None, person=sid)
+    left = steps(engine, sid)
+    assert len(left) == 1 and "make test" in left[0]
+    await call(engine, tid, says(sid), told=None, person=sid)
+    assert len(steps(engine, sid)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_words_are_sought_by_their_turn(chat):
+    """Not through all that was ever said in this chat: it is asked for every live step."""
+    from sqlalchemy import event
+
+    engine, _, wakes = chat
+    tid = await begin(engine, wakes[-1])
+    entry = await call(engine, tid, says("main/1"), spoken={0: "main"})
+    asked = []
+    with engine.connect() as conn:
+        conn.exec_driver_sql("ANALYZE")
+        event.listen(conn, "before_cursor_execute", lambda _c, _cur, statement, params, *_: asked.append((statement, params)))
+        tool_activity_service.response_steps(conn, session_id=ME, response_ids=(entry.row_id,))
+        (statement, params), = [each for each in asked if "sender_turn_id" in each[0]]
+        plan = "\n".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params))
+    assert "ix_agent_messages_turn (sender_turn_id=?)" in plan and "SCAN w" not in plan, plan
