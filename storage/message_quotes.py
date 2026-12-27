@@ -205,24 +205,27 @@ def capture(conn, sid, value, *, previous=None):
                         quoted = _render(conn, sid, old, row, None, True)
                         if (quoted.get('selection') or '') == selection:
                             return old
-            version, span = _found(conn, sid, row, body, text, selection)
+            version, span, _ = _found(conn, sid, row, body, text, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
 
 
 def _found(conn, sid, row, body, text, selection):
+    """(version, span, its text) of these words: in what stands there now, or in an earlier version he still had."""
     version, span = body.get('revision') if row['author'] == 'agent' else None, _place(_fold(text), selection)
     if version and selection and not span:
-        version, span = _earlier(conn, sid, row, version, selection) or (version, None)
-    return version, span
+        version, span, text = _earlier(conn, sid, row, version, selection) or (version, None, text)
+    return version, span, text
 
 
 def targets(value):
-    """(message, words, spelling) of each passage: as it stands between the marks, and as the message writes it where
-    that differs. A mention is a name to him, and in the message it is whom it names."""
+    """(message, words, spelling, place) of each passage: as it stands between the marks, and as the message writes it
+    where that differs. A mention is a name to him, and in the message it is whom it names. The place says which one he
+    picked where the message has the same words more than once, as with an emoji on words."""
     if not isinstance(value, list):
         return []
-    return [(each['message_id'], each['text'], source if isinstance(source := each.get('source'), str) and source.strip() else None)
+    return [(each['message_id'], each['text'], source if isinstance(source := each.get('source'), str) and source.strip() else None,
+             nth if type(nth := each.get('nth')) is int and nth >= 0 else None)
             for each in value[:_MOST] if isinstance(each, dict)
             and isinstance(each.get('message_id'), str) and isinstance(each.get('text'), str) and each['text'].strip()]
 
@@ -233,22 +236,28 @@ def passages(conn, sid, text, value):
     Every other one is his own text, and nothing is said about it. The same words from two messages are told apart by
     the order in which he put them in.
     """
-    found, taken = [], set()
+    found, taken, standing = [], set(), {}
     with _optional(conn):
         wished = targets(value)
         rows = _sources(conn, {(sid, mid) for mid, *_ in wished}) if wished else {}
-        for mid, words, source in wished:
+        for mid, words, source, nth in wished:
             row = rows.get((sid, mid))
             body = json.loads(row['content_json'] or '{}') if row else {'withdrawn': True}
             place = next(((at, at + len(words) + 2) for before, after in _MARKS for at in _all(text, before + words + after)
                           if at not in taken), None)
             if body.get('withdrawn') or not place:
                 continue
-            version, span = _found(conn, sid, row, body, _display(row, body)[0], _fold(source or words))
+            version, span, shown = _found(conn, sid, row, body, _display(row, body)[0], _fold(source or words))
             if span:
                 taken.add(place[0])
+                told = {}
+                if nth is not None:
+                    spots = (standing.get((mid, version)) or standing.setdefault((mid, version), places(shown)))(source or words)
+                    if len(spots) > 1 and nth < len(spots):
+                        start, end = spots[nth]
+                        span, told = [start, min(end - start, 501)], dict(nth=nth, which=which(shown, start, end, nth, len(spots)))
                 found.append(dict(place=place, message_id=mid, author=row['author'], at=row['created_at'],
-                                  version=version, span=span, form=2))
+                                  version=version, span=span, form=2, **told))
     return sorted(found, key=lambda each: each['place'])
 
 
@@ -270,8 +279,9 @@ def _earlier(conn, sid, row, version, selection):
         body = json.loads(raw)
         if body.get('withdrawn'):
             break
-        if span := _place(_fold(_display(dict(row, content_text=None), body)[0]), selection):
-            return number, span
+        text = _display(dict(row, content_text=None), body)[0]
+        if span := _place(_fold(text), selection):
+            return number, span, text
     return None
 
 
@@ -351,7 +361,8 @@ def line(sid, quote):
 
 def named(conn, sid, content):
     """What the header of an input says after ``quotes``: the numbers in the order of the passages, one for each, or one
-    alone when all come from the same message. Of a whole message its first words. None when nothing is quoted."""
+    alone when all come from the same message. Where that has the same words more than once, also which he quoted, as
+    with an emoji on words. Of a whole message its first words. None when nothing is quoted."""
     from core.first_prompt import first_words
 
     content = content or {}
@@ -366,7 +377,7 @@ def named(conn, sid, content):
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
             said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
-        numbers = [str(room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']) for each in inside]
+        numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}{each.get('which') or ''}" for each in inside]
         said += numbers if len(set(numbers)) > 1 else numbers[:1]
     return ', '.join(said) or None
 
@@ -499,7 +510,8 @@ def _shown_place(text, ref):
     if (text[start:start + 1], text[end - 1:end]) not in _MARKS:
         return None
     before = len(text[:start].encode('utf-16-le')) // 2
-    return dict(start=before, end=before + len(text[start:end].encode('utf-16-le')) // 2, message_id=ref['message_id'])
+    return dict(start=before, end=before + len(text[start:end].encode('utf-16-le')) // 2, message_id=ref['message_id'],
+                **({'nth': ref['nth']} if 'nth' in ref else {}))
 
 
 def _name(conn, quote, context):
@@ -545,8 +557,9 @@ def save_draft(conn, sid, stamp, value, previous, inside=None):
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
         elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
-                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, **({'source': source} if source else {}))
-                                                    for mid, text, source in targets(inside)]) else {})}:
+                     **({'passages': kept} if (kept := [dict(message_id=mid, text=text, **({'source': source} if source else {}),
+                                                         **({'nth': nth} if nth is not None else {}))
+                                                    for mid, text, source, nth in targets(inside)]) else {})}:
             conn.exec_driver_sql('''INSERT INTO runtime_records(id,record_type,record_key,payload_json,created_at,updated_at)
                 VALUES (?,'draft_quote',?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 payload_json=excluded.payload_json, updated_at=excluded.updated_at''',

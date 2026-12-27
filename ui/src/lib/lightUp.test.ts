@@ -18,4 +18,16 @@ describe('the light on quoted words', () => {
     Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
     expect(lightUp(document.body.firstElementChild as HTMLElement, words)).toBe(found);
   });
+
+  it('finds words with marks inside in their other form, and the place he picked of several', () => {
+    document.body.innerHTML = '<div><p>one: yes</p><p>two: yes</p><p>「so」 he said</p></div>';
+    const bubble = document.body.firstElementChild as HTMLElement;
+    const lit: string[] = [];
+    Range.prototype.getClientRects = function rects(this: Range) {
+      lit.push(`${this.startContainer.textContent} ${this.startOffset}`);
+      return [] as unknown as DOMRectList;
+    };
+    expect([lightUp(bubble, 'yes'), lightUp(bubble, 'yes', 1), lightUp(bubble, 'yes', 7), lightUp(bubble, '『so』 he')]).toEqual([true, true, true, true]);
+    expect(lit).toEqual(['one: yes 5', 'two: yes 5', 'one: yes 5', '「so」 he said 0']);
+  });
 });

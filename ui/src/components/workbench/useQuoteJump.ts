@@ -20,10 +20,10 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
   const [way, setWay] = useState<Way | null>(null);
   const mine = way?.session === sessionId ? way : null;
   const { from = null, to = null, away = false } = mine ?? {};
-  const words = useRef<{ in: string; text: string } | null>(null);
-  const open = useCallback((at: string, quoted: string, text?: string) => {
+  const words = useRef<{ in: string; text: string; nth?: number } | null>(null);
+  const open = useCallback((at: string, quoted: string, text?: string, nth?: number) => {
     setWay({ session: sessionId, from: at, to: quoted, away: false });
-    words.current = text ? { in: quoted, text } : null;
+    words.current = text ? { in: quoted, text, nth } : null;
     goTo?.(quoted);
   }, [goTo, sessionId]);
   /** He went somewhere else by another road. */
@@ -59,7 +59,7 @@ export function useQuoteJump({ sessionId, goTo, jumpTarget, scrollRef }: {
     lighting.current = window.setTimeout(() => {
       const row = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(wanted.in)}"]`);
       const bubble = row?.querySelector<HTMLElement>('[data-message-bubble], [data-own-bubble]');
-      if (bubble) lightUp(bubble, wanted.text);
+      if (bubble) lightUp(bubble, wanted.text, wanted.nth);
     }, LIGHT_AFTER_MS);
   }, [jumpTarget, scrollRef]);
   useEffect(() => () => window.clearTimeout(lighting.current ?? undefined), []);

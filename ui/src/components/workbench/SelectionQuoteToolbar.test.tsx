@@ -199,7 +199,7 @@ describe('chat selection action gesture lifetime', () => {
     const button = screen.getByRole('button', { name: 'chat.selection.quote' });
     fireEvent.pointerDown(button, press);
     fireEvent.pointerUp(button, press);
-    expect(quote.mock.calls).toEqual([[{ text: 'Ask Cheese or Vibey in A title.', source: 'Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.' }, 'one']]);
+    expect(quote.mock.calls).toEqual([[{ text: 'Ask Cheese or Vibey in A title.', source: 'Ask @<bot:main> or @<agent:vibey> in #<sesabc1234567>.', nth: 0 }, 'one']]);
   });
 
   it('hands over a table row by row and a list line by line, code as it stands, and nothing of the buttons', () => {
@@ -217,7 +217,7 @@ describe('chat selection action gesture lifetime', () => {
     );
     selectContainer(containerRef.current!.querySelector<HTMLDivElement>('[data-message-bubble]')!);
     fireEvent.click(screen.getByRole('button', { name: 'chat.selection.quote' }));
-    expect(quote.mock.calls).toEqual([[{ text: 'Two teas:\nTea | Minutes\nGreen | two\nfirst\nsecond\nif hot:\n  wait' }, 'one']]);
+    expect(quote.mock.calls).toEqual([[{ text: 'Two teas:\nTea | Minutes\nGreen | two\nfirst\nsecond\nif hot:\n  wait', nth: 0 }, 'one']]);
   });
 
   it('offers the emojis he uses, and lets them be while it is up', () => {

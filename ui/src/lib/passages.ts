@@ -3,8 +3,11 @@
 // the instance, which looks it up itself (`storage/message_quotes.py`). What he types between marks is never looked up.
 import type { PlacedPassage, WorkbenchMessage } from '../context/ApiContext';
 
-/** `source`: how the message writes the words, where that is not how he sees them. A mention is a name to him. */
-export type Passage = { message_id: string; text: string; source?: string };
+/** `source`: how the message writes the words, where that is not how he sees them. A mention is a name to him.
+ *  `nth`: which of the places where they stand in the message. */
+export type Passage = { message_id: string; text: string; source?: string; nth?: number };
+/** The same words, from the same place. */
+const same = (one: Passage, other: Passage) => one.message_id === other.message_id && one.text === other.text && one.nth === other.nth;
 
 const MARKS = [['「', '」'], ['“', '”']] as const;
 const INSIDE = [{ '「': '『', '」': '』' }, { '“': '‘', '”': '’' }] as Record<string, string>[];
@@ -39,22 +42,20 @@ export const passages = {
   /** What a draft says it holds, beside what this page knows already. */
   read(sessionId: string, saved: unknown) {
     const held = Array.isArray(saved) ? (saved as Passage[]) : [];
-    const count = (list: readonly Passage[], one: Passage) => (
-      list.filter((other) => one.message_id === other.message_id && one.text === other.text).length
-    );
+    const count = (list: readonly Passage[], one: Passage) => list.filter((other) => same(one, other)).length;
     for (const each of held) {
       const all = put.get(sessionId) ?? [];
       if (count(held, each) > count(all, each)) put.set(sessionId, [...all, each]);
     }
   },
-  /** Those that stand in this text as they were put in. Of the same words from two messages none, once one of them is
-   *  gone: nobody can say which. */
+  /** Those that stand in this text as they were put in. Of the same words from two places none, once one of them is gone:
+   *  nobody can say which. */
   in(sessionId: string, text: string): Passage[] {
     const all = put.get(sessionId) ?? [];
     return all.filter((each, index) => {
       const alike = all.filter((other) => other.text === each.text);
       const there = places(text, each.text).length;
-      return there >= alike.length || (alike.every((other) => other.message_id === each.message_id)
+      return there >= alike.length || (alike.every((other) => same(other, each))
         && all.slice(0, index).filter((other) => other.text === each.text).length < there);
     });
   },
@@ -68,31 +69,31 @@ export const passages = {
 /** Where each stands in the text, as the instance will say it (`WorkbenchMessage.passages`). */
 export function placed(text: string, found: readonly Passage[]): PlacedPassage[] {
   const taken = new Set<number>();
-  return found.flatMap(({ message_id, text: words }) => {
+  return found.flatMap(({ message_id, text: words, nth }) => {
     const start = places(text, words).find((at) => !taken.has(at));
     if (start === undefined) return [];
     taken.add(start);
-    return [{ start, end: start + words.length + 2, message_id }];
+    return [{ start, end: start + words.length + 2, message_id, ...(nth === undefined ? {} : { nth }) }];
   }).sort((one, other) => one.start - other.start);
 }
 
 /** The passages of a message of his that comes back into the box. */
-export const passagesOf = (row: WorkbenchMessage): Passage[] => (row.passages ?? []).map(({ start, end, message_id }) => (
-  { message_id, text: (row.text ?? '').slice(start + 1, end - 1) }
+export const passagesOf = (row: WorkbenchMessage): Passage[] => (row.passages ?? []).map(({ start, end, message_id, nth }) => (
+  { message_id, text: (row.text ?? '').slice(start + 1, end - 1), ...(nth === undefined ? {} : { nth }) }
 ));
 
 /** One passage in a drawn text: which of its marks opens and which closes it, counted. Marks go through Markdown
  *  unchanged, while everything between them may be drawn otherwise. */
-export type MarkedPassage = { open: string; close: string; first: number; last: number; message_id: string; words: string };
+export type MarkedPassage = { open: string; close: string; first: number; last: number; message_id: string; words: string; nth?: number };
 
 export function markedPassages(text: string, found: readonly PlacedPassage[] | undefined): { marks: Record<string, number>; found: MarkedPassage[] } | undefined {
   if (!found?.length) return undefined;
   const count = (mark: string, until = text.length) => text.slice(0, until).split(mark).length - 1;
   return {
     marks: Object.fromEntries(MARKS.flat().map((mark) => [mark, count(mark)])),
-    found: found.map(({ start, end, message_id }) => ({
+    found: found.map(({ start, end, message_id, nth }) => ({
       open: text[start], close: text[end - 1], first: count(text[start], start), last: count(text[end - 1], end - 1),
-      message_id, words: text.slice(start + 1, end - 1),
+      message_id, words: text.slice(start + 1, end - 1), nth,
     })),
   };
 }

@@ -329,8 +329,8 @@ export type MessageQuote = {
 export type QuotedSentence = { line: number; lines: number; text: string; shown?: string; message_id: string };
 
 // One row from the platform-agnostic ``messages`` table.
-/** Where in his text words of a message stand, with their marks. */
-export type PlacedPassage = { start: number; end: number; message_id: string };
+/** Where in his text words of a message stand, with their marks. `nth`: which of them, where that has them more than once. */
+export type PlacedPassage = { start: number; end: number; message_id: string; nth?: number };
 
 export type WorkbenchMessage = {
   id: string;

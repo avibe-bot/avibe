@@ -76,8 +76,9 @@ const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
 };
 
 /** Selected words of one message: as he sees them, a line for each line and row, and `source` as the message writes them
- *  where that differs. A mention is drawn as a name, and written as whom it names: the message is searched for that. */
-export type SelectedWords = { text: string; source?: string };
+ *  where that differs. A mention is drawn as a name, and written as whom it names: the message is searched for that.
+ *  `nth`: which of the places where they stand there. */
+export type SelectedWords = { text: string; source?: string; nth?: number };
 const LINES = 'address, blockquote, div, dd, dt, h1, h2, h3, h4, h5, h6, li, p, pre, table, tr';
 const NOT_WORDS = 'button, .bot-avatar, .select-none, [aria-hidden="true"], [data-message-marks], [data-message-beside]';
 
@@ -193,7 +194,7 @@ export const SelectionQuoteToolbar: React.FC<{
     const quoted = where.from ? selectedWords(range) : null;
     setSel({
       text,
-      quoted: quoted?.text ? quoted : { text: lines(text.replace(/ *\t */g, ' | ')) },
+      quoted: quoted?.text ? { ...quoted, ...(where.passage ? { nth: where.passage.nth } : {}) } : { text: lines(text.replace(/ *\t */g, ' | ')) },
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
       ...where,

@@ -649,7 +649,9 @@ export const ChatPage: React.FC = () => {
       composerRef.current?.focusInput();
       // Words across several messages, or no one's in this chat, are only words.
       if (!sessionId || typeof before !== 'string' || !canBeQuoted(message)) return;
-      passages.add(sessionId, { ...words, message_id: message.id, text }, before);
+      // Marks inside the words have changed their form: then the message writes them otherwise than the box.
+      const source = words.source ?? (text === words.text ? undefined : words.text);
+      passages.add(sessionId, { ...words, ...(source ? { source } : {}), message_id: message.id, text }, before);
     },
     [i18n?.language, sessionId],
   );

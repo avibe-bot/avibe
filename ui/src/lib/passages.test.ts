@@ -35,6 +35,18 @@ describe('passages', () => {
     expect(passages.in('s', 'only 「yes」')).toHaveLength(1);
   });
 
+  it('keeps which of the same words of one message he picked, and says none once one of them is gone', () => {
+    const [first, second] = [0, 1].map((nth) => ({ ...from('a', 'yes'), nth }));
+    passages.read('s', [first, second]);
+    passages.read('s', [second]);
+    const text = '「yes」 and 「yes」';
+    expect(passages.in('s', text)).toEqual([first, second]);
+    const row = { text, passages: placed(text, [first, second]) };
+    expect(passagesOf(row as never)).toEqual([first, second]);
+    expect(markedPassages(text, row.passages)!.found.map((each) => each.nth)).toEqual([0, 1]);
+    expect(passages.in('s', 'only 「yes」')).toEqual([]);
+  });
+
   it('forgets those that went out, and keeps what he put in meanwhile', () => {
     passages.add('s', from('a', 'one'));
     const gone = passages.in('s', '「one」');

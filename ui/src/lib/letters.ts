@@ -102,7 +102,7 @@ export function spanOf({ text }: Words, { text: written, nth }: Passage): Span |
 /** Quotation marks within quoted words stand in his own text in their other form (`passages.ts`). */
 const alike = (words: string) => words.replace(/[「」『』“”‘’]/g, '"');
 
-/** The first place where words stand as they are read. */
+/** The first place where words stand as they are read, for words of which the place is not known. */
 export function spanRead({ text }: Words, words: string): Span | null {
   const said = alike(read(words));
   const start = said ? alike(text).indexOf(said) : -1;

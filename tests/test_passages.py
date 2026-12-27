@@ -29,7 +29,7 @@ async def _sends(talk, room, text, passages, quote=None):
     engine, owner, wakes = talk
     response = owner("POST", f"/api/sessions/{room}/messages", payload={
         "text": text, "metadata": {"client_message_id": "said"}, **({"quote": quote} if quote else {}),
-        "passages": [{"message_id": row["id"], "text": words} for row, words in passages]})
+        "passages": [{"message_id": row["id"], "text": words, **({"nth": nth[0]} if nth else {})} for row, words, *nth in passages]})
     assert response.status_code == 202, response.text
     lines = await asyncio.to_thread(_read, engine, wakes[-1:])
     await begin(engine, wakes[-1], "turn_reads")
@@ -61,6 +61,33 @@ async def test_from_several_messages_each_passage_has_its_number_in_their_order(
         (first, "Black tea likes 95."), (second, "White tea likes 85"), (second, "White tea likes 85")])
     assert lines[-1] == text and named == f"{second['number']}, {first['number']}, {second['number']}"
     assert [words for words, _ in _tapped(row)] == ["「White tea likes 85」", "「Black tea likes 95.」", "「White tea likes 85」"]
+
+
+@pytest.mark.parametrize("text, picked, told", [
+    ("「可以」的是日志，对吧", [1], ['{} (2nd of 3, after "删日志：")']),
+    ("先「可以」，再「可以」", [0, 1], ['{} (1st of 3, after "删备份：")', '{} (2nd of 3, after "删日志：")']),
+    ("只有「可以」", [2], ['{} (3rd of 3, before "旧草稿")']),
+    ("「可以」", [3], ["{}"]),  # There is no such place: the number is certain, which of them is not.
+    ("「可以」", [None], ["{}"]),  # A page that does not say.
+])
+async def test_of_doubled_words_the_header_says_which(talk, here, text, picked, told):  # noqa: F811
+    """「可以」 quoted from the second line is no yes to the first."""
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, "- 删备份：可以\n- 删日志：可以\n- 可以：旧草稿")
+    lines, named, row = await _sends(talk, here, text, [(said, "可以", *([] if nth is None else [nth])) for nth in picked])
+    assert named == ", ".join(each.format(said["number"]) for each in told)
+    assert lines[0].endswith(f"quotes {named}]") and lines[-1] == text
+    # And the page finds the right one when he taps it.
+    assert [each.get("nth") for each in row["passages"]] == [nth if nth in (0, 1, 2) else None for nth in picked]
+
+
+async def test_a_draft_keeps_which_of_them_he_picked(talk, here):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, "- 删备份：可以\n- 删日志：可以")
+    kept = [{"message_id": said["id"], "text": "可以", "nth": 1}]
+    url = f"/api/sessions/{here}/draft"
+    assert owner("PUT", url, payload={"text": "「可以」", "passages": kept}).status_code == 200
+    assert owner("GET", url).get_json()["draft"]["passages"] == kept
 
 
 @pytest.mark.parametrize("text, passages", [
