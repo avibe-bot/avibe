@@ -109,7 +109,7 @@ function WaitOpenSkeleton() {
           <Skeleton className="h-4 w-20" />
         </div>
       </div>
-      <div className="card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+      <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         {[1, 2, 3].map((idx) => (
           <div key={idx} className="flex items-center gap-3 px-3.5 py-3">
             <Skeleton className="h-3.5 w-16" />
@@ -117,7 +117,7 @@ function WaitOpenSkeleton() {
           </div>
         ))}
       </div>
-      <div className="card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+      <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         {[1, 2, 3].map((idx) => (
           <div key={idx} className="flex items-center justify-between px-3.5 py-2.5">
             <Skeleton className="h-4 w-28" />
@@ -301,7 +301,7 @@ export function WaitOpenView({
         {runsLoading && model.recentRuns.length === 0 ? (
           <SkeletonShimmer
             label={t('common.loading')}
-            className="card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
+            className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
           >
             {[1, 2, 3].map((idx) => (
               <div key={idx} className="flex min-h-10 items-center justify-between px-3.5 py-2">

@@ -281,7 +281,7 @@ export function WaitsPageView({
                   type="button"
                   disabled={loadingMore}
                   onClick={onLoadMore}
-                  className="flex w-full items-center justify-center gap-1.5 px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] disabled:cursor-default disabled:opacity-50"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-[inherit] px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                 >
                   {loadingMore ? (
                     <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />

@@ -300,7 +300,7 @@ export const AgentsPage: React.FC = () => {
   const agentParam = searchParams.get('agent');
   const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
   // ``?from=`` is the partner from whose card 运行中 was opened: the way back leads to that card.
-  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam) : undefined;
+  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam?.trim()) : undefined;
   const selectAgentsTab = useCallback(
     (next: AgentsTabKey) => {
       setSearchParams(

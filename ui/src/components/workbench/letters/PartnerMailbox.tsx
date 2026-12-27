@@ -280,7 +280,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   return (
     <section aria-labelledby={sectionHeadingId} className="flex flex-col gap-1.5">
       {heading}
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+      <div className="card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         {activeNames.map((item) => {
           const fullAddress = formatFullAddress(item.name, avibe);
           const isCopied = copyFeedback.copiedKey === item.name;
@@ -289,7 +289,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
               <button
                 type="button"
                 onClick={() => setActiveSheet({ kind: 'detail', name: item.name })}
-                className="flex min-w-0 flex-1 items-center px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className="flex min-w-0 flex-1 items-center rounded-tl-[inherit] px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
