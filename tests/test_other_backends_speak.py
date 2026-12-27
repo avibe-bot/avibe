@@ -387,3 +387,46 @@ async def test_a_turn_that_is_watched_again_after_a_restart_goes_on_as_it_began(
     before = said(chat)
     await h.controller.emit_agent_message(context, 'result', 'The final message.', output=terminal_turn_output())
     assert said(chat) == before and [row['content_text'] for row in h.rows('assistant')] == ['The final message.']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('posts', [False, True])
+async def test_a_script_reads_the_final_message_also_while_something_runs_in_the_background(chat, tmp_path, posts):
+    """Its Turn keeps the way of the program that is at work, but a script has no address, and a Task may post elsewhere."""
+    from core.message_output import terminal_turn_output
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import runtime_records
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+    from tests.test_vibey_agent import _context, _Harness
+    from vibe import cli
+
+    begin(chat, 'Start the server', 'turn_first')
+    assert end(chat.engine, 'turn_first')
+    now = '2026-12-28T00:00:00Z'
+    send(chat.owner, chat.sid, 'A script asks', key='script')
+    with chat.engine.begin() as conn:
+        conn.execute(runtime_records.insert().values(id='activity', record_key='activity', record_type=ACTIVITY_RECORD_TYPE, session_anchor=chat.sid, workdir='/tmp',
+                                                     created_at=now, updated_at=now, payload_json='{"phase":"active","activity":{}}'))
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES ('run_script', 'agent_run', 'running', ?, ?, 'cli', ?, ?, '{}')", (chat.sid, row['id'], now, now))
+        store.claim_start_batch(conn, turn_id='turn_script', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
+        assert accept(conn, 'turn_script') and turn_speech.marked(conn, 'turn_script')
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
+                                     task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_script'],
+                                     **({'delivery_override': {'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'}} if posts else {}))
+    before = said(chat)
+    await h.controller.emit_agent_message(context, 'result', 'It is up.', output=terminal_turn_output())
+    assert said(chat)[len(before):] == ([('agent', 'It is up.')] if posts else [])
+    runs = SQLiteBackgroundTaskStore()
+    try:
+        run = runs.get_run('run_script')
+        assert run['status'] == 'succeeded' and run['result_text'] == 'It is up.'
+        with chat.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE messages SET type='harness', author='harness' WHERE id=?", (row['id'],))
+        shown = cli._cli_run_result_payload(runs, run)
+        assert 'note' not in shown
+    finally:
+        runs.close()

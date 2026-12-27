@@ -143,10 +143,20 @@ _NOBODY_WAITS = frozenset({'callback', 'harness_failure_report', 'scheduler', 'v
 
 def all_reachable(conn: Connection, delivery_ids: list[str]) -> bool:
     """Whether ``vibe send`` reaches everybody who waits for the answer to these inputs: by facts, never by a name."""
+    return not _without_address(conn, delivery_ids, 'delivery_id')
+
+
+def reads_the_final_message(conn: Connection, run_ids: list[str]) -> list[str]:
+    """Those of these Runs whose asker has nothing else to read: a script on the command line has no address. It can come into
+    a Turn that speaks only where a program is still at work in the background (``_as_before``)."""
+    return _without_address(conn, run_ids, 'id')
+
+
+def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]:
     runs = conn.exec_driver_sql(
-        "SELECT r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
-        "CROSS JOIN agent_runs r ON r.delivery_id = d.value", (json.dumps(delivery_ids),)).all()
-    return all(not posted and (kind in _NOBODY_WAITS or (kind == 'agent' and actor)) for kind, actor, posted in runs)
+        "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
+        f"CROSS JOIN agent_runs r ON r.{column} = d.value", (json.dumps(ids),)).all()
+    return [run for run, kind, actor, posted in runs if posted or not (kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:

@@ -1485,6 +1485,14 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
+    def _a_script_reads_it(self, context: MessageContext) -> bool:
+        from storage import turn_speech
+        from storage.db import get_cached_sqlite_engine
+
+        runs = list(dict.fromkeys([*_owned_agent_run_ids(context.platform_specific or {}), *self._durable_accepted_agent_run_ids(context)]))
+        with get_cached_sqlite_engine().connect() as conn:
+            return bool(runs and turn_speech.reads_the_final_message(conn, runs))
+
     def _record_suppressed_run_message(
         self,
         context: MessageContext,
@@ -3214,13 +3222,14 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        # What a Task posts elsewhere is its final message, whatever its Session does.
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True and not (context.platform_specific or {}).get('delivery_override')
         speech_end = marked and mutates_turn_lifecycle
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
                                  and (current_runtime_turn or output_semantics.detached))
-        kept = None
+        kept = for_a_script = None
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
@@ -3235,6 +3244,8 @@ class ConsolidatedMessageDispatcher:
                 key = output_semantics.idempotency_key
                 kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
+                if speech_end and await asyncio.to_thread(self._a_script_reads_it, context):
+                    for_a_script = text
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
@@ -3360,6 +3371,7 @@ class ConsolidatedMessageDispatcher:
         turn_reply: Optional[str] = None
         if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
+        turn_reply = turn_reply or for_a_script
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run
         # without guessing from transcript order or requiring a live sink.
