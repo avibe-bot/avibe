@@ -206,3 +206,43 @@ async def test_only_where_everybody_who_waits_can_be_reached(chat, asked, reache
     second = start(engine, wakes[-2:], 'turn_second')
     with engine.connect() as conn:
         assert turn_speech.marked(conn, second) is reached
+
+
+@pytest.mark.asyncio
+async def test_who_is_near_does_not_speak_in_its_chat(chat, tmp_path):
+    """A Session of another Project, a fork of this one, and a command it left behind when its Turn had ended."""
+    from core.speech import RoomRefused
+
+    engine, owner, wakes, sid = chat
+    (tmp_path / 'other').mkdir()
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path / 'other'), 'Other')
+    neighbour = owner('POST', '/api/sessions', payload={'agent_backend': 'vibey', 'project_id': project['id']}).get_json()['id']
+    for other in (neighbour, 'sesafork0001'):
+        assert rooms.spoken_in(other, sid) is None and rooms.spoken_in(sid, other) is None and rooms.spoken_in(other, other) == other
+    send(owner, neighbour, 'Tell the other one', key='near')
+    turn = await begin(engine, wakes[-1], 'turn_near')
+    with pytest.raises(RoomRefused, match='room_not_found'):
+        await step(engine, turn, 'x', address=sid, words='From next door', person=neighbour)
+    send(owner, sid, 'Start it and tell me', key='own')
+    turn = await begin(engine, wakes[-1], 'turn_own')
+    await step(engine, turn, 'a', address=sid, words='Started', person=sid)
+    assert end(engine, turn)
+    with pytest.raises(RoomRefused, match='room_no_live_turn'):
+        await step(engine, turn, 'late', address=sid, words='It is done', person=sid)
+    assert [row['text'] for row in rows(engine, sid) if row['author'] == 'agent' and row['text']] == ['Started']
+
+
+@pytest.mark.asyncio
+async def test_what_he_hears_of_one_answer(chat):
+    """One unread for one answer, whatever the final message says."""
+    from storage import messages_service
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'What is left?')
+    turn = await begin(engine, wakes[-1])
+    await step(engine, turn, 'a', address=sid, words='Two things.', person=sid)
+    assert end(engine, turn, text='Two things are left, as I said.')
+    with engine.connect() as conn:
+        shown = [row for row in rows(engine, sid) if row['author'] == 'agent' and row['type'] in messages_service.TRANSCRIPT_TYPES]
+        assert [row['text'] for row in shown] == ['Two things.'] and messages_service.unread_counts_by_session(conn)[sid] == 1
