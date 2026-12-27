@@ -459,11 +459,33 @@ MOUNT_POINT=""
 verify_app_signature "$STAGED_APP" || fail "codesign_or_team_verify_failed"
 log "Verified signed ${STAGED_APP} (${DESKTOP_VER}, Team ${EXPECTED_TEAM})"
 
-# 3. Record running Avibe Desktop PIDs BEFORE the swap (both APP_DEST and any prior cache-launched app).
+pid_owned_by_avibe_home() {
+  local pid="$1"
+  local env_line
+  env_line="$(/bin/ps eww -p "$pid" -o command= 2>/dev/null || true)"
+  [ -n "$env_line" ] || return 1
+  case " ${env_line} " in
+    *" AVIBE_HOME=${AVIBE_HOME_DIR} "*) return 0 ;;
+    *" AVIBE_HOME="*) return 1 ;;
+  esac
+  if [ "$AVIBE_HOME_DIR" = "$DEFAULT_AVIBE_HOME" ]; then
+    case " ${env_line} " in
+      *" HOME=${HOME} "*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+# 3. Record running Avibe Desktop PIDs BEFORE the swap (scoped to AVIBE_HOME_DIR).
 app_bin="${APP_DEST}/Contents/MacOS/avibe-desktop"
 cache_app_prefix="${CACHE_DIR}/staged-"
-old_app_pids="$(/bin/ps -axo pid=,command= | awk -v b="$app_bin" -v c="$cache_app_prefix" '(index($0, b) || (index($0, c) && index($0, "/Contents/MacOS/avibe-desktop"))) && !/WebKit/ {print $1}' | tr '\n' ' ' || true)"
-log "Recorded running Avibe desktop pids before swap: ${old_app_pids:-none}"
+old_app_pids=""
+for candidate in $(/bin/ps -axo pid=,command= | awk -v b="$app_bin" -v c="$cache_app_prefix" '(index($0, b) || (index($0, c) && index($0, "/Contents/MacOS/avibe-desktop"))) && !/WebKit/ {print $1}' || true); do
+  if pid_owned_by_avibe_home "$candidate"; then
+    old_app_pids="${old_app_pids} ${candidate}"
+  fi
+done
+log "Recorded running Avibe desktop pids for ${AVIBE_HOME_DIR} before swap: ${old_app_pids:-none}"
 
 # 4. SWAP FIRST (while running Avibe.app is still alive so macOS App Management responsibility holds).
 #    Set aside old app in $CACHE_DIR/prev-PID/Avibe.app (same Data volume, NEVER deleted).
@@ -547,23 +569,6 @@ for py in "$TREES_DIR"/*/*/python/bin/python3; do
   fi
 done
 sleep 1
-
-pid_owned_by_avibe_home() {
-  local pid="$1"
-  local env_line
-  env_line="$(/bin/ps eww -p "$pid" -o command= 2>/dev/null || true)"
-  [ -n "$env_line" ] || return 1
-  case " ${env_line} " in
-    *" AVIBE_HOME=${AVIBE_HOME_DIR} "*) return 0 ;;
-    *" AVIBE_HOME="*) return 1 ;;
-  esac
-  if [ "$AVIBE_HOME_DIR" = "$DEFAULT_AVIBE_HOME" ]; then
-    case " ${env_line} " in
-      *" HOME=${HOME} "*) return 0 ;;
-    esac
-  fi
-  return 1
-}
 
 lingering_runtime=""
 for candidate in $(/bin/ps -axo pid=,command= | awk -v t="$TREES_DIR" 'index($0, t) && (index($0, "service_main.py") || index($0, "vibe.ui_server") || index($0, "main.py")) {print $1}' || true); do
