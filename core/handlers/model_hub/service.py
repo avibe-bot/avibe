@@ -3789,21 +3789,25 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         times = source.subscription_times
         blocked = source.state.detail_key == "models.source.needs_action.oauth_expired"
         if isinstance(report, SignInRequired):
-            if blocked and "blocked_at" in times:
-                return bool(
-                    report.inference_at and report.occurred_at
-                    and report.inference_at > max(datetime.fromisoformat(times["blocked_at"]), report.occurred_at)
-                    and (not report.access_token_expires_at or report.access_token_expires_at > self.now())
-                )
-            if source.manual_test_identity != identity_digest(source) and "served_at" not in times:
-                return True
-            # Legacy Tests have no date. Never infer a refusal from the clock,
-            # or expire an undated proof based on a missing or local timestamp.
-            proof = times.get("tested_at") or times.get("served_at")
-            return bool(
-                (report.access_token_expires_at and report.access_token_expires_at <= self.now())
-                or (report.occurred_at and proof and report.occurred_at > datetime.fromisoformat(proof))
+            # v8 timestamps completed answers, not starts. Apply the same ordering
+            # whether we observed the refusal before the answer or alongside it.
+            served = bool(
+                not report.access_ended and report.inference_at and report.occurred_at
+                and report.inference_at > report.occurred_at
             )
+            if blocked and "blocked_at" in times:
+                return bool(served and report.inference_at and report.inference_at > datetime.fromisoformat(times["blocked_at"]))
+            if report.access_ended:
+                return True
+            if served:
+                return False
+            if source.manual_test_identity == identity_digest(source):
+                proof = times.get("tested_at")
+                if not proof:
+                    return False  # An older release recorded the Test but not its time.
+            else:
+                proof = times.get("served_at")
+            return not (report.occurred_at and proof and datetime.fromisoformat(proof) > report.occurred_at)
         if not blocked or "blocked_at" not in times:
             return False
         since = datetime.fromisoformat(times["blocked_at"])

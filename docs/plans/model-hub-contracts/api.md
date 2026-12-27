@@ -39,7 +39,7 @@ runtime open. Once models are configured it participates in the runtime Stop gua
 
 | Method and path | Request → response | Normative notes |
 | --- | --- | --- |
-| GET `/api/models/sources` | → `{sources: Source[]}` | Unordered asset inventory. Every Source carries server-derived `adopted_by` and any persisted `client_nonce`; array order is never a spend order. For a Hub subscription, a running engine's explicit `requires_sign_in` on the current grant sets `needs_action / credential_expired`, subject to the saved Test rule below. The next request uses the next eligible Source, if any. A missing v8 inventory or transient error neither sets nor clears the state; successful reauthorization clears it. |
+| GET `/api/models/sources` | → `{sources: Source[]}` | Unordered asset inventory. Every Source carries server-derived `adopted_by` and any persisted `client_nonce`; array order is never a spend order. For a Hub subscription, a running engine's explicit `requires_sign_in` on the current grant sets `needs_action / credential_expired`, subject to the verified-completion rule below. The next request uses the next eligible Source, if any. A missing v8 inventory or transient error neither sets nor clears the state; successful reauthorization clears it. |
 | POST `/api/models/sources/observe` | `{vendor, base_url?, key, protocol?}` → `{observation: SourceObservation}` | Non-persisting connectivity/authentication/protocol/inventory observation. On `custom`, omitted `protocol` auto-detects and still requires matching response proof. A shipped vendor catalog pin collapses omission to that one protocol. A supplied value restricts observation to one interface and is established when authentication succeeds and either `vendor` has a shipped catalog pin, the client declared the protocol on `custom`, or a matching protocol-shaped response proves it. On a catalog pin or a `custom` declaration, an `api_key` whose probe left authentication unknown is settled by that protocol's model listing: authenticated when the listing answers the credential and refuses the identical uncredentialed request, in which case the same response is the reported inventory; rejected on `401`/`403`; otherwise unchanged. Auto is never offered the listing. No credential reference is returned. |
 | POST `/api/models/sources` | `source-create.schema.json` → `{source: Source, added_to: AddedTo[], adopted_by: AdoptedBy[]}` | The server assigns `id` and `created_at`; plaintext keys are transient. Default placement is committed before effective adoption is projected; manual overrides are unchanged. Optional `accept_unavailable_inventory` is the sole explicit consent for a repeated observation that established a protocol owner but whose inventory discovery fails. An optional `client_nonce` is reserved only in process before work and persisted only on the committed Source for list-based lost-response reconciliation. |
 | PATCH `/api/models/sources/<id>` | `{display_name?, base_url?, force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded Source-mutation envelope | Metadata/Base-URL mutation from the authoritative matrix in `model-hub.md` §4.5. A forced retry confirms only an exact echo of the refusal plan. |
@@ -1442,9 +1442,11 @@ failed Tests, including unrecognized HTTP 200 responses, change neither. A later
 blocker wins. A Test never verifies other models, efforts, hosted tools, or token renewal.
 A successful manual Test records private proof for that exact credential generation in the same
 Source write as health and verification, even if it was already available. A later terminal
-renewal refusal blocks even a tested subscription. A Test after the refusal protects it until
-the reported access token expires. An older undated proof is protected until explicit expiry;
-missing or unreadable timestamps do not establish ordering or expiry.
+renewal refusal blocks even a tested subscription. A verified Test or inference completed
+strictly after the refusal protects that grant until the engine reports
+`expired_sign_in_required` (expired or already rejected access). The completion can belong
+to a request already in flight. A tie or unknown order is not proof; an older release's
+undated Test remains protected until the engine reports unusable access.
 The proof is private to the config document, not part of a public Source or settings response.
 Released v3.2.9 and rc3 readers ignore it and can load all Sources unchanged. An older writer
 may drop the proof on save; after upgrading again, a fresh Test can establish it.

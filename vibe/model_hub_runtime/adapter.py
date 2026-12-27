@@ -3989,6 +3989,7 @@ class CLIProxyEngineAdapter:
                     provider_code=code if code in get_args(RenewalProviderCode) else None,
                     occurred_at=_renewal_time(event.get("occurred_at")) if isinstance(event, dict) else None,
                     access_token_expires_at=expires, inference_at=inferred,
+                    access_ended=row.get("renewal_state") == "expired_sign_in_required",
                 )
             else:
                 renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None

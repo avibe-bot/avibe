@@ -28,7 +28,7 @@ def hub(tmp_path):
     _set_claude_route_fixture(store, (source.id,), model)
     store.config.sources[0] = source
     now = service.now()
-    row = dict(provider='claude', name='fixture.json', requires_sign_in=True,
+    row = dict(provider='claude', name='fixture.json', requires_sign_in=True, renewal_state='sign_in_required',
                renewal_event={'occurred_at': (now - timedelta(minutes=1)).isoformat()},
                access_token_expires_at=(now + timedelta(hours=4)).isoformat())
     client = Mock()
@@ -51,10 +51,13 @@ async def test_test_after_refusal_protects_only_through_access_expiry(hub, legac
     for expiry in (None, 'bad', '2020-01-01T00:00:00', (hub.now + timedelta(hours=1)).isoformat()):
         hub.row['access_token_expires_at'] = expiry
         assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
-    hub.service.now = lambda: hub.now + timedelta(hours=8)
+    # A clock jump is not a second provider report. The engine owns access expiry.
+    for hours in (1, -1, 8):
+        hub.service.now = lambda hours=hours: hub.now + timedelta(hours=hours)
+        assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
     hub.row['requires_sign_in'] = False
     assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
-    hub.row['requires_sign_in'] = True
+    hub.row.update(requires_sign_in=True, renewal_state='expired_sign_in_required')
     assert (await hub.service.read_sources())[0]['state']['detail_key'] == 'models.source.needs_action.oauth_expired'
     await hub.service.refresh_source(hub.source.id)
     assert hub.store.load().sources[0].state.status == 'needs_action'
@@ -101,13 +104,56 @@ async def test_stale_inference_cannot_reopen_a_refused_login(hub, stale):
     if stale == 'refused':
         hub.row['renewal_event']['occurred_at'] = (served + timedelta(seconds=1)).isoformat()
     elif stale == 'expired':
-        hub.row['access_token_expires_at'] = served.isoformat()
+        hub.row.update(access_token_expires_at=served.isoformat(), renewal_state='expired_sign_in_required')
     else:
         hub.row['renewal_event'] = None
     hub.service.now = lambda: served + timedelta(minutes=1)
     for _ in range(2):
         assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
     assert [e['kind'] for e in hub.service.events.list()] == ['needs_action']
+
+
+@pytest.mark.parametrize('tested', [False, True])
+@pytest.mark.parametrize('observed_first', [False, True])
+async def test_verified_completion_after_refusal_protects_until_access_rejected(hub, tested, observed_first):
+    if tested:
+        assert (await hub.service.probe_source(hub.source.id, {'model': hub.model}))['reachable']
+    hub.adapter.invoke.reset_mock()
+    refusal = hub.now + timedelta(minutes=1)
+    hub.row['renewal_event']['occurred_at'] = refusal.isoformat()
+    hub.service.now = lambda: refusal
+    grant = identity_digest(hub.store.load().sources[0])
+    if observed_first:
+        assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
+        with pytest.raises(ModelHubError):
+            await hub.service.resolve(**hub.route)
+    hub.service.now = lambda: refusal + timedelta(minutes=2)
+    hub.row.update(inference_verified=True, last_inference_verified_at=(refusal + timedelta(minutes=1)).isoformat())
+    assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
+    hub.row.update(unavailable=True, status='error', recovery_stage='sign_in_required',
+                   next_retry_after=(refusal + timedelta(minutes=5)).isoformat())
+    assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
+    # The same access token was rejected early. No quota status, HTTP code or clock comparison is needed.
+    hub.row.update(renewal_state='expired_sign_in_required', next_retry_after=None)
+    for _ in range(2):
+        assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
+    assert identity_digest(hub.store.load().sources[0]) == grant
+    assert len([e for e in hub.service.events.list() if e['kind'] == 'needs_action']) == 1 + observed_first
+    hub.adapter.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize('proof', ['test', 'inference'])
+@pytest.mark.parametrize('refusal', ['tie', 'unknown', 'early_rejection'])
+async def test_only_strictly_later_success_on_usable_access_can_protect(hub, proof, refusal):
+    if proof == 'test':
+        assert (await hub.service.probe_source(hub.source.id, {'model': hub.model}))['reachable']
+    else:
+        hub.row.update(inference_verified=True, last_inference_verified_at=hub.now.isoformat())
+    if refusal == 'early_rejection':
+        hub.row['renewal_state'] = 'expired_sign_in_required'
+    else:
+        hub.row['renewal_event']['occurred_at'] = hub.now.isoformat() if refusal == 'tie' else None
+    assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
 
 
 async def test_existing_expiry_gets_one_confirmation_and_no_duplicate_transition(hub):
@@ -130,7 +176,8 @@ async def test_spare_checked_from_existing_schedule_without_a_viewer(hub, monkey
     monkeypatch.setattr(module, '_BACKGROUND_DISCOVERY_TICK', timedelta(milliseconds=10))
     hub.store.config.agents['claude'].routes.clear()
     hub.source.manual_test_identity = identity_digest(hub.source)
-    hub.row['access_token_expires_at'] = (hub.now - timedelta(seconds=1)).isoformat()
+    hub.row.update(access_token_expires_at=(hub.now - timedelta(seconds=1)).isoformat(),
+                   renewal_state='expired_sign_in_required')
     hub.service.start_background_discovery()
     try:
         await _until(lambda: hub.store.load().sources[0].state.status == 'needs_action')

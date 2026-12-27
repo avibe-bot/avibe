@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -8675,7 +8675,7 @@ async def test_manual_pass_owns_grant_across_restart_and_snapshots(tmp_path, ini
     snapshot = store.config.to_payload()
     service, store, _ = _service(tmp_path, adapter)
     store.config = ModelHubConfig.from_payload(snapshot)
-    for report in (None, SignInRequired("refresh_token_expired", service.now())):
+    for report in (None, SignInRequired("refresh_token_expired", service.now() - timedelta(minutes=1))):
         row, = await service.read_sources()
         assert row["state"]["status"] == "standby" and "manual_test_identity" not in row
     assert len(reads) == int(initially_blocked) + 2  # Both views check for dated terminal evidence.
@@ -8715,7 +8715,7 @@ async def test_manual_pass_save_refusal_then_retry(tmp_path, monkeypatch, error)
     service._mark_source_unverified(source)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8777,7 +8777,7 @@ async def test_unchanged_inventory_poll_between_admission_and_pass_does_not_fenc
     service, store, adapter, source = _v8_renewal_fixture(tmp_path)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"

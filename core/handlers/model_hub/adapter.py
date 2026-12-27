@@ -121,6 +121,7 @@ class SignInRequired:
     occurred_at: datetime | None
     access_token_expires_at: datetime | None = None
     inference_at: datetime | None = None
+    access_ended: bool = False
 
 
 @dataclass(frozen=True)
