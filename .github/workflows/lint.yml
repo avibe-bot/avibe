@@ -74,6 +74,7 @@ jobs:
       actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
+      desktop_clippy: ${{ steps.scope.outputs.desktop_clippy }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
@@ -172,6 +173,11 @@ jobs:
     uses: ./.github/workflows/desktop-shell.yml
     with:
       cache-maintained: ${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}
+
+  desktop-clippy:
+    needs: changes
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.desktop_clippy == 'run'"
+    uses: ./.github/workflows/desktop-clippy.yml
 
   manifest-consistency:
     needs: changes
@@ -272,7 +278,7 @@ jobs:
         run: python3 -I tests/check_ios_rehearsal_swift_contract.py
 
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract, desktop-clippy]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
