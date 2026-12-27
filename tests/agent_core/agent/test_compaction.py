@@ -529,8 +529,75 @@ async def test_a_target_the_platform_cannot_compare_with_the_scratch_dir_is_deni
     assert policy.decide(write) == Decision(denial=DENIED)
 
 
+@pytest.mark.parametrize("case", ["matched", "refused", "raced", "changed"])
+async def test_a_fresh_checkpoint_can_take_only_the_matching_chat_parent(monkeypatch, tmp_path, case):
+    from core.agent_core.ai import message_threads as mt
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+
+    monkeypatch.setattr(mt, "get_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(mt, "parents", type(mt.parents)())
+    monkeypatch.setattr(mt, "claims", type(mt.claims)())
+    sent = []
+
+    def gateway(wire):
+        body = json.loads(wire.content)
+        sent.append(body)
+        n = len(sent)
+        if n == 2 and case == "refused":
+            return httpx.Response(404, text="parent expired")
+        stream = _response(_text("first" if n == 1 else CHECKPOINT), stop_reason="end_turn",
+                           input_tokens=170_000, output_tokens=20)
+        return httpx.Response(200, text=stream.replace('"message": {"usage"', f'"message": {{"id":"msg_{n}", "usage"'))
+
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 8)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        adapter = AnthropicAdapter(client)
+
+        class Route(Model):
+            def stream(self, request, cancel):
+                if not sent or is_checkpoint(request):
+                    return adapter.stream(request, cancel)
+                return super().stream(request, cancel)
+
+        model = Route([[Done(assistant("after"))]])
+        await run(make_agent(model, store=store, selection=LARGE, system="fixed"), row="anchor")
+        chat = mt.parents["session"]
+        assert chat.message_id == "msg_1"
+        if case == "raced":
+            # The chat replaces the inspected parent while the asynchronous planner yields. Even an equal
+            # replacement is a different claim; it must not be removed or continued.
+            worker = mt.asyncio.to_thread
+
+            async def racing(fn, *args, **kwargs):
+                result = await worker(fn, *args, **kwargs)
+                if fn is mt.prepare and result.mode == "continue":
+                    mt.parents["session"] = replace(chat)
+                return result
+
+            monkeypatch.setattr(mt.asyncio, "to_thread", racing)
+        agent = make_agent(model, store=store, selection=LARGE, system="changed" if case == "changed" else "fixed")
+        events = await run(agent, tokens(3_000), row="cross")
+    assert any(isinstance(event, CompactionFinished) for event in events)
+    assert not any(isinstance(key, mt.CheckpointThread) for key in (*mt.parents, *mt.claims))
+    if case in ("changed", "raced"):
+        assert len(sent) == 2 and sent[1]["thread"] == {"type": "create"}
+        assert mt.parents["session"] == chat
+        if case == "raced":
+            assert mt.parents["session"] is not chat
+    else:
+        assert sent[1]["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
+        assert "system" not in sent[1] and len(sent[1]["messages"]) < len(sent[0]["messages"])
+        assert "session" not in mt.parents
+        if case == "refused":
+            assert len(sent) == 3 and "thread" not in sent[2] and len(sent[2]["messages"]) > len(sent[0]["messages"])
+        else:
+            assert len(sent) == 2
+
+
 @pytest.mark.parametrize("case", ["supported", "missing", "unsupported", "format", "overflow", "lost_parent", "lost_format"])
-async def test_checkpoint_uploads_history_once_without_claiming_the_chat_parent(monkeypatch, tmp_path, case):
+async def test_checkpoint_uploads_history_once_without_claiming_an_unrelated_chat_parent(monkeypatch, tmp_path, case):
     from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
     from core.agent_core.ai import message_threads as mt
     from core.agent_core.ai.anthropic import AnthropicAdapter
