@@ -436,6 +436,7 @@ async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engi
     event.listen(engine, 'commit', picture)
     await harness.agent.handle_message(request)
     event.remove(engine, 'commit', picture)
+    picture(None)  # The others were taken just before their commit.
     assert len(pictures) > 10
     for number, copy in enumerate(pictures):
         engine.dispose()
