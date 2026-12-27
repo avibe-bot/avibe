@@ -161,7 +161,7 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     context_return.switch(engine, PERSON, point, save_present=False)
     words = "SELECT text FROM transcript WHERE text LIKE 'Quagga%' AND {} ORDER BY at"
     kept = [{'text': f'Quagga kept {side}'} for side in ('question', 'promise')]
-    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1', f"session_id='{here}'",
+    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1', "at >= datetime('now', '-1 day')", f"session_id='{here}'",
                 f"topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')"):
         assert ask(words.format(one)) == kept, one
     # What the page shows is still there.

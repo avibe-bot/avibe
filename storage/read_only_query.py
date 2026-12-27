@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote
@@ -131,7 +132,14 @@ def _asked_ids(statement: str) -> list[str]:
             for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
-def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False) -> str:
+SESSIONS_WITH_WORDS_SQL = """WITH RECURSIVE ids(id) AS (
+        SELECT NULL UNION ALL SELECT min(session_id) FROM main.messages
+        UNION ALL SELECT (SELECT min(session_id) FROM main.messages WHERE session_id > ids.id) FROM ids WHERE ids.id IS NOT NULL
+    ) SELECT DISTINCT id FROM ids"""
+
+
+def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False,
+                    by_time: bool = False) -> str:
     """Everything said, each word once. The one place that knows how a partner's words are kept.
 
     What is said in a topic stands in the topic; the partner remembers its user's words in a copy of its own. Here all of it is
@@ -140,7 +148,8 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     in this statement, unless its partner is asked for as well. They stand there INSTEAD of under the partner's: whatever the
     statement does with that id, it meets each word once. ``returned``: a partner back at a save point forgot what came
     after it, also what its topics still show, by whichever id they are asked for. ``by_words``: read the compact copy of the words first and only then the messages that have them.
-    The rows are the same; without it a search for a word reads every message.
+    ``by_time``: go from Session to Session, whose index knows the time. The rows are the same; without these two a
+    search for a word, or for a time in all Sessions, reads every message.
     """
     turn = MESSAGE_TURN_ID_SQL
     ids = ", ".join(f"'{sid}'" for sid in dict.fromkeys(asked))
@@ -171,8 +180,10 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
+    # ``IS``: a message can stand in no Session. The ids come from the index, one step each, the first of them being none.
+    everywhere = f"({SESSIONS_WITH_WORDS_SQL}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
     return " UNION ALL ".join((
-        words("m.session_id", "NULL", "m.context_seq", said,
+        words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
         words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
               f"{main_chat} AND NOT {IS_COPY_SQL}"),
@@ -190,6 +201,27 @@ def _looks_for_words(statement: str) -> bool:
     """Whether ``transcript`` is searched by a word alone. A wrong answer costs time, never a row."""
     bare = re.sub(r"'[^']*'", "''", statement)
     return bool(_WORD_TESTED.search(bare)) and not _ADDRESSED.search(bare)
+
+
+#: ``at`` from a time on, and that time where it is written out.
+_SINCE = re.compile(r"""\bat["`\]]?\s*(?:>=?|\bbetween\b)\s*('[^']*'|\S)|('[^']*')\s*<=?\s*(?:\w+\s*\.\s*)?["`\[]?at\b""", re.IGNORECASE)
+#: What was said since long ago is much, and reading the whole table in its own order becomes the shorter way. On a
+#: database of 21 GB: 28 minutes 1.4 s instead of 82, two weeks 41 s, a month as long as all.
+_LONG_AGO = timedelta(days=14)
+
+
+def _looks_for_a_time(statement: str) -> bool:
+    """Whether ``transcript`` is asked what was said since some recent time, in all Sessions. A wrong answer costs time, never a row."""
+    if _ADDRESSED.search(re.sub(r"'[^']*'", "''", statement)):
+        return False
+    for right, left in _SINCE.findall(re.sub(r"'(?!\d{4}-\d\d)[^']*'", "''", statement)):  # Of what is quoted only the times.
+        try:
+            since = date.fromisoformat((right or left).strip("'")[:10])
+        except ValueError:
+            return True  # Reckoned from now, as a rule.
+        if since >= date.today() - _LONG_AGO:
+            return True
+    return False
 
 
 def _words_are_ready(conn: sqlite3.Connection) -> bool:
@@ -418,6 +450,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                     returned=recall.mask is not None,
                     asked=_asked_ids(statement),
                     by_words=_looks_for_words(statement) and _words_are_ready(conn),
+                    by_time=recall.mask is None and _looks_for_a_time(statement),  # What it forgot is hidden from the bare table.
                 )
             elif name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
