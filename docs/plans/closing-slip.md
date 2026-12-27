@@ -60,6 +60,7 @@ same reader of times, the same rights, judged again when it starts. It comes bac
 - A machine that slept through the time of a plan runs it late, unlike other one-time Tasks.
 - What cannot be kept (no message, no time, a time that has passed, a message it never sent, more than 20 plans, more
   than 4,000 characters, or a refusal of the command itself) starts nothing and is told in the next input, once.
+  Where a time is given beside a message it never sent, the time is kept, the message left out, and that is told.
 - The names and times of its plans stand in the environment block (`plans:`), so that a Session still knows them after
   a checkpoint.
 - Five Turns in a row may begin from its own plans with nothing from outside between them; those that wait to begin
