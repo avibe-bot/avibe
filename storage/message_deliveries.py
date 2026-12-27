@@ -311,6 +311,13 @@ def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
 
 
+def forget_turn_fact(conn: Connection, turn_id: str, key: str) -> None:
+    """Take back what a Turn was marked with at its start, where it turned out not to hold for it."""
+    kept = session_turns.c.terminal_evidence_json
+    conn.execute(update(session_turns).where(session_turns.c.id == turn_id).values(
+        terminal_evidence_json=func.json_remove(kept, f"$.{key}")))
+
+
 def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence: dict[str, Any]) -> str:
     """Attach the mirror or settled alert under the same Turn writer, without a new lifecycle event."""
     saved = _canonical_json(evidence)
@@ -2224,6 +2231,17 @@ def claimed_workbench_message_payload(
     return _delivery_payload_from_snapshot(deliveries[0], snapshot)
 
 
+def _speech_accepted(conn, turn, rows) -> None:
+    """What stood before this input is its own now: a plan that waited for it, and what of the last slip was not kept."""
+    if _json_object(turn.get("terminal_evidence_json")).get("slip") is True and turn.get("state") != "terminal":
+        from core import closing_slip, session_plans
+
+        ids = [str(row["id"]) for row in rows]
+        with session_plans.aside(conn, turn["session_id"]):  # The input is what counts.
+            session_plans.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
+            closing_slip.told_with(conn, turn["session_id"], rows[0]["message_id"])
+
+
 def _materialize_browser_custody(conn, turn, rows):
     from storage.browser_handover_receipts import materialize
 
@@ -2309,6 +2327,7 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    _speech_accepted(conn, turn, accepted)
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
         accepted[0]['_successors'] = successors
@@ -2394,6 +2413,7 @@ def materialize_acceptance(
         .where(show_session_events.c.message_id.is_(None))
         .values(message_id=shown_id(delivery_id))
     )
+    _speech_accepted(conn, target_turn, [accepted])
     _materialize_browser_custody(conn, target_turn, [accepted])
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, [accepted], late=True)
@@ -2487,6 +2507,7 @@ def materialize_steer_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    _speech_accepted(conn, target_turn, accepted)
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)

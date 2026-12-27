@@ -1532,7 +1532,8 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
     note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
-    print(f"{handle}: speaking by vibe send is {state}{word}{note}.")
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    print(f"{handle}: {what} is {state}{word}{note}.")
     return 0
 
 
@@ -19683,6 +19684,14 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.handle == '+slip':
+        # Internal, for all partners at once: the final message is a slip for the system (``core.closing_slip``).
+        with invocation.stores.session_engine.begin() as conn:
+            old = enabled = turn_speech.slip_enabled(conn)
+            if args.value is not None:
+                sessions.reserve_write_lock(conn)
+                turn_speech.set_slip(conn, enabled := args.value == 'on')
+        return dict(ok=True, enabled=enabled, changed=enabled != old, running=False)
     sid = bot_session_id(args.handle)
     with invocation.stores.session_engine.begin() as conn:
         if args.value is not None:

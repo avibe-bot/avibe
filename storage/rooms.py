@@ -18,7 +18,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -70,6 +70,11 @@ def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None
     if not row or not row[1]:
         return None
     return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+
+
+def address_of(session_id: str) -> str:
+    """How a Session's main topic is called: a partner's by its handle, any other's by its own id."""
+    return session_id.removeprefix(BOT_SESSION_ID_PREFIX) if is_bot_session_id(session_id) else session_id
 
 
 def open_topic(conn: Connection, person: str | None, topic: object) -> str | None:
