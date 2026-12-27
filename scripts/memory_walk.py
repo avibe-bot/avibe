@@ -52,6 +52,8 @@ def digest(raw):
 def env(py):
     return dict(HOME=str(root), AVIBE_HOME=str(home), AGENT_DEFAULT_CWD=str(project), LANG='en_US.UTF-8',
                 TMPDIR=str(root), PATH=f'{Path(py).parent}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
+                AVAULT_STORE='file', AVAULT_HOME=str(root/'ipc-vault'), VIBE_SHOW_RUNTIME_OFFLINE='1',
+                VIBE_INSTALL_SKIP_ASKILL='1', VIBE_ASKILL_AUTO_UPDATE='0',
                 PYTHONNOUSERSITE='1', NO_PROXY='127.0.0.1,localhost', XDG_CONFIG_HOME=str(root/'config'),
                 XDG_CACHE_HOME=str(root/'cache'), XDG_STATE_HOME=str(root/'state'), XDG_DATA_HOME=str(root/'data'))
 
@@ -61,10 +63,15 @@ def setup():
     cmd = '''
 import os, random, sys
 from pathlib import Path
-from config.v2_config import V2Config
+from config import paths
+from core.services import settings
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from PIL import Image, ImageDraw
-cfg = V2Config.default()
+paths.ensure_data_dirs()
+cfg = settings.default_config()
+cfg.setup_completed = True
+cfg.platforms.enabled = []
+cfg.platforms.primary = 'avibe'
 cfg.ui.setup_host = '127.0.0.1'
 cfg.ui.setup_port = int(sys.argv[1])
 cfg.ui.open_browser = False
@@ -125,9 +132,10 @@ def enum(value):
 
 def status():
     runtime = call('/api/models/runtime/status')['runtime']
-    log('runtime', *[enum(runtime.get(k)) for k in ('state', 'status', 'reason', 'last_result')],
-        runtime.get('running') is True, runtime.get('installed') is True)
-    return runtime
+    detail = runtime['status']
+    log('runtime', enum(detail['health']), detail.get('verified') is True,
+        bool(detail.get('listening')), enum(detail.get('error_key')), runtime['enabled'] is True)
+    return detail['health']
 
 
 def rows(sql, *args):
@@ -166,10 +174,10 @@ def service(py, stage):
         assert getattr(lab, 'inode', inode) == inode
         lab.inode = inode
         log('ready', stage, proc.pid, inode)
-        runtime = status()
-        if not runtime.get('running') and runtime.get('state') != 'running':
+        wait(lambda: any(a['backend'] == 'vibey' for a in call('/api/agents')['agents']), 'vibey')
+        if status() != 'ok':
             call('/api/models/runtime/start', {})
-            status()
+            wait(lambda: status() == 'ok', 'hub-readiness', 15)
         yield
         check(proc.poll() is None, 'lost-service')
     finally:
