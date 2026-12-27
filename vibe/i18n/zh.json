@@ -534,8 +534,8 @@
       "installFailed": "avault 安装失败：{error}",
       "installedNotFound": "avault 已安装，但当前 PATH 找不到它；请重启服务或检查 PATH。",
       "alreadyRunning": "avault 安装或更新正在运行，请稍后重试。",
-      "versionTooOld": "已安装 avault {version}，但 Vaults 需要 >= {required}。",
-      "p2ReleaseUnavailable": "Avibe 托管 avault 安装器当前固定到 {pinned}，但 Vaults 需要 >= {required}。请手动安装兼容版本，或等待 P2 avault 发布版。"
+      "versionTooOld": "已安装 avault {version}，但保险库需要 >= {required}。",
+      "p2ReleaseUnavailable": "Avibe 托管 avault 安装器当前固定到 {pinned}，但保险库需要 >= {required}。请手动安装兼容版本，或等待 P2 avault 发布版。"
     }
   },
   "vault": {
@@ -623,7 +623,7 @@
       "secretLabel": "密钥",
       "sessionLabel": "会话",
       "action": "去网页确认",
-      "noPublicLink": "请在 Web UI 打开 Avibe Vaults 处理此请求。当前实例尚未配置公开 Avibe 链接。",
+      "noPublicLink": "请在 Web UI 打开保险库处理此请求。当前实例尚未配置公开 Avibe 链接。",
       "guidance": "出于安全原因，Vault 请求只能在 Avibe Web UI 中批准、签名或填写。",
       "type": {
         "access": "访问请求",
@@ -1566,8 +1566,8 @@
     },
     "hostedTools": {
       "noExecutor": {
-        "web_search": {"one": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "several": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "refused": "{sources} 拒绝了网页搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"},
-        "x_search": {"one": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "several": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "refused": "{sources} 拒绝了 X 搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"}
+        "web_search": {"one": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "several": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "refused": "{sources} 拒绝了网页搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"},
+        "x_search": {"one": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "several": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "refused": "{sources} 拒绝了 X 搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"}
       },
       "noSearchSource": "目前没有供应商可以执行网页搜索。请在 模型 › 工具 中添加搜索服务，或在 模型 › 供应商 中添加提供网页搜索的厂商 API Key。",
       "queryLimit": "搜索词超过 {limit} 个字符，请缩短后重试。",

@@ -240,7 +240,7 @@ describe('fork under the unsaved-changes guard', () => {
   });
 });
 
-// A background session is opened by id (Agents → Runs, a link) and read in the chat
+// A background session is opened by id (智能 → 运行中, a link) and read in the chat
 // header, whose menu used to offer "Hide to background" for it again.
 describe('the visibility row', () => {
   it.each([

@@ -5058,7 +5058,7 @@
           "ask": "Draw this week’s project progress as a page"
         },
         "tasks": {
-          "title": "Tasks and Watches",
+          "title": "Timers & waits",
           "why": "Run on a schedule, or when something happens.",
           "ask": "Every morning at 9, summarize yesterday’s progress across the projects for me"
         },
@@ -5179,7 +5179,7 @@
     "sessionFork": "Fork session",
     "sessionForkUnavailable": "This session has no native agent session to fork yet.",
     "sessionHideToBackground": "Hide to background",
-    "sessionHiddenToast": "Hidden to background · Find it in Agents → Runs",
+    "sessionHiddenToast": "Hidden to background · Find it under Intelligence, Running",
     "sessionShowInForeground": "Show in foreground",
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
@@ -6350,7 +6350,7 @@
         "watchActiveLabel": "Watching",
         "enabledToast": "Enabled",
         "disabledToast": "Disabled",
-        "openInHarness": "Open in Harness",
+        "openInHarness": "Open in Timers & waits",
         "toggleFailed": "Couldn't update — try again."
       },
       "search": {
@@ -6399,7 +6399,7 @@
           "skipped": "callback skipped"
         },
         "runsTitle": "Runs · this session",
-        "viewAllInHarness": "View all in Harness",
+        "viewAllInHarness": "View the full run history",
         "openChat": "Open chat · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
@@ -6501,7 +6501,7 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "body": "Its conversation and memory are kept, and it returns to the Agent templates. Make it a Bot again to pick up where you left off.",
       "stops": {
         "waits_one": "The {{count}} Task or Watch it set stops",
         "waits_other": "The {{count}} Tasks and Watches it set stop",
@@ -6877,7 +6877,7 @@
       "session": "Session",
       "sessionPolicy": "Session mode",
       "delivery": "Delivery",
-      "openInAgents": "Open in Agents",
+      "openInAgents": "Open in Agent templates",
       "agentInherit": "Inherits default agent",
       "sessionNone": "No bound session",
       "sessionDeleted": "Session deleted",
@@ -7581,8 +7581,8 @@
       "running": "Background tasks · {{count}}",
       "delivering": "Delivering background output · {{count}}",
       "toggle": "Toggle background tasks",
-      "manageInHarness": "Manage in Harness",
-      "openHarness": "Open in Harness · {{kind}}",
+      "manageInHarness": "Manage in Timers & waits",
+      "openHarness": "Open · {{kind}}",
       "status": {
         "running": "Running"
       },
