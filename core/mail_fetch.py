@@ -181,7 +181,10 @@ class LargeFiles:
             return _NOT_READY
 
         self._write(uid, gone)
-        self._beside(uid, n).unlink(missing_ok=True)
+        with self.engine.connect() as conn:
+            raw = conn.scalar(select(letters.c.outside).where(letters.c.id == uid))
+        if n not in _open(json.loads(raw or "{}"), mail._now()):
+            self._beside(uid, n).unlink(missing_ok=True)
 
     @staticmethod
     def _beside(uid: str, n: int):
@@ -207,6 +210,7 @@ class LargeFiles:
             file.seek(0)
             digest = hashlib.file_digest(file, "sha256").digest() if hasattr(hashlib, "file_digest") else hashlib.sha256(file.read()).digest()
         if urlsafe_b64encode(digest).decode().rstrip("=") != item["sha256"]:
+            path.unlink()
             raise _Bad  # Each piece was the right one, so this disk is to blame. Again from the beginning.
         self._keep(uid, item, path)
         self._drop(later, pieces)

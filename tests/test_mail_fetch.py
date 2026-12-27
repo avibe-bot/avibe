@@ -209,6 +209,7 @@ def test_a_wrong_piece_is_tried_again_and_then_given_up_and_said(homes, post, la
     row = large(("a.bin", _data(1700)), ("b.bin", _data(300, 2)), change=change, bad={(0, 1)})
     lane.run()
     assert _states(homes, row.id) == ["coming", "coming"]  # A fault on the way would be over next time.
+    assert (mail_files.root() / row.id / ".coming-0").stat().st_size == 1000  # And what was right is not asked for again.
     for _ in range(4):
         homes.relay.advance(60)
         lane.run()
