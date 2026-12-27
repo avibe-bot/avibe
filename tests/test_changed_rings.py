@@ -224,6 +224,30 @@ async def test_one_that_stands_before_him_does_not_jump_away(talk, here, clocked
     assert _texts(owner, here).index("One, corrected") == (0 if reads else 2)
 
 
+async def test_a_change_before_him_does_not_put_off_the_ring_of_the_first(talk, here, monkeypatch):  # noqa: F811
+    """The wait counts from becoming unread. Once it has moved, words that came late in that wait do not start another."""
+    from core import web_push
+    from storage import web_push_service
+
+    engine, *_ = talk
+    rang = []
+    first, *_ = await _said(talk, here, SimpleNamespace(sent=Mock()))
+    for name, value in (("WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.2), ("_ON_SCREEN_DELAY", 1.5), ("_send_to_enabled_subscriptions", SENDS),
+                        ("may_dispatch", lambda *_: True), ("_metadata_user_keys", lambda _: ["local"])):
+        monkeypatch.setattr(push, name, value)
+    monkeypatch.setattr(web_push, "send_web_push", lambda *, payload, **_: rang.append((payload["body"], bool(payload.get("quiet")))))
+    with engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key="local", payload={
+            "endpoint": "https://push.example.test/local", "keys": {"p256dh": "key", "auth": "auth"}})
+    for n, pause in ((1, 1.0), (2, 1.2)):
+        _call(engine, _ref(first, here), f"Change {n}")
+        with engine.begin() as conn:
+            push.record_on_screen(conn, here, "local", [first["id"]])
+        assert rang == []
+        await asyncio.sleep(pause)
+    assert rang == [("Change 2", False)]
+
+
 async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_one_came(talk, here, rung):  # noqa: F811
     engine, owner, _ = talk
     first, *_ = await _said(talk, here, rung)

@@ -93,6 +93,14 @@ export function otherHeldRevisions(messages: readonly WorkbenchMessage[], answer
   return held;
 }
 
+/** Both as a send carries them. A spoken message takes them at the press: by the time its words are ready, others may stand there. */
+export function heldRevisionMetadata(messages: readonly WorkbenchMessage[]): Record<string, unknown> | null {
+  const newest = latestHeldBotRevision(messages, { reviseLatestEnabled: true, historicalWindow: false });
+  const others = otherHeldRevisions(messages, newest);
+  if (!newest && !others.length) return null;
+  return { ...(newest ? { held_revision: newest } : {}), ...(others.length ? { held_revisions: others } : {}) };
+}
+
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {

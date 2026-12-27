@@ -69,6 +69,7 @@ import {
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
   heldRevisionForMessage,
+  heldRevisionMetadata,
   isElementPartlyInScrollViewport,
   latestHeldBotRevision,
   otherHeldRevisions,
@@ -898,16 +899,11 @@ export const ChatPage: React.FC = () => {
     if (!historicalWindowRef.current) return voiceContextFromMessages(messagesRef.current);
     return sessionId ? loadVoiceContext(api.listSessionMessages, sessionId) : undefined;
   }, [api, sessionId]);
-  // Held-revision witness for this chat's composer (hold-to-talk press and
-  // kept voice take Send click): the newest Bot message revision held right
-  // now, or null when the switch is off, the window is historical, or the
-  // newest Bot message carries no revision.
-  const readHeldRevision = useCallback(
-    (): HeldRevision | null =>
-      latestHeldBotRevision(messagesRef.current, {
-        reviseLatestEnabled,
-        historicalWindow: historicalWindowRef.current,
-      }),
+  // Held-revision witnesses for this chat's composer (hold-to-talk press and
+  // kept voice take Send click): what is held right now, or null when the
+  // switch is off, the window is historical, or no Bot message carries a revision.
+  const readHeldRevisions = useCallback(
+    () => (reviseLatestEnabled && !historicalWindowRef.current ? heldRevisionMetadata(messagesRef.current) : null),
     [reviseLatestEnabled],
   );
   const oldestLoadedIdRef = useRef<string | null>(null);
@@ -3395,9 +3391,11 @@ export const ChatPage: React.FC = () => {
           : newClientMessageId()
       );
       const baseMetadata = metadata
-        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
+        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision' && key !== 'held_revisions'))
         : undefined;
-      const held = reviseLatestEnabled && !historicalWindowRef.current ? otherHeldRevisions(messagesRef.current, heldRevision) : [];
+      const heldAtPress = (metadata?.held_revisions as HeldRevision[] | undefined) ?? [];
+      const held = !reviseLatestEnabled ? [] : metadata?.input === 'voice' ? heldAtPress
+        : historicalWindowRef.current ? [] : otherHeldRevisions(messagesRef.current, heldRevision);
       const sentMetadata = {
         ...baseMetadata,
         ...(heldRevision ? { held_revision: heldRevision } : {}),
@@ -5578,7 +5576,7 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
-          readHeldRevision={readHeldRevision}
+          readHeldRevisions={readHeldRevisions}
           onSend={handleComposerSend}
           busy={shownWorking}
           sessionId={sessionId ?? ''}

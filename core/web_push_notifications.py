@@ -893,7 +893,7 @@ def _ring_again(engine: Any, session_id: str, message_id: str, over: Any) -> Non
         logger.exception("web push: a changed message could not be moved")
         return
     if message and card:
-        _send_to_enabled_subscriptions(_inbox_payload(message, card), delay=0.0)
+        _send_to_enabled_subscriptions(_inbox_payload(message, card), delay=0.0, before_him=False)
 
 
 def _new_words(engine: Any, session_id: str, message_id: str, over: Any) -> None:
@@ -1764,10 +1764,12 @@ def push_folder_alert(text, pending):
     return _send_to_enabled_subscriptions(payload, pending)
 
 
-def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None, *, delay: float | None = None) -> bool | None:
+def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None, *, delay: float | None = None,
+                                   before_him: bool = True) -> bool | None:
+    """``before_him``: one that stands before somebody waits for him first. A message that moved has had that wait."""
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS if delay is None else delay)
     deadline = time.monotonic() + _ON_SCREEN_DELAY
-    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat() if before_him else ""  # No hint is as old.
     deferred: set[str] = set()
     time_unread = _unread_again.get(str(payload.get("message_id")), 0)
     if delay:
