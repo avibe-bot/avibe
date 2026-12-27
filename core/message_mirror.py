@@ -316,7 +316,7 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     payload for both sources. Called only when ``show_agent_activity`` is on;
     the payload carries its own display data (no read-after-announce).
     """
-    if not event_row or not event_row.get("session_id"):
+    if not event_row or not event_row.get("session_id") or event_row.get(tool_activity_service.OWN_WORDS):
         return
     payload = {
         "id": event_row.get("id"),
