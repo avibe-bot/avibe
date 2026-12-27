@@ -30,7 +30,7 @@ import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowO
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
-import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
+import { SelectionQuoteToolbar, type SelectedWords } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
 import { TranscriptSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
@@ -237,7 +237,7 @@ interface TranscriptProps {
   onVaultRequestResolved: () => void;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
-  onQuoteSelection: (text: string, message?: WorkbenchMessage) => void;
+  onQuoteSelection: (words: SelectedWords, message?: WorkbenchMessage) => void;
   /** Answer a whole message, or put an emoji on it. */
   onQuoteMessage?: (message: WorkbenchMessage) => void;
   onReact?: MessageDeeds['onReact'];
@@ -2187,7 +2187,7 @@ export const Transcript = memo(function Transcript({
             if (emoji) react(message, emoji, words);
             else setPickEmojiFor({ id: from, words });
           } : undefined}
-          onQuote={selectionActions.quote ? (text, from) => onQuoteSelection(text, from ? messageById.get(from) : undefined) : undefined}
+          onQuote={selectionActions.quote ? (words, from) => onQuoteSelection(words, from ? messageById.get(from) : undefined) : undefined}
           // Forking needs a bound native session (mirrors the sidebar's fork gate).
           onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
           newTopic={Boolean(conversationBot)}
