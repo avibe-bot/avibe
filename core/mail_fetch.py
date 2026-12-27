@@ -172,7 +172,8 @@ class LargeFiles:
             if not isinstance(exc, RelayError):
                 logger.warning("A large file of a letter waits: %s", type(exc).__name__)
 
-            self._write(uid, lambda facts, wanted: max(getattr(exc, "retry_after", 0), self._failed(facts, wanted, item["n"])))
+            asked = getattr(exc, "retry_after", 0)
+            self._write(uid, lambda facts, wanted: max(asked, self._failed(facts, wanted, item["n"])))
 
     @staticmethod
     def _failed(facts, wanted, n: int) -> float:
