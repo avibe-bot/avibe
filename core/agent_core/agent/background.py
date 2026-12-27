@@ -109,7 +109,10 @@ class CheckpointLane:
         return job
 
     async def wait_required(self, session: str) -> None:
-        job = self._jobs.get(session)
+        # Validation awaits the journal and projection. A running step may
+        # have yielded its slot during either await. Recheck atomically with
+        # setting required; subsequent steps see the flag before admission.
+        job = self.required(session)
         if job is None:
             return
         job.required = True

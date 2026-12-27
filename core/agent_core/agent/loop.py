@@ -83,6 +83,7 @@ from core.agent_core.ai.body_budget import BodyBudget
 from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
+    RETRYABLE_ERROR_KINDS,
     Done,
     MediaLoader,
     ModelEndpoint,
@@ -3487,8 +3488,10 @@ class Agent:
                             # open Turn and its step; never run overflow relief during shutdown.
                             raise _Aborted()
                         overflow = terminal.kind == "overflow"
-                        if self._private_owner and not overflow:
-                            self._private_interrupted = True
+                        if self._private_owner:
+                            # A later Turn may resume from a transport interruption,
+                            # never from a suffix this route definitively rejected.
+                            self._private_interrupted = terminal.kind in RETRYABLE_ERROR_KINDS
                         error = f"{terminal.kind}: {terminal.message}"
                         break
                     message = terminal.message

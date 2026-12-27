@@ -586,3 +586,71 @@ async def test_private_read_never_runs_a_turns_external_filter(engine, session, 
     result, = [m for m in b.provider.requests[-1].messages if isinstance(m, ToolResultMessage)]
     assert result.is_error == filtered
     assert ("only for unfiltered read" in str(result.content)) == (not filtered)
+
+
+async def test_hard_join_rechecks_the_queue_after_validation(engine, session, tmp_path, monkeypatch):
+    """A free slot at the first check says nothing about the next step after a slow fingerprint."""
+    from core.agent_core.agent.loop import Agent
+
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 7)
+    hold = Barrier()
+
+    async def first(request, cancel):
+        await hold.hold()
+        yield Done(assistant("", calls=[mind_edit(tmp_path)]))
+
+    b = Beside(h, first, answer)
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await asyncio.wait_for(hold.entered.wait(), 5)
+    for _ in range(2):
+        await b.lane._slots.acquire()
+    other = asyncio.create_task(b.lane._slots.acquire())
+    validate = Agent._usable_job
+    queued = asyncio.Event()
+
+    async def check(agent, job, *args):
+        valid = await validate(agent, job, *args)
+        hold.release.set()
+        await other
+        while not job.queued:
+            await asyncio.sleep(.01)
+        queued.set()
+        return valid
+
+    monkeypatch.setattr(Agent, "_usable_job", check)
+    try:
+        await asyncio.wait_for(_turn(h, tokens(13_000)), 4)
+        assert queued.is_set() and len(b.provider.requests) == 1
+        assert _texts(h, "result")[-1] == "answered"
+        assert "revise" in str(h.provider.requests[-2].messages)
+        assert checkpoint_message(h.provider.requests[-1])
+    finally:
+        hold.release.set()
+        for _ in range(3):
+            b.lane._slots.release()
+        await b.lane.close()
+
+
+async def test_permanent_rejection_does_not_cost_the_summary(engine, session, tmp_path):
+    """Retrying a permanently invalid suffix at hard relief spends the ordinary summary attempt."""
+    from core.agent_core.ai.provider import ProviderError
+    from core.agent_core.messages import ToolResultMessage
+
+    async def reject_suffix(request, cancel):
+        if any(isinstance(m, ToolResultMessage) for m in request.messages):
+            yield ProviderError("invalid_request", "bad content", False, status=400)
+        else:
+            async for event in answer(request, cancel):
+                yield event
+
+    h = setup_checkpoint(engine, tmp_path, *[reject_suffix] * 6)
+    b = Beside(h, [Done(assistant("", calls=[mind_edit(tmp_path)]))], reject_suffix)
+    await _turn(h, tokens(23_700))
+    await _turn(h, tokens(26_500))
+    await b.lane.join(session)
+    assert len(b.provider.requests) == 2
+    await _turn(h, tokens(13_000))
+    row, = [r for r in await h.context_rows() if r.kind == "compaction"]
+    assert row.payload["checkpoint"] and row.payload["mode"] == "rolling"
+    assert _texts(h, "result")[-1] == "answered"
