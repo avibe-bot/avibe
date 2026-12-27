@@ -195,7 +195,7 @@ def test_unblock_preserves_explicit_reads_and_notifies_once_only_for_unread(home
         reason="blocked", newest=kept[-1].id)])
     view = _api(homes, "Two", "letter", id=kept[0].id)
     assert view == dict(id=kept[0].id, address="alice@one", name="Desk", to=partner, at=kept[0].date, verified=True,
-                        reason="blocked", friend=True, first=True, subject="subject", text="private message", more=0, older=None,
+                        reason="blocked", friend=True, first=True, subject="subject", text="private message", more=2, older=None,
                         gone_at=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).isoformat(),
                         gone_on=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).date().isoformat())
     assert not _api(homes, "Two", "letter", id=kept[-1].id)["first"]
@@ -219,7 +219,7 @@ def test_unblock_preserves_explicit_reads_and_notifies_once_only_for_unread(home
     assert all(not row.quiet for row in store.log()) and not _only(book).blocked_at
 
 
-def test_older_link_counts_only_reachable_letters_and_skips_a_hand_over(homes):
+def test_the_line_counts_only_reachable_letters_and_the_older_one_skips_a_hand_over(homes):
     _start(homes)
     _block(homes)
     first, middle, last = [_letter(homes) for _ in range(3)]
@@ -228,10 +228,10 @@ def test_older_link_counts_only_reachable_letters_and_skips_a_hand_over(homes):
         view = _api(homes, "Two", "letter", id=item.id)
         return view["older"], view["more"]
 
-    assert link(last) == (middle.id, 2) and link(middle) == (first.id, 1)
+    assert link(last) == (middle.id, 2) and link(middle) == (first.id, 2)
     _api(homes, "Two", "hand_over", id=middle.id)
     assert _api(homes, "Two", "letter", 409, id=middle.id) == {"error": "changed"}
-    assert link(last) == (first.id, 1) and link(first) == (None, 0)
+    assert link(last) == (first.id, 1) and link(first) == (None, 1)
 
 
 def test_hand_over_is_atomic_only_for_the_named_partner_and_only_once(homes, monkeypatch):

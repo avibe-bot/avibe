@@ -169,7 +169,7 @@ def test_narrowed_to_whoever_wrote_one_letter(homes, post):  # noqa: F811
             letter = _opened(homes, row["id"], box, None, None)
             same = _all(homes, box=box, like=row["id"])
             assert row in same and [r for r in rows if r in same] == same
-            assert len(same) - 1 - [r["id"] for r in same].index(row["id"]) == letter["more"]
+            assert len(same) - 1 == letter["more"]
     someone = next(r["id"] for r in boxes["strangers"] if r["who"]["address"] == "someone@else.example")
     assert [r["who"]["address"] for r in _all(homes, box="strangers", like=someone)] == ["someone+shop@else.example", "Someone@else.example", "someone@else.example"]
     assert _all(homes, box="strangers", like=someone, bot="nobody") == []
