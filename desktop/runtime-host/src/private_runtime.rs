@@ -807,11 +807,11 @@ fn remove_pruned_candidate(path: &Path) -> Result<bool, PrivateRuntimeError> {
                 }
             }
         }
-        return match remove_path_no_follow(path) {
+        match remove_path_no_follow(path) {
             Ok(()) => Ok(true),
             Err(err) if is_locked(&err) => Ok(false),
             Err(err) => Err(PrivateRuntimeError::Install(err)),
-        };
+        }
     }
     #[cfg(not(windows))]
     {
@@ -859,6 +859,7 @@ pub fn remove_path_no_follow(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
     remove_path_no_follow(path).map_err(PrivateRuntimeError::Install)
 }
