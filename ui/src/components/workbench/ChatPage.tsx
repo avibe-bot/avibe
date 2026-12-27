@@ -471,6 +471,17 @@ export const ChatPage: React.FC = () => {
     useChatSessionRow<WorkbenchSession>();
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
+  const [pendingAgentsError, setPendingAgentsError] = useState(false);
+  const [pendingAgentsLoading, setPendingAgentsLoading] = useState(false);
+  const [pendingAgentsRetryTick, setPendingAgentsRetryTick] = useState(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const canChatRef = useLatestRef(capabilities.can_chat);
   const getProjectsTree = useWorkbenchProjectsSnapshotGetter();
   const pendingProjectDefault = useMemo(() => {
     if (!isPendingCreate || !pendingTopic?.projectId || pendingTopic.partner !== null) return null;
@@ -2395,6 +2406,12 @@ export const ChatPage: React.FC = () => {
     (text: string) => {
       if (!sessionId) return;
       if (isPendingTopicId(sessionId)) {
+        const pending = readPendingTopic(sessionId);
+        if (pending?.adopted && pending.session) {
+          api.cacheSessionDraft(pending.session.id, text);
+          void api.setSessionDraft(pending.session.id, text).catch(() => undefined);
+          return;
+        }
         updatePendingTopicDraft(sessionId, text);
         return;
       }
@@ -3087,28 +3104,34 @@ export const ChatPage: React.FC = () => {
     }
     if (adoptedSession) {
       installServerSession(adoptedSession);
-      setSessionCanChat(capabilities.can_chat);
+      setSessionCanChat(canChatRef.current);
       setHydratedTranscriptSessionId(adoptedSession.id);
       clearAdoptedSession(adoptedSession.id);
       return;
     }
     paintKnownChatSnapshot();
-  }, [api, capabilities.can_chat, installServerSession, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+  }, [api, canChatRef, installServerSession, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
 
   // Populate the Agent catalog immediately on a cold pending temporary-Agent topic so the
-  // default model shows on frame 0 before bootstrap runs.
+  // default model shows on frame 0 before bootstrap runs; surface a retry alert on failure.
   useEffect(() => {
     if (!isPendingCreate || pendingTopic?.partner || agents.length > 0) return;
     let cancelled = false;
     void api.listVibeAgents().then((res) => {
       if (cancelled) return;
+      setPendingAgentsLoading(false);
+      setPendingAgentsError(false);
       if (Array.isArray(res?.agents)) setAgents(res.agents);
       if (typeof res?.default_agent_name === 'string' || res?.default_agent_name === null) {
         setDefaultAgentName(res.default_agent_name ?? null);
       }
-    }).catch(() => undefined);
+    }).catch(() => {
+      if (cancelled) return;
+      setPendingAgentsLoading(false);
+      setPendingAgentsError(true);
+    });
     return () => { cancelled = true; };
-  }, [agents.length, api, isPendingCreate, pendingTopic?.partner]);
+  }, [agents.length, api, isPendingCreate, pendingAgentsRetryTick, pendingTopic?.partner]);
 
   // Adopt the server-created session seamlessly without remounting Composer.
   useEffect(() => {
@@ -3134,7 +3157,7 @@ export const ChatPage: React.FC = () => {
       pendingAdoptedPatchRef.current = { sessionId: created.id, changes: pendingPatch };
     }
     markPendingTopicAdopted(sessionId);
-    if (sessionIdRef.current === sessionId) {
+    if (mountedRef.current && sessionIdRef.current === sessionId) {
       navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
     }
   }, [
@@ -5365,86 +5388,13 @@ export const ChatPage: React.FC = () => {
         if (readPendingTopic(pendingId)?.legacyUncertain) {
           return false;
         }
-        setPendingTopicSending(pendingId, true, text);
-        const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
-        if (!created) {
-          setPendingTopicSending(pendingId, false);
-          return false;
-        }
-        const uploadedAttachments = await uploadStagedAttachments(created.id, attachments);
-        if (uploadedAttachments === null) {
-          showToast(t('chat.compose.attachmentFailed'), 'error');
-          setPendingTopicSending(pendingId, false);
-          return false;
-        }
-        const entry = readPendingTopic(pendingId);
-        const pendingPatch = entry ? buildPendingUpdatePayload(entry) : {};
-        let adoptedRow: WorkbenchSession = created;
-        if (Object.keys(pendingPatch).length > 0) {
-          try {
-            const patched = await api.updateSession(created.id, pendingPatch);
-            if (patched) adoptedRow = patched;
-          } catch (err) {
-            setError(errorMessage(err) ?? String(err));
-            // Adopt the created session without re-queuing the rejected route PATCH so the
-            // ordinary adoption effect never retries it, while keeping both the rejected
-            // submission and any newer draft typed while waiting intact.
-            const liveNextDraft =
-              (sessionIdRef.current === pendingId ? composerRef.current?.readText() : undefined)
-              ?? readPendingTopic(pendingId)?.draftText
-              ?? '';
-            const recovered = liveNextDraft.trim().length > 0
-              ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
-              : text;
-            if (recovered.trim().length > 0) {
-              api.cacheSessionDraft(created.id, recovered);
-              void api.setSessionDraft(created.id, recovered).catch(() => undefined);
-            }
-            const readyDrafts: SessionDraftAttachment[] = (uploadedAttachments ?? [])
-              .filter((item) => item.token && item.url)
-              .map((item) => ({
-                token: item.token,
-                name: item.name,
-                mime: item.mime,
-                size: item.size,
-                kind: item.kind,
-                url: item.url,
-                ...(typeof item.width === 'number' ? { width: item.width } : {}),
-                ...(typeof item.height === 'number' ? { height: item.height } : {}),
-              }));
-            if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(created.id).length === 0) {
-              sessionDraftAttachmentsCache.write(created.id, readyDrafts);
-            }
-            editedSessionIdRef.current = created.id;
-            markPendingTopicAdopted(pendingId, created);
-            setPendingTopicSending(pendingId, false);
-            if (sessionIdRef.current === pendingId) {
-              navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
-            }
-            return false;
+        const stillHere = () => mountedRef.current && sessionIdRef.current === pendingId;
+        const persistDeferredDraft = (targetId: string, bodyText: string, readyItems?: ComposerAttachment[]) => {
+          if (bodyText.trim().length > 0) {
+            api.cacheSessionDraft(targetId, bodyText);
+            void api.setSessionDraft(targetId, bodyText).catch(() => undefined);
           }
-        }
-        const liveNextDraft =
-          (sessionIdRef.current === pendingId ? composerRef.current?.readText() : undefined)
-          ?? readPendingTopic(pendingId)?.draftText
-          ?? '';
-        if (liveNextDraft.trim().length > 0 && sessionIdRef.current === pendingId) {
-          api.cacheSessionDraft(created.id, liveNextDraft);
-          void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
-        }
-        editedSessionIdRef.current = created.id;
-        markPendingTopicAdopted(pendingId, adoptedRow);
-        setPendingTopicSending(pendingId, false);
-        if (sessionIdRef.current !== pendingId) {
-          // User already left for another chat while creation/upload ran: never pull them back.
-          const recovered = liveNextDraft.trim().length > 0
-            ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
-            : text;
-          if (recovered.trim().length > 0) {
-            api.cacheSessionDraft(created.id, recovered);
-            void api.setSessionDraft(created.id, recovered).catch(() => undefined);
-          }
-          const readyDrafts: SessionDraftAttachment[] = (uploadedAttachments ?? [])
+          const readyDrafts: SessionDraftAttachment[] = (readyItems ?? [])
             .filter((item) => item.token && item.url)
             .map((item) => ({
               token: item.token,
@@ -5456,9 +5406,128 @@ export const ChatPage: React.FC = () => {
               ...(typeof item.width === 'number' ? { width: item.width } : {}),
               ...(typeof item.height === 'number' ? { height: item.height } : {}),
             }));
-          if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(created.id).length === 0) {
-            sessionDraftAttachmentsCache.write(created.id, readyDrafts);
+          if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(targetId).length === 0) {
+            sessionDraftAttachmentsCache.write(targetId, readyDrafts);
           }
+        };
+        setPendingTopicSending(pendingId, true, text);
+        const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
+        if (!created) {
+          setPendingTopicSending(pendingId, false);
+          return false;
+        }
+        const uploadedAttachments = await uploadStagedAttachments(created.id, attachments);
+        if (uploadedAttachments === null) {
+          if (stillHere()) showToast(t('chat.compose.attachmentFailed'), 'error');
+          // Persist submitted words under the real session before adoption so Composer's
+          // restoration never writes back into the pending recovery slot.
+          const liveOnFail =
+            (stillHere() ? composerRef.current?.readText() : undefined)
+            ?? readPendingTopic(pendingId)?.draftText
+            ?? '';
+          const recoveredOnFail = liveOnFail.trim().length > 0
+            ? (text.trim().length > 0 && liveOnFail !== text ? `${text}\n\n${liveOnFail}` : liveOnFail)
+            : text;
+          persistDeferredDraft(created.id, recoveredOnFail);
+          editedSessionIdRef.current = created.id;
+          markPendingTopicAdopted(pendingId, created);
+          setPendingTopicSending(pendingId, false);
+          if (stillHere()) {
+            navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+          }
+          return false;
+        }
+        const entry = readPendingTopic(pendingId);
+        const pendingPatch = entry ? buildPendingUpdatePayload(entry) : {};
+        let adoptedRow: WorkbenchSession = created;
+        if (Object.keys(pendingPatch).length > 0) {
+          try {
+            const patched = await api.updateSession(created.id, pendingPatch);
+            if (patched) adoptedRow = patched;
+          } catch (err) {
+            if (stillHere()) setError(errorMessage(err) ?? String(err));
+            // Adopt the created session without re-queuing the rejected route PATCH so the
+            // ordinary adoption effect never retries it, while keeping both the rejected
+            // submission and any newer draft typed while waiting intact.
+            const liveNextDraft =
+              (stillHere() ? composerRef.current?.readText() : undefined)
+              ?? readPendingTopic(pendingId)?.draftText
+              ?? '';
+            const recovered = liveNextDraft.trim().length > 0
+              ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
+              : text;
+            persistDeferredDraft(created.id, recovered, uploadedAttachments);
+            editedSessionIdRef.current = created.id;
+            markPendingTopicAdopted(pendingId, created);
+            setPendingTopicSending(pendingId, false);
+            if (stillHere()) {
+              navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+            }
+            return false;
+          }
+        }
+        const liveNextDraft =
+          (stillHere() ? composerRef.current?.readText() : undefined)
+          ?? readPendingTopic(pendingId)?.draftText
+          ?? '';
+        if (liveNextDraft.trim().length > 0 && stillHere()) {
+          api.cacheSessionDraft(created.id, liveNextDraft);
+          void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+        }
+        editedSessionIdRef.current = created.id;
+        markPendingTopicAdopted(pendingId, adoptedRow);
+        setPendingTopicSending(pendingId, false);
+        if (!stillHere()) {
+          // User already left for Inbox, another route, or another chat after pressing Send:
+          // never pull them back; finish the begun submission directly (like NewTopicPage's
+          // continueAfterUnmount) and fall back to durable draft recovery if the POST fails.
+          const ready = (uploadedAttachments ?? []).filter((a) => a.status === 'ready');
+          const refs = references ?? [];
+          const content =
+            ready.length > 0 || refs.length > 0
+              ? {
+                  text,
+                  ...(ready.length > 0
+                    ? {
+                        attachments: ready.map((a) => ({
+                          token: a.token,
+                          name: a.name,
+                          mime: a.mime,
+                          size: a.size,
+                          kind: a.kind,
+                          url: a.url,
+                          width: a.width,
+                          height: a.height,
+                        })),
+                      }
+                    : {}),
+                  ...(refs.length > 0 ? { references: refs } : {}),
+                }
+              : undefined;
+          try {
+            const response = await apiFetch(`/api/sessions/${encodeURIComponent(created.id)}/messages`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text,
+                ...(content ? { content } : {}),
+                ...(metadata ? { metadata } : {}),
+              }),
+            });
+            if (response.ok) {
+              if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
+                api.cacheSessionDraft(created.id, liveNextDraft);
+                void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+              }
+              return true;
+            }
+          } catch {
+            // Fall through to durable draft + attachment recovery below.
+          }
+          const recovered = liveNextDraft.trim().length > 0
+            ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
+            : text;
+          persistDeferredDraft(created.id, recovered, uploadedAttachments);
           return false;
         }
         const sendOutcome = new Promise<boolean>((resolve) => {
@@ -5597,7 +5666,10 @@ export const ChatPage: React.FC = () => {
   const handleComposerAttachmentsChange = useCallback(
     (items: ComposerAttachment[]) => {
       if (sessionId && isPendingTopicId(sessionId)) {
-        updatePendingTopicStagedFiles(sessionId, items.length > 0);
+        const files = items
+          .map((item) => item.file)
+          .filter((file): file is File => Boolean(file));
+        updatePendingTopicStagedFiles(sessionId, files);
       }
     },
     [sessionId],
@@ -6127,6 +6199,22 @@ export const ChatPage: React.FC = () => {
             onStep={chatFind.step}
             onClose={chatFind.closeFind}
           />
+        )}
+        {isPendingCreate && pendingTopic?.partner === null && agents.length === 0 && pendingAgentsError && !serviceMigrating && (
+          <div role="alert" className="motion-appear mx-auto mt-3 flex w-full max-w-[1080px] items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+            <span>{t('waits.loadErrorInitial')}</span>
+            <button
+              type="button"
+              disabled={pendingAgentsLoading}
+              onClick={() => {
+                setPendingAgentsLoading(true);
+                setPendingAgentsRetryTick((n) => n + 1);
+              }}
+              className="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition hover:bg-surface disabled:opacity-50"
+            >
+              {t('common.retry')}
+            </button>
+          </div>
         )}
         {(error || pendingTopic?.error) && !serviceMigrating && (
           <div role="alert" className="motion-appear mx-auto mt-3 flex w-full max-w-[1080px] items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">

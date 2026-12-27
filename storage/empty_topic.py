@@ -241,7 +241,7 @@ def _write_candidates(conn: Connection, owner: str, items: list[dict[str, Any]],
     )
 
 
-def _forget_candidate(conn: Connection, owner: str, session_id: str, now_iso: str | None = None) -> None:
+def forget_candidate(conn: Connection, owner: str, session_id: str, now_iso: str | None = None) -> None:
     items = _read_candidates(conn, owner)
     if not items:
         return
@@ -274,6 +274,7 @@ def record_opened_empty(
         "partner_agent_id": resolved_partner if isinstance(resolved_partner, str) and resolved_partner else None,
         "agent_id": session.get("agent_id"),
         "agent_name": session.get("agent_name"),
+        "agent_backend": session.get("agent_backend") or None,
     }
     items = [item for item in _read_candidates(conn, owner) if item.get("id") != sid]
     items.insert(0, entry)
@@ -288,6 +289,7 @@ def find_reusable(
     partner_agent_id: str | None,
     agent_id: str | None = None,
     agent_name: str | None = None,
+    agent_backend: str | None = None,
     exclude_ids: Collection[str] = (),
     now_iso: str | None = None,
 ) -> str | None:
@@ -301,6 +303,7 @@ def find_reusable(
     c = agent_sessions.c
     owner = creator_key(context)
     visibility = "topic" if partner_agent_id else "foreground"
+    expected_backend = agent_backend or None
     excluded = set(exclude_ids)
     items = _read_candidates(conn, owner)
     if not items:
@@ -322,14 +325,20 @@ def find_reusable(
             or (
                 entry.get("partner_agent_id") != partner_agent_id
                 if partner_agent_id is not None
-                else (entry.get("agent_id") != agent_id or entry.get("agent_name") != agent_name)
+                else (
+                    entry.get("agent_id") != agent_id
+                    or entry.get("agent_name") != agent_name
+                    or (entry.get("agent_backend") or None) != expected_backend
+                )
             )
         ):
             retained.append(entry)
             continue
 
         row = conn.execute(
-            select(c.scope_id, c.visibility, c.agent_id, c.agent_name, c.metadata_json).where(c.id == sid)
+            select(c.scope_id, c.visibility, c.agent_id, c.agent_name, c.agent_backend, c.metadata_json).where(
+                c.id == sid
+            )
         ).first()
         if row is None or row.visibility != visibility or row.scope_id != scope_id:
             dirty = True
@@ -342,7 +351,11 @@ def find_reusable(
             if meta.get("partner_agent_id") != partner_agent_id:
                 dirty = True
                 continue
-        elif row.agent_id != agent_id or row.agent_name != agent_name:
+        elif (
+            row.agent_id != agent_id
+            or row.agent_name != agent_name
+            or (row.agent_backend or None) != expected_backend
+        ):
             dirty = True
             continue
         if not is_strictly_empty(conn, sid):
@@ -385,7 +398,7 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
         .where(c.id == session_id)
         .values(metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     )
-    _forget_candidate(conn, owner, session_id)
+    forget_candidate(conn, owner, session_id)
     return True
 
 
@@ -414,10 +427,10 @@ def discard_if_empty(
     if token is not None and opened_empty_token(row.metadata_json) != token:
         return False, None, None
     if not is_strictly_empty(conn, session_id):
-        _forget_candidate(conn, owner, session_id)
+        forget_candidate(conn, owner, session_id)
         return False, None, None
     for table in (session_status, session_cache_state, session_who_lines):
         conn.execute(delete(table).where(table.c.session_id == session_id))
     conn.execute(delete(agent_sessions).where(c.id == session_id))
-    _forget_candidate(conn, owner, session_id)
+    forget_candidate(conn, owner, session_id)
     return True, row.scope_id, owner

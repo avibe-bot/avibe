@@ -203,7 +203,7 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     const api = { createSession, discardEmptySession };
 
     const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
-    updatePendingTopicStagedFiles(entry.id, true);
+    updatePendingTopicStagedFiles(entry.id, [new File(['payload'], 'staged.txt', { type: 'text/plain' })]);
     discardPendingTopic(entry.id, api);
     resolveCreate(makeSession('ses_with_file'));
     await entry.promise;
@@ -431,6 +431,7 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     const router = createMemoryRouter(
       [
         { path: '/', element: <div>Home</div> },
+        { path: '/inbox', element: <div>Inbox</div> },
         { path: '/projects', element: <div>Projects</div> },
         { path: '/topics/new', element: wrap(<RedirectNewTopic />) },
         { path: '/chat/:sessionId', element: wrap(<ChatPage />) },
@@ -957,5 +958,105 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     await act(async () => {});
     expect(events).toEqual(['patch:start', 'patch:end:409']);
     expect(screen.getByRole('textbox').textContent ?? '').toContain('run on claude only');
+  });
+
+  it('finishes a begun send without pulling the user back when navigating to /inbox before creation resolves', async () => {
+    let resolveCreate!: (res: Response) => void;
+    const sentMessages: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const createdRow = makeSession('ses_sent_after_leave', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_leave_send_1' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_sent_after_leave/attachments') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            token: 'att_leave_1',
+            url: '/api/media/att_leave_1',
+            kind: 'file',
+            mime: 'text/plain',
+            size: 5,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_sent_after_leave/messages') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentMessages.push({ url, body });
+        return new Response(
+          JSON.stringify({ ok: true, id: 'msg_leave_1', session_id: 'ses_sent_after_leave', text: body.text }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+
+    act(() => {
+      expect(getCompose()!.appendLine('deliver even after I leave')).toBe(true);
+    });
+    await waitFor(() => expect(box.textContent ?? '').toContain('deliver even after I leave'));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['hello'], 'brief.txt', { type: 'text/plain' })] },
+    });
+    await screen.findByText('brief.txt');
+
+    // Click Send, then immediately navigate away to /inbox BEFORE POST /api/sessions resolves!
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      await router.navigate('/inbox');
+    });
+    expect(router.state.location.pathname).toBe('/inbox');
+
+    // Resolve POST /api/sessions while on /inbox: user MUST stay on /inbox and the message MUST still post!
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+    await waitFor(() => expect(sentMessages.length).toBe(1));
+    expect(router.state.location.pathname).toBe('/inbox');
+    expect(sentMessages[0].body.text).toBe('deliver even after I leave');
+    const content = sentMessages[0].body.content as { attachments?: Array<{ token: string }> } | undefined;
+    expect(content?.attachments?.[0]?.token).toBe('att_leave_1');
+  });
+
+  it('never writes back into the pending recovery slot once an entry has been adopted', async () => {
+    setLocalSnapshotPrincipal('local');
+    const recoveryKey = 'avibe:new-topic-draft:v1:local';
+    const created = makeSession('ses_already_adopted', { visibility: 'foreground', partner: undefined });
+    const createSession = vi.fn(async () => created);
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const entry = startPendingTopicCreate({ api, partner: null, projectId: null });
+    updatePendingTopicDraft(entry.id, 'before adoption');
+    expect(window.sessionStorage.getItem(recoveryKey)).toBe('before adoption');
+    await entry.promise;
+    markPendingTopicAdopted(entry.id, created);
+    expect(window.sessionStorage.getItem(recoveryKey)).toBeNull();
+
+    // Late write to the already-adopted pending id must NOT refill sessionStorage recovery.
+    updatePendingTopicDraft(entry.id, 'late write after adoption');
+    expect(window.sessionStorage.getItem(recoveryKey)).toBeNull();
   });
 });

@@ -12988,11 +12988,11 @@ def sessions_create():
                     )
             reused_id = None
             if reuse_empty and allow_empty_lifecycle:
-                from sqlalchemy import select
+                from sqlalchemy import and_, select
                 from storage import project_access_service as _pas
-                from storage.models import scope_settings, scopes
+                from storage.models import agents, scope_settings, scopes
 
-                reuse_agent_id, reuse_agent_name = agent_id, agent_name
+                reuse_agent_id, reuse_agent_name, reuse_agent_backend = agent_id, agent_name, (agent_backend or None)
                 skip_reuse = False
                 if not root:
                     if conn.scalar(select(scopes.c.id).where(scopes.c.id == scope_id)) is None:
@@ -13001,13 +13001,26 @@ def sessions_create():
                         raise workbench_sessions_service.ProjectAccessDeniedError
                     if not _pas.is_active_project(conn, project_id):
                         raise workbench_sessions_service.ProjectArchivedError(project_id)
-                    # Mirror create_session's Project default inheritance so reuse matches the
-                    # exact agent_id/agent_name columns persisted for this Project. If the
+                    # Mirror create_session's Project default inheritance (outerjoin enabled agents
+                    # for backend, since Project settings write scope_settings.agent_name). If the
                     # advisory default is inaccessible to this caller, fall through to create_session's
                     # own access-fallback logic instead of refusing the request with 403.
-                    if not reuse_agent_id and not reuse_agent_name and not agent_backend:
+                    if not reuse_agent_id and not reuse_agent_name and not reuse_agent_backend:
                         proj_default = conn.execute(
-                            select(scope_settings.c.agent_name, scope_settings.c.agent_backend)
+                            select(
+                                scope_settings.c.agent_name,
+                                agents.c.backend.label("agent_backend"),
+                            )
+                            .select_from(
+                                scope_settings.outerjoin(
+                                    agents,
+                                    and_(
+                                        agents.c.name == scope_settings.c.agent_name,
+                                        agents.c.enabled == 1,
+                                        agents.c.archived_at.is_(None),
+                                    ),
+                                )
+                            )
                             .where(scope_settings.c.scope_id == scope_id)
                         ).first()
                         if proj_default and proj_default.agent_name and proj_default.agent_backend:
@@ -13015,8 +13028,10 @@ def sessions_create():
                                 resolved = _workbench_selected_identity(conn, project_id, None, proj_default.agent_name)
                                 reuse_agent_id = resolved["id"]
                                 reuse_agent_name = resolved["name"]
+                                reuse_agent_backend = resolved["backend"]
                             except LookupError:
                                 reuse_agent_name = proj_default.agent_name
+                                reuse_agent_backend = proj_default.agent_backend
                             except (PermissionError, ConfiguredAssistantRefusal):
                                 skip_reuse = True
                 if not skip_reuse:
@@ -13027,6 +13042,7 @@ def sessions_create():
                         partner_agent_id=None,
                         agent_id=reuse_agent_id,
                         agent_name=reuse_agent_name,
+                        agent_backend=reuse_agent_backend,
                         exclude_ids=exclude_ids,
                     )
             if reused_id is not None:
@@ -14599,7 +14615,16 @@ async def sessions_archive(session_id: str):
         from vibe import internal_client
 
         try:
-            archive_result = await internal_client.archive_session(session_id)
+            from storage import empty_topic as _archive_empty_topic
+
+            archive_auth = getattr(g, "authorization_context", None)
+            if archive_auth is not None and _archive_empty_topic.opened_empty_by(existing_session.get("metadata")) is not None:
+                archive_result = await internal_client.archive_session(
+                    session_id,
+                    authorization_context=archive_auth,
+                )
+            else:
+                archive_result = await internal_client.archive_session(session_id)
         except (
             internal_client.InternalServerUnavailable,
             internal_client.InternalServerTimeout,
@@ -14645,11 +14670,14 @@ async def sessions_archive(session_id: str):
 
     # Broadcast + return immediately — the archive is already committed. Other
     # mounted clients (sidebars, tabs) drop the row live and leave the chat if
-    # they're viewing it (mirrors the rename 'updated' event).
-    broker.publish(
-        "session.activity",
-        {"session_id": session_id, "scope_id": session.get("scope_id"), "event": "archived"},
-    )
+    # they're viewing it (mirrors the rename 'updated' event). Keep untouched
+    # private empty-session archives scoped strictly to their creator.
+    from storage import empty_topic as _empty_topic
+
+    archive_activity = {"session_id": session_id, "scope_id": session.get("scope_id"), "event": "archived"}
+    if (private_owner := _empty_topic.opened_empty_by(session.get("metadata"))) is not None:
+        archive_activity["only_user_key"] = private_owner
+    broker.publish("session.activity", archive_activity)
 
     # Fire-and-forget the in-flight-turn cancel: the cancel client waits up to 30s
     # for the backend interrupt, so awaiting it here would hang the confirm dialog
@@ -17560,26 +17588,21 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    def _strip_only_user_key(raw: str | None) -> str | None:
-        if not raw or event_type != "session.activity":
-            return raw
-        raw_data = _workbench_event_data(raw)
+    if event_type == "session.activity":
+        raw_data = _workbench_event_data(payload)
         if isinstance(raw_data, dict) and "only_user_key" in raw_data:
             stripped = {k: v for k, v in raw_data.items() if k != "only_user_key"}
-            return json.dumps({**json.loads(raw), "data": stripped}, separators=(",", ":"))
-        return raw
+            payload = json.dumps({**json.loads(payload), "data": stripped}, separators=(",", ":"))
 
     live_rows = (context is not None and event_type in {'session.activity', 'inbox.session.updated'}
                  and topic_list_setting.events_enabled(_projects_engine()))
     if not live_rows:
-        return _strip_only_user_key(_workbench_event_payload_for_context(context, event_type, payload))
+        return _workbench_event_payload_for_context(context, event_type, payload)
     projected = None
     card = None
     try:
         with _projects_engine().connect() as conn:
-            projected = _strip_only_user_key(
-                _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
-            )
+            projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
             data = _workbench_event_data(projected) if projected else None
             if not data:
                 return projected

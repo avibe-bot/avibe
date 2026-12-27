@@ -1929,11 +1929,12 @@ def update_session(
         if not isinstance(pinned, bool):
             raise ValueError("pinned must be a boolean")
         values["pinned"] = int(pinned)
-    if (
-        existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None) is not None
-        or existing_metadata.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None) is not None
-    ):
+    removed_empty_owner = existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+    removed_empty_token = existing_metadata.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None)
+    if removed_empty_owner is not None or removed_empty_token is not None:
         values["metadata_json"] = _dumps_metadata(existing_metadata)
+        if isinstance(removed_empty_owner, str) and removed_empty_owner:
+            empty_topic.forget_candidate(conn, removed_empty_owner, session_id)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None
         target_scope = None
@@ -2806,6 +2807,10 @@ def archive_session(
     ).one_or_none()
     if existing is None:
         raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, context):
+        raise LookupError(f"Session not found: {session_id}")
     if not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
             project_access_service.get_effective_session_role(conn, context, session_id),
@@ -2831,6 +2836,8 @@ def archive_session(
     metadata = _load_metadata(existing.metadata_json)
     if existing.status == "active":
         metadata["archive_anchor"] = existing.session_anchor
+    if (empty_owner := empty_topic.opened_empty_by(metadata)) is not None:
+        empty_topic.forget_candidate(conn, empty_owner, session_id)
     conn.execute(
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)

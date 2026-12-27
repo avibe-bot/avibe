@@ -467,3 +467,125 @@ def test_is_strictly_empty_uses_indexed_searches_never_table_scans(management_ht
             plan_text = "\n".join(str(r[-1]) for r in plan_rows)
             assert "SCAN " not in plan_text, f"Unindexed table scan:\nSQL: {statement}\nPLAN:\n{plan_text}"
             assert "USE TEMP B-TREE" not in plan_text, f"Unbounded sort/temp B-tree:\nSQL: {statement}\nPLAN:\n{plan_text}"
+
+
+def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patch(
+    management_http, monkeypatch, tmp_path
+):
+    """Covers GPT Round-2 findings #1-#7 on who Roster, ShowPage.ensure + promotion SSE,
+    SSE fallback strip, Project default + agent_backend reuse, remote archive authority, and PATCH token cleanup."""
+    import asyncio
+    from datetime import datetime, timezone
+    import pytest
+    from core.services.who import Roster
+    from core.show_pages import ShowPageError, ShowPageStore
+    from storage import workbench_sessions_service
+    from storage.models import scope_settings
+    from vibe.sse_broker import broker
+    import vibe.ui_server as ui_server
+
+    monkeypatch.setattr(
+        ShowPageStore,
+        "_resolve_instance_ownership",
+        staticmethod(lambda: {"mode": "personal"}),
+    )
+
+    pid = _enable_topics_and_project(tmp_path)
+    owner = management_http("owner")
+    member = management_http("member")
+    member_ctx = AuthorizationContext(instance_role="member", subject="member", is_remote=True)
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
+
+    # #1: Remote member's untouched empty foreground session stays hidden from local who Roster.
+    member_empty = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert member_empty.status_code == 201
+    m_sid = member_empty.get_json()["id"]
+    with get_cached_sqlite_engine().connect() as conn:
+        roster = Roster(conn, caller=None, now=datetime.now(timezone.utc))
+        assert roster.hidden(m_sid) is True
+        assert roster.session(m_sid) is None
+        snap = roster.search("vibey", all_rows=True)
+        listed_ids = {
+            row["session_id"]
+            for sec in ("yours", "live", "recent_6h", "recent")
+            for row in snap.get(sec, [])
+            if isinstance(row, dict) and row.get("session_id")
+        }
+        assert m_sid not in listed_ids
+
+    # #2 & #6: ShowPageStore.ensure(require_session=True) blocks other principal & discarded sessions,
+    # and creator ensure_active publishes public `created` event on promotion.
+    store = ShowPageStore()
+    with pytest.raises(ShowPageError) as exc_info:
+        store.ensure(m_sid, user_context=owner_ctx, require_session=True)
+    assert exc_info.value.code == "session_not_found"
+    with pytest.raises(ShowPageError) as exc_info2:
+        store.ensure("ses_discarded_gone", user_context=member_ctx, require_session=True)
+    assert exc_info2.value.code == "session_not_found"
+
+    published: list[tuple[str, dict]] = []
+    orig_publish = broker.publish
+    monkeypatch.setattr(broker, "publish", lambda ev, data: (published.append((ev, data)), orig_publish(ev, data))[1])
+    page, created = store.ensure_active(m_sid, user_context=member_ctx)
+    assert created is True and page.session_id == m_sid
+    assert any(
+        ev == "session.activity"
+        and data.get("session_id") == m_sid
+        and data.get("event") == "created"
+        and "only_user_key" not in data
+        for ev, data in published
+    )
+
+    # #3: SSE error fallback still strips only_user_key when DB projection fails under live_rows.
+    class _FailingEngine:
+        def connect(self):
+            raise RuntimeError("db busy")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("storage.topic_list_setting.events_enabled", lambda _eng: True)
+        mp.setattr(ui_server, "_projects_engine", lambda: _FailingEngine())
+        raw_frame = json.dumps(
+            {
+                "type": "session.activity",
+                "data": {"session_id": "ses_x", "scope_id": None, "event": "created", "only_user_key": "remote:member"},
+            }
+        )
+        delivered = _workbench_payload_for_delivery(member_ctx, "session.activity", raw_frame)
+        assert delivered is not None
+        assert "only_user_key" not in json.loads(delivered)["data"]
+
+    # #4: Project default written only to scope_settings.agent_name reuses cleanly,
+    # and distinct explicit agent_backend requests never collide.
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(agent_name="vibey", agent_backend=None)
+        )
+    d1 = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    d2 = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert d1.status_code == 201 and d2.status_code == 201
+    assert d1.get_json()["id"] == d2.get_json()["id"]
+
+    b_claude = owner("POST", "/api/sessions", payload={"project_id": pid, "agent_backend": "claude", "reuse_empty": True})
+    b_codex = owner("POST", "/api/sessions", payload={"project_id": pid, "agent_backend": "codex", "reuse_empty": True})
+    assert b_claude.status_code == 201 and b_codex.status_code == 201
+    assert b_claude.get_json()["id"] != b_codex.get_json()["id"]
+
+    # #7: PATCH title clears BOTH opened_empty_by and opened_empty_token and removes candidate.
+    patched_sid = b_claude.get_json()["id"]
+    patch_res = owner("PATCH", f"/api/sessions/{patched_sid}", payload={"title": "Named now"})
+    assert patch_res.status_code == 200
+    patch_meta = patch_res.get_json().get("metadata") or {}
+    assert empty_topic.OPENED_EMPTY_BY_KEY not in patch_meta
+    assert empty_topic.OPENED_EMPTY_TOKEN_KEY not in patch_meta
+
+    # #5: Remote creator archiving their own untouched empty session preserves authority and stays private.
+    m_arch_sid = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+    with get_cached_sqlite_engine().begin() as conn:
+        with pytest.raises(LookupError):
+            workbench_sessions_service.archive_session(conn, m_arch_sid, authorization_context=owner_ctx)
+        archived = workbench_sessions_service.archive_session(conn, m_arch_sid, authorization_context=member_ctx)
+        assert archived["status"] == "archived"
+        assert empty_topic.opened_empty_by(archived.get("metadata")) == "remote:member"
+    assert asyncio.iscoroutinefunction(ui_server.sessions_archive)

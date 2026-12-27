@@ -300,7 +300,7 @@ def cmd_show_path(args):
     store = _load_show_page_store()
     try:
         session_id = _show_session_id(args, help_command="vibe show path --help")
-        page = store.ensure(session_id)
+        page = store.ensure(session_id, require_session=True)
         page_dir = ensure_show_page_dir(session_id)
         cli._print_json(_show_workspace_result(page, page_dir))
         return 0
@@ -783,7 +783,7 @@ def cmd_show_mark(args):
     event_store = ShowSessionEventStore()
     try:
         session_id = _show_session_id(args, help_command="vibe show mark --help")
-        page = page_store.ensure(session_id)
+        page = page_store.ensure(session_id, require_session=True)
         target = _show_mark_target(args)
         body = _read_cli_text_argument(
             value=args.message,
@@ -862,7 +862,7 @@ def cmd_show_reply(args):
                 details={"recent_annotation_event_ids": recent_ids},
             )
 
-        page = page_store.ensure(session_id)
+        page = page_store.ensure(session_id, require_session=True)
         body = _read_cli_text_argument(
             value=args.message,
             file_path=args.message_file,
@@ -1021,7 +1021,7 @@ def cmd_show_event(args):
     event_id_for_retry = None
     try:
         session_id = _show_session_id(args, help_command="vibe show event --help")
-        page = page_store.ensure(session_id)
+        page = page_store.ensure(session_id, require_session=True)
         payload = _read_event_json_argument(args.event_json, args.event_json_file)
         if args.type:
             payload = {**payload, "type": args.type}

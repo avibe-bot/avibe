@@ -236,13 +236,31 @@ class Roster:
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
+        self._empty_hidden: dict[str, bool] = {}
 
     def hidden(self, sid):
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         if is_partner_topic(sid):
             from storage.project_access_service import can_read_partner_history
-            from vibe.authorization import default_authorization_context
 
             return not can_read_partner_history(self.conn, default_authorization_context(), sid)
+        # Hide untouched empty foreground sessions belonging to another principal (e.g. remote Member).
+        cached_empty = self._empty_hidden.get(sid)
+        if cached_empty is None:
+            loaded = self._sessions.get(sid)
+            if loaded is not None:
+                raw_meta = loaded["metadata_json"]
+            else:
+                row = self.conn.exec_driver_sql("SELECT metadata_json FROM agent_sessions WHERE id=?", (sid,)).first()
+                raw_meta = row[0] if row is not None else None
+            cached_empty = raw_meta is not None and not empty_topic.visible_to_context(
+                raw_meta, default_authorization_context()
+            )
+            self._empty_hidden[sid] = cached_empty
+        if cached_empty:
+            return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
@@ -1135,13 +1153,20 @@ class Roster:
 
     def _activity_sets(self, cutoff: str):
         """``(activity, recent, live)``: lightweight ids only, never a history scan."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         # Rank only lightweight identities. A full Session (including its own
         # line and Project) is needed only for the caller or for a displayed row.
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC LIMIT ?",
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
+                viewer_key,
                 cutoff,
                 COUNT_WINDOW + 1,
             )
@@ -1274,16 +1299,23 @@ class Roster:
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
         """Search strictly the caller's visible projection across all Sessions active in the last 24h (or live)."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         words = [word.casefold() for word in query.split() if word]
         if not words:
             return self._snapshot(session_id=None, handle=None, address=None, query=None, all_rows=all_rows)
         cutoff = _stamp(self.now - timedelta(hours=24))
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"] or r["created_at"]
             for r in self.query(
                 "SELECT id, last_active_at, created_at FROM agent_sessions "
-                "WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC",
+                "WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC",
+                viewer_key,
                 cutoff,
             )
         }

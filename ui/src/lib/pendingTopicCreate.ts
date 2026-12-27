@@ -21,6 +21,11 @@ import {
   subscribeLocalSnapshotForget,
   subscribeLocalSnapshotPrincipal,
 } from '@/lib/localSnapshots';
+import {
+  sessionDraftAttachmentsCache,
+  type SessionDraftAttachment,
+} from '@/lib/sessionDraftAttachmentsCache';
+import { uploadWorkbenchAttachment } from '@/lib/workbenchUpload';
 
 const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
@@ -144,6 +149,8 @@ export interface PendingTopicEntry {
   draftText: string;
   /** Whether the composer currently holds any staged attachment. */
   hasStagedFiles: boolean;
+  /** Local files staged before creation resolved; uploaded & cached if the user leaves mid-POST. */
+  stagedFiles: File[];
   /** Room-owned edits made before creation resolved (never forwarded to partner main session). */
   pendingMeta: PendingRoomMeta | null;
   /** Temporary-Agent route edits made before creation resolved. */
@@ -315,7 +322,7 @@ function hasPendingUserState(entry: PendingTopicEntry | null | undefined): boole
 
 export function updatePendingTopicDraft(pendingId: string, text: string): void {
   const entry = entries.get(pendingId);
-  if (!entry) return;
+  if (!entry || entry.adopted) return;
   entry.draftText = text;
   // Persist every edit immediately so a hard page reload mid-create or after a failure never loses words.
   // While an optimistic submission is in flight, ignore blank clears so the submitted words stay durable.
@@ -324,10 +331,11 @@ export function updatePendingTopicDraft(pendingId: string, text: string): void {
   }
 }
 
-export function updatePendingTopicStagedFiles(pendingId: string, hasFiles: boolean): void {
+export function updatePendingTopicStagedFiles(pendingId: string, files: File[]): void {
   const entry = entries.get(pendingId);
   if (!entry) return;
-  entry.hasStagedFiles = hasFiles;
+  entry.stagedFiles = files;
+  entry.hasStagedFiles = files.length > 0;
 }
 
 export function updatePendingTopicMeta(pendingId: string, changes: PendingRoomMeta): void {
@@ -401,6 +409,36 @@ function persistAbandonedEdits(entry: PendingTopicEntry, session: WorkbenchSessi
     api.cacheSessionDraft?.(session.id, entry.draftText);
     void api.setSessionDraft?.(session.id, entry.draftText)?.catch(() => undefined);
     clearPendingDraftRecovery(entry.partner, entry.projectId);
+  }
+  if (entry.stagedFiles.length > 0) {
+    const files = [...entry.stagedFiles];
+    const startEpoch = entry.epoch;
+    void (async () => {
+      const uploaded: SessionDraftAttachment[] = [];
+      for (const file of files) {
+        if (readerEpoch !== startEpoch) return;
+        try {
+          const json = await uploadWorkbenchAttachment(session.id, file);
+          if (readerEpoch !== startEpoch) return;
+          uploaded.push({
+            token: json.token,
+            name: file.name,
+            mime: json.mime || file.type || 'application/octet-stream',
+            size: json.size ?? file.size,
+            kind: json.kind || (file.type.startsWith('image/') ? 'image' : 'file'),
+            url: json.url,
+            ...(typeof json.width === 'number' ? { width: json.width } : {}),
+            ...(typeof json.height === 'number' ? { height: json.height } : {}),
+          });
+        } catch {
+          // Best-effort recovery for abandoned staged files.
+        }
+      }
+      if (uploaded.length > 0 && readerEpoch === startEpoch) {
+        const existing = sessionDraftAttachmentsCache.read(session.id);
+        sessionDraftAttachmentsCache.write(session.id, [...existing, ...uploaded]);
+      }
+    })();
   }
   const patch = buildPendingUpdatePayload(entry);
   if (Object.keys(patch).length > 0) {
@@ -483,6 +521,7 @@ export function startPendingTopicCreate({
     initialDraft: seededDraft,
     draftText: seededDraft ?? '',
     hasStagedFiles: false,
+    stagedFiles: [],
     pendingMeta: null,
     pendingRoute: null,
     sending: false,
