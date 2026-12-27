@@ -56,10 +56,11 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
 
 
 def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str | None) -> str:
+    """``before`` is what the partner believes to stand there: with two lines "put" it would believe in both."""
     number = number_for(conn, chat, row["id"])
     message = ("your" if row["author"] == "agent" else "the user's") + " message" + (f" {number}" if number else "")
     words = first_line_quote(message_quotes.shown(row))
-    done = f"put {emoji} on" if emoji else f"took {before} back from"
+    done = f"took {before} back from" if not emoji else f"changed {before} to {emoji} on" if before else f"put {emoji} on"
     return f"The user {done} {message}" + (f': "{words}"' if words else ".")
 
 

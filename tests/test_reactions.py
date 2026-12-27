@@ -129,7 +129,7 @@ async def test_taken_back_after_the_partner_heard_it_says_so(talk, here, clock, 
 
 @pytest.mark.parametrize("again, line", [
     ("✅", None),
-    ("❤️", 'The user put ❤️ on your message {n}: "The page is green."'),
+    ("❤️", 'The user changed ✅ to ❤️ on your message {n}: "The page is green."'),
 ])
 async def test_taking_back_that_still_waits_is_itself_taken_back_unheard(talk, here, clock, teller, again, line):  # noqa: F811
     engine, owner, wakes = talk
@@ -335,6 +335,20 @@ async def test_a_request_that_names_no_emoji_takes_none_back(talk):  # noqa: F81
     for payload in ({}, {"revision": 1}, ["👍"]):
         assert owner("PUT", f"/api/sessions/{PERSON}/messages/{said['id']}/reaction", payload=payload).status_code == 400
     assert [each["emoji"] for each in _on(owner, PERSON, said["id"])] == ["👍"]
+
+
+async def test_exchanged_after_the_partner_heard_it_names_both(talk, here, clock, teller):  # noqa: F811
+    """Three times, each heard. Two lines "put" would read as if both stood there."""
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    heard = []
+    for n, emoji in enumerate(("🎉", "❤️", "👍", None)):
+        _react(owner, here, said["id"], emoji)
+        clock(7)
+        await teller()
+        heard.append((await asyncio.to_thread(_read, engine, wakes[-1:]))[-1].partition(" your message ")[0])
+        assert end(engine, await begin(engine, wakes[-1], f"turn_heard_{n}"))
+    assert heard == ["The user put 🎉 on", "The user changed 🎉 to ❤️ on", "The user changed ❤️ to 👍 on", "The user took 👍 back from"]
 
 
 async def test_an_emoji_is_never_put_on_words_he_has_not_seen(talk, here, clock, teller):  # noqa: F811
