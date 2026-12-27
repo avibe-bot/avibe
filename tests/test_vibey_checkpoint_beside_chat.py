@@ -22,6 +22,13 @@ from tests.test_vibey_checkpoint_steps import Barrier, mind_edit, setup_checkpoi
 from tests.two_rooms import hearer, in_every_room, open_conversation, open_topic, wait_here
 
 
+def roomy_checkpoint(engine, tmp_path, *steps):
+    # Unlike 64k, this has space beyond the threshold to keep a normal fallback.
+    harness = setup_checkpoint(engine, tmp_path, *steps)
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": 4_096}
+    return harness
+
+
 class ObservedLane(CheckpointLane):
     def __init__(self, open_router):
         super().__init__(open_router)
@@ -73,7 +80,7 @@ async def test_answer_while_checkpoint_is_held_and_publish_only_at_next_boundary
 
     scripts = [[Done(assistant("noted"))], chat, [Done(assistant("second answer"))], [Done(assistant("third"))]]
     harness = _Harness(engine, tmp_path, "avibe", scripts, session_id=person)
-    harness.controller.hub_limits = {"context_window": 64_000, "max_output_tokens": 4_096}
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": 4_096}
     beside = Beside(harness, barrier.stream)
 
     async def say(room, body):
@@ -91,14 +98,14 @@ async def test_answer_while_checkpoint_is_held_and_publish_only_at_next_boundary
         assert not _texts(harness, "result")
         return [r.message.content[0].text for r in await harness.context_rows() if r.kind == "response"]
 
-    await say(start, tokens(23_700))
-    first = asyncio.create_task(say(start, tokens(26_500)))
+    await say(start, tokens(80_000))
+    first = asyncio.create_task(say(start, tokens(91_000)))
     try:
         await asyncio.wait_for(barrier.entered.wait(), 5)
         await asyncio.wait_for(asyncio.shield(first), 1)
         assert await answers() == ["noted", "first answer"]
         assert not any(is_checkpoint(req) for req in harness.provider.requests)
-        late = "after freeze" + (tokens(13_000) if hard else "")
+        late = "after freeze" + (tokens(35_000) if hard else "")
         second = asyncio.create_task(say(follow, late))
         if hard:
             await asyncio.wait_for(beside.lane.waiting.wait(), 5)
@@ -202,10 +209,10 @@ async def test_job_after_its_starting_turn_is_gone(engine, session, tmp_path, ch
     from vibe.authorization import instance_owner_context
 
     barrier = Barrier()
-    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("in time"))])
+    harness = roomy_checkpoint(engine, tmp_path, [Done(assistant("in time"))])
     beside = Beside(harness, [Done(assistant("", calls=[mind_edit(tmp_path)]))], barrier.stream)
-    await _turn(harness, tokens(23_700))
-    request = harness.request(tokens(26_500))
+    await _turn(harness, tokens(80_000))
+    request = harness.request(tokens(91_000))
     await harness.agent.handle_message(request)
     _owner_settled(engine, request)
     await asyncio.wait_for(barrier.entered.wait(), 5)
@@ -218,7 +225,7 @@ async def test_job_after_its_starting_turn_is_gone(engine, session, tmp_path, ch
         elif change == "stop":
             # A real Stop at hard relief interrupts only the wait, not its producer.
             from dataclasses import replace
-            later = harness.request("stopped question " + tokens(13_000))
+            later = harness.request("stopped question " + tokens(35_000))
             task = asyncio.create_task(harness.agent.handle_message(later))
             await asyncio.wait_for(beside.lane.waiting.wait(), 5)
             assert await harness.agent.handle_stop(replace(later, message="stop"))
@@ -234,7 +241,7 @@ async def test_job_after_its_starting_turn_is_gone(engine, session, tmp_path, ch
         elif change == "supersede":
             await journal.save_checkpoint_work(session, saved)
         else:
-            harness.controller.hub_limits = {"context_window": 62_000, "max_output_tokens": 4_096}
+            harness.controller.hub_limits = {"context_window": 198_000, "max_output_tokens": 4_096}
             harness.provider.scripts.append([Done(assistant("another model"))])
             await asyncio.wait_for(_turn(harness, "new route"), 5)
     finally:
@@ -379,12 +386,12 @@ async def test_handoff_is_not_a_second_conversation(engine, session, tmp_path, c
     harness = _Harness(engine, tmp_path, "avibe", [
         [Done(assistant("old"))], [Done(assistant("in time"))],
     ], session_id=sid)
-    harness.controller.hub_limits = {"context_window": 64_000, "max_output_tokens": 4_096}
+    harness.controller.hub_limits = {"context_window": 200_000, "max_output_tokens": 4_096}
     barrier = Barrier()
     beside = Beside(harness, barrier.stream)
     journal = harness.agent._transcript
-    await _turn(harness, tokens(23_700))
-    await _turn(harness, tokens(26_500))
+    await _turn(harness, tokens(80_000))
+    await _turn(harness, tokens(91_000))
     await asyncio.wait_for(barrier.entered.wait(), 5)
     task = None
     try:
@@ -395,7 +402,7 @@ async def test_handoff_is_not_a_second_conversation(engine, session, tmp_path, c
             await journal.save_checkpoint_work(sid, None)
         elif change == "steer":
             harness.provider.scripts.append([Done(assistant("after steer"))])
-            request = harness.request(tokens(13_000))
+            request = harness.request(tokens(35_000))
             task = asyncio.create_task(harness.agent.handle_message(request))
             await asyncio.wait_for(beside.lane.waiting.wait(), 3)
             await _accepted_steer(harness, request, "a correction after the freeze")
@@ -443,15 +450,15 @@ async def test_hard_input_never_waits_for_work_it_cannot_use(engine, session, tm
     from tests.test_restore_points import _save
     from tests.test_vibey_agent import _owner_settled
 
-    h = setup_checkpoint(engine, tmp_path, *[answer] * 6)
+    h = roomy_checkpoint(engine, tmp_path, *[answer] * 6)
     hold = Barrier()
     b = Beside(h, hold.stream)
     if reason == "queued":
         for _ in range(3):
             await b.lane._slots.acquire()
     try:
-        await _turn(h, tokens(23_700))
-        request = h.request(tokens(26_500))
+        await _turn(h, tokens(80_000))
+        request = h.request(tokens(91_000))
         await h.agent.handle_message(request)
         _owner_settled(engine, request)
         if reason != "queued":
@@ -460,7 +467,7 @@ async def test_hard_input_never_waits_for_work_it_cannot_use(engine, session, tm
             with engine.begin() as conn:
                 restore_points.set_enabled(conn, True)
             switch(engine, session, _save(engine, session), save_present=False)
-        await asyncio.wait_for(_turn(h, tokens(70_000 if reason == "impossible" else 13_000)), 3)
+        await asyncio.wait_for(_turn(h, tokens(210_000 if reason == "impossible" else 35_000)), 3)
         if reason == "impossible":
             assert len(h.provider.requests) == 2 and not b.lane.waiting.is_set()
         else:
@@ -469,6 +476,29 @@ async def test_hard_input_never_waits_for_work_it_cannot_use(engine, session, tm
     finally:
         hold.release.set()
         await b.lane.close()
+
+
+async def test_queued_checkpoint_still_reads_the_oldest_answer(engine, session, tmp_path):
+    """Small steps can use up the room for a normal checkpoint before the chat itself overflows."""
+    h = setup_checkpoint(engine, tmp_path, *[answer] * 32)
+    b = Beside(h)
+    for _ in range(3):
+        await b.lane._slots.acquire()
+    try:
+        for index in range(26):
+            await asyncio.wait_for(_turn(h, f"item {index}: " + tokens(2_500)), 5)
+            if any(is_checkpoint(req) for req in h.provider.requests):
+                break
+        fold, = [req for req in h.provider.requests if is_checkpoint(req)]
+        assert not b.provider.requests
+        assert "item 0: " in str(fold.messages) and "noted" in str(fold.messages)
+        row, = [r.payload for r in await h.context_rows() if r.kind == "compaction"]
+        assert (row["mode"], row["reason"]) == ("normal", "threshold")
+        assert checkpoint_message(h.provider.requests[-1])
+    finally:
+        await b.lane.close()
+        for _ in range(3):
+            b.lane._slots.release()
 
 
 async def test_background_wait_starts_at_the_price_step_before_the_window(engine, session, tmp_path):
@@ -509,7 +539,7 @@ async def test_only_one_private_failure_and_resume_completed_tools(engine, sessi
     from core.agent_core.ai.provider import ProviderError
     from tests.agent_core.agent.test_compaction import CHECKPOINT
 
-    h = setup_checkpoint(engine, tmp_path, *[answer] * 7)
+    h = roomy_checkpoint(engine, tmp_path, *[answer] * 7)
     hold = Barrier()
     b = Beside(h, [Done(assistant("", calls=[mind_edit(tmp_path)]))],
                hold.stream if error == "deadline" else [ProviderError("network", "connection reset", True)],
@@ -528,8 +558,8 @@ async def test_only_one_private_failure_and_resume_completed_tools(engine, sessi
         loop = asyncio.get_running_loop()
         later = loop.call_later
         monkeypatch.setattr(loop, "call_later", lambda d, *a, **kw: later(.2 if d == 900 else d, *a, **kw))
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await asyncio.wait_for(b.lane.join(session), 4)
     if error in {"open", "closed"}:
         assert len(opens) == int(error == "open") and not b.provider.requests
@@ -586,10 +616,10 @@ async def test_private_cost_visible_without_becoming_a_chat_prefix(engine, sessi
         async for event in answer(request, cancel):
             yield event
 
-    h = setup_checkpoint(engine, tmp_path, answer)
+    h = roomy_checkpoint(engine, tmp_path, answer)
     b = Beside(h, discard)
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await b.lane.join(session)
     for view in ("cache_requests", "request_uploads"):
         result = run_read_only_query(f"SELECT purpose FROM {view} ORDER BY purpose", db_path=Path(engine.url.database),
@@ -604,10 +634,10 @@ async def test_private_cost_visible_without_becoming_a_chat_prefix(engine, sessi
 
 async def test_retirement_inside_publication_is_not_undone(engine, session, tmp_path, monkeypatch):
     """Pre-validation alone misses a retirement between checking the step and taking the SQLite writer."""
-    h = setup_checkpoint(engine, tmp_path, answer, answer)
+    h = roomy_checkpoint(engine, tmp_path, answer, answer)
     b = Beside(h, answer)
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await b.lane.join(session)
     journal = h.agent._transcript
     assert Step.decode(await journal.checkpoint_work(session), session).complete
@@ -646,13 +676,13 @@ async def test_private_read_never_runs_a_turns_external_filter(engine, session, 
 
     note = tmp_path / "example.txt"
     note.write_text("only for unfiltered read")
-    h = setup_checkpoint(engine, tmp_path, answer)
+    h = roomy_checkpoint(engine, tmp_path, answer)
     hooks = SimpleNamespace(run=rewrite) if filtered else None
     h.tools.extend(filter_local_tools([ReadTool()], hooks, lambda *args, **kwargs: "blocked"))
     call = ToolCallBlock("read1", "read", {"path": str(note)})
     b = Beside(h, [Done(assistant("", calls=[call]))], answer)
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await b.lane.join(session)
     assert not invoked
     result, = [m for m in b.provider.requests[-1].messages if isinstance(m, ToolResultMessage)]
@@ -664,7 +694,7 @@ async def test_hard_join_rechecks_the_queue_after_validation(engine, session, tm
     """A free slot at the first check says nothing about the next step after a slow fingerprint."""
     from core.agent_core.agent.loop import Agent
 
-    h = setup_checkpoint(engine, tmp_path, *[answer] * 7)
+    h = roomy_checkpoint(engine, tmp_path, *[answer] * 7)
     hold = Barrier()
 
     async def first(request, cancel):
@@ -672,8 +702,8 @@ async def test_hard_join_rechecks_the_queue_after_validation(engine, session, tm
         yield Done(assistant("", calls=[mind_edit(tmp_path)]))
 
     b = Beside(h, first, answer)
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await asyncio.wait_for(hold.entered.wait(), 5)
     for _ in range(2):
         await b.lane._slots.acquire()
@@ -692,7 +722,7 @@ async def test_hard_join_rechecks_the_queue_after_validation(engine, session, tm
 
     monkeypatch.setattr(Agent, "_usable_job", check)
     try:
-        await asyncio.wait_for(_turn(h, tokens(13_000)), 4)
+        await asyncio.wait_for(_turn(h, tokens(35_000)), 4)
         assert queued.is_set() and len(b.provider.requests) == 1
         assert _texts(h, "result")[-1] == "answered"
         assert "revise" in str(h.provider.requests[-2].messages)
@@ -716,13 +746,13 @@ async def test_permanent_rejection_does_not_cost_the_summary(engine, session, tm
             async for event in answer(request, cancel):
                 yield event
 
-    h = setup_checkpoint(engine, tmp_path, *[reject_suffix] * 6)
+    h = roomy_checkpoint(engine, tmp_path, *[reject_suffix] * 6)
     b = Beside(h, [Done(assistant("", calls=[mind_edit(tmp_path)]))], reject_suffix)
-    await _turn(h, tokens(23_700))
-    await _turn(h, tokens(26_500))
+    await _turn(h, tokens(80_000))
+    await _turn(h, tokens(91_000))
     await b.lane.join(session)
     assert len(b.provider.requests) == 2
-    await _turn(h, tokens(13_000))
+    await _turn(h, tokens(35_000))
     row, = [r for r in await h.context_rows() if r.kind == "compaction"]
     assert row.payload["checkpoint"] and row.payload["mode"] == "rolling"
     assert _texts(h, "result")[-1] == "answered"

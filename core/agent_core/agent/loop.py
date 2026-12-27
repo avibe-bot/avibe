@@ -2388,6 +2388,9 @@ class Agent:
         lane = self.context.background if self.context.checkpoint_store else None
         # A fitting request can still cross the price step that lowered this route's threshold.
         soft = plan.can_fit and not ladder.refused and (plan.price_step is None or plan.est <= plan.price_step)
+        if lane and soft and plan.est >= plan.threshold and transition != "clear_tool_results":
+            # Leave the ordinary ladder a whole checkpoint if this work never gets a slot.
+            soft = await self._whole_checkpoint_fits(system, request, selected, view, plan, image_sizes)
         if self.context.background and not lane:
             await self._scope.call(lambda: self.context.background.retire(self.session_id))
         if lane:
@@ -2877,6 +2880,18 @@ class Agent:
         if start >= cut:
             return None
         return replace(turn, skip_units=start, freeze=replace(turn.freeze, skip=start) if turn.freeze else None)
+
+    async def _whole_checkpoint_fits(self, system, request, selected, view, plan, image_sizes) -> bool:
+        """Reserve one step's margin beyond the real first checkpoint request, including mind and memo."""
+        cut = self._normal_cut(view, plan, image_sizes=image_sizes)
+        if cut is None:
+            return True
+        await self._prefetch_typed(view)
+        turn = self._checkpoint_turn(request, selected, view, plan, cut, mode="normal", reason="threshold")
+        if turn.refused:
+            return False
+        side = self._side_request(system, selected, turn, view, (), borrowed_last_anchor(self._rows, view))[2]
+        return side.output + plan.margin <= side.checkpoint_output_room
 
     async def _usable_job(self, job, system, request, selected, view, plan) -> bool:
         """Before waiting, apply the same live projection check as at publication, even before step one."""

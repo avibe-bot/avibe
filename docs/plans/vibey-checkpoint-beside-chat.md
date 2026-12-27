@@ -26,7 +26,9 @@ state or user action. The existing internal off path must retain synchronous ope
   row against current history with the frozen cut. Retain every later unit in order. Publication
   and journal retirement are one transaction, with the same row shape older binaries accept.
 - While a checkpoint runs, an answer that fits and stays within the applicable estimated price
-  step goes first. Beyond the step take ordinary relief even with window space left. If no job
+  step goes first. From the threshold, budget the actual whole checkpoint (including its prompt,
+  mind and memo) plus one step's margin. Take ordinary relief before losing that room or going
+  past the price step. This cannot anticipate a single jump larger than the margin. If no job
   starts, including during a pause, keep the ordinary threshold and recovery ladder. Neither
   branch turns a price estimate into a refusal. Check the projection before a required wait
   as well as at handoff. Cancel any unsent queued step, taking its journal back on the ordinary
