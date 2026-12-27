@@ -142,6 +142,12 @@ def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, 
     return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
 
 
+#: By the page and the time alone: it runs while the writer's lock is held, and what others write on theirs costs nothing.
+PAGE_ANSWER = (
+    "SELECT 1 FROM json_each(:pages) page CROSS JOIN show_session_events e ON e.session_id = page.value AND e.created_at >= :begun "
+    "WHERE +e.event_type = 'assistant.mark.created' AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.replyTo') IS NOT NULL LIMIT 1")
+
+
 def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
     """Whether the words of this Turn are lost: a person asked and no person was told, or nothing went out at all."""
     from core.speech import spoken
@@ -157,7 +163,13 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
                 with suppress(ValueError, AttributeError):
                     if json.loads(value).get("ok") is True:
                         return False
-    return True
+    # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
+    # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
+    from storage import rooms
+
+    session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
+    pages = json.dumps([session_id, *rooms.topic_pages(conn, session_id)])
+    return conn.execute(sql(PAGE_ANSWER), {"pages": pages, "begun": begun}).first() is None
 
 
 def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:

@@ -21,8 +21,8 @@ export type SessionActionId =
   | 'profile' | 'details' | 'reset'
   // Ends what the Session is doing now; there only while it works.
   | 'stop'
-  // Closes a topic that is done with. It can be taken back, so nobody is asked first.
-  | 'end';
+  // Closes a topic that is done with, or brings an ended one back without writing.
+  | 'end' | 'restore';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
 export type SessionActionGroup = 'end' | 'find' | 'organize' | 'continue' | 'lifecycle' | 'stop';

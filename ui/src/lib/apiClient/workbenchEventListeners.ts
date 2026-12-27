@@ -1,7 +1,7 @@
 import { ADDRESS_RETIRED_EVENT, handleAddressRetiredFrame } from '../addressRetired';
 import { announceExperimentsChanged } from '../experimentsChanged';
 import { setLiveSessionTitle } from '../liveSessionTitles';
-import { applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
+import { applyLocalStoreBotsChanged, applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../remoteAuth';
 import { refreshVoiceConsent } from '../voiceConsent';
 import type { ApiTransport } from './transport';
@@ -63,7 +63,8 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     const envelope = parseEnvelope<{ handle?: string }>(e.data);
     if (!envelope) return;
     // A Bot is Agent metadata (D1), so the Agents reads carry it too.
-    transport.clearReadCacheMatching((path) => path.startsWith('/api/bots') || path.startsWith('/api/agents'));
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/bots') || path.startsWith('/api/agents') || path.startsWith('/api/sessions'));
+    applyLocalStoreBotsChanged(envelope.data?.handle);
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onBotsChanged?.(envelope.data ?? {});
