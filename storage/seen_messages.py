@@ -12,8 +12,9 @@ import json
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection
 
+from storage.message_deliveries import active_turn
 from storage.models import message_deliveries, messages, runtime_records
-from storage.rooms import shown_id
+from storage.rooms import person_of, shown_id
 
 _KEY = "seen:"
 #: What a Stop puts back in the queue goes out as a hidden copy of the message he wrote.
@@ -68,7 +69,8 @@ def over(conn: Connection, chat: str, message_id: str, now: str) -> bool:
 
 def standing(conn: Connection) -> dict[str, str]:
     """The chats whose eyes stand now, and since when: read, and neither answered nor given an emoji, by a Turn that still
-    runs. The same as the page finds in an open chat. Few pointers are open at a time, so few are looked into."""
+    runs. The same as the page finds in an open chat, but for one that a crash took with it: beside his message its eyes
+    stay, in a list they would say for days that somebody is at it. Few pointers are open at a time, so few are looked into."""
     from storage.message_reactions import AGENT, held
 
     r = runtime_records.c
@@ -76,7 +78,13 @@ def standing(conn: Connection) -> dict[str, str]:
         r.record_type == "seen", func.json_extract(r.payload_json, "$.over").is_(None))).all()
     pointers = [(chat, json.loads(raw)) for chat, raw in opened]
     return {chat: pointer["at"] for chat, pointer in pointers
-            if not held(conn, pointer["message_id"], AGENT).get("emoji") and not _answered(conn, chat, pointer["at"])}
+            if _runs(conn, chat, pointer["at"]) and not held(conn, pointer["message_id"], AGENT).get("emoji") and not _answered(conn, chat, pointer["at"])}
+
+
+def _runs(conn: Connection, chat: str, at: str) -> bool:
+    """Whether the Turn that took the message in may still be at it. One that began later did not."""
+    turn = active_turn(conn, person_of(conn, chat) or chat)
+    return turn is not None and turn["created_at"] <= at
 
 
 def _answered(conn: Connection, chat: str, at: str) -> bool:

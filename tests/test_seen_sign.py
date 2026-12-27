@@ -14,6 +14,7 @@ from storage import message_deliveries as store, message_reactions, messages_ser
 from storage.messages_service import TRANSCRIPT_TYPES, spec_for
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
+from tests.test_partner_topic_talk import end
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_stop_keeps_unread import _settle, _steer
 from tests.test_vibey_agent import _Harness, _turn, engine, published, session  # noqa: F401
@@ -21,6 +22,10 @@ from tests.two_rooms import begin, hear, open_topic, step, wait_here
 
 ANA = "ses_main"
 AT = "2026-12-26T12:00:00.000000Z"
+
+
+def _now():
+    return messages_service.canonical_message_timestamp(datetime.now(timezone.utc).isoformat())
 
 
 def _signed(engine, chat):  # noqa: F811
@@ -218,7 +223,7 @@ async def test_a_notice_about_the_turn_is_no_answer(chats, ends, kind, event, an
     with engine.begin() as conn:
         row = wait_here(conn, topic, "topic one")
     await begin(engine, row)
-    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], _now())
     with engine.begin() as conn:
         messages_service.append(conn, scope_id=None, session_id=topic, platform="avibe", author="agent", message_type=kind, text="Words",
                                 metadata={"event": event} if event else None)
@@ -236,7 +241,7 @@ async def test_the_lists_are_told_where_the_eyes_stand_and_nobody_more_than_may_
     turn = await begin(engine, rows[0])
     for row in rows[1:]:
         await hear(engine, turn, row)
-    now = messages_service.canonical_message_timestamp(datetime.now(timezone.utc).isoformat())
+    now = _now()
     for row in rows[:4]:
         await seen.inputs_went_out(engine, ANA, [row["id"]], now)
     await step(engine, turn, "answers", address=answered, words="Half way")
@@ -259,20 +264,37 @@ async def test_the_lists_are_told_where_the_eyes_stand_and_nobody_more_than_may_
     assert told() == {}
 
 
-async def test_after_a_crash_nothing_is_known_and_the_eyes_stay(chats, ends):
+@pytest.mark.parametrize("another", [False, True])
+async def test_after_a_crash_nothing_is_known_and_the_eyes_stay_beside_the_message_alone(chats, ends, another):
+    """In a list they would say for days that somebody is at it: there they stand while the Turn that took it in runs."""
     engine, topic = chats  # noqa: F811
     with engine.begin() as conn:
         row = wait_here(conn, topic, "topic one")
-    await begin(engine, row)
-    await seen.inputs_went_out(engine, ANA, [row["id"]], AT)
+    turn = await begin(engine, row)
+    await seen.inputs_went_out(engine, ANA, [row["id"]], _now())
+
+    def listed():
+        with engine.connect() as conn:
+            return topic in seen_messages.standing(conn)
+
+    assert listed()
     seen._taken.clear()  # As a new process begins.
     assert not ends() and _signed(engine, topic) == ["topic one"] and not _over(engine, topic)
+    assert end(engine, turn, outcome="failed", settled_by="recovery")
+    if another:
+        with engine.begin() as conn:
+            later = wait_here(conn, open_topic(ANA), "something else")
+        await begin(engine, later, "turn_later")
+    assert not listed() and _signed(engine, topic) == ["topic one"]
 
 
-def test_reading_and_moving_the_pointer_use_keys(chats):
+async def test_reading_and_moving_the_pointer_use_keys(chats):
     """MESSAGE-DELIVERY-347: Both are on the path of every message: bounded by the work in hand, never by the history."""
     engine, _topic = chats  # noqa: F811
-    statements = []
+    with engine.begin() as conn:
+        row = wait_here(conn, ANA, "main one")
+    await begin(engine, row)
+    now, statements = _now(), []
     from sqlalchemy import event
 
     def note(_conn, _cursor, statement, parameters, _context, _many):
@@ -283,9 +305,9 @@ def test_reading_and_moving_the_pointer_use_keys(chats):
         with engine.begin() as conn:
             seen_messages.said(conn, ["msg_a", "msg_b~carry"])
             # A message that is gone by now gets no sign, and leaves none behind.
-            assert not seen_messages.went_out(conn, ANA, "msg_a", AT)
-            seen_messages._hold(conn, ANA, {"message_id": "msg_b", "at": AT}, AT)
-            assert seen_messages.standing(conn) == {ANA: AT} and seen_messages.over(conn, ANA, "msg_b", AT)
+            assert not seen_messages.went_out(conn, ANA, "msg_a", now)
+            seen_messages._hold(conn, ANA, {"message_id": "msg_b", "at": now}, now)
+            assert seen_messages.standing(conn) == {ANA: now} and seen_messages.over(conn, ANA, "msg_b", now)
             seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
     finally:
         event.remove(engine, "before_cursor_execute", note)
