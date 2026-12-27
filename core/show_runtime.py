@@ -1208,6 +1208,7 @@ class ShowRuntimeManager:
     ) -> httpx.Response:
         checked = await runtime_address(
             path, workspace_root=self.workspace_root, runtime_dir=self.runtime_dir, render_target=render_target,
+            accept=next((v for k, v in (headers or {}).items() if k.lower() == "accept"), ""),
         )
         if checked is None:
             return httpx.Response(404)

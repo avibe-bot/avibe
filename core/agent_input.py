@@ -710,6 +710,8 @@ class AgentInputMetadata:
     room: RoomInputEntry | None = None
     #: The messages whose words stand in this input, ready to be said behind "quotes" (``storage.message_quotes.named``).
     quotes: str | None = None
+    #: What this person has put on messages here a moment before these words (``core.reactions``), one line each.
+    ticked: tuple[str, ...] = ()
     #: ``> `` and the words this input quotes (``storage.message_quotes.heard``), the last line before its own.
     quoted: str | None = None
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
@@ -813,6 +815,7 @@ class AgentInputMetadata:
         for reply in self.replies:
             if line := reply.line(with_time):
                 lines.append(line)
+        lines.extend(self.ticked)
         if self.quoted:
             lines.append(self.quoted)
         if not self.room and self.quotes_body():

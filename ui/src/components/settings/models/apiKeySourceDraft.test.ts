@@ -170,4 +170,14 @@ describe('apiKeyWriteSettled', () => {
     expect(apiKeyWriteSettled(new TypeError('Failed to fetch'))).toBe(false);
     expect(apiKeyWriteSettled(undefined)).toBe(false);
   });
+  it.each([
+    'credential_storage_unavailable',
+    'avault_authorization_required',
+    'outside_gui_session',
+    'stale_login_session',
+  ])('treats the named credential storage refusal %s as settled at 503', (code) => {
+    expect(apiKeyWriteSettled(
+      new ApiCallError(code, `modelHub.errors.${code}`, true, [], [], [], 503),
+    )).toBe(true);
+  });
 });

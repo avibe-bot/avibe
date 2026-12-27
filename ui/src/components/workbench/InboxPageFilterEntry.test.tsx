@@ -47,7 +47,7 @@ const row = (id: number): InboxSession => ({
 // is already mounted on, which is the case a fresh mount never exercises.
 function ReEnter() {
   const navigate = useNavigate();
-  return <button onClick={() => { writeInboxFilter('unread', 0); navigate('/inbox'); }}>Re-enter</button>;
+  return <button onClick={() => { writeInboxFilter('unread'); navigate('/inbox'); }}>Re-enter</button>;
 }
 
 const visibleRows = () => document.querySelectorAll('[data-inbox-session-id]').length;
@@ -72,7 +72,7 @@ it('honours a tab recorded just before navigating to the inbox it is already on'
   feed.unreadBySession = { 'session-1': 1 };
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  writeInboxFilter('all', 0);
+  writeInboxFilter('all');
   mount();
   expect(visibleRows()).toBe(3);
 
@@ -82,104 +82,118 @@ it('honours a tab recorded just before navigating to the inbox it is already on'
   expect(visibleRows()).toBe(1);
 });
 
-it('arriving with nothing unread opens on All and writes nothing to the remembered tab', () => {
+const tab = (name: string) => screen.getByRole('tab', { name: new RegExp(`workbench.inbox.${name}`) }).getAttribute('aria-selected');
+const page = () => (
+  <MemoryRouter initialEntries={['/inbox']}>
+    <InboxPage onOpenSearch={() => {}} />
+  </MemoryRouter>
+);
+
+it('opens Unread on a first visit and stays there with nothing unread', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = {};
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  writeInboxFilter('unread', 0);
   mount();
-  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
-  expect(visibleRows()).toBe(3);
-  expect(readInboxFilter().tab).toBe('unread');
+  expect(tab('filterUnread')).toBe('true');
+  expect(screen.getByText('workbench.inbox.allClearTitle')).toBeTruthy();
+
+  // Entering again is no reason either.
+  fireEvent.click(screen.getByText('Re-enter'));
+  expect(tab('filterUnread')).toBe('true');
 });
 
-it('decides once counts arrive when entered before the first answer, without jumping after a user tap', () => {
+it('stays on Unread when the last unread conversation is read', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
-  feed.unreadBySession = {};
-  feed.unreadLoaded = false;
-  feed.feedStatus = 'pending';
-  writeInboxFilter('unread', 0);
-  const view = render(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  // Before counts arrive, starts on Unread.
-  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }).getAttribute('aria-selected')).toBe('true');
-
-  // Counts land with 0 unread -> auto-opens All without writing to storage.
+  feed.unreadBySession = { 'session-1': 1 };
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  view.rerender(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
-  expect(readInboxFilter().tab).toBe('unread');
+  const view = render(page());
+  expect(visibleRows()).toBe(1);
+  feed.unreadBySession = {};
+  view.rerender(page());
+  expect(tab('filterUnread')).toBe('true');
+  expect(screen.getByText('workbench.inbox.allClearTitle')).toBeTruthy();
+});
+
+it.each(['unread', 'all'] as const)('keeps a chosen %s after hours away, in the background or on another page', (chosen) => {
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = {};
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  // As an older version left it, hours ago.
+  window.localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: chosen, leftAt: Date.now() - 5 * 3_600_000 }));
+  const selected = chosen === 'all' ? 'filterAll' : 'filterUnread';
+  const view = render(page());
+  expect(tab(selected)).toBe('true');
+
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  const now = vi.spyOn(Date, 'now');
+  visibility.mockReturnValue('hidden');
+  fireEvent(document, new Event('visibilitychange'));
+  now.mockReturnValue(new Date().getTime() + 5 * 3_600_000);
+  visibility.mockReturnValue('visible');
+  fireEvent(document, new Event('visibilitychange'));
+  expect(tab(selected)).toBe('true');
   view.unmount();
-
-  // If the user explicitly tapped Unread before counts landed, never jump away to All.
-  feed.unreadLoaded = false;
-  feed.feedStatus = 'pending';
-  writeInboxFilter('unread', 0);
-  const view2 = render(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  fireEvent.click(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }));
-  feed.unreadLoaded = true;
-  feed.feedStatus = 'loaded';
-  view2.rerender(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterUnread' }).getAttribute('aria-selected')).toBe('true');
+  render(page());
+  expect(tab(selected)).toBe('true');
+  now.mockRestore();
+  visibility.mockRestore();
 });
 
-it('shows the loading skeleton instead of All caught up on a cold snapshot while counts are pending, and resolves on failed feed', () => {
+it('does not move while the counts load: neither with nothing unread nor when they cannot be read', () => {
   feed.inboxSessions = [0, 1, 2].map(row);
   feed.unreadBySession = {};
   feed.unreadLoaded = false;
   feed.feedStatus = 'pending';
-  writeInboxFilter('unread', 0);
-  const view = render(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  // Cached snapshot rows exist while counts are still pending: show skeleton, never flash "All caught up".
+  const view = render(page());
+  // Rows from the device's snapshot stand here before the counts: a skeleton, never "All caught up" as a guess.
+  expect(tab('filterUnread')).toBe('true');
   expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true');
   expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
 
-  // If the feed fails before unreadLoaded arrives, stop awaiting and decide from what is there
-  // so the skeleton never stands forever.
-  feed.feedStatus = 'failed';
-  view.rerender(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
-  expect(screen.queryByRole('status')).toBeNull();
-  expect(screen.getByRole('tab', { name: 'workbench.inbox.filterAll' }).getAttribute('aria-selected')).toBe('true');
-  expect(visibleRows()).toBe(3);
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'loaded';
+  view.rerender(page());
+  expect(tab('filterUnread')).toBe('true');
+  expect(screen.getByText('workbench.inbox.allClearTitle')).toBeTruthy();
   view.unmount();
 
-  // When nothing is cached and the feed fails, show the error alert (not an endless skeleton).
-  feed.inboxSessions = [];
+  // The read failed: it says so with a retry, in the tab he is in, and claims nothing about what is unread.
   feed.unreadLoaded = false;
   feed.feedStatus = 'failed';
-  writeInboxFilter('unread', 0);
-  render(
-    <MemoryRouter initialEntries={['/inbox']}>
-      <InboxPage onOpenSearch={() => {}} />
-    </MemoryRouter>,
-  );
+  render(page());
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.getByRole('alert')).toBeTruthy();
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+  expect(tab('filterUnread')).toBe('true');
+  // The other tab still shows what is there.
+  fireEvent.click(screen.getByRole('tab', { name: /workbench.inbox.filterAll/ }));
+  expect(visibleRows()).toBe(3);
+  expect(readInboxFilter()).toBe('all');
+});
+
+it('never says all caught up beside an unread count whose conversation is not here yet', () => {
+  // A phone opened on another page: the counts are read there, the rows are still the device's snapshot.
+  feed.inboxSessions = [0, 1, 2].map(row);
+  feed.unreadBySession = { 'session-99': 2 };
+  feed.unreadLoaded = true;
+  feed.feedStatus = 'pending';
+  const view = render(page());
+  expect(screen.getByRole('tab', { name: /filterUnread/ }).textContent).toContain('1');
+  expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true');
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+
+  feed.feedStatus = 'failed';
+  view.rerender(page());
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
+
+  feed.inboxSessions = [99, 0, 1, 2].map(row);
+  feed.feedStatus = 'loaded';
+  view.rerender(page());
+  expect(visibleRows()).toBe(1);
 });
 
 it('supports arrow-key navigation and roving tabindex on the two-word tablist', () => {
@@ -187,7 +201,7 @@ it('supports arrow-key navigation and roving tabindex on the two-word tablist', 
   feed.unreadBySession = { 'session-1': 1 };
   feed.unreadLoaded = true;
   feed.feedStatus = 'loaded';
-  writeInboxFilter('unread', 0);
+  writeInboxFilter('unread');
   mount();
   const unreadTab = screen.getByRole('tab', { name: /workbench.inbox.filterUnread/ });
   const allTab = screen.getByRole('tab', { name: 'workbench.inbox.filterAll' });

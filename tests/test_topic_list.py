@@ -347,6 +347,30 @@ def _event(kind, data, context=None):
     return json.loads(projected)["data"] if projected else None
 
 
+def test_visible_clock_across_turn_styles_and_live_reads(isolated_state):
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        sid, empty = _chat(conn), _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_([sid, empty])).values(
+            created_at='2026-01-01', last_active_at='2026-06-30'))
+        _answer(conn, empty, 'only work', kind='assistant')
+        for kind, text, at in [('result', 'ordinary final', '2026-02-01'), ('result', 'sent explicitly', '2026-03-01'),
+                               ('assistant', 'hidden final', '2026-04-01'), ('assistant', 'silent turn', '2026-05-01')]:
+            mid = _answer(conn, sid, text, kind=kind)
+            conn.execute(messages.update().where(messages.c.id == mid).values(created_at=at))
+        conn.execute(messages.update().where(messages.c.content_text == 'sent explicitly').values(
+            updated_at='2026-06-01', content_text='edited'))
+        card = messages_service.get_inbox_session(conn, sid)
+        assert card['last_activity_at'] == card['preview_at'] == '2026-03-01'
+        assert card['preview_text'] == 'edited'
+        rows = topic_list.snapshot(conn, owner)['root']['rows']
+        assert [(row['id'], row['sorted_at']) for row in rows] == [(sid, '2026-03-01'), (empty, '2026-01-01')]
+        assert topic_list.read_row(conn, owner, sid)['row']['sorted_at'] == '2026-03-01'
+    assert _event('inbox.session.updated', card)['sorted_at'] == '2026-03-01'
+    assert _event('session.activity', {'session_id': sid, 'event': 'updated'})['sorted_at'] == '2026-03-01'
+
+
 def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unread(isolated_state):
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
     with db.begin() as conn:
@@ -362,6 +386,7 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
             _chat(conn)
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids)).values(
             last_active_at="2026-03-01", created_at="2026-03-01"))
+        conn.execute(messages.update().where(messages.c.session_id.in_(ids)).values(created_at="2026-03-01"))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids[:3])).values(pinned=1))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == ids[0]).values(
             metadata_json="not json", last_active_at=None))

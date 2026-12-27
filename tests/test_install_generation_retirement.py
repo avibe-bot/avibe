@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 import zipfile
@@ -2135,6 +2136,10 @@ def test_live_runtime_trees_goes_on_beside_a_log_sink_whose_own_tree_is_already_
     argv = [str(gone / "python3"), "-c", "read line", "-m", "vibe.log_sink", str(tmp_path / "out.log")]
     sink = subprocess.Popen(argv, executable="/bin/sh", cwd=str(live), stdin=subprocess.PIPE)
     try:
+        # Linux gives a process its arguments a moment after exec, and Popen returns at exec.
+        until = time.monotonic() + 10
+        while not psutil.Process(sink.pid).cmdline() and time.monotonic() < until:
+            time.sleep(0.01)
         monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), sink.pid])
         monkeypatch.setattr(retention.psutil.Process, "exe", lambda self: "")
         candidates = [str(gone), str(live), str(idle)]

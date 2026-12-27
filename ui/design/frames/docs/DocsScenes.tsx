@@ -34,7 +34,7 @@ export function DocsIntelligenceScene({ withSelectedBot = false }: { withSelecte
     <DesktopScreen
       page={
         <IntelligenceScene
-          wide={withSelectedBot}
+          wide
           bots={docsBots}
           statuses={DOCS_STATUSES}
           sources={DOCS_SOURCES}

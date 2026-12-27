@@ -975,6 +975,8 @@ def _timeline_summary(conn, session_id: str, topics: bool = False, *, _mask=None
             )
 
     projected_ids = {step["id"] for step in projected_steps}
+    own = tool_activity_service.own_words(conn, session_id, projected_steps)
+    projected_steps = [step for step in projected_steps if step["id"] not in own]
 
     for ev, ev_meta, ets, anchor in in_window_events:
         if pending_candidates.get(ev["id"]) in deferred_native:

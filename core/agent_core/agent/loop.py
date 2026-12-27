@@ -78,6 +78,7 @@ from core.agent_core.agent.preview import ContextTransition, RequestPreview
 from core.agent_core.agent.state import HookStateError, state_representation
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools, portable_endpoint, search_history_endpoint
 from core.agent_core.ai import message_threads
+from core.agent_core.ai.body_budget import BodyBudget
 from core.agent_core.ai.image_recovery import ImageTrial
 from core.agent_core.ai.preview import preview_wire_request
 from core.agent_core.ai.provider import (
@@ -283,6 +284,7 @@ class _Refusals:
     ordinary_images: bool = False  # one reversion per run, outside the existing omission ladder
     image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
     confirmed_images: dict[tuple, set[str]] = field(default_factory=dict)
+    bodies: dict[tuple, BodyBudget] = field(default_factory=dict)
     resolves: int = 0
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
@@ -1189,6 +1191,7 @@ class Agent:
             refusal_retried = False
             omitted: dict[tuple, set[str]] = {}
             switched: tuple[tuple, set[str]] | None = None
+            batches: set[tuple[bool, bool]] = set()
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1267,13 +1270,36 @@ class Agent:
                 if request.supports_images:
                     ep = request.endpoint
                     source = (identity,) if identity else (ep.provider, ep.protocol, ep.source_id, ep.base_url)
+                    body = None
+                    if request_image_tokens(request.messages):
+                        base = next((r.row_id for r in reversed(self._rows) if r.kind == "compaction"),
+                                    self._rows[0].row_id if self._rows else "")
+                        chat = self._refusals.bodies.setdefault(
+                            ("conversation", source, base), BodyBudget(self.session_id, "conversation", base),
+                        )
+                        body = chat if purpose == "conversation" else self._refusals.bodies.setdefault(
+                            (purpose, source, base), BodyBudget(self.session_id, purpose, base, chat=chat),
+                        )
+                        body.inputs = request_image_tokens(tuple(
+                            row.message for row in self._rows if row.context_seq in self._turn_inputs and row.kind == "input"
+                        ))
+                    if body:
+                        body.local = not self.closed and (True, self._refusals.ordinary_images) not in batches
                     trial = ImageTrial(
                         omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()),
-                        ordinary=self._refusals.ordinary_images,
+                        ordinary=self._refusals.ordinary_images, body=body,
                     )
                     request = replace(request, image_trial=trial)
-                if purpose == "conversation" and (inputs := self._inputs_unanswered()):
-                    await emit(InputsSent, message_ids=inputs, at=datetime.now(timezone.utc).isoformat())
+                pending_inputs = self._inputs_unanswered() if purpose == "conversation" else ()
+
+                async def uploaded() -> None:
+                    nonlocal pending_inputs
+                    if pending_inputs:
+                        ids, pending_inputs = pending_inputs, ()
+                        await emit(InputsSent, message_ids=ids, at=datetime.now(timezone.utc).isoformat())
+
+                if pending_inputs:
+                    request = replace(request, on_upload=uploaded)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1283,6 +1309,9 @@ class Agent:
                 try:
                     async with aclosing(self._scope.iter_stream(stream)) as events:
                         async for event in events:
+                            if pending_inputs and not isinstance(event, ProviderError):
+                                # Providers without a transport callback: output proves admission.
+                                await uploaded()
                             if isinstance(event, (Done, ProviderError)):
                                 terminal = event
                                 break
@@ -1301,6 +1330,25 @@ class Agent:
                         # No send, attempt, source failure, or cache clock update.
                         yield terminal, tools
                         return
+                    # Local planning is not a paid refusal. The larger ordinary fit and an upstream
+                    # with a smaller ceiling may each need relief even after a local cut.
+                    batch = False
+                    if (not self.closed and isinstance(terminal, ProviderError) and terminal.kind == "overflow"
+                            and trial and trial.body
+                            and (terminal.oversized_bytes or terminal.status == 413) and not terminal.silence_exhausted
+                            and not streamed and (terminal.partial is None or not terminal.partial.content)):
+                        stage = (bool(terminal.oversized_bytes), trial.ordinary)
+                        batch = stage not in batches and trial.body.shrink(terminal.oversized_bytes)
+                        if batch:
+                            batches.add(stage)
+                    if batch and terminal.oversized_bytes and not (
+                        request.stream_requests or request.successful_wires
+                        or (request.thread_observation and request.thread_observation.attempts)
+                    ):
+                        # Local planning sent nothing. Do not advance the cache clock or record a model attempt.
+                        self._unsettled_wire_facts.pop(id(cache), None)
+                        selected, switched = route, None
+                        continue
                     if self.context is not None:
                         served = terminal.message if isinstance(terminal, Done) else terminal.partial
                         upstream = served.origin if served is not None else endpoint_origin(request.endpoint)
@@ -1357,6 +1405,7 @@ class Agent:
                     drop_effort = (
                         isinstance(terminal, ProviderError)
                         and terminal.kind in {"invalid_request", "overflow"}
+                        and not terminal.oversized_bytes and terminal.status != 413
                         and rerender is None
                         and not streamed
                         and (terminal.partial is None or not terminal.partial.content)
@@ -1394,7 +1443,7 @@ class Agent:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    if delay is None and not relieve and rerender is None and not refusal_retry and not drop_effort:
+                    if delay is None and not batch and not relieve and rerender is None and not refusal_retry and not drop_effort:
                         if refusal_retried:
                             outcome = (
                                 "failed"
@@ -1416,6 +1465,8 @@ class Agent:
                         if (trial and isinstance(terminal, Done)
                                 and terminal.message.stop_reason in ("stop", "tool_use", "length")
                                 and (has_reply(terminal.message) or terminal.message.tool_calls)):
+                            if trial.body:
+                                await trial.body.accepted()
                             if trial.skipped:
                                 await trial.confirm(identity, trial.skipped)
                             elif switched and switched[0] == source:
@@ -1436,6 +1487,9 @@ class Agent:
                 # ladder step (section 8).
                 await self._settle_attempts(first)
                 switched = None
+                if batch:
+                    selected = route
+                    continue
                 if refusal_retry:
                     refusal_retried = True
                     retries, started, retry_error = 0, time.monotonic(), None

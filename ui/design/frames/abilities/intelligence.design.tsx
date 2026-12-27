@@ -435,6 +435,15 @@ const designFrames = frames([
     render: () => <IntelligenceScene {...sceneDefaults} />,
   },
   {
+    name: 'narrow',
+    title: '智能 · 320 px 的手机：标题和按钮都放得下',
+    width: 320,
+    height: 640,
+    status: 'shipped',
+    fixtures,
+    render: () => <IntelligenceScene {...sceneDefaults} />,
+  },
+  {
     name: 'desktop',
     title: '智能 · 好的一天（桌面）',
     width: 1192,

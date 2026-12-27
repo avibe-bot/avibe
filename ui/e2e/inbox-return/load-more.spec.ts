@@ -49,7 +49,7 @@ const serve = async (page: Page, count: number, unread: number[]) => {
 };
 const open = async (page: Page, tab: 'unread' | 'all') => {
   await page.addInitScript((value) => {
-    localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: value, leftAt: 0 }));
+    localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: value }));
   }, tab);
   await page.goto('/e2e/inbox-return/load-more.html#/inbox');
 };

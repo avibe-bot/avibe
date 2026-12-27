@@ -156,6 +156,9 @@ function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
     <button
       {...props}
       type="button"
+      // The list cancels every pointerdown, so that the search field keeps the cursor. A touch loses its click by that in
+      // WebKit, and no emoji could be tapped on an iPhone.
+      onPointerDown={(event) => { if (event.pointerType === 'mouse') props.onPointerDown?.(event); }}
       // A grid cell, so "the avatar's emoji" rather than a toggle state.
       aria-current={selected || undefined}
       className={clsx(

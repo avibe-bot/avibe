@@ -25,7 +25,7 @@ CLOSING_SLIP = (
     '{{"doing": "what you have in hand, one line",\n'
     ' "did": "what this Turn did",\n'
     ' "next": {{"voice fix": {{"at": "2026-12-27T10:00+08:00", "after": "{handle}/50434", "message": "what you tell yourself then"}}}}}}\n'
-    "next holds your plans by name: name one again to change it, null drops it, the others stay. "
+    "next holds your plans by name: name one again with only what changes, its message stays; null drops it, the others stay. "
     "Each message comes back to you as an input, at that time or when that message is answered, whichever is first. "
     "A plan needs one of the two."
 )
