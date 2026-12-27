@@ -1,81 +1,455 @@
-name: Installed memory walk
+name: Installed row verification (PR 6624)
+
 on:
   push:
     branches: ['scratch/memory-installed-after-rc30']
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  CANDIDATE_SHA: 'd890c3fad96ad90d478e42beb3bdf886eca32bdf'
-  OLD_WHEEL: 'avibe_os-3.2.15rc30-py3-none-any.whl'
-  OLD_SHA256: 'a49fea354897fd8cc15fb3407fe8469ac45ac6183f9436867108e8189348e40a'
+  # Explicit pins for GitHub PR #6624 merge commit verification.
+  # Update CANDIDATE_MERGE_SHA (from refs/pull/6624/merge) and MASTER_BASE_SHA
+  # (its exact first parent on master) before pushing.
+  PR_NUMBER: '6624'
+  MASTER_BASE_SHA: 'c712f2f143278eeb06d990f41f16dcb324e78bca'
+  PR_HEAD_SHA: 'c6f7617cf84d46ab064b6cc0e333f7c2abff4c22'
+  # Identical pretend version for both candidate merge and clean master control wheels.
+  PRETEND_VERSION: '3.2.15rc32'
+  RC31_TAG: 'gh-v3.2.15rc31'
+  RC31_WHEEL: 'avibe_os-3.2.15rc31-py3-none-any.whl'
+  RC31_SHA256: 'f1678cbc2692c251052215a4d57bb929b34718e29bb2dbad6154bb4efb152fae'
+
 jobs:
-  memory:
+  build-wheels:
+    name: Build candidate and master control wheels
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.CANDIDATE_SHA }}
-          path: candidate-src
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: '26.13.1'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-        with:
-          version: '0.13.7'
-          enable-cache: false
-      - name: Verify candidate and build installed assets
-        working-directory: candidate-src
+      - name: Validate explicit SHA pins
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          test -z "$(git status --porcelain)"
-          git rev-parse HEAD 'HEAD^{tree}'
-          (cd ui && npm ci && npm run build)
-          python -m pip install build
-      - name: Prepare packaged manifest
-        working-directory: candidate-src
+          hex40='^[0-9a-f]{40}$'
+          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+            val="${!name}"
+            if [[ ! "$val" =~ $hex40 ]]; then
+              echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
+              exit 1
+            fi
+          done
+          test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
+
+      - name: Checkout pinned master for local merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.MASTER_BASE_SHA }}
+          path: candidate-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout clean master control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.MASTER_BASE_SHA }}
+          path: master-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify merge commit parents and clean master base
+        run: |
+          set -euo pipefail
+          (cd candidate-src && test "$(git rev-parse HEAD)" = "$MASTER_BASE_SHA" && git -c user.name='Local test' -c user.email='test@example.invalid' merge --no-ff --no-edit "$PR_HEAD_SHA")
+          test -z "$(git -C candidate-src status --porcelain)"
+          parents="$(git -C candidate-src show -s --format='%P' HEAD)"
+          expected_parents="${MASTER_BASE_SHA} ${PR_HEAD_SHA}"
+          if [[ "$parents" != "$expected_parents" ]]; then
+            echo "::error::PR #$PR_NUMBER merge commit parents mismatch: got '$parents', expected '$expected_parents'" >&2
+            exit 1
+          fi
+          first_parent="$(git -C candidate-src rev-parse --verify HEAD^1)"
+          second_parent="$(git -C candidate-src rev-parse --verify HEAD^2)"
+          test "$first_parent" = "$MASTER_BASE_SHA"
+          test "$second_parent" = "$PR_HEAD_SHA"
+
+          test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
+          test "$(git -C master-src rev-parse HEAD)" = "$first_parent"
+          test -z "$(git -C master-src status --porcelain)"
+
+          git -C candidate-src rev-parse HEAD 'HEAD^{tree}' HEAD^1 HEAD^2
+          git -C master-src rev-parse HEAD 'HEAD^{tree}'
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '26.13.1'
+
+      - name: Install build frontend and pinned uv
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          python -m pip install --disable-pip-version-check build
+
+      - name: Build UI assets for candidate and master control
+        run: |
+          set -euo pipefail
+          for src in candidate-src master-src; do
+            (cd "$src/ui" && npm ci && npm run build)
+          done
+
+      - name: Prepare packaged Show Runtime manifest
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/prepare_local_show_runtime_manifest.py
-      - name: Build local candidate only, no publication
-        working-directory: candidate-src
+        run: |
+          set -euo pipefail
+          for src in candidate-src master-src; do
+            (cd "$src" && python scripts/prepare_local_show_runtime_manifest.py)
+          done
+
+      - name: Build local candidate and master control wheels (no publication)
         env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: '3.2.15rc31'
-          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: '3.2.15rc31'
-        run: python -m build --wheel --outdir "$RUNNER_TEMP/candidate"
-      - name: Install and exercise both versions outside the checkout
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ env.PRETEND_VERSION }}
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: ${{ env.PRETEND_VERSION }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wheels/candidate" "$RUNNER_TEMP/wheels/master" "$RUNNER_TEMP/wheels/rc31"
+          (cd candidate-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/candidate")
+          (cd master-src && python -m build --wheel --outdir "$RUNNER_TEMP/wheels/master")
+
+      - name: Fetch published rc31 wheel and record wheel checksums
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 \
+            --output "$RUNNER_TEMP/wheels/rc31/$RC31_WHEEL" \
+            "https://github.com/avibe-bot/avibe/releases/download/$RC31_TAG/$RC31_WHEEL"
+          echo "$RC31_SHA256  $RUNNER_TEMP/wheels/rc31/$RC31_WHEEL" | sha256sum -c -
+
+          expected_wheel="avibe_os-${PRETEND_VERSION}-py3-none-any.whl"
+          cand_whl="$RUNNER_TEMP/wheels/candidate/$expected_wheel"
+          mast_whl="$RUNNER_TEMP/wheels/master/$expected_wheel"
+          test -f "$cand_whl"
+          test -f "$mast_whl"
+          cand_sha="$(sha256sum "$cand_whl" | awk '{print $1}')"
+          mast_sha="$(sha256sum "$mast_whl" | awk '{print $1}')"
+          if [[ "$cand_sha" == "$mast_sha" ]]; then
+            echo "::error::Candidate and master control wheels unexpectedly have identical SHA-256 ($cand_sha)" >&2
+            exit 1
+          fi
+
+          (
+            cd "$RUNNER_TEMP/wheels"
+            sha256sum \
+              "rc31/$RC31_WHEEL" \
+              "candidate/$expected_wheel" \
+              "master/$expected_wheel" \
+              > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload wheels for downstream walk jobs (1 day max)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: row-wheels
+          path: ${{ runner.temp }}/wheels
+          if-no-files-found: error
+          retention-days: 1
+
+  walk:
+    name: Installed walk (${{ matrix.script }})
+    needs: [build-wheels]
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [interrupt, wordtime, during]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout scratch scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built and published wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: row-wheels
+          path: ${{ runner.temp }}/wheels
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install rc31, candidate, and master control wheels into independent paths
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          curl --fail --location --retry 2 --output "$OLD_WHEEL" "https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc30/$OLD_WHEEL"
-          echo "$OLD_SHA256  $OLD_WHEEL" | shasum -a 256 -c -
-          shasum -a 256 candidate/*.whl
-          for side in old new; do
-            wheel="$OLD_WHEEL"
-            if [[ "$side" == new ]]; then wheel=candidate/avibe_os-3.2.15rc31-py3-none-any.whl; fi
-            uv venv --python "$(command -v python3)" "$side"
-            py="$RUNNER_TEMP/$side/bin/python"
+          [[ "$GITHUB_WORKSPACE" = /* ]]
+          [[ "$RUNNER_TEMP" = /* ]]
+
+          (
+            cd "$RUNNER_TEMP/wheels"
+            sha256sum -c SHA256SUMS
+            echo "$RC31_SHA256  rc31/$RC31_WHEEL" | sha256sum -c -
+          )
+
+          expected_wheel="avibe_os-${PRETEND_VERSION}-py3-none-any.whl"
+          base_python="$(command -v python3)"
+          for side in rc31 candidate master; do
+            case "$side" in
+              rc31)
+                wheel="$RUNNER_TEMP/wheels/rc31/$RC31_WHEEL"
+                expected_version='3.2.15rc31'
+                ;;
+              candidate)
+                wheel="$RUNNER_TEMP/wheels/candidate/$expected_wheel"
+                expected_version="$PRETEND_VERSION"
+                ;;
+              master)
+                wheel="$RUNNER_TEMP/wheels/master/$expected_wheel"
+                expected_version="$PRETEND_VERSION"
+                ;;
+            esac
+
+            venv_dir="$RUNNER_TEMP/$side"
+            uv venv --python "$base_python" "$venv_dir"
+            py="$venv_dir/bin/python"
             uv pip install --python "$py" --only-binary=:all: "$wheel"
-            "$py" -I - <<'PY'
-          import importlib.metadata, sys, vibe, core, storage
+            uv pip install --python "$py" --no-deps --reinstall --no-cache "$wheel"
+
+            "$py" -I - "$wheel" "$expected_version" "$GITHUB_WORKSPACE" <<'PY'
+          import importlib.metadata
+          import sys
+          import sysconfig
+          import zipfile
           from pathlib import Path
-          print(importlib.metadata.version('avibe-os'))
+
+          import core
+          import storage
+          import vibe
+
+          wheel_path = Path(sys.argv[1]).resolve()
+          expected_version = sys.argv[2]
+          workspace = Path(sys.argv[3]).resolve()
+          prefix = Path(sys.prefix).resolve()
+          purelib = Path(sysconfig.get_path("purelib")).resolve()
+
+          installed_version = importlib.metadata.version("avibe-os")
+          assert installed_version == expected_version, (installed_version, expected_version)
           for package in (vibe, core, storage):
-              assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix))
-          assert (Path(vibe.__file__).parent/'ui/dist/index.html').is_file()
+              pkg_path = Path(package.__file__).resolve()
+              assert pkg_path.is_relative_to(prefix), (package.__name__, pkg_path, prefix)
+              assert not pkg_path.is_relative_to(workspace), (package.__name__, pkg_path, workspace)
+          assert (Path(vibe.__file__).parent / "ui" / "dist" / "index.html").is_file()
+
+          checked = 0
+          with zipfile.ZipFile(wheel_path) as zf:
+              for name in zf.namelist():
+                  if not name.endswith(".py") or ".dist-info/" in name or ".data/" in name:
+                      continue
+                  installed_file = purelib / name
+                  assert installed_file.is_file(), installed_file
+                  assert installed_file.read_bytes() == zf.read(name), name
+                  checked += 1
+          assert checked > 100, checked
+          print(f"verified {prefix.name}: avibe-os=={installed_version} ({checked} .py files match wheel)")
           PY
           done
-          python3 -I "$GITHUB_WORKSPACE/scripts/memory_walk.py" "$RUNNER_TEMP/old/bin/python" "$RUNNER_TEMP/new/bin/python"
+
+      - name: Run installed walk script outside checkout
+        working-directory: ${{ runner.temp }}
+        env:
+          SCRIPT_NAME: ${{ matrix.script }}
+        run: |
+          set -euo pipefail
+          script_path="$GITHUB_WORKSPACE/scripts/${SCRIPT_NAME}.py"
+          rc31_py="$RUNNER_TEMP/rc31/bin/python"
+          candidate_py="$RUNNER_TEMP/candidate/bin/python"
+          master_py="$RUNNER_TEMP/master/bin/python"
+
+          [[ "$script_path" = /* ]]
+          [[ "$rc31_py" = /* ]]
+          [[ "$candidate_py" = /* ]]
+          [[ "$master_py" = /* ]]
+          test -f "$script_path"
+          test -x "$rc31_py"
+          test -x "$candidate_py"
+          test -x "$master_py"
+
+          python3 -I "$script_path" "$rc31_py" "$candidate_py" "$master_py"
+
+  deputy-tests:
+    name: Deputy and checkpoint tests against merge source
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-installed-after-rc30'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate explicit SHA pins
+        run: |
+          set -euo pipefail
+          hex40='^[0-9a-f]{40}$'
+          for name in MASTER_BASE_SHA PR_HEAD_SHA; do
+            val="${!name}"
+            if [[ ! "$val" =~ $hex40 ]]; then
+              echo "::error::$name must be a 40-character lowercase hex SHA (got: $val)" >&2
+              exit 1
+            fi
+          done
+          test "$MASTER_BASE_SHA" != "$PR_HEAD_SHA"
+
+      - name: Checkout scratch deputy tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: scratch-src
+          persist-credentials: false
+
+      - name: Checkout pinned master for local merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.MASTER_BASE_SHA }}
+          path: merge-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify merge commit parents before copying deputy tests
+        run: |
+          set -euo pipefail
+          (cd merge-src && test "$(git rev-parse HEAD)" = "$MASTER_BASE_SHA" && git -c user.name='Local test' -c user.email='test@example.invalid' merge --no-ff --no-edit "$PR_HEAD_SHA")
+          test -z "$(git -C merge-src status --porcelain)"
+          parents="$(git -C merge-src show -s --format='%P' HEAD)"
+          expected_parents="${MASTER_BASE_SHA} ${PR_HEAD_SHA}"
+          if [[ "$parents" != "$expected_parents" ]]; then
+            echo "::error::PR #$PR_NUMBER merge commit parents mismatch: got '$parents', expected '$expected_parents'" >&2
+            exit 1
+          fi
+          test "$(git -C merge-src rev-parse --verify HEAD^1)" = "$MASTER_BASE_SHA"
+          test "$(git -C merge-src rev-parse --verify HEAD^2)" = "$PR_HEAD_SHA"
+          git -C merge-src rev-parse HEAD 'HEAD^{tree}' HEAD^1 HEAD^2
+
+      - name: Copy scratch deputy tests and prepare UI asset placeholder
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          deputy_tests=( "$GITHUB_WORKSPACE/scratch-src/scripts/deputy"/test_zz_*.py )
+          if (( ${#deputy_tests[@]} == 0 )); then
+            echo "::error::No test_zz_*.py files found under scratch scripts/deputy" >&2
+            exit 1
+          fi
+          for src_test in "${deputy_tests[@]}"; do
+            dest_test="$GITHUB_WORKSPACE/merge-src/tests/$(basename "$src_test")"
+            if [[ -e "$dest_test" ]]; then
+              echo "::error::Refusing to overwrite existing merge test file: $dest_test" >&2
+              exit 1
+            fi
+            cp "$src_test" "$dest_test"
+          done
+          test -f "$GITHUB_WORKSPACE/merge-src/tests/test_vibey_checkpoint_beside_chat.py"
+          test -f "$GITHUB_WORKSPACE/merge-src/scripts/ci_loopback_only.sh"
+
+          mkdir -p "$GITHUB_WORKSPACE/merge-src/ui/dist"
+          printf '%s\n' '<!doctype html><html><body></body></html>' > "$GITHUB_WORKSPACE/merge-src/ui/dist/index.html"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install merge source and test dependencies via uv (as CI)
+        working-directory: merge-src
+        run: |
+          set -euo pipefail
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv venv --python "$(command -v python3)" "$RUNNER_TEMP/merge-test-venv"
+          venv_py="$RUNNER_TEMP/merge-test-venv/bin/python"
+          uv pip install --python "$venv_py" --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev hatchling hatch-vcs tomlkit editables
+          "$venv_py" - <<'PY'
+          import os
+          from pathlib import Path
+
+          import core
+          import storage
+          import vibe
+
+          merge_root = (Path(os.environ["GITHUB_WORKSPACE"]) / "merge-src").resolve()
+          for package in (vibe, core, storage):
+              pkg_path = Path(package.__file__).resolve()
+              assert pkg_path.is_relative_to(merge_root), (package.__name__, pkg_path, merge_root)
+          PY
+
+      - name: Run deputy and checkpoint tests with isolated home
+        working-directory: merge-src
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          venv_bin="$RUNNER_TEMP/merge-test-venv/bin"
+          venv_py="$venv_bin/python"
+          test_files=( "tests/test_vibey_checkpoint_beside_chat.py" )
+          for f in tests/test_zz_*.py; do
+            test_files+=( "$f" )
+          done
+          if (( ${#test_files[@]} < 2 )); then
+            echo "::error::Expected test_vibey_checkpoint_beside_chat.py plus at least one tests/test_zz_*.py" >&2
+            exit 1
+          fi
+
+          failed=0
+          for idx in "${!test_files[@]}"; do
+            f="${test_files[$idx]}"
+            echo "=== Running $f ==="
+            iso_root="$RUNNER_TEMP/deputy-home/$idx"
+            mkdir -p "$iso_root"/{home,avibe,work,tmp,config,cache,state,data,vault,codex,claude}
+            if ! (
+              export PATH="$venv_bin:$PATH"
+              export HOME="$iso_root/home"
+              export AVIBE_HOME="$iso_root/avibe"
+              export AGENT_DEFAULT_CWD="$iso_root/work"
+              export TMPDIR="$iso_root/tmp"
+              export XDG_CONFIG_HOME="$iso_root/config"
+              export XDG_CACHE_HOME="$iso_root/cache"
+              export XDG_STATE_HOME="$iso_root/state"
+              export XDG_DATA_HOME="$iso_root/data"
+              export AVAULT_HOME="$iso_root/vault"
+              export MANY=16
+              export AVAULT_STORE="file"
+              export CODEX_HOME="$iso_root/codex"
+              export CLAUDE_CONFIG_DIR="$iso_root/claude"
+              export PYTHONNOUSERSITE="1"
+              export VIBE_SHOW_RUNTIME_OFFLINE="1"
+              export VIBE_INSTALL_SKIP_ASKILL="1"
+              export VIBE_ASKILL_AUTO_UPDATE="0"
+              export NO_PROXY="127.0.0.1,localhost"
+              bash scripts/ci_loopback_only.sh "$venv_py" -u -m pytest -q -ra -p no:randomly -o addopts="" "$f"
+            ); then
+              failed=1
+            fi
+          done
+          exit "$failed"
