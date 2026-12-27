@@ -12,10 +12,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Standalone backend PR fix/checkpoint-memo-selection with sole parent MASTER_BASE_SHA (not a merge).
-  # Update PR_HEAD_SHA before pushing.
+  # Two linear commits on the pinned clean base.
   MASTER_BASE_SHA: '098492fd96989a1611e6d672520d4a32397097d0'
-  PR_HEAD_SHA: '023fd02036650088ced3299e92017bb5c1813231'
+  FIRST_SHA: '023fd02036650088ced3299e92017bb5c1813231'
+  PR_HEAD_SHA: 'fb616624aaf5b58c6972cf7e98e3e0d79513d06e'
   # Identical pretend version for both candidate head and clean master base control wheels.
   PRETEND_VERSION: '3.2.15rc32'
   RC31_TAG: 'gh-v3.2.15rc31'
@@ -55,7 +55,7 @@ jobs:
         with:
           ref: ${{ env.PR_HEAD_SHA }}
           path: candidate-src
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Checkout clean master base control
@@ -71,20 +71,9 @@ jobs:
           set -euo pipefail
           test "$(git -C candidate-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C candidate-src status --porcelain)"
-          parents="$(git -C candidate-src show -s --format='%P' HEAD)"
-          if [[ "$parents" != "$MASTER_BASE_SHA" ]]; then
-            echo "::error::PR head must be a non-merge commit with sole parent $MASTER_BASE_SHA (got: '$parents')" >&2
-            exit 1
-          fi
-          first_parent="$(git -C candidate-src rev-parse --verify HEAD^1)"
-          test "$first_parent" = "$MASTER_BASE_SHA"
-          if git -C candidate-src rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "::error::PR head must not be a merge commit" >&2
-            exit 1
-          fi
-
+          test "$(git -C candidate-src show -s --format='%P' HEAD)" = "$FIRST_SHA"
+          test "$(git -C candidate-src show -s --format='%P' HEAD^)" = "$MASTER_BASE_SHA"
           test "$(git -C master-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
-          test "$(git -C master-src rev-parse HEAD)" = "$first_parent"
           test -z "$(git -C master-src status --porcelain)"
 
           git -C candidate-src rev-parse HEAD 'HEAD^{tree}' HEAD^1
@@ -288,7 +277,7 @@ jobs:
         with:
           ref: ${{ env.PR_HEAD_SHA }}
           path: head-src
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Checkout clean master base
@@ -304,20 +293,9 @@ jobs:
           set -euo pipefail
           test "$(git -C head-src rev-parse HEAD)" = "$PR_HEAD_SHA"
           test -z "$(git -C head-src status --porcelain)"
-          parents="$(git -C head-src show -s --format='%P' HEAD)"
-          if [[ "$parents" != "$MASTER_BASE_SHA" ]]; then
-            echo "::error::PR head must be a non-merge commit with sole parent $MASTER_BASE_SHA (got: '$parents')" >&2
-            exit 1
-          fi
-          first_parent="$(git -C head-src rev-parse --verify HEAD^1)"
-          test "$first_parent" = "$MASTER_BASE_SHA"
-          if git -C head-src rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "::error::PR head must not be a merge commit" >&2
-            exit 1
-          fi
-
+          test "$(git -C head-src show -s --format='%P' HEAD)" = "$FIRST_SHA"
+          test "$(git -C head-src show -s --format='%P' HEAD^)" = "$MASTER_BASE_SHA"
           test "$(git -C base-src rev-parse HEAD)" = "$MASTER_BASE_SHA"
-          test "$(git -C base-src rev-parse HEAD)" = "$first_parent"
           test -z "$(git -C base-src status --porcelain)"
 
           test -f head-src/tests/agent_core/agent/test_context.py
