@@ -37,7 +37,6 @@ from core.agent_core.ai.request_artifacts import (
     stage_attempt,
 )
 from core.agent_core.ai.sse import SSEEvent, SSEParseError, SSEParser
-from core.agent_core.ai import wire_json
 from core.agent_core.ai.wire_json import build_request
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import (
@@ -2077,7 +2076,7 @@ async def drive_sse_stream(
                 )
             # HTTPX now owns the exact bytes used for upload and failure capture.
             del json_body
-            oversized = request is not None and len(request.content) > wire_json.MAX_BODY_BYTES
+            oversized = bool(request is not None and trial and trial.body and trial.body.over(len(request.content)))
             if request is not None and not cancel.cancelled and not oversized:
                 if on_encoded is not None:
                     on_encoded(request.content)

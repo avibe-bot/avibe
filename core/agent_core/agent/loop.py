@@ -1283,6 +1283,8 @@ class Agent:
                         body.inputs = request_image_tokens(tuple(
                             row.message for row in self._rows if row.context_seq in self._turn_inputs and row.kind == "input"
                         ))
+                    if body:
+                        body.local = not self.closed and (True, self._refusals.ordinary_images) not in batches
                     trial = ImageTrial(
                         omitted.setdefault(source, set()), self._refusals.confirmed_images.setdefault(source, set()),
                         ordinary=self._refusals.ordinary_images, body=body,

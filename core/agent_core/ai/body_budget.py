@@ -57,6 +57,7 @@ class BodyBudget:
     sizes: dict[str, int] = field(default_factory=dict)
     record: Callable | None = None
     scope: tuple = ()
+    local: bool = True  # our ceiling is a target: it may only refuse what another batch would relieve
 
     def _record(self, new=None):
         try:
@@ -123,6 +124,9 @@ class BodyBudget:
 
     def measured(self, loaded):
         self.sizes = {token: len(image.data) for token, image in loaded.items() if image.data}
+
+    def over(self, size: int) -> bool:
+        return size > wire_json.MAX_BODY_BYTES and self.local and any(self.sizes.get(t) for t, _ in self.candidates)
 
     def shrink(self, local_bytes: int) -> bool:
         # Count only known base64 savings. A 413 gives no ceiling: take all eligible history once.
