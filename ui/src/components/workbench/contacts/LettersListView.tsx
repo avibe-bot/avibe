@@ -139,7 +139,8 @@ function LetterRowItem({
           domain: row.who.address.split('@').pop() ?? '',
         })
       : null;
-  const address = (text: string) => <bdi className="ml-1.5 font-mono text-scope-meta font-normal text-muted">{text}</bdi>;
+  // An address beside a name gives way first: who wrote and to whom stay on the line.
+  const address = (text: string) => <bdi className="ml-1.5 min-w-0 shrink truncate font-mono text-scope-meta font-normal text-muted">{text}</bdi>;
 
   return (
     <button
@@ -165,15 +166,15 @@ function LetterRowItem({
           )
         }
         title={
-          <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
-            <bdi>{writer}</bdi>
+          <span className="flex min-w-0 flex-1 items-baseline overflow-hidden text-scope-row font-medium leading-5 text-foreground">
+            <bdi className="max-w-[60%] shrink-0 truncate">{writer}</bdi>
             {writerAddress ? address(writerAddress) : null}
             {reader ? (
-              <span className="font-normal text-muted">
-                <ArrowRight aria-label={t('contacts.mail.to')} className="mx-1.5 inline size-3 align-baseline" />
-                <bdi>{reader}</bdi>
+              <>
+                <ArrowRight aria-label={t('contacts.mail.to')} className="mx-1.5 size-3 shrink-0 self-center text-muted" />
+                <bdi className={clsx('truncate font-normal text-muted', writerAddress ? 'shrink-0' : 'min-w-0')}>{reader}</bdi>
                 {readerAddress ? address(readerAddress) : null}
-              </span>
+              </>
             ) : null}
           </span>
         }

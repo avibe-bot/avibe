@@ -3,7 +3,7 @@
 // ui/design: abilities/contacts/partner-card
 import { Fragment, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft } from 'lucide-react';
+import { ChevronLeft, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -43,6 +43,10 @@ export interface PartnerCardViewProps {
   dealings?: readonly PartnerDealingRowModel[];
   /** Called when the user clicks a dealing row to open that friend's card. */
   onSelectDealingFriend?: (friendId: string) => void;
+  /** Opens 「邮件」 narrowed to this partner: every letter it got or wrote. */
+  onOpenAllLetters?: () => void;
+  /** Where a new topic with this partner begins (`newTopicPath`), where topics are on. */
+  newTopicHref?: string | null;
 }
 
 /** A partner's own words, plain text only (no Markdown, no links), with optional relative timestamp. */
@@ -73,6 +77,8 @@ export function PartnerCardView({
   emailSlot,
   dealings = [],
   onSelectDealingFriend,
+  onOpenAllLetters,
+  newTopicHref = null,
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
 
@@ -141,12 +147,28 @@ export function PartnerCardView({
       <div className="flex flex-wrap gap-2">
         <Button variant="secondary" size="sm" className={CARD_BUTTON} asChild>
           <ContactsActionLink href={model.conversationHref} onNavigate={onNavigate}>
+            <MessageSquare aria-hidden="true" />
             {t('contacts.card.openConversation')}
           </ContactsActionLink>
         </Button>
+        {newTopicHref ? (
+          <Button variant="secondary" size="sm" className={CARD_BUTTON} asChild>
+            <ContactsActionLink href={newTopicHref} onNavigate={onNavigate}>
+              <Plus aria-hidden="true" />
+              {t('topics.new.title')}
+            </ContactsActionLink>
+          </Button>
+        ) : null}
+        {onOpenAllLetters ? (
+          <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
+            <Mail aria-hidden="true" />
+            {t('contacts.mail.title')}
+          </Button>
+        ) : null}
         {model.settingsHref ? (
           <Button variant="secondary" size="sm" className={CARD_BUTTON} asChild>
             <ContactsActionLink href={model.settingsHref} onNavigate={onNavigate}>
+              <SlidersHorizontal aria-hidden="true" />
               {t('contacts.card.settings')}
             </ContactsActionLink>
           </Button>

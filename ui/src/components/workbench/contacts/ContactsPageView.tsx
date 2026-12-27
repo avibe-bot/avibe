@@ -53,7 +53,8 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
-  /** Bottom 「邮件」 row: the one door to every letter. Given, it stands in place of the two rows below. */
+  /** Bottom 「邮件」 row: the one door to every letter. Given, it stands in place of the two rows below.
+   *  It shows no number: a count beside 「邮件」 would read as new letters, and nothing here knows what is new. */
   mailRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「陌生人的来信」 row, where this Avibe takes strangers' letters. */
   strangersRow?: ContactsPageViewProps['quietRow'];
@@ -320,8 +321,6 @@ export function ContactsPageView({
                 <ContactsValueRow
                   dataDoor="mail"
                   label={t('contacts.mail.title')}
-                  value={mailRow.value}
-                  loading={mailRow.loading}
                   selected={mailRow.selected}
                   onClick={mailRow.onOpen}
                 />

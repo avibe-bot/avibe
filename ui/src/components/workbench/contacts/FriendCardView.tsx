@@ -2,7 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Mail, Pencil, UserMinus } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -47,6 +47,8 @@ export interface FriendCardViewProps {
   botForHandle?: (handle: string) => Bot | undefined;
   /** Opens the letters between this friend and that partner. */
   onOpenLetters?: (bot: string) => void;
+  /** Opens 「邮件」 narrowed to this friend: every letter with it, whichever partner. */
+  onOpenAllLetters?: () => void;
   onEditFriend?: (input: {
     id: string;
     name?: string;
@@ -66,6 +68,7 @@ export function FriendCardView({
   resolveBotName,
   botForHandle,
   onOpenLetters,
+  onOpenAllLetters,
   onEditFriend,
   onRemoveFriend,
   onBlockFriend,
@@ -245,6 +248,110 @@ export function FriendCardView({
         </div>
       </div>
 
+      {/* What can be done here stands in one place, under the head, as on a partner's card and on a letter. */}
+      {askingBlock ? (
+        <div
+          role="region"
+          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              setConfirmBlockForId(null);
+              requestAnimationFrame(() => blockBtnRef.current?.focus());
+            }
+          }}
+          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
+        >
+          <p className="text-xs leading-relaxed text-foreground">
+            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="xs"
+              disabled={busy}
+              onClick={() => void handleBlock()}
+            >
+              {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
+            </Button>
+            <Button
+              ref={cancelBlockBtnRef}
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => {
+                setConfirmBlockForId(null);
+                requestAnimationFrame(() => blockBtnRef.current?.focus());
+              }}
+            >
+              {t('common.cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : onOpenAllLetters || onEditFriend || (onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenAllLetters ? (
+            <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
+              <Mail aria-hidden="true" />
+              {t('contacts.mail.title')}
+            </Button>
+          ) : null}
+          {onEditFriend ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className={CARD_BUTTON}
+              disabled={busy}
+              onClick={() => setEditOpenForId(friend.id)}
+            >
+              <Pencil aria-hidden="true" />
+              {t('contacts.mailFriends.card.edit')}
+            </Button>
+          ) : null}
+          {onRemoveFriend && canRemoveFriend ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className={cn(CARD_BUTTON, 'ml-auto text-muted')}
+              disabled={busy}
+              onClick={() => void handleRemove()}
+            >
+              <UserMinus aria-hidden="true" />
+              {isRemoving
+                ? t('contacts.mailFriends.card.removing')
+                : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
+            </Button>
+          ) : null}
+          {canBlockFriend ? (
+            <Button
+              ref={blockBtnRef}
+              type="button"
+              variant="ghost"
+              size="sm"
+              className={cn(CARD_BUTTON, 'text-muted', !(onRemoveFriend && canRemoveFriend) && 'ml-auto')}
+              disabled={busy}
+              onClick={() => {
+                setActionErrorState(null);
+                setConfirmBlockForId(friend.id);
+              }}
+            >
+              <Ban aria-hidden="true" />
+              {t('contacts.mailFriends.card.block')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+          {actionError}
+        </p>
+      ) : null}
+
       {friend.remark ? (
         <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
           {friend.remark}
@@ -387,101 +494,6 @@ export function FriendCardView({
       {isOwnOtherAvibe ? (
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.card.ownUnknown')}
-        </p>
-      ) : null}
-
-      {askingBlock ? (
-        <div
-          role="region"
-          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              setConfirmBlockForId(null);
-              requestAnimationFrame(() => blockBtnRef.current?.focus());
-            }
-          }}
-          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
-        >
-          <p className="text-xs leading-relaxed text-foreground">
-            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
-          </p>
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="destructive"
-              size="xs"
-              disabled={busy}
-              onClick={() => void handleBlock()}
-            >
-              {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
-            </Button>
-            <Button
-              ref={cancelBlockBtnRef}
-              type="button"
-              variant="secondary"
-              size="xs"
-              disabled={busy}
-              onClick={() => {
-                setConfirmBlockForId(null);
-                requestAnimationFrame(() => blockBtnRef.current?.focus());
-              }}
-            >
-              {t('common.cancel')}
-            </Button>
-          </div>
-        </div>
-      ) : onEditFriend || (onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
-        <div className="flex flex-wrap items-center gap-2">
-          {onEditFriend ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => setEditOpenForId(friend.id)}
-            >
-              {t('contacts.mailFriends.card.edit')}
-            </Button>
-          ) : null}
-          {onRemoveFriend && canRemoveFriend ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => void handleRemove()}
-            >
-              {isRemoving
-                ? t('contacts.mailFriends.card.removing')
-                : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
-            </Button>
-          ) : null}
-          {canBlockFriend ? (
-            <Button
-              ref={blockBtnRef}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(CARD_BUTTON, 'text-destructive-ink')}
-              disabled={busy}
-              onClick={() => {
-                setActionErrorState(null);
-                setConfirmBlockForId(friend.id);
-              }}
-            >
-              <Ban aria-hidden="true" className="size-4" />
-              {t('contacts.mailFriends.card.block')}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {actionError ? (
-        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
-          {actionError}
         </p>
       ) : null}
 
