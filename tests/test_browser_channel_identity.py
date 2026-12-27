@@ -388,6 +388,8 @@ def test_controller_local_listener_uses_the_instance_origin_policy(
     calls = Queue()
 
     account = Account()
+    bind = AsyncMock(wraps=browser_loopback._bind)
+    monkeypatch.setattr(browser_loopback, "_bind", bind)
 
     def request(config, method, body):
         response = account.request(config, method, body)
@@ -399,8 +401,10 @@ def test_controller_local_listener_uses_the_instance_origin_policy(
     with browser_loopback.serving_browser_loopback(controller=lifetime):
         sent = calls.get(timeout=4)
         if expected_origin is None:
+            bind.assert_not_awaited()
             assert "loopback_port" not in sent and "lan_candidates" not in sent
             return
+        assert bind.await_args.args[0] == "127.0.0.1"
         url = f"http://127.0.0.1:{sent['loopback_port']}{_PATH}"
         official = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
         with httpx.Client(timeout=3, trust_env=False) as http:
