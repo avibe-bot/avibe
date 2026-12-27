@@ -24,7 +24,7 @@ function drawnAtOnce(files: LetterFile[]) {
   });
 }
 
-export function LetterFiles({ files, veiled = false }: { files: LetterFile[]; /** From the junk box: a picture is seen when he asks for it. */ veiled?: boolean }) {
+export function LetterFiles({ files, veiled = false }: { files: LetterFile[]; /** Junk, or somebody posing: a picture is what such a letter works with, so it is seen when he asks for it. */ veiled?: boolean }) {
   const drawn = veiled ? [] : drawnAtOnce(files);
   const rows = files.filter((file) => !drawn.includes(file));
   if (files.length === 0) return null;

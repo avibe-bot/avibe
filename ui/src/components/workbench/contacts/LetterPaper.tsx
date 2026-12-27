@@ -34,7 +34,7 @@ export interface LetterPaperProps {
   text: string;
   /** Ordinary mail: its files, and what stayed behind. */
   attachments?: LetterAttachments;
-  /** From the junk box: its pictures are seen when he asks for them. */
+  /** From the junk box: its pictures are seen when he asks for them. A warning does the same. */
   veiled?: boolean;
   /** How many older ones there are, and the way to the next of them. */
   more: number;
@@ -170,7 +170,7 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
         <div data-quiet-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
           <bdi>{shown}</bdi>
         </div>
-        <LetterFiles files={files} veiled={veiled} />
+        <LetterFiles files={files} veiled={veiled || warning} />
       </article>
 
       {attachments?.cut || leftNames ? (
