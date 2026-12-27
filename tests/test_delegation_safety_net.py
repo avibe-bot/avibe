@@ -929,6 +929,20 @@ def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
         assert h.lane._notify(_pair(h, sender=ring[1], recipient=ring[2])) is (ring[2] != "sesA")
 
 
+def test_two_letters_to_the_same_one_are_measured_each_by_its_own_day(harness):
+    """B, C and D wait in a circle and B has set a Watch since; then A gives B work. That Watch is older than A's letter,
+    and still what may move the circle, and with it B."""
+    h = harness
+    for one, next_one in (("sesB", "sesC"), ("sesC", "sesD"), ("sesD", "sesB")):
+        _accept(h, _send(h, sender=one, recipient=next_one))
+    _define(h, "watch")
+    _accept(h, _send(h))
+    assert not h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h, sender="sesD", recipient="sesB"))
+    with h.engine.begin() as conn:
+        conn.execute(update(run_definitions).values(retired_at=NOW))
+    assert h.lane._notify(_pair(h))
+
+
 def test_a_chain_tells_from_its_end(harness):
     """A waits for B, B for C. C is the dead end, so B is told; what B makes of it decides whether A is."""
     from core.scheduled_tasks import TaskExecutionRequest

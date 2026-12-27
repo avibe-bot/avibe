@@ -217,9 +217,13 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
     an answer is told of to the one before him, who wakes. Where neither is there, they all wait for each other: a circle
     in which nobody would ever be told.
     """
-    seen, todo = {session_id}, [(session_id, since)]
+    # Two letters can lead to the same Session. For the older one a Watch may count that is too old for the later one.
+    seen, todo = {}, [(session_id, since)]
     while todo:
         current, since = todo.pop()
+        if current in seen and since >= seen[current]:
+            continue
+        seen[current] = since
         if any(_has_rows(conn, query) for query in own_work_queries(current, since)):
             return True
         others = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
@@ -230,8 +234,7 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
         )).all()
         if not others and current != session_id:
             return True
-        todo.extend((other, taken_in) for other, taken_in in others if other not in seen)
-        seen.update(other for other, _ in others)
+        todo.extend(tuple(each) for each in others)
     return False
 
 

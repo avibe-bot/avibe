@@ -77,14 +77,24 @@ def _open(conn: Connection, run: Row) -> bool:
         pair.sender_session_id == giver, pair.recipient_session_id == taker)).first()
     if latest and latest.run_id == run["id"]:
         return latest.state == "open"
-    given = conn.execute(select(r.created_at, d.materialized_at).select_from(
-        agent_runs.outerjoin(message_deliveries, d.id == r.delivery_id)).where(r.id == run["id"])).first()
-    if not given or latest and latest.created_at > given.created_at:
+    created_at = conn.scalar(select(r.created_at).where(r.id == run["id"]))
+    if not created_at or latest and latest.created_at > created_at:
         return False
-    # A letter that answers opens no debt, and can hold work all the same: then only a word back since tells.
-    return not given.materialized_at or conn.scalar(select(r.id).where(
-        r.source_kind == "agent", r.session_id == giver, r.source_actor == taker, r.created_at > given.materialized_at,
+    # A letter that answers opens no debt, and can hold work all the same: then only a word back tells, one he took in
+    # after the work was. What never got through to him told him nothing.
+    taken_in = _taken_in(conn, run["id"])
+    return not taken_in or conn.scalar(select(r.id).join(message_deliveries, d.id == r.delivery_id).where(
+        r.source_kind == "agent", r.session_id == giver, r.source_actor == taker, r.created_at > created_at,
+        d.state == "accepted", d.materialized_at > taken_in,
     ).limit(1)) is None
+
+
+def _taken_in(conn: Connection, run_id: str) -> str | None:
+    """When this work was first taken in. A wait gives it another Delivery, which is taken in again at its end."""
+    row = conn.execute(select(agent_runs.c.metadata_json, message_deliveries.c.materialized_at).select_from(
+        agent_runs.outerjoin(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)).where(agent_runs.c.id == run_id)).one()
+    wait = store._json_object(row.metadata_json).get("quota_wait") or {}
+    return wait.get("taken_in") or row.materialized_at
 
 
 def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
@@ -247,7 +257,7 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
                 expected=EXPECTED.format(reset_at=_time(reset)) if reset and store._utc_instant(reset) > store._utc_instant(cut["at"]) else "",
             ))
         store._rebind_runs(conn, [rid], delivery["id"], source_turn_id=cut["turn_id"],
-                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting})
+                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting, "taken_in": _taken_in(conn, rid)})
     if not store.cas_delivery(conn, owner["id"], expected_version=owner["version"], expected_states=(owner["state"],),
                               values={}, history_event={"kind": "quota_participants", "version": 1, "members": members}):
         raise RuntimeError("lost quota group")

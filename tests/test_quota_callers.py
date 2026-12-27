@@ -511,22 +511,32 @@ def test_after_the_wait_a_failure_or_that_it_is_idle_but_not_both(callers, mode)
     assert not h.requests.list_pending_callbacks()
 
 
-@pytest.mark.parametrize("wrote", [False, True])
+@pytest.mark.parametrize("wrote", [None, "before the cut", "while it waits", "after the wait", "but it never got through"])
 def test_a_letter_that_answers_can_hold_work_whose_failure_is_told(callers, wrote):
-    """It opens no debt, so none tells whether its sender still waits: only a word back since does."""
+    """It opens no debt, so none tells whether its sender still waits: only a word back does that he has taken in since."""
     h = callers
+
+    def word_back(when):
+        if wrote == when:
+            _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+
     _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
     run = dispatch(h, answers=1)
-    cut(h, _accept(h, run, finish=False))
-    assert not _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ["sesA"]
+    turn = _accept(h, run, finish=False)
+    word_back("before the cut")
+    cut(h, turn)
+    assert not _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ([] if wrote == "before the cut" else ["sesA"])
+    word_back("while it waits")
     trial = claim(h)
     accept(h, trial)
-    if wrote:
-        _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    word_back("after the wait")
+    if wrote == "but it never got through":
+        _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}), start_only=True)
+        wrote = None
     finish(h, trial, "failed")
     for callback in h.requests.list_pending_callbacks():
         assert asyncio.run(h.service._process_run_callback(callback))
-    assert bool(h.requests.get_run(run.id)["callback_run_id"]) is not wrote
+    assert bool(h.requests.get_run(run.id)["callback_run_id"]) is (wrote is None)
     assert not h.requests.list_pending_callbacks()
 
 
