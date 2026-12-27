@@ -28,6 +28,11 @@ _refusals: OrderedDict[tuple[str, str], float] = OrderedDict()
 _refusal_lock = threading.Lock()
 
 
+def accept_kind(accept: str) -> str:
+    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
+    return 'none' if not accept.strip() else 'html' if 'text/html' in media else 'any' if media == {'*/*'} else 'other'
+
+
 def _refuse(page: str, name: str, reason: str, accept: str) -> None:
     with _refusal_lock:
         now = monotonic()
@@ -36,11 +41,9 @@ def _refuse(page: str, name: str, reason: str, accept: str) -> None:
         if (page, reason) in _refusals or len(_refusals) >= 1024:
             return
         _refusals[page, reason] = now + 10
-    media = {item.partition(';')[0].strip().lower() for item in accept.split(',')}
-    kind = 'none' if not accept.strip() else 'html' if 'text/html' in media else 'any' if media == {'*/*'} else 'other'
     logging.getLogger(__name__).info(
         "Show Page address refused page=%s name=%s reason=%s status=404 accept=%s",
-        page, repr(name[:120])[1:-1][:120], reason, kind,
+        page, repr(name[:120])[1:-1][:120], reason, accept_kind(accept),
     )
 
 
@@ -83,7 +86,7 @@ def _module_path(relative: str) -> str | None:
     return asset
 
 
-async def _page_file(root: Path, asset: str, *, runtime_dir: Path | None = None) -> bool:
+async def is_page_file(root: Path, asset: str, *, runtime_dir: Path | None = None) -> bool:
     from core.folder_health import read_folder
 
     if asset.startswith("@fs/"):
@@ -152,7 +155,7 @@ async def runtime_address(
     if filtered != query or not _MODULE.fullmatch(asset):
         if asset.startswith("@id/") or "__vite-" in asset or (filtered != query and asset.startswith("@fs/")):
             return _refuse(match[1], relative, "query" if filtered != query else "name", accept)
-        if not await _page_file(root, asset, runtime_dir=runtime_dir):
+        if not await is_page_file(root, asset, runtime_dir=runtime_dir):
             # A page route can have its own query, but it cannot select a file transform.
             if (len(asset) <= 512 and not asset.startswith(("@fs/", "@vite/")) and asset != "@react-refresh"
                     and not any(part.startswith(".") for part in asset.split("/"))
@@ -190,6 +193,6 @@ async def hmr_message(text: str | None, *, editor_root: Path | None) -> str | No
         name = _module_path(asset)
         if not name or (sep and not query) or _asset_query(query) != query:
             return None
-        if not _MODULE.fullmatch(name) and (name.startswith(("@id/", "@fs/")) or not await _page_file(editor_root, name)):
+        if not _MODULE.fullmatch(name) and (name.startswith(("@id/", "@fs/")) or not await is_page_file(editor_root, name)):
             return None
     return json.dumps(message, separators=(",", ":"))
