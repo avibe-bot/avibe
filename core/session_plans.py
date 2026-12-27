@@ -64,7 +64,10 @@ def standing(conn: Connection, session_id: str) -> dict[str, dict[str, Any]]:
 
 def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any], old: Mapping[str, Any] | None,
             read_time: Callable[[str], str], now: datetime) -> dict[str, Any]:
-    """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew."""
+    """The words, the time and the message a plan waits for. Named again it keeps each of them that is not said anew.
+
+    With a time beside it, a message it cannot wait for (``unmet``) is no reason to lose the time.
+    """
     old = old or {}
     message = plan.get("message", old.get("message"))
     if not isinstance(message, str) or not message.strip():
@@ -73,10 +76,14 @@ def checked(conn: Connection, session_id: str, name: str, plan: Mapping[str, Any
         raise NotKept(f"its message is longer than {LONGEST} characters")
     if len(name) > 80:
         raise NotKept("its name is longer than 80 characters")
-    if "after" not in plan:
-        waits = {key: old[key] for key in ("after", "where") if old.get(key)}
-    else:
-        waits = {} if plan["after"] is None else {"after": _waits_for(conn, session_id, plan["after"]), "where": plan["after"].strip()}
+    waits = {key: old[key] for key in ("after", "where") if old.get(key)}
+    if "after" in plan:
+        try:
+            waits = {} if plan["after"] is None else {"after": _waits_for(conn, session_id, plan["after"]), "where": plan["after"].strip()}
+        except NotKept as why:
+            if plan.get("at") is None:
+                raise
+            waits["unmet"] = str(why)
     new = {"message": message, **waits}
     if (at := plan.get("at")) is not None:
         return {**new, "at": _time(at, read_time, now)}
@@ -150,6 +157,8 @@ def keep(engine: Any, session_id: str, turn_id: str, plans: Mapping[str, Any], *
                 change(task_id=old[name]["id"], message=new["message"], at=new["at"], plan=facts)
             else:
                 add(name=name, message=new["message"], at=new["at"], plan=facts)
+            if unmet := new.get("unmet"):
+                told.append(f'Your plan "{name[:80]}" has its new time. Its "after" was left out: {unmet}.')
         except Exception as why:
             if not isinstance(why, ValueError):  # Not one of ours, nor a refusal of the command.
                 logger.warning("A plan of Session=%s was not kept", session_id, exc_info=True)

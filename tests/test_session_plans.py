@@ -129,6 +129,24 @@ def test_what_cannot_be_kept_is_told_and_takes_nothing_else_with_it(write, plan,
     assert list(write.standing()) == ['good']
 
 
+def test_a_wrong_message_does_not_cost_the_time(write):
+    """He moved it to Wednesday and was told so. The plan said besides that it waits for HIS message, and stayed on Monday
+    until its next input (probe, 2026-12-27)."""
+    assert write(quote={'at': '2026-12-28T10:00', 'message': 'make the sheet'}) == []
+    [line] = write(quote={'at': '2026-12-30T10:00', 'after': 'product/331'}, turn='turn_2')
+    assert line == 'Your plan "quote" has its new time. Its "after" was left out: "product/331" is no message you have sent.'
+    [plan] = write.standing().values()
+    assert plan['run_at'].startswith('2026-12-30') and plan['message'] == 'make the sheet' and 'after' not in plan
+    # Without a time beside it nothing of it can be done.
+    [line] = write(quote={'after': 'product/331'}, turn='turn_3')
+    assert line.startswith('Your plan "quote" was not kept: ') and write.standing()['quote']['run_at'].startswith('2026-12-30')
+    # One that waits for a right message goes on waiting for it.
+    mine = f"sesk8m4q2p7x/{_letter(write.engine, SID, 'sesk8m4q2p7x')}"
+    assert write(quote={'after': mine}, turn='turn_4') == []
+    write(quote={'at': '2026-12-31T10:00', 'after': 'product/331'}, turn='turn_5')
+    assert write.standing()['quote']['where'] == mine and write.standing()['quote']['run_at'].startswith('2026-12-31')
+
+
 def test_there_is_a_bound_and_it_is_told(write):
     assert write(**{f'p{n}': {'at': '2026-12-28T10:00', 'message': 'x'} for n in range(plans.MOST)}) == []
     [line] = write(more={'at': '2026-12-28T10:00', 'message': 'x'}, p1={'at': '2026-12-28T12:00'})
