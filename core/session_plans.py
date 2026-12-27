@@ -19,6 +19,9 @@ MOST = 20
 LONGEST = 4000
 #: A plan that only waits for an answer comes back without one, so that none is lost (Product, 2026-12-27).
 PATIENCE = timedelta(days=7)
+#: So many Turns in a row may begin from its own plans with nothing from outside between them; then one an hour. It
+#: slows and never stops, and nothing is dropped (Product, 2026-12-27).
+IN_A_ROW, THEN_EVERY = 5, timedelta(hours=1)
 
 
 class NotKept(ValueError):
@@ -130,6 +133,33 @@ def answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> list
         if where in rooms:
             numbers.add(number)
     return [plan for number, plan in waiting.items() if number in numbers]
+
+
+def held_until(conn: Connection, session_id: str, now: datetime) -> datetime | None:
+    """When the next plan may begin a Turn, if this one came too soon behind its likes."""
+    turns = conn.execute(sql(
+        "SELECT t.created_at, "
+        "EXISTS (SELECT 1 FROM agent_runs r JOIN run_definitions f ON f.id = r.definition_id WHERE r.delivery_id = t.initial_delivery_id "
+        f"        AND json_type(f.metadata_json, '$.{PLAN}') = 'object') AS own, "
+        "EXISTS (SELECT 1 FROM message_deliveries d WHERE d.turn_id = t.id AND d.id != t.initial_delivery_id) AS joined "
+        "FROM session_turns t WHERE t.session_id = :sid ORDER BY t.created_at DESC, t.id DESC LIMIT :row"),
+        {"sid": session_id, "row": IN_A_ROW}).all()
+    if len(turns) < IN_A_ROW or not all(turn.own and not turn.joined for turn in turns):
+        return None
+    free = datetime.fromisoformat(turns[0].created_at.replace("Z", "+00:00")) + THEN_EVERY
+    return free if free > now else None
+
+
+def hold(engine: Any, session_id: str, task_id: str, run_at: str, now: datetime | None = None) -> bool:
+    """Put a plan off that is due. False when nothing holds it, or when it is no longer the one that was due."""
+    now = now or datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        until = held_until(conn, session_id, now)
+        return until is not None and conn.execute(sql(
+            f"UPDATE run_definitions SET run_at = :until, updated_at = :now, metadata_json = json_set(metadata_json, '$.{PLAN}.held', :clock) "
+            f"WHERE id = :id AND run_at = :due AND deleted_at IS NULL AND retired_at IS NULL AND json_type(metadata_json, '$.{PLAN}') = 'object'"
+        ), {"until": until.isoformat(timespec="seconds"), "now": now.isoformat(), "id": task_id, "due": run_at,
+            "clock": f"held until {until.astimezone():%H:%M}"}).rowcount == 1
 
 
 def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:

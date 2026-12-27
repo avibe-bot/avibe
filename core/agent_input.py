@@ -314,7 +314,7 @@ def harness_source(
         from core.session_plans import header
 
         return header(plan, came="; ".join(filter(None, (
-            "no answer came" if plan.get("patient") else "", spec.get("task_plan_held"))))).strip("[]")
+            "no answer came" if plan.get("patient") else "", plan.get("held"))))).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":

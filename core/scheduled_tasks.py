@@ -2843,6 +2843,12 @@ class ScheduledTaskService:
             # replacement schedule back to the scheduler that owns it.
             self.reconcile_jobs()
             return
+        if expected_run_at is not None and isinstance((task.metadata or {}).get("plan"), dict) and task.session_id:
+            from core import session_plans
+
+            if await self._run_runtime_sync(session_plans.hold, get_cached_sqlite_engine(), task.session_id, task.id, task.run_at):
+                await self._reconcile_rejected_one_shot_fire(task_id)
+                return
         # Every registered job carries its APScheduler job id so the callback can
         # reject a stale generation above. Only a one-shot fire carries it further:
         # downstream the job id is one field of the schedule identity that retires
