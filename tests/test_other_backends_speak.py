@@ -1,5 +1,6 @@
 """Claude Code, Codex, OpenCode and Antigravity on the road of Vibey: who speaks is decided by facts, and where a program
 has no step of ours, a word belongs to the Turn its Session has running."""
+import json
 import re
 from types import SimpleNamespace
 from uuid import uuid4
@@ -228,7 +229,17 @@ def test_an_answer_that_was_only_written_comes_back_once(chat):
     assert [row['id'] for row in ends_with_words(chat, 'turn_back')] == [waits]  # Once: it may have had nothing to say.
 
 
-@pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page'])
+def test_the_line_has_the_authority_of_who_asked(chat):
+    asker = {'instance_role': 'member', 'user_key': 'u7'}
+    tid = begin(chat)
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
+                             (json.dumps(asker), chat.sid))
+    line, = ends_with_words(chat, tid)
+    assert store.delivery_payload(line)['metadata']['resource_user_context'] == asker
+
+
+@pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page', 'he put the chat away'])
 @pytest.mark.asyncio
 async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeypatch, why):  # noqa: F811
     if why == 'nobody asked':  # A Watch that found nothing may end in silence.
@@ -241,6 +252,9 @@ async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeyp
         begin(chat)
     if why == 'a word was sent':
         assert (await submit(asks(chat.sid)))['ok']
+    if why == 'he put the chat away':
+        with chat.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (chat.sid,))
     if why == 'it has an answer on a page':
         monkeypatch.setattr('core.closing_slip.reached_nobody', lambda *_, **__: False)
     assert ends_with_words(chat, 'turn_other', 'failed' if why == 'it failed' else 'completed') == []
@@ -494,6 +508,7 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
     before = said(chat)
     await h.controller.emit_agent_message(context, 'result', 'It is up.', output=terminal_turn_output())
     assert said(chat)[len(before):] == ([('agent', 'It is up.')] if posts else [])
+    assert not h.controller.terminal_evidence[-1].get('last_words')  # Somebody has them.
     runs = SQLiteBackgroundTaskStore()
     try:
         run = runs.get_run('run_script')
