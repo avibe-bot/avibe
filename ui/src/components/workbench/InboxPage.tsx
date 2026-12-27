@@ -22,7 +22,6 @@ import { useBotRoster } from '../../context/BotRosterContext';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
 import type { InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
-import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxRow } from './InboxRow';
 import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
@@ -44,8 +43,6 @@ import { FlipList } from '../ui/flip-list';
 import {
   readInboxFilter,
   writeInboxFilter,
-  resolveInboxFilter,
-  INBOX_REVERT_AFTER_MS,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
 
@@ -273,96 +270,22 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // Warm the conversations the reader is most likely to open next.
   useChatPrefetch(inboxSessions, !loading);
 
-  // Remember the tab across visits, reverting to Unread after an hour away.
-  // Arriving with nothing unread opens on All and writes nothing to the remembered tab.
-  // If we arrived before counts were known, decide once counts arrive — unless the user
-  // already touched a tab, so we never jump under their hand.
-  const [filterState, setFilterState] = useState<{
-    tab: FilterMode;
-    resumed: FilterMode;
-    awaitingCounts: boolean;
-  }>(() => {
-    const resumed = resolveInboxFilter(readInboxFilter(), Date.now());
-    const autoAll = countsKnown && resumed === 'unread' && unreadSessions === 0;
-    return {
-      tab: autoAll ? 'all' : resumed,
-      resumed,
-      awaitingCounts: !countsKnown && resumed === 'unread',
-    };
-  });
-
-  if ((countsKnown || feedStatus === 'failed') && filterState.awaitingCounts) {
-    setFilterState((prev) => ({
-      ...prev,
-      tab: unreadSessions === 0 ? 'all' : prev.tab,
-      awaitingCounts: false,
-    }));
-  }
-
-  const filter = filterState.tab;
-
+  // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
+  // unread, Unread stays open and says so.
+  const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
   const setFilter = useCallback((next: FilterMode) => {
-    setFilterState((prev) => ({ ...prev, tab: next, awaitingCounts: false }));
-    // Persist the user's explicit choice immediately; keep leftAt (stamped on leave).
-    writeInboxFilter(next, readInboxFilter().leftAt);
+    setFilterState(next);
+    writeInboxFilter(next);
   }, []);
 
-  // Re-entering /inbox while already mounted: redo entry resolution without overwriting
-  // the stored tab when auto-opening All on zero unread.
+  // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
+  // Unread that way when a person presses its note about unread conversations further down.
   const entryKeyRef = useRef(location.key);
-  const latestCountsRef = useLatestRef({ countsKnown, unreadSessions });
   useEffect(() => {
     if (entryKeyRef.current === location.key) return;
     entryKeyRef.current = location.key;
-    const resumed = resolveInboxFilter(readInboxFilter(), Date.now());
-    const { countsKnown: known, unreadSessions: count } = latestCountsRef.current;
-    const autoAll = known && resumed === 'unread' && count === 0;
-    setFilterState({
-      tab: autoAll ? 'all' : resumed,
-      resumed,
-      awaitingCounts: !known && resumed === 'unread',
-    });
-    if (readInboxFilter().tab !== resumed || readInboxFilter().leftAt !== 0) {
-      writeInboxFilter(resumed, 0);
-    }
-  }, [location.key, latestCountsRef]);
-
-  // Stamp leave time so the next entry can measure absence; revert after an hour away.
-  const initialResumedRef = useRef(filterState.resumed);
-  useEffect(() => {
-    const resumed = initialResumedRef.current;
-    // Align storage with the resolved tab (never writing an auto-opened 'all').
-    if (readInboxFilter().tab !== resumed || readInboxFilter().leftAt !== 0) {
-      writeInboxFilter(resumed, 0);
-    }
-    const markLeft = () => writeInboxFilter(readInboxFilter().tab, Date.now());
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        markLeft();
-      } else if (document.visibilityState === 'visible') {
-        const { tab, leftAt } = readInboxFilter();
-        if (leftAt === 0) return;
-        if (Date.now() - leftAt > INBOX_REVERT_AFTER_MS) {
-          const { countsKnown: known, unreadSessions: count } = latestCountsRef.current;
-          setFilterState({
-            tab: known && count === 0 ? 'all' : 'unread',
-            resumed: 'unread',
-            awaitingCounts: !known,
-          });
-          writeInboxFilter('unread', 0);
-        } else {
-          writeInboxFilter(tab, 0);
-        }
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('pagehide', markLeft);
-    return () => {
-      markLeft();
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('pagehide', markLeft);
-    };
-  }, [latestCountsRef]);
+    setFilterState(readInboxFilter());
+  }, [location.key]);
 
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
@@ -444,10 +367,11 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     ...visible.map((row) => row.session_id),
   ], [visible]);
 
-  const showSkeleton =
-    feedStatus === 'pending' &&
-    (inboxSessions.length === 0 || (filter === 'unread' && filterState.awaitingCounts && visible.length === 0));
-  const showFailed = inboxSessions.length === 0 && feedStatus === 'failed';
+  // Rows from the device's snapshot can stand here before the counts: until those are known,
+  // "all caught up" would be a guess.
+  const nothingKnown = inboxSessions.length === 0 || (filter === 'unread' && !countsKnown && visible.length === 0);
+  const showSkeleton = nothingKnown && feedStatus === 'pending';
+  const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
   const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 

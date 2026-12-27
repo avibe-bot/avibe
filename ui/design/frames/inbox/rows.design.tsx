@@ -4,8 +4,7 @@
 //   two              phone, Unread, nothing waiting on the reader
 //   two-all          phone, All, all fourteen conversations
 //   two-approval     phone, a Vault request waiting on top
-//   two-clear        phone, nothing unread (opens on All)
-//   two-clear-unread phone, nothing unread, reader taps Unread
+//   two-clear        phone, nothing unread: Unread stays open and says so
 //   two-loading      phone, first load skeleton
 //   two-muted        phone, Session notifications muted
 //   two-bell         phone, notification bell opened
@@ -226,7 +225,7 @@ const rows = seeds.map((each) => each.row);
 const unread = Object.fromEntries(seeds.filter((each) => each.unread > 0).map((each) => [each.row.session_id, each.unread]));
 const config = { '/api/config': { ...settingsConfig, language: undefined } };
 const shell: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true, inboxSessions: rows, unreadBySession: unread };
-const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt: 0 }) };
+const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all' }) };
 
 const plain = workbenchFixtures(config, shell);
 const everything = workbenchFixtures(config, { ...shell, storage: allTab });
@@ -280,7 +279,6 @@ const designFrames = frames([
   phone('two-all', '收件箱 · 手机 · 全部', everything, { height: 1180 }),
   phone('two-approval', '收件箱 · 手机 · 有一个请求在等', approval),
   phone('two-clear', '收件箱 · 手机 · 没有未读的', clear),
-  phone('two-clear-unread', '收件箱 · 手机 · 没有未读的，点「未读」', clear, { click: ['[data-inbox-filter="unread"]'] }),
   phone('two-loading', '收件箱 · 手机 · 第一次加载', loading, { themes: ['light'] }),
   phone('two-muted', '收件箱 · 手机 · 普通会话的通知关了', plain, { themes: ['light'] }, true),
   phone('two-bell', '收件箱 · 手机 · 点开铃铛', plain, { click: ['[data-inbox-bell]'] }),
