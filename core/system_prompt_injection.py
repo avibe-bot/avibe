@@ -416,7 +416,7 @@ def build_system_prompt_blocks(
 
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
-    ``topics``: this Avibe has topics. A Bot that speaks by send where they are off reads nothing of them.
+    ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
     ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
@@ -425,7 +425,7 @@ def build_system_prompt_blocks(
     # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
     here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
     speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
-    topics = topics and speaks_as is not None
+    rooms = topics and speaks_as is not None
     skills = None
     if skill_candidates is not None:
         from core.managed_skills import select_skills
@@ -484,7 +484,7 @@ def build_system_prompt_blocks(
             )
             if slip:
                 block = _without_own_status(block)
-            blocks.append(_with_topic_mentions(block) if topics else block)
+            blocks.append(_with_topic_mentions(block) if rooms else block)
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

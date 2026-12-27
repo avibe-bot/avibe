@@ -17150,7 +17150,10 @@ def build_parser(*, account_browser: bool = False):
     project_list_parser.add_argument("--page", type=int, default=1, help="Catalog page (default: 1)")
     project_list_parser.add_argument("--limit", type=int, default=25, help="Rows per catalog page (default: 25)")
     _add_json_noop(project_list_parser)
-    project_show_parser = project_subparsers.add_parser("show", help="Show a Project and recent Sessions")
+    project_show_parser = project_subparsers.add_parser(
+        "show",
+        help="Show a Project and its recent Sessions and Bot topics",
+    )
     project_show_parser.add_argument("name", help="Project name or id")
     _add_json_noop(project_show_parser)
     project_create_parser = project_subparsers.add_parser("create", help="Create or register a Project")
@@ -17739,7 +17742,8 @@ def build_parser(*, account_browser: bool = False):
         help="List active sessions, most-recently-active first",
         description=(
             f"List active (non-archived) Agent sessions, {DEFAULT_PAGE_LIMIT} per page, "
-            "newest activity first."
+            "newest activity first. With --project or --q (without --mine), also includes "
+            "active Bot topics the caller may read."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe session list --help",
@@ -17747,6 +17751,12 @@ def build_parser(*, account_browser: bool = False):
     session_list_parser.add_argument(
         "--type",
         help="Filter by platform: avibe (Web/Workbench), slack, discord, telegram, lark, wechat.",
+    )
+    session_list_parser.add_argument(
+        "--q",
+        dest="q",
+        metavar="TITLE",
+        help="Filter by title (case-insensitive substring). Without --mine, also includes active readable Bot topics.",
     )
     session_list_scope = session_list_parser.add_mutually_exclusive_group()
     session_list_scope.add_argument(
@@ -17757,7 +17767,7 @@ def build_parser(*, account_browser: bool = False):
     session_list_scope.add_argument(
         "--project",
         metavar="NAME",
-        help="List Sessions in the named Avibe Project (name or id).",
+        help="List Sessions and readable Bot topics in the named Avibe Project (name or id).",
     )
     _add_pagination_args(session_list_parser, help_command="vibe session list --help")
     _add_json_noop(session_list_parser)
@@ -18449,24 +18459,23 @@ def build_parser(*, account_browser: bool = False):
         help="Run one read-only SQL query",
         description="Run one read-only SQL query on local SQLite state.",
         epilog=(
-            "History and diagnostics (raw tables stay queryable):\n"
-            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
+            "Views (raw tables stay queryable):\n"
+            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text, backend)\n"
+            "    Latest checkpoint (text: mind, memo, now), or first input + latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431 or top.../50431\n"
-            "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
+            "    Bot topics inherit agent_name and backend from the Bot (sessions, digests)\n"
+            "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq)\n"
+            "    role: user/agent/harness; number: 50431 in product/50431; Bot session_id covers all topics (topic: top... or handle)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
-            "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
-            "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
-            "    started_at falls back to row created_at until the result commits.\n"
-            "excerpt(text, 'term'[, width]) shows text around a match; REGEXP takes a Python pattern.\n"
+            "  cache_requests: Vibey cache facts + valuation (Member).\n"
+            "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
+            "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover the schema first:\n"
+            "Schema:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
-            f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
-            "Tasks and Watches are rows of run_definitions."
+            f"PRAGMAs: {', '.join(sorted(SCHEMA_PRAGMAS))}. Tasks/Watches: run_definitions."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data query --help",

@@ -82,6 +82,7 @@ def _session_list_payload(
                 help_command="vibe session list --help",
             )
     project_name = getattr(args, "project", None)
+    title_query = getattr(args, "q", None)
     page_request = cli._page_request_from_args(args, help_command="vibe session list --help")
     from core.services import sessions as sessions_service
 
@@ -106,6 +107,7 @@ def _session_list_payload(
                 platform=platform,
                 project_id=project_id,
                 mine_session_id=mine_session_id,
+                title_query=title_query,
                 page=page_request.page,
                 limit=page_request.limit,
             )
@@ -117,6 +119,7 @@ def _session_list_payload(
     if getattr(args, "mine", False):
         command.append("--mine")
     cli._add_optional_arg(command, "--project", project_name)
+    cli._add_optional_arg(command, "--q", title_query)
     return cli._cli_payload(
         "agent_sessions",
         sessions=[cli._session_row(row, brief=True) for row in result.items],
@@ -468,6 +471,10 @@ def _session_queue_remove(args, invocation: _ServiceInvocation):
                 session_id,
                 message_id,
             )
+            if removed:
+                from storage.rooms import room_of
+
+                room = room_of(message_deliveries.get_delivery(conn, message_id))
     except LookupError as exc:
         raise _session_not_found(session_id) from exc
 
@@ -483,7 +490,7 @@ def _session_queue_remove(args, invocation: _ServiceInvocation):
 
     async def notify_live_ui() -> dict:
         # Best-effort and bounded, off the runtime-work executor, before the answer.
-        await cli.asyncio.to_thread(cli._post_session_queue_updated_to_live_ui, session_id)
+        await cli.asyncio.to_thread(cli._post_session_queue_updated_to_live_ui, room)
         return payload
 
     return notify_live_ui
@@ -815,7 +822,7 @@ def cmd_session_update(args):
 def _session_update(args, invocation: _ServiceInvocation):
     from core.services import sessions as sessions_service
     from storage.agent_session_rows import is_partner_topic, reserve_write_lock
-    from storage.workbench_sessions_service import DELIBERATE_TITLE_SOURCES
+    from storage.workbench_sessions_service import update_from_agent
     from vibe import cli
 
     session_id = None
@@ -840,7 +847,6 @@ def _session_update(args, invocation: _ServiceInvocation):
         updates = {}
         if getattr(args, "title", None) is not None:
             updates["title"] = args.title
-            updates["title_source"] = "agent"
         if getattr(args, "visibility", None) is not None:
             updates["visibility"] = args.visibility
         raw_scope_id = getattr(args, "scope_id", None)
@@ -869,7 +875,8 @@ def _session_update(args, invocation: _ServiceInvocation):
         if is_partner_topic(session_id):
             now = []
             if "title" in updates:
-                now.append(f"title {session_id} {cli.shlex.quote(updates['title'].strip() or 'short title')}")
+                guard = " --if-untitled" if if_untitled else ""
+                now.append(f"title {session_id} {cli.shlex.quote(updates['title'].strip() or 'short title')}{guard}")
             if "scope_id" in updates:
                 now.append(f"move {session_id} {'--project NAME' if updates['scope_id'] else '--no-project'}")
             if "visibility" in updates:
@@ -909,8 +916,6 @@ def _session_update(args, invocation: _ServiceInvocation):
             # Validate first so an archived/missing id is a clean not-found rather
             # than silently writing a title onto a soft-deleted row.
             previous_session = sessions_service.get_active_session(conn, session_id)
-            title_source = (previous_session.get("metadata") or {}).get("title_source")
-            updated = not (if_untitled and title_source in DELIBERATE_TITLE_SOURCES)
             route_fields: dict = {}
             if route_menu is not None:
                 _agent, backend, current = _session_route(previous_session, invocation.stores.agent_store)
@@ -941,11 +946,7 @@ def _session_update(args, invocation: _ServiceInvocation):
             if "scope_id" in updates:
                 caller = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
                 updates["move_actor"] = f"agent:{caller}" if caller else "person"
-            payload = (
-                sessions_service.update_session(conn, session_id, **updates)
-                if updated
-                else previous_session
-            )
+            payload, updated = update_from_agent(conn, previous_session, if_untitled=if_untitled, **updates)
     except LookupError as exc:
         raise _session_not_found(session_id) from exc
     response = cli._cli_payload(
