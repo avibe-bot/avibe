@@ -26,7 +26,7 @@ from core.agent_core.agent.scratch import ScratchRoot, valid_name
 from core.agent_core.ai.provider import ModelCapabilities
 from core.agent_core.harness.context import MEMO_FILE, MIND_FILE
 from core.agent_core.harness.store import ContextEntry
-from core.agent_core.messages import AssistantMessage, ToolCallBlock, Usage, UserMessage
+from core.agent_core.messages import AssistantMessage, ToolCallBlock, ToolResultMessage, Usage, UserMessage
 from core.agent_core.tools.args import ToolInputError, str_arg
 from core.agent_core.tools.base import ToolResult
 from core.agent_core.tools.edit import prepare_edit_arguments
@@ -136,11 +136,26 @@ class PolicyGate:
         whose result is one short line (the budget's floor for it is ``scratch_floor``)."""
         return self.policy.tools.get(call.name) == "scratch" and self._scratch_name(call) is not None
 
-    def seed(self, files: Mapping[str, str]) -> bool:
+    def _mind_written(self, saved: Step) -> bool:
+        # The saved files include untouched seeds. Only a successful call spends the labels,
+        # even if a later call restores the original bytes. Step validates results in call order.
+        messages = iter(saved.messages)
+        for message in messages:
+            if isinstance(message, AssistantMessage):
+                for call in message.tool_calls:
+                    result = next(messages)
+                    if (call.name in ("edit", "write") and isinstance(result, ToolResultMessage)
+                            and not result.is_error and self._scratch_name(call) == MIND_FILE):
+                        return True
+        return False
+
+    def seed(self, files: Mapping[str, str], prior: str = "", saved: Step | None = None) -> bool:
         """Write the purpose's ``files`` into the scratch root before the turn's first call; False when there is no
         root (the platform cannot open one, or no scratch directory) or a write failed."""
         if self._root is None:
             return False
+        if prior:
+            self._root.label_mind(prior, saved is not None and self._mind_written(saved))
         try:
             for name, content in files.items():
                 self._root.put(name, content)
@@ -263,6 +278,8 @@ class SideTurn:
     repair: Optional[Callable[[str], UserMessage]] = None
     #: Files the turn starts with in the scratch root, written before its first call (C-9 section 6).
     files: Mapping[str, str] = field(default_factory=dict)
+    #: Original mind shown with line labels, never the first template or the resumed scratch copy.
+    prior_mind: str = ""
     #: Why the purpose could not prepare the turn: it fails at once, with no model call.
     refused: Optional[str] = None
     #: Omit older units from an overflow retry only. The fork point and committed rows don't change.

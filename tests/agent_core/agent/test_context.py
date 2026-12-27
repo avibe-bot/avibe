@@ -1354,10 +1354,10 @@ def test_the_checkpoint_request_and_its_repair_are_the_contract_text_verbatim():
     assert first.endswith("Current memo.md:\n- [x] (#3) the goal\n- [ ] (#9) continue\n</context-checkpoint-request>")
     assert "{" not in first.replace("{name}", "")
     assert MEMO_FILE_LISTED in first and MEMO_FILE_EMPTY not in first
-    # A later checkpoint gives the mind whole at the end, word for word, whatever the checkpoint above shows.
+    # A later checkpoint labels only the body of the whole mind, never the memo or first template.
     later = checkpoint_request(["- [x] (#3) the goal"], mind="# 1. Where I stand\n- a").content[0].text
     assert MIND_FILE_PREVIOUS in later and MIND_FILE_FIRST not in later and later.endswith(
-        f"Current memo.md:\n- [x] (#3) the goal\n\n{MIND_CURRENT}\n# 1. Where I stand\n- a\n</context-checkpoint-request>"
+        f"Current memo.md:\n- [x] (#3) the goal\n\n{MIND_CURRENT}\n# 1. Where I stand\n@1 - a\n</context-checkpoint-request>"
     )
     # With a previous mind the request says what each section holds now, after the limits, and how much of Goals is
     # finished entries: the model cannot count tokens, and otherwise learns of a full section only from the repair.
@@ -1387,9 +1387,13 @@ def test_the_checkpoint_request_and_its_repair_are_the_contract_text_verbatim():
     empty = checkpoint_request((), mind="# 1. Where I stand\n- a").content[0].text
     assert f"/memo.md: {MEMO_FILE_EMPTY}\n" in empty and MEMO_CURRENT not in empty and MEMO_FILE_LISTED not in empty
     assert empty.endswith(
-        f"Write in the language the user writes in.\n\n{MIND_CURRENT}\n# 1. Where I stand\n- a\n</context-checkpoint-request>"
+        f"Write in the language the user writes in.\n\n{MIND_CURRENT}\n# 1. Where I stand\n@1 - a\n</context-checkpoint-request>"
     )
-    assert MIND_CURRENT not in first
+    assert MIND_CURRENT not in first and "@1" not in first
+    collision = "## A\n\n@17 literal\n" + "\n".join(["same"] * 16)
+    numbered = checkpoint_request(mind=collision).content[0].text.split(MIND_CURRENT)[-1]
+    assert numbered.startswith("\n## A\n\n@1 @17 literal\n@2 same\n")
+    assert numbered.endswith("\n@16 same\n@18 same\n</context-checkpoint-request>")
     assert "Your scratch directory is /s/x. " in checkpoint_request(scratch="/s/x").content[0].text
     assert f"Your scratch directory is {SCRATCH_UNAVAILABLE}. " in first
 

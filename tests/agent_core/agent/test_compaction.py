@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from collections import deque
 from copy import deepcopy
@@ -19,6 +20,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from core.agent_core.agent.checkpoint_work import Freeze, Step
 from core.agent_core.agent.fork import DREAMING, Decision, PolicyGate
 from core.agent_core.agent.scratch import ScratchRoot
 from core.agent_core.agent.events import (
@@ -2658,6 +2660,67 @@ def _request(model) -> str:
     return model.checkpoint_requests[0].messages[-1].content[0].text
 
 
+def _without_labels(request):
+    prefix, body = request.rsplit(MIND_CURRENT, 1)
+    return prefix + MIND_CURRENT + re.sub(r"(?m)^@[0-9]+ ", "", body)
+
+
+async def test_numbered_mind_edits_use_the_original_lines_once(tmp_path):
+    # A label distinguishes equal lines without copying either one. A literal @17 is file text,
+    # not an address; a later batch cannot re-use even a label whose original line survived.
+    path = tmp_path / "scratch" / MIND_FILE
+    long = "limit 42: " + "a" * 390
+    lessons = f"@17 literal\nsame\nsame\n  obsolete\n{long}"
+    first = [_batch(_edit("seed", path, (MIND_PLACEHOLDERS["# 4. Lessons"], lessons))), [Done(assistant(CHECKPOINT))]]
+    second = [
+        _batch(_edit("reserved", path, ("@17", "lost")), _edit("copy", path, ("@8", "@8 same\naddition"))),
+        _batch(_edit("mixed", path, ("@9", "changed\naddition"), ("@10", ""), ("42", "43"))),
+        _batch(_edit("spent", path, ("@8", "stale")), _edit("literal", path, ("addition", "added"))),
+        [Done(assistant(CHECKPOINT))],
+    ]
+    models, (_, row), store = await _consolidate(tmp_path, [first, second])
+    expected = f"@17 literal\nsame\nchanged\nadded\n{long.replace('42', '43')}"
+    assert row.payload["mind"] == MIND_TEMPLATE.replace(MIND_PLACEHOLDERS["# 4. Lessons"], expected)
+    assert "@7 @17 literal\n@8 same\n@9 same\n@10   obsolete\n@11 limit 42" in _request(models[1])
+    assert path.read_text() == row.payload["mind"] + "\n"
+    audit = store.audits[-1][-1]
+    assert [m["is_error"] for m in audit["messages"] if m["role"] == "tool_result"] == [True, True, False, True, False]
+    assert "repair" not in audit
+
+
+@pytest.mark.parametrize("spent", [False, True])
+def test_mind_labels_after_restart_follow_successes_not_seeded_files(tmp_path, spent):
+    # The journal contains both seeded files even when a refused edit changed nothing. Bytes
+    # alone cannot distinguish that case from a successful edit followed by its inverse.
+    root = tmp_path / "scratch"
+    mind = root / MIND_FILE
+    prior = "## Heading\r\n  same\r\n  same\r\nlast"
+    files = {MIND_FILE: prior + "\n", MEMO_FILE: "@1"}
+    call = _edit("a", mind, ("@1", "other"))
+    undo = _edit("b", mind, ("other", "  same"))
+    saved = Step(
+        Freeze("session", "route", 2, 2, 1, 0, (), "normal", "threshold", None), "stamp",
+        (assistant(calls=[call, undo]), ToolResultMessage("a", "edit", (text("result"),), not spent),
+         ToolResultMessage("b", "edit", (text("result"),), not spent)), 1, None, False, files, None, False,
+    )
+    gate = PolicyGate(DREAMING, cwd=str(tmp_path), scratch_dir=str(root))
+    try:
+        assert gate.seed(files, prior, Step.decode(saved.encode(), "session"))
+        assert not gate.run(_edit("memo", root / MEMO_FILE, ("@1", "plain")), MEMO_FILE).is_error
+        assert (root / MEMO_FILE).read_text() == "plain"
+        assert gate.run(_edit("overlap", mind, ("@3", "new"), ("last", "conflict")), MIND_FILE).is_error
+        assert gate.run(_edit("unknown", mind, ("@88", "bad")), MIND_FILE).is_error
+        all_lines = _edit("all", mind, ("@1", "bad"))
+        all_lines.arguments["edits"][0]["replaceAll"] = True
+        assert gate.run(all_lines, MIND_FILE).is_error
+        assert mind.read_bytes() == files[MIND_FILE].encode()
+        result = gate.run(_edit("real", mind, ("@2", ""), ("last", "kept")), MIND_FILE)
+        assert result.is_error is spent
+        assert mind.read_bytes() == (files[MIND_FILE] if spent else "## Heading\r\n  same\r\nkept\n").encode()
+    finally:
+        gate.close()
+
+
 async def test_a_checkpoint_consolidates_into_a_mind_it_edits_a_memo_it_checks_and_a_now(tmp_path):
     host = Host()
     (model,), (row,), store = await _consolidate(tmp_path, [_fill_mind(tmp_path)], host=host)
@@ -2675,7 +2738,7 @@ async def test_a_checkpoint_consolidates_into_a_mind_it_edits_a_memo_it_checks_a
     assert (payload["mind"], payload["mind_truncated"]) == (FIRST_MIND, False)
     assert payload["memo"] == [{"seq": 1, "text": "typed input", "truncated": False}]
     assert payload["checkpoint"] == CHECKPOINT_BODY
-    assert payload["summarizer"]["prompt_version"] == "checkpoint-v5.2" and payload["summarizer"]["rounds"] == 1
+    assert payload["summarizer"]["prompt_version"] == "checkpoint-v5.3" and payload["summarizer"]["rounds"] == 1
     summary = payload["summary"]
     assert summary.startswith(f"<context-checkpoint>\n{CHECKPOINT_FRAMING}\n\n{FIRST_MIND}\n\n{MEMO_HEADING}\n- (#1) typed input\n\n{CHECKPOINT_BODY}\n")
     (audit,) = [audit for _, _, audit in store.audits]
@@ -2796,7 +2859,7 @@ async def test_a_list_mission_a_released_version_stored_takes_boxes_folds_later_
         _batch(_edit("b", mind_md, (live.replace("- ", "- [ ] "), marked.split("## Mission\n")[1].split("\n## ")[0]))),
         reply,
     )
-    assert f"{MIND_CURRENT}\n{legacy}\n" in _request(model)  # the stored mind, as it was
+    assert f"{MIND_CURRENT}\n{legacy}\n" in _without_labels(_request(model))  # the stored mind, as it was
     repair = model.checkpoint_requests[2].messages[-1].content[0].text
     assert 'its Mission started with 3 live entries and now has 1, with 0 more newly marked "- [x]"' in repair
     assert mind == marked
@@ -2827,8 +2890,10 @@ async def test_a_later_checkpoint_starts_from_the_mind_and_memo_it_left_and_need
     assert MIND_FILE_PREVIOUS in request
     # The first crossing's input: in the first checkpoint's tail, moved out by the second. The mind follows, whole.
     seq = next(row.context_seq for row in await _store_rows(models) if row.row_id == "cross0")
-    assert request.endswith(f"Current memo.md:\n- [x] (#1) typed input\n- [ ] (#{seq}) typed cross0\n\n"
-                            f"{MIND_CURRENT}\n{first.payload['mind']}\n</context-checkpoint-request>")
+    assert _without_labels(request).endswith(
+        f"Current memo.md:\n- [x] (#1) typed input\n- [ ] (#{seq}) typed cross0\n\n"
+        f"{MIND_CURRENT}\n{first.payload['mind']}\n</context-checkpoint-request>"
+    )
     assert len(models[1].checkpoint_requests) == 1  # no tool, no repair: one request
     # What the turn left alone stays word for word: the mind, and the message it carried; one left unchecked goes.
     assert second.payload["mind"] == FIRST_MIND
@@ -2875,7 +2940,7 @@ async def test_a_mind_past_a_section_limit_is_kept_whole_shown_cut_and_given_who
     assert MIND_CUT.format(path=str(copies[0])) in summary and "- workstream 29" not in summary and MISSION in summary
     # The next turn starts from the whole mind, and its request gives it whole, the cut section too.
     request = _request(models[2])
-    assert MIND_FILE_PREVIOUS in request and request.endswith(f"{MIND_CURRENT}\n{whole}\n</context-checkpoint-request>")
+    assert MIND_FILE_PREVIOUS in request and _without_labels(request).endswith(f"{MIND_CURRENT}\n{whole}\n</context-checkpoint-request>")
     assert third.payload["mind"] == whole
 
 
@@ -3244,7 +3309,7 @@ async def test_the_turn_is_given_its_files_word_for_word_and_an_edit_written_as_
     whole = _batch(_edit("m", scratch / MIND_FILE, (MIND_TEMPLATE + "\n", FIRST_MIND + "\n")))
     (model,), (row,), _ = await _consolidate(tmp_path, [[whole, [Done(assistant(CHECKPOINT))]]])
     request = _request(model)
-    assert "you already have both word for word, so do not read them" in request
+    assert "both shown in full in this request, so do not read them" in request
     assert f"so it is this empty template, word for word:\n{MIND_TEMPLATE}\n" in request
     edited = [m for m in model.checkpoint_requests[-1].messages if isinstance(m, ToolResultMessage)][-1]
     assert not edited.is_error and row.payload["mind"] == FIRST_MIND  # stored without the file's final newline

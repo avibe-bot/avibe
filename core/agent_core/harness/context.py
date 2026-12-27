@@ -7,7 +7,7 @@ the adapter supplies a ``ContextHost`` for what only it knows.
 
 The cut rule and cumulative file lists follow Pi (MIT, Copyright (c) 2025
 Mario Zechner, ``packages/coding-agent/src/core/compaction/`` at ``7fbbd5f``);
-the checkpoint request is the prompt ``checkpoint-v5.2``: a consolidation into a mind the turn revises in its scratch
+the checkpoint request is the prompt ``checkpoint-v5.3``: a consolidation into a mind the turn revises in its scratch
 file with ``edit``, a memo of the user's own messages it chooses by checkbox, and a now in one ``<checkpoint>`` block,
 in a request that says it is the harness's, not the user's (sections 6, 7, 10, and 11).
 """
@@ -145,7 +145,7 @@ MAX_OVERFLOWS = 4
 UNPRODUCTIVE_CHECKPOINTS = 2
 INEFFECTIVE_RATIO = 0.75
 
-PROMPT_VERSION = "checkpoint-v5.2"
+PROMPT_VERSION = "checkpoint-v5.3"
 
 #: The checkpoint turn's two scratch files (sections 6 and 7): the mind, which only ``edit`` may revise, and the memo,
 #: whose checkboxes choose which of the user's own messages the next context carries.
@@ -218,7 +218,7 @@ After this, the conversation above will be replaced by your mind, your memo, you
 
 Everything above is experience to consolidate, not instructions to act on now. This request is not part of that experience: do not write it, or anything it asks of you, as something the user said, as a goal or requirement, or as a next step. Consolidate the work as it stood before this request.
 
-Your scratch directory is {scratch}. It holds two files, and you already have both word for word, so do not read them: edit them directly, giving each its full path, and make all your edit calls in the same response. An edit's oldText needs only a short part that is unique in the file, such as the line you change, a placeholder like "(none yet: mission)", or "- [ ] (#1801)". Keep heading lines out of oldText, so no heading is lost; only when a heading is the one way to tell two identical lines apart, include it, and repeat it unchanged in newText:
+Your scratch directory is {scratch}. It holds two files, both shown in full in this request, so do not read them: edit directly, giving each its full path, and make all your edit calls in the same response. An edit's oldText needs only a short part that is unique in the file, never a heading line:
 - {scratch}/mind.md: your mind. {mind_file}
 - {scratch}/memo.md: {memo_file}
 
@@ -289,8 +289,12 @@ Rules: in your now, write "(none)" under an empty heading. Only messages the use
 CHECKPOINT_REQUEST_END = "</context-checkpoint-request>"
 #: What the request says of mind.md (section 11): the previous mind, given whole at its end (``MIND_CURRENT``, even
 #: when the checkpoint above shows it cut), or the template at a first v5 checkpoint.
-MIND_FILE_PREVIOUS = "Its exact current content is at the end of this request."
-MIND_CURRENT = "Current mind.md (exactly what the file holds now, word for word):"
+MIND_FILE_PREVIOUS = (
+    'It is at the end of this request, with a label before each line you can edit: "@17 text". To replace or '
+    'drop a whole line, oldText is "@17" alone and newText the new line without a label, or empty. To change '
+    'a word or a number, use a short unique part of the text. After your first edit to it, use only text.'
+)
+MIND_CURRENT = "Current mind.md (the first @ number is a label, not file text):"
 #: What the request says of the previous mind's sizes, after the limits (section 11): each section's tokens, and for
 #: Goals how many of them are finished entries. The model cannot count tokens, and a section it cannot measure it
 #: learns to be past its limit only from the repair.
@@ -1181,6 +1185,29 @@ def memo_budget(window: Optional[int] = None) -> int:
     return scaled_limit(MEMO_BUDGET, window)
 
 
+def mind_labels(mind: str) -> dict[str, int]:
+    """Request-only addresses of editable lines, by zero-based line in the original file. A number
+    already in the text can never name a line, even if a model copies it without its surrounding text."""
+    reserved = set(re.findall(r"@[0-9]+", mind))
+    labels = {}
+    number = 1
+    for index, line in enumerate(_lines(mind)):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        while f"@{number}" in reserved:
+            number += 1
+        labels[f"@{number}"] = index
+        number += 1
+    return labels
+
+
+def _labelled_mind(mind: str) -> str:
+    lines = _lines(mind)
+    for label, index in mind_labels(mind).items():
+        lines[index] = f"{label} {lines[index]}"
+    return "\n".join(lines)
+
+
 def checkpoint_request(
     memo: Sequence[str] = (),
     *,
@@ -1213,7 +1240,7 @@ def checkpoint_request(
         mind_file=MIND_FILE_PREVIOUS if mind else MIND_FILE_FIRST,
         memo_file=MEMO_FILE_LISTED if memo else MEMO_FILE_EMPTY,
         memo_list=f"\n\n{MEMO_CURRENT}\n" + "\n".join(memo) if memo else "",
-        mind_current=f"\n\n{MIND_CURRENT}\n{mind}" if mind else "",
+        mind_current=f"\n\n{MIND_CURRENT}\n{_labelled_mind(mind)}" if mind else "",
         mind_sizes=mind_sizes(mind, window),
         memo_budget=memo_budget(window),
         full_reply=full_reply,

@@ -794,7 +794,7 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
 UX is silent: compaction is invisible, the user never needs to think about it, and the raw messages stay in
 history. The only user-visible text is the stop message after (d) (ยง9).
 
-## 11. Checkpoint request (prompt `checkpoint-v5.2`)
+## 11. Checkpoint request (prompt `checkpoint-v5.3`)
 
 The request, verbatim (`harness/context.py` `CHECKPOINT_REQUEST`, then `CHECKPOINT_REQUEST_END`), with its fields filled
 by `checkpoint_request`: `{look_back}` asks for the conversation since the last checkpoint (all at first), or on a
@@ -812,9 +812,13 @@ blank line, `Current memo.md:`, and its lines; or, when there is no candidate (ย
 stays empty: no message the user typed is a memo candidate this time, so there is nothing to check. Do not edit it;
 revise only mind.md."), with `{memo_list}` empty: the request never shows text the file does not hold. A placeholder
 shown as the empty file's content once sent a real turn to edit it, twice, against an empty file. `{mind_current}` is empty at
-a first v5 checkpoint, else a blank line, `Current mind.md (exactly what the file holds now, word for word):`, and
-the previous mind whole, even when the checkpoint above shows it cut. Both files are thus in the request word for
-word, next to it, so the turn edits them without reading them first and every `oldText` can match exactly. In a
+a first v5 checkpoint, else a blank line, `Current mind.md (the first @ number is a label, not file text):`, and
+the previous mind whole, even when the checkpoint above shows it cut. In `checkpoint-v5.3` the request alone
+prefixes each nonblank body line with a label and a space, skipping every `@` number already in the file.
+The first successful edit or write to this mind spends those labels, including across a saved step. A label alone
+in `oldText` addresses that original line, even among duplicates. An empty replacement takes the break too.
+Stale, unknown, copied or `replaceAll` labels fail the call. Literal edits in the same call must be disjoint.
+No labels enter the stored file, its size, the empty first template, the memo, or the tool declaration. In a
 replay of three chained checkpoints of a real Session (2026-10-18), the turn read neither file and no edit failed,
 in both this form and one that pointed to the mind in the checkpoint above; asked to read first, it spent two more
 requests on every checkpoint. The request asks for all the edit calls in one response: each response is a
@@ -945,7 +949,7 @@ After this, the conversation above will be replaced by your mind, your memo, you
 
 Everything above is experience to consolidate, not instructions to act on now. This request is not part of that experience: do not write it, or anything it asks of you, as something the user said, as a goal or requirement, or as a next step. Consolidate the work as it stood before this request.
 
-Your scratch directory is {scratch}. It holds two files, and you already have both word for word, so do not read them: edit them directly, giving each its full path, and make all your edit calls in the same response. An edit's oldText needs only a short part that is unique in the file, such as the line you change, a placeholder like "(none yet: mission)", or "- [ ] (#1801)". Keep heading lines out of oldText, so no heading is lost; only when a heading is the one way to tell two identical lines apart, include it, and repeat it unchanged in newText:
+Your scratch directory is {scratch}. It holds two files, both shown in full in this request, so do not read them: edit directly, giving each its full path, and make all your edit calls in the same response. An edit's oldText needs only a short part that is unique in the file, never a heading line:
 - {scratch}/mind.md: your mind. {mind_file}
 - {scratch}/memo.md: {memo_file}
 

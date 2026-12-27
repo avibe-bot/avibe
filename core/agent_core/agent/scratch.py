@@ -19,10 +19,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import secrets
 import stat
 from typing import Any, Mapping, Optional
 
+from core.agent_core.harness.context import MIND_FILE, mind_labels
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolResult
 from core.agent_core.tools.edit import MAX_EDIT_BYTES, _edits_arg, edit_summary, prepare_edit_arguments
@@ -51,6 +53,25 @@ class ScratchRoot:
         self._fd = fd
         self.staging = False
         self.staged: dict[str, str] = {}
+        self._original = ""
+        self._labels: dict[str, int] = {}
+        self._spent = False
+
+    def label_mind(self, prior: str, spent: bool) -> None:
+        """Bind the addresses shown in the request, never a fresh numbering of a resumed file."""
+        self._original = prior + "\n"
+        self._labels = mind_labels(prior)
+        self._spent = spent
+
+    def _copied_label(self, content: str) -> bool:
+        return any(label in self._labels for label in re.findall(r"(?:^|[\r\n])[^\S\r\n]*(@[0-9]+)(?=\s|$)", content))
+
+    @staticmethod
+    def _label_error(path: str) -> str:
+        return (
+            f"Could not edit file: {path}. A line label is unknown, no longer valid, used with replaceAll, "
+            "or copied into newText. Nothing was changed. Use a short unique part of the line's text as oldText."
+        )
 
     @classmethod
     def open(cls, path: str) -> Optional["ScratchRoot"]:
@@ -97,7 +118,11 @@ class ScratchRoot:
             refusal = self._replaceable(name)
             if refusal:
                 return error_result(f"Cannot write {path}: {refusal}.")
+            if name == MIND_FILE and self._labels and self._copied_label(content):
+                return error_result(self._label_error(path))
             self._publish(name, content.encode("utf-8"))
+            if name == MIND_FILE:
+                self._spent = True
         except OSError as exc:
             return error_result(f"Cannot write {path}: {os.strerror(exc.errno) if exc.errno else exc}.")
         return text_result(f"Successfully wrote to {path}")
@@ -115,10 +140,22 @@ class ScratchRoot:
                 return error_result(f"Could not edit file: {path}. It is not a regular file.")
             if len(raw) > MAX_EDIT_BYTES:
                 return error_result(f"File {path} is over the edit limit. Write it again instead.")
+            text = decode_file(raw)
+            addressed = {}
+            if name == MIND_FILE and self._original:
+                for index, edit in enumerate(edits):
+                    if re.fullmatch(r"@[0-9]+", edit.old_text):
+                        if self._spent or edit.replace_all or edit.old_text not in self._labels or text != self._original:
+                            return error_result(self._label_error(path))
+                        addressed[index] = self._labels[edit.old_text]
             new_text, _, _, counts, changed = apply_edits(
-                decode_file(raw), edits, path, max_result_chars=MAX_EDIT_BYTES
+                text, edits, path, max_result_chars=MAX_EDIT_BYTES, whole_lines=addressed
             )
+            if name == MIND_FILE and self._labels and self._copied_label(new_text):
+                return error_result(self._label_error(path))
             self._publish(name, encode_file(new_text), expected=identity)
+            if name == MIND_FILE:
+                self._spent = True
         except EditError as exc:
             return error_result(str(exc))
         except ResultTooLarge:

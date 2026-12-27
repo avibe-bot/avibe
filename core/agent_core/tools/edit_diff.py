@@ -22,7 +22,7 @@ import difflib
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 from core.agent_core.tools.shell import SHELL_ADVICE
 from core.agent_core.tools.text import shown
@@ -483,7 +483,8 @@ def _line_groups(lines: _Lines, normalized: str, matches: list[_Replacement]) ->
 
 
 def apply_edits(
-    text: str, edits: list[Edit], path: str, max_result_chars: Optional[int] = None
+    text: str, edits: list[Edit], path: str, max_result_chars: Optional[int] = None,
+    *, whole_lines: Optional[Mapping[int, int]] = None,
 ) -> tuple[str, str, str, tuple[int, ...], tuple[tuple[int, int], ...]]:
     """Apply every edit to the file's ``text``; return the new text, the LF views before and after, how
     many occurrences each edit replaced, and the new text's rewritten line ranges (``read``'s numbers).
@@ -518,11 +519,19 @@ def apply_edits(
     replacements_made = 0
     counts: list[int] = []
     for index, edit in enumerate(edits):
-        used_normalized, haystack, needle, count = _tier(lines.view, normalized, edit.old_text)
-        if not count:
-            raise _not_found(path, index, total, loose_unavailable=bool(cache) and cache[0] is None)
-        if not edit.replace_all and count > 1:
-            raise _duplicate(path, index, total, count, _locations(lines, haystack, needle, used_normalized))
+        # Trusted scratch addresses, never parsed from tool arguments here. Keep disjointness,
+        # newline conversion and all work/result limits common to addressed and literal edits.
+        line = whole_lines.get(index) if whole_lines else None
+        if line is not None:
+            start = lines.view_starts[line]
+            length = len(lines.contents[line]) + int(not edit.new_text and bool(lines.breaks[line]))
+            count = 1
+        else:
+            used_normalized, haystack, needle, count = _tier(lines.view, normalized, edit.old_text)
+            if not count:
+                raise _not_found(path, index, total, loose_unavailable=bool(cache) and cache[0] is None)
+            if not edit.replace_all and count > 1:
+                raise _duplicate(path, index, total, count, _locations(lines, haystack, needle, used_normalized))
         replacements_made += count
         counts.append(count)
         if replacements_made > MAX_REPLACEMENTS:
@@ -531,6 +540,9 @@ def apply_edits(
         inserted += count * len(edit.new_text)
         if max_result_chars is not None and inserted > max_result_chars:
             raise ResultTooLarge()
+        if line is not None:
+            exact.append(_Replacement(index, start, length, edit.new_text))
+            continue
         (fuzzy if used_normalized else exact).extend(
             _Replacement(index, at, len(needle), edit.new_text) for at in _find_all(haystack, needle, count)
         )

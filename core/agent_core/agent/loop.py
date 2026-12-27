@@ -2976,6 +2976,7 @@ class Agent:
             repair=checkpoint_repair,
             # Each file ends with a newline, as a text file does: an oldText written that way still matches.
             files={MIND_FILE: f"{start}\n", MEMO_FILE: listed},
+            prior_mind=prior,
             refused=refused,
         )
 
@@ -3281,7 +3282,7 @@ class Agent:
                     # The purpose's files, written before the first call; read back whenever a reply is checked
                     # (C-9 section 6). Their writes are fsynced: never on the event loop.
                     seeded = await self._scope.call(
-                        lambda: to_thread_joined(gate.seed, seeds), interruptible=False
+                        lambda: to_thread_joined(gate.seed, seeds, turn.prior_mind, saved), interruptible=False
                     )
                 if turn.freeze:
                     gate.stage_writes()
