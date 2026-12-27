@@ -127,4 +127,20 @@ describe('LetterFiles', () => {
     await screen.findByRole('alert');
     expect(screen.getAllByRole('button', { name: '取回来' })).toHaveLength(2);
   });
+
+  it('leaves a picture he fetched where its row stood, and draws it like any other the next time', () => {
+    const { later } = parseLetterAttachments({ later: [large('coming')] });
+    const files = wire(
+      { name: '小图.png', size: 900, id: id(0), width: 40, height: 30 },
+      { name: '大图0.jpg', size: 4_200_000, id: id(1), width: 40, height: 30 },
+    );
+    const { rerender } = render(<LetterFiles files={files.slice(0, 1)} later={later} letterId="L" />);
+    expect(screen.getByText('JPG · 4.0 MB')).toBeTruthy();
+    rerender(<LetterFiles files={files} later={[]} letterId="L" />);
+    expect(drawn()).toEqual([`/api/media/${id(0)}`]);
+    expect(screen.getByRole('button', { name: '预览' })).toBeTruthy();
+    cleanup();
+    show(files);
+    expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
+  });
 });

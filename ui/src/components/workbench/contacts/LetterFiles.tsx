@@ -22,6 +22,8 @@ const AT_ONCE = { points: 100_000_000, bytes: 20 * 1024 * 1024 };
 
 const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
 
+const whichOf = (file: { name: string; size: number }) => `${file.size}:${file.name}`;
+
 function drawnAtOnce(files: LetterFile[]) {
   let { points, bytes } = AT_ONCE;
   return files.filter((file) => {
@@ -44,7 +46,11 @@ export interface LetterFilesProps {
 }
 
 export function LetterFiles({ files, veiled = false, later = [], until = null, letterId, onChanged }: LetterFilesProps) {
-  const drawn = veiled ? [] : drawnAtOnce(files);
+  // What he fetched while the page is open stays the row it was: nothing jumps up among the pictures under his finger.
+  const [waited, setWaited] = useState<readonly string[]>([]);
+  const fresh = later.map(whichOf).filter((which) => !waited.includes(which));
+  if (fresh.length > 0) setWaited([...waited, ...fresh]);
+  const drawn = veiled ? [] : drawnAtOnce(files.filter((file) => !waited.includes(whichOf(file))));
   const rows = files.filter((file) => !drawn.includes(file));
   if (files.length === 0 && later.length === 0) return null;
   return (
@@ -64,6 +70,12 @@ export function LetterFiles({ files, veiled = false, later = [], until = null, l
       </div>
     </ImageViewerProvider>
   );
+}
+
+/** As the file card says it: kind and size. */
+function metaLine({ name, size }: LargeFile) {
+  const kind = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1].toUpperCase();
+  return [kind, formatBytes(size)].filter(Boolean).join(' · ');
 }
 
 const DAY = 86_400_000;
@@ -111,7 +123,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
           </span>
           <span className="flex min-w-0 flex-1 flex-col">
             <bdi className="truncate text-[13px] font-semibold text-foreground">{sanitizeDisplayText(file.name)}</bdi>
-            <span className="font-mono text-[10px] text-muted">{formatBytes(file.size)}</span>
+            <span data-not-words="" className="font-mono text-[10px] text-muted">{metaLine(file)}</span>
           </span>
           {file.state === 'waits' ? (
             <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={!letterId} onClick={() => void bring(file.n)}>
