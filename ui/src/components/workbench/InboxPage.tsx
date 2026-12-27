@@ -255,6 +255,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     inboxSessions,
     unreadBySession,
     categoryBySession,
+    markedUnread,
     unreadLoaded,
     totalUnread,
     unreadSessions,
@@ -265,6 +266,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     refresh,
     loadMore,
     markRead,
+    markUnread,
     markAllRead,
   } = useWorkbenchInbox();
   const countsKnown = unreadLoaded ?? feedStatus === 'loaded';
@@ -312,6 +314,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const onMarkSingleRead = useCallback((sessionId: string) => {
     void markRead(sessionId);
   }, [markRead]);
+
+  const onMarkSingleUnread = useCallback((sessionId: string) => {
+    void markUnread?.(sessionId);
+  }, [markUnread]);
 
   const onRetry = useCallback(() => {
     void refresh();
@@ -475,6 +481,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
                         key={session.session_id}
                         session={session}
                         unread={unreadOf(session)}
+                        markedUnread={markedUnread?.has(session.session_id) ?? false}
                         quiet={hasBots && !isCategoryLoud(preferences, category)}
                         bot={bot}
                         botLabel={bot ? botName(bot) : ''}
@@ -484,6 +491,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
                         t={t}
                         onOpen={openSession}
                         onMarkRead={onMarkSingleRead}
+                        onMarkUnread={markUnread ? onMarkSingleUnread : undefined}
                       />
                     );
                   })}

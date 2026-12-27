@@ -1511,6 +1511,10 @@
     "routingCanceled": "已取消更新 Agent 路由设置。"
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "{name} 的登录过期了，重新登录后才能用。",
+      "authExpiredMany": "{names} 的登录过期了，重新登录后才能用。"
+    },
     "errors": {
       "source_not_found": "未找到模型供应商。",
       "flow_not_found": "未找到授权流程。",

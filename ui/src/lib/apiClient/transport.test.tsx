@@ -479,6 +479,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'listVaultSecrets',
   'listVibeAgents',
   'markSessionRead',
+  'markSessionUnread',
   'moveSession',
   'mutateConfig',
   'onConfigChanged',
