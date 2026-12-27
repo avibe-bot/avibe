@@ -1,57 +1,45 @@
-name: Linux wheel with source record
+name: Installed synthetic folds
 on:
   push:
     branches: [scratch/memory-ii-wheel]
 permissions:
   contents: read
   actions: read
-env:
-  SOURCE_REVISION: c6f7617cf84d46ab064b6cc0e333f7c2abff4c22
-  SOURCE_TREE: f0afc20c16e8dc304d5b14b3333dadc32546bda3
-  SOURCE_PARENT: c607da4ac9e620ea5fbf349587c8c8a53fdadae0
-  BASE_REVISION: 6df7a4c947f5cf9925f7145762ab8304f0542039
-  PACKAGE_VERSION: 3.2.15rc31
 jobs:
-  wheel:
+  offline:
     if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/memory-ii-wheel'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: avibe-bot/avibe
-          ref: ${{ env.SOURCE_REVISION }}
-          fetch-depth: 0
-          path: product
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
-          node-version: '26.13.1'
-      - name: Bind checkout and job and prepare verified native bundle
+          version: '0.13.7'
+          enable-cache: false
+      - name: Verify previously built candidate
+        working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python .github/published/package_wheel.py inputs
-      - name: Build packaged UI
-        working-directory: product/ui
         run: |
-          npm ci --silent
-          npm run build
-          python -m pip install --quiet build
-        env:
-          CI: 'true'
-      - name: Build wheel and record contents
-        run: python .github/published/package_wheel.py wheel
-      - name: Upload wheel, native archive and provenance
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux-x64-wheel-${{ env.SOURCE_REVISION }}
-          path: ${{ runner.temp }}/package/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+          set -euo pipefail
+          gh api repos/avibe-bot/avibe/actions/artifacts/17964681528/zip > product.zip
+          echo '21a771b1a149cccae8ceb62bc2d8bc77d137c53a26852adff53ace5193b51669  product.zip' | sha256sum -c -
+          unzip -q -j product.zip '*.whl'
+          echo '19fd6a87ccf77b86d56b62b7e0111deb3ac198078e4319591053670af9dcb9f0  avibe_os-3.2.15rc31-py3-none-any.whl' | sha256sum -c -
+      - name: Install outside checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          uv venv --python "$(command -v python3)" candidate
+          uv pip install --python candidate/bin/python --only-binary=:all: ./*.whl httpx==0.29.0
+      - name: Verify installed controller and three full-length synthetic pairs
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          home=$(mktemp -d "$RUNNER_TEMP/home-XXXXXX")
+          export HOME="$home" TMPDIR="$home" XDG_CONFIG_HOME="$home" AVIBE_HOME="$home/.avibe" AVAULT_STORE=file AVAULT_HOME="$home/local" TZ=UTC
+          env -i PATH="$RUNNER_TEMP/candidate/bin:/usr/bin:/bin" HOME="$HOME" TMPDIR="$TMPDIR" XDG_CONFIG_HOME="$HOME" AVIBE_HOME="$AVIBE_HOME" AVAULT_STORE=file AVAULT_HOME="$AVAULT_HOME" TZ=UTC GITHUB_ACTIONS=true "$RUNNER_TEMP/candidate/bin/python" -I -B "$GITHUB_WORKSPACE/scripts/offline_folds/rehearse.py"
