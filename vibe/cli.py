@@ -17154,7 +17154,10 @@ def build_parser(*, account_browser: bool = False):
     project_list_parser.add_argument("--page", type=int, default=1, help="Catalog page (default: 1)")
     project_list_parser.add_argument("--limit", type=int, default=25, help="Rows per catalog page (default: 25)")
     _add_json_noop(project_list_parser)
-    project_show_parser = project_subparsers.add_parser("show", help="Show a Project and recent Sessions")
+    project_show_parser = project_subparsers.add_parser(
+        "show",
+        help="Show a Project and its recent Sessions and Bot topics",
+    )
     project_show_parser.add_argument("name", help="Project name or id")
     _add_json_noop(project_show_parser)
     project_create_parser = project_subparsers.add_parser("create", help="Create or register a Project")
@@ -17742,7 +17745,8 @@ def build_parser(*, account_browser: bool = False):
         help="List active sessions, most-recently-active first",
         description=(
             f"List active (non-archived) Agent sessions, {DEFAULT_PAGE_LIMIT} per page, "
-            "newest activity first."
+            "newest activity first. With --project or --q (without --mine), also includes "
+            "active Bot topics the caller may read."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe session list --help",
@@ -17750,6 +17754,12 @@ def build_parser(*, account_browser: bool = False):
     session_list_parser.add_argument(
         "--type",
         help="Filter by platform: avibe (Web/Workbench), slack, discord, telegram, lark, wechat.",
+    )
+    session_list_parser.add_argument(
+        "--q",
+        dest="q",
+        metavar="TITLE",
+        help="Filter by title (case-insensitive substring). Without --mine, also includes active readable Bot topics.",
     )
     session_list_scope = session_list_parser.add_mutually_exclusive_group()
     session_list_scope.add_argument(
@@ -17760,7 +17770,7 @@ def build_parser(*, account_browser: bool = False):
     session_list_scope.add_argument(
         "--project",
         metavar="NAME",
-        help="List Sessions in the named Avibe Project (name or id).",
+        help="List Sessions and readable Bot topics in the named Avibe Project (name or id).",
     )
     _add_pagination_args(session_list_parser, help_command="vibe session list --help")
     _add_json_noop(session_list_parser)
@@ -18452,9 +18462,10 @@ def build_parser(*, account_browser: bool = False):
         description="Run one read-only SQL query on local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
-            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
+            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text, backend)\n"
             "    Latest Vibey checkpoint (text: mind, memo, now), or first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
+            "    For a Bot's topic, agent_name and backend come from the answering Bot (in sessions and digests)\n"
             "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq) role: user, agent, harness; number: 50431 in product/50431 or top.../50431\n"
             "    A Bot's session_id covers all its topics; topic: top..., or its handle (the main one)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
