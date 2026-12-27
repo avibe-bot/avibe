@@ -56,6 +56,8 @@ import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryReques
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { canBeQuoted, quoteOf } from '../../lib/messageQuotes';
+import { markWords, passages, passagesOf, placed, type QuotedPassage } from '../../lib/passages';
+import type { SelectedWords } from './SelectionQuoteToolbar';
 import { sameQuote } from '../../lib/draftWithQuote';
 import { nativeHapticImpact } from '../../lib/native';
 import { ReactionTaps, withTapped, type Tapped } from '../../lib/reactions';
@@ -626,9 +628,9 @@ export const ChatPage: React.FC = () => {
     [],
   );
 
-  // Chat-selection toolbar actions. "Quote" puts the selected words above the
-  // current composer, to go with the next message; "Ask in a new session" forks this session and seeds the
-  // fork's draft with the same quote, then navigates to it.
+  // Chat-selection toolbar actions. "Quote" puts the selected words into the
+  // composer, at the cursor; "Ask in a new session" forks this session and seeds the
+  // fork's draft with them, then navigates to it.
   const onDraftChangeRef = useRef<(text: string) => void>(() => undefined);
   const setDraftQuote = useCallback((quote: MessageQuote | null) => {
     if (!sessionId) return;
@@ -636,18 +638,24 @@ export const ChatPage: React.FC = () => {
     onDraftChangeRef.current(composerRef.current?.readText() ?? '');
   }, [sessionId]);
   const dropDraftQuote = useCallback(() => setDraftQuote(null), [setDraftQuote]);
-  const quoteMessage = useCallback((message: WorkbenchMessage, words?: string) => {
-    setDraftQuote(quoteOf(message, words));
+  const quoteMessage = useCallback((message: WorkbenchMessage) => {
+    setDraftQuote(quoteOf(message));
     composerRef.current?.focusInput();
   }, [setDraftQuote]);
   const quoteSelectionToComposer = useCallback(
-    (text: string, message?: WorkbenchMessage) => {
-      if (canBeQuoted(message)) quoteMessage(message, text);
-      // Words across several messages, or no one's in this chat, are only words. The trailing space separates
-      // what the user types next.
-      else composerRef.current?.appendText(quoteText(text) + ' ');
+    (words: SelectedWords, message?: WorkbenchMessage) => {
+      const { text, marked } = markWords(words.text, i18n?.language ?? '');
+      const around = composerRef.current?.insertText(marked);
+      composerRef.current?.focusInput();
+      // Words across several messages, or no one's in this chat, are only words.
+      if (!sessionId || !around || !canBeQuoted(message)) return;
+      // Marks inside the words have changed their form: then the message writes them otherwise than the box.
+      const source = words.source ?? (text === words.text ? undefined : words.text);
+      passages.add(sessionId, {
+        ...words, ...(source ? { source } : {}), ...(message.revision ? { revision: message.revision } : {}), message_id: message.id, text,
+      }, around);
     },
-    [quoteMessage],
+    [i18n?.language, sessionId],
   );
   const aboveComposer = useMemo(() => (sessionId ? <DraftQuote sessionId={sessionId} onDrop={dropDraftQuote} /> : null), [sessionId, dropDraftQuote]);
   const topicListEnabled = useTopicListEnabled();
@@ -2332,7 +2340,9 @@ export const ChatPage: React.FC = () => {
         pass.streamed.delete(clientId);
         // With another quote it is another message by now, and all of it stays.
         const asSent = choice === sessionDraftQuotes.choice(sessionId);
-        if (asSent && composerRef.current.withdrawUnsent(send) && send.quote) setDraftQuote(null);
+        if (!asSent || !composerRef.current.withdrawUnsent(send)) continue;
+        passages.sent(sessionId, send.passages ?? []);
+        if (send.quote) setDraftQuote(null);
       }
       if (!pass.retry || pass.running) return;
     }
@@ -2431,6 +2441,7 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
+          for (const passage of stored.passages ?? []) passages.add(sessionId, passage);
           if (stored.quote && !sessionDraftQuotes.get(sessionId)) setDraftQuote(stored.quote);
           const itsQuote = sameQuote(sessionDraftQuotes.target(sessionId), stored.quote ? quoteToSend(stored.quote) : null);
           current.sends.set(stored.clientId, { send: stored, choice: itsQuote ? sessionDraftQuotes.choice(sessionId) : null });
@@ -3306,9 +3317,10 @@ export const ChatPage: React.FC = () => {
       attachments?: ComposerAttachment[],
       metadata?: Record<string, unknown>,
       references?: MentionReference[],
-      { fromComposer = false, onAccepted, keepDraft = false, clientId: fixedClientId, quote = null }: {
+      { fromComposer = false, onAccepted, keepDraft = false, clientId: fixedClientId, quote = null, inside = [] }: {
         fromComposer?: boolean;
         quote?: MessageQuote | null;
+        inside?: QuotedPassage[];
         onAccepted?: () => void;
         keepDraft?: boolean;
         clientId?: string;
@@ -3417,6 +3429,7 @@ export const ChatPage: React.FC = () => {
           clientId,
           text,
           ...(quote ? { quote } : {}),
+          ...(inside.length ? { passages: [...inside] } : {}),
           attachments: ready.map((a) => ({
             token: a.token,
             name: a.name,
@@ -3464,6 +3477,7 @@ export const ChatPage: React.FC = () => {
         parent_native_message_id: null,
         text,
         ...(quote ? { quote } : {}),
+        ...(inside.length ? { passages: placed(text, inside) } : {}),
         content: content ?? {},
         metadata: sentMetadata,
         created_at: sentAt,
@@ -3496,6 +3510,7 @@ export const ChatPage: React.FC = () => {
           text,
           ...(content ? { content } : {}),
           ...(quote ? { quote: quoteToSend(quote) } : {}),
+          ...(inside.length ? { passages: inside } : {}),
           metadata: sentMetadata,
           // Not the composer's submit: what the person is typing there stays saved.
           ...(keepDraft ? { keep_draft: true } : {}),
@@ -4062,13 +4077,14 @@ export const ChatPage: React.FC = () => {
     async (item: WorkbenchMessage) => {
       const sid = sessionId;
       if (!sid || resendingRef.current.has(item.id)) return;
-      const { text, attachments, references, quote } = resendParts(item);
+      const { text, attachments, references, quote, passages: inside } = resendParts(item);
       setResending(item.id, true);
       let accepted = false;
       try {
         await sendMessage(text, attachments, undefined, references, {
           keepDraft: true,
           quote,
+          inside,
           clientId: RESEND_ID_PREFIX + item.id,
           onAccepted: () => { accepted = true; },
         });
@@ -4108,6 +4124,7 @@ export const ChatPage: React.FC = () => {
         }
         setQueue((prev) => prev.filter((m) => m.id !== item.id));
         if (item.quote?.state === 'ok' && !sessionDraftQuotes.get(sid)) setDraftQuote(item.quote);
+        for (const passage of passagesOf(item)) passages.add(sid, passage);
         if (item.text) composerRef.current?.appendText(item.text);
       } catch {
         if (sessionIdRef.current === sid) void refreshQueue();
@@ -5003,7 +5020,12 @@ export const ChatPage: React.FC = () => {
     ) => {
       const reader = sessionDraftQuotes.reader();
       const quote = sessionId ? sessionDraftQuotes.get(sessionId) : null;
-      const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
+      const inside = sessionId ? passages.in(sessionId, text) : [];
+      const known = sessionId ? passages.known(sessionId) : [];
+      const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote, inside }).then((outcome) => {
+        if (sessionId && outcome !== false) passages.sent(sessionId, known);
+        return outcome;
+      });
       if (!quote || !sessionId) return sent;
       // It leaves with the message, and the draft has it no more.
       const keep = (next: MessageQuote | null) => {

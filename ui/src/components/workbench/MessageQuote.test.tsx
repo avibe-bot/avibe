@@ -14,6 +14,7 @@ import { atHand } from '../../lib/atHand';
 import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
 import { AT_HAND } from '../../lib/reactionEmojis';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
+import { placed } from '../../lib/passages';
 import { mergeById } from '../../lib/transcriptOrder';
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
@@ -266,6 +267,40 @@ describe('words of his in an answer', () => {
     expect(lit).toEqual(['Words of one']);
     Reflect.deleteProperty(Range.prototype, 'getClientRects');
     vi.useRealTimers();
+  });
+});
+
+describe('words he quoted within his own text', () => {
+  const quoting = (text: string, found: [string, string][]) => ({
+    ...his('mine', 3), text, passages: placed(text, found.map(([message_id, words]) => ({ message_id, text: words }))),
+  });
+  const drawn = () => Array.from(document.querySelectorAll<HTMLElement>('[data-passage]'));
+
+  it('lead each to their message, with his text around them unchanged', () => {
+    const goTo = vi.fn();
+    const quote = vi.fn();
+    const text = 'Is 「two」 like **this** 「Words of one」, or 「typed」?';
+    open([his('one', 1), its('two', 2), quoting(text, [['one', 'Words of one'], ['two', 'two']])], { onGoToMessage: goTo, onQuoteMessage: quote, onReact: vi.fn() });
+    expect(document.querySelector('[data-own-bubble] .vr-markdown')?.textContent).not.toBeNull();
+    expect(drawn().map((each) => each.textContent)).toEqual(['「two」', '「Words of one」']);
+    expect(drawn()[0].closest('.vr-markdown')!.textContent).toBe(text.replace(/\*/g, ''));
+    fireEvent.click(drawn()[1]);
+    fireEvent.keyDown(drawn()[0], { key: 'Enter' });
+    expect(goTo.mock.calls).toEqual([['one'], ['two']]);
+    expect(document.querySelector('[data-message-bar]')).toBeNull(); // The bubble keeps still.
+  });
+
+  it('are found over several lines, among marks he wrote himself and names', () => {
+    const text = '「my own」\n\n“a | b\nc 『d』”\n「Ask @<bot:main>」';
+    open([his('one', 1), quoting(text, [['one', 'a | b\nc 『d』'], ['one', 'Ask @<bot:main>']])], { onGoToMessage: vi.fn() });
+    expect(drawn().map((each) => each.textContent).join('')).toMatch(/^“a \| b\n?c 『d』”「Ask/);
+    expect(drawn().filter((each) => each.tabIndex === 0)).toHaveLength(2);
+  });
+
+  it('stay plain text where the marks cannot be told for certain', () => {
+    open([his('one', 1), quoting('「one」 <!-- 「 -->', [['one', 'one']])], { onGoToMessage: vi.fn() });
+    expect(drawn()).toEqual([]);
+    expect(document.querySelector('[data-message-id="mine"]')?.textContent).toContain('「one」');
   });
 });
 

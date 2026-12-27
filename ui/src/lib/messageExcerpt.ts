@@ -30,17 +30,3 @@ export const markdownToPlainText = (text: string): string => {
     .trim();
   return plain.replace(/@@CODE(\d+)@@/g, (_match, index: string) => code[Number(index)] ?? '');
 };
-
-/** The most characters an excerpt keeps: more than two lines of the widest surface that shows one,
- *  so the surface's own line clamp, not this cut, decides where it ends. */
-export const EXCERPT_MAX_CHARS = 160;
-
-/** A Bot's latest message where a list or card shows it beside the Bot (the strip's hover card,
- *  the switch sheet): plain text on one line, cut to `EXCERPT_MAX_CHARS` with an ellipsis. The
- *  surface clamps it to its lines. */
-export const messageExcerpt = (text: string | null | undefined): string => {
-  const plain = markdownToPlainText(text ?? '').replace(/\s+/g, ' ').trim();
-  const chars = Array.from(plain);
-  if (chars.length <= EXCERPT_MAX_CHARS) return plain;
-  return `${chars.slice(0, EXCERPT_MAX_CHARS - 1).join('').trimEnd()}…`;
-};

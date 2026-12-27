@@ -15682,9 +15682,9 @@ async def sessions_messages_create(session_id: str):
     text = payload.get("text")
     content = payload.get("content")
     if isinstance(content, dict):
-        content.pop(message_quotes.KEY, None)
-        content.pop('quote', None)
-    quote = payload.get('quote') if not retry_for else None
+        for private in (message_quotes.KEY, message_quotes.PASSAGES, 'quote', 'passages'):
+            content.pop(private, None)
+    quote, passages = (payload.get('quote'), payload.get('passages')) if not retry_for else (None, None)
     if text is None and not content:
         return jsonify({"error": "text or content is required"}), 400
     # A quick-reply click tags the row with the agent message it answers.
@@ -15872,9 +15872,12 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
+        authorization, certain = getattr(g, "authorization_context", None), []
+        if passages and isinstance(text, str):  # Many long messages may have to be read for it.
+            with engine.connect() as conn:
+                certain = message_quotes.passages(conn, session_id, text, passages, authorization)
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            authorization = getattr(g, "authorization_context", None)
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
@@ -15924,7 +15927,7 @@ async def sessions_messages_create(session_id: str):
             def composer_key(actor):
                 return message_deliveries.composer_delivery_key(
                     session_id, actor, client_id,
-                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote,
+                    text=dispatch_text, content=content if isinstance(content, dict) else None, quote=quote, passages=passages,
                     answer_to=answer.request_id if answer else None,
                     message_kind=message_kind, voice=is_voice_input(payload.get("metadata")),
                 )
@@ -15972,6 +15975,8 @@ async def sessions_messages_create(session_id: str):
             stored = content if isinstance(content, dict) else None
             if quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
+            if certain:
+                stored = {**(stored or {}), message_quotes.PASSAGES: certain}
             envelope = InputEnvelope(
                 session_id=where.person,
                 room_id=where.topic,
@@ -16803,7 +16808,7 @@ def _session_draft_payload(draft: dict | None) -> dict:
     return {
         "text": (draft or {}).get("text") or "",
         "updated_at": (draft or {}).get("updated_at"),
-        **({'quote': draft['quote']} if draft and 'quote' in draft else {}),
+        **{key: draft[key] for key in ('quote', 'passages') if draft and key in draft},
     }
 
 
@@ -16872,7 +16877,8 @@ def sessions_draft_set(session_id: str):
                 conn,
                 session_id,
                 text if isinstance(text, str) else None,
-                quote=payload.get('quote', ...), previous=current_updated_at,
+                quote=payload.get('quote', None if 'passages' in payload else ...), previous=current_updated_at,
+                passages=payload.get('passages'),
             )
             saved = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     except LookupError as err:
@@ -17073,7 +17079,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     return False
 
 
-def _workbench_event_payload_for_context(context, event_type: str, payload: str) -> str | None:
+def _workbench_event_payload_for_context(context, event_type: str, payload: str, *, list_conn=None) -> str | None:
     """Project-filter aggregate payloads whose values depend on the recipient.
 
     Returns ``None`` when the event cannot be projected safely for this
@@ -17175,18 +17181,30 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
-        if not isinstance(data, dict):
-            return payload
-        if 'revision' in data:
+        if not isinstance(data, dict) or not isinstance(data.get('session_id'), str) or not data['session_id'].strip():
+            logger.warning('Dropping Inbox event without a Session')
+            return None
+        if 'revision' in data or 'preview_message_id' in data:
+            # Broker cards contain no sender identity. Rehydrate the visible
+            # winner for this recipient, independently of the preview revision.
             from storage import revision_display, messages_service
-            with _projects_engine().connect() as conn:
-                data = messages_service.get_inbox_session(conn, data['session_id'])
-                if not data:
-                    return None
-                if not manages(context):
-                    for key in (*revision_display.FIELDS, 'message_id'):
-                        data.pop(key, None)
+            try:
+                with (nullcontext(list_conn) if list_conn is not None else _projects_engine().connect()) as conn:
+                    data = messages_service.get_inbox_session(
+                        conn, data['session_id'], authorization_context=context, include_sentence=list_conn is not None,
+                    )
+            except Exception:
+                logger.warning('Dropping unprojectable Inbox card', exc_info=True)
+                return None
+            if not data:
+                return None
+            if not manages(context):
+                for key in (*revision_display.FIELDS, 'message_id'):
+                    data.pop(key, None)
             envelope['data'] = data
+            return json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
+        # Compatibility with preview-only frames.
+        data.pop('sentence', None)
         data.pop("summary", None)
         preview = data.get("preview_text")
         if "preview_text" in data:
@@ -17342,23 +17360,34 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    projected = _workbench_event_payload_for_context(context, event_type, payload)
-    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
-            or not topic_list_setting.events_enabled(_projects_engine())):
-        return projected
-    data = _workbench_event_data(projected)
-    if not data:
-        return projected
+    live_rows = (context is not None and event_type in {'session.activity', 'inbox.session.updated'}
+                 and topic_list_setting.events_enabled(_projects_engine()))
+    if not live_rows:
+        return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = None
+    card = None
     try:
         with _projects_engine().connect() as conn:
+            projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
+            data = _workbench_event_data(projected) if projected else None
+            if not data:
+                return projected
+            card = data if event_type == 'inbox.session.updated' and 'sentence' in data else None
             fields = topic_list.activity_fields(
-                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
-                archived=data.get("event") == "archived",
+                conn, context, data.get('session_id'), card=card,
+                answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
+                archived=data.get('event') == 'archived',
             )
     except Exception:
-        logger.debug("Topic projection unavailable", exc_info=True)
-        return projected
-    if not fields:
+        logger.warning('List projection unavailable', exc_info=True)
+        # Placement is optional; a failed list read must not swallow a
+        # lifecycle event or the independently projected Inbox card.
+        if not projected:
+            return _workbench_event_payload_for_context(context, event_type, payload) if event_type == 'session.activity' else None
+        fields = {}
+    if card is not None:
+        data.pop('sentence')
+    elif not fields:
         return projected
     return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
@@ -18929,7 +18958,7 @@ async def _show_event_response_from_payload(
         return error_response
     if restored := event_payload.pop("restored", None):
         _publish_restored(restored)
-    _publish_show_session_event(event_payload)
+    await asyncio.to_thread(_publish_show_session_event, event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
         # started or queued the turn. Settle the pending transcript row before
@@ -19022,6 +19051,8 @@ def _publish_show_session_event(event_payload: dict[str, Any]) -> None:
         and message.get("type") in messages_service.TRANSCRIPT_TYPES
     ):
         broker.publish("message.new", message)
+        if message.get('type') == messages_service.ANNOTATION_TYPE and event_payload.get('session_id'):
+            _publish_inbox_session_update(event_payload['session_id'])
     broker.publish(
         "session.activity",
         {

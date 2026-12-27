@@ -280,8 +280,9 @@ async def test_projection_query_budget_and_preview_index(display):
         event.remove(conn, 'before_cursor_execute', capture)
         sql, args = next((sql, args) for sql, args in trace if 'previous_preview' in sql)
         steps = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]
-        # Admission stamp, page winner id, then bounded withdrawal fallback.
-        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) == 3, steps
+        # Admission stamp, preview id and independent bounded withdrawal
+        # windows for full preview and visible words (different detail filters).
+        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) == 4, steps
         assert not any('SCAN messages' in s for s in steps)
 
 
