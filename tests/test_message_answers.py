@@ -444,6 +444,49 @@ def test_answer_freshness_queries_are_bounded_by_live_work(answer_route, monkeyp
 
 
 @in_every_room
+@pytest.mark.parametrize("surface, raw, expected", [
+    ("web", "left\ud83dright 😀", "left�right 😀"),
+    ("app", "说到这里\ude00", "说到这里�"),
+    ("answer", "继续\ud83d", "继续�"),
+    ("web", "e\u0301 👩🏽‍💻", "e\u0301 👩🏽‍💻"),
+])
+def test_persons_words_survive_before_the_replay_key(answer_route, surface, raw, expected):
+    """MESSAGE-DELIVERY-340: retrying with the delivered spelling cannot start a second Turn."""
+    from vibe.ui_server import app
+
+    r = answer_route
+    client = app.test_client()
+    url = f"/api/sessions/{r['session']}"
+    headers = {**csrf_headers(client), "Content-Type": "application/json"}
+    if surface == "web":
+        draft = client.put(url + "/draft", content=json.dumps({"text": raw}), headers=headers)
+        assert draft.get_json()["draft"]["text"] == expected
+
+    def post(words):
+        if surface == "answer":
+            body = {"text": words, "in_reply_to": r["question"]["id"], "operation_id": "one",
+                    "revision": revision(["继续 ✅", "Stop"])}
+        elif surface == "app":
+            body = {"text": words, "metadata": {"input": "voice", "client_message_id": "take"}}
+        else:
+            body = {"content": {"text": words}, "metadata": {"client_message_id": "one"}}
+        # Send JSON escapes on the wire: HTTPX's json= would reject lone halves on the client.
+        return client.post(url + "/messages", content=json.dumps(body), headers=headers)
+
+    first = post(raw)
+    assert first.status_code in (201, 202)
+    assert r["dispatches"][0]["text"].encode() == expected.encode()
+    assert r["dispatches"][0]["display_text"] == expected
+    for words in (raw, expected):
+        replay = post(words).get_json()
+        if surface == "answer":
+            assert replay["answer"]["outcome"] == "duplicate"
+        else:
+            assert replay["duplicate"] and replay["text"] == expected
+    assert len(r["dispatches"]) == len(r["starts"]) == 1
+
+
+@in_every_room
 def test_text_answer_is_ordinary_input_and_preserves_composer_draft(answer_route):
     from storage import message_deliveries as deliveries
 

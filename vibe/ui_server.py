@@ -15649,6 +15649,7 @@ async def sessions_messages_create(session_id: str):
     from vibe import internal_client
 
     from core import message_answers
+    from storage.message_deliveries import human_text
 
     payload = request.json or {}
     retry_for = payload.get("retry_for")
@@ -15674,6 +15675,10 @@ async def sessions_messages_create(session_id: str):
     held = incoming_metadata.pop('held_revision', None)
     held_above = incoming_metadata.pop('held_revisions', None)
     payload['metadata'] = incoming_metadata
+    # Both the answer fingerprint and the composer key precede the delivery snapshot.
+    for part in (payload, payload.get("content")):
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            part["text"] = human_text(part["text"])
     try:
         answer = message_answers.parse(payload)
     except (ValueError, TypeError, AttributeError):
