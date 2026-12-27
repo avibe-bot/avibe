@@ -459,9 +459,11 @@ export function startPendingTopicCreate({
 }: StartOptions): PendingTopicEntry {
   const id = `${PENDING_TOPIC_PREFIX}${++seq}`;
   const legacyUncertain = readLegacyNewTopicUncertain(partner, projectId);
-  const migratedDraft = initialDraft && initialDraft.length > 0
-    ? initialDraft
-    : readLegacyNewTopicDraft(partner, projectId);
+  const savedDraft = readLegacyNewTopicDraft(partner, projectId);
+  const migratedDraft =
+    savedDraft && initialDraft && initialDraft.length > 0
+      ? `${savedDraft}${savedDraft.endsWith('\n') ? '\n' : '\n\n'}${initialDraft}`
+      : (initialDraft && initialDraft.length > 0 ? initialDraft : savedDraft);
   const seededDraft = migratedDraft && migratedDraft.length > 0 ? migratedDraft : null;
   const entry: PendingTopicEntry = {
     id,

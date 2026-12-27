@@ -5375,6 +5375,21 @@ export const ChatPage: React.FC = () => {
             api.cacheSessionDraft(created.id, recovered);
             void api.setSessionDraft(created.id, recovered).catch(() => undefined);
           }
+          const readyDrafts: SessionDraftAttachment[] = (uploadedAttachments ?? [])
+            .filter((item) => item.token && item.url)
+            .map((item) => ({
+              token: item.token,
+              name: item.name,
+              mime: item.mime,
+              size: item.size,
+              kind: item.kind,
+              url: item.url,
+              ...(typeof item.width === 'number' ? { width: item.width } : {}),
+              ...(typeof item.height === 'number' ? { height: item.height } : {}),
+            }));
+          if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(created.id).length === 0) {
+            sessionDraftAttachmentsCache.write(created.id, readyDrafts);
+          }
           return false;
         }
         const sendOutcome = new Promise<boolean>((resolve) => {

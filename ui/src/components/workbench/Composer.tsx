@@ -2709,7 +2709,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </div>
   );
 
-  const onDraftChangeRef = useLatestRef(onDraftChange);
   const attachmentsLengthRef = useLatestRef(attachments.length);
   const uploadFilesRef = useLatestRef(uploadFiles);
   const submitRef = useLatestRef(submit);
