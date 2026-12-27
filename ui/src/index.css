@@ -2569,3 +2569,16 @@ html[data-dragging] * {
     }
   }
 }
+@utility swipe-action-face-quiet {
+  background-color: color-mix(in oklab, var(--color-field-hover) calc(var(--swipe-armed) * 100%), var(--color-wash));
+  color: color-mix(in oklab, var(--color-foreground) calc(var(--swipe-armed) * 100%), var(--color-muted));
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-move),
+    color var(--motion-duration-fast) var(--motion-ease-move);
+  & svg {
+    transition: scale var(--motion-spring-snappy-duration) var(--motion-spring-snappy);
+    @media (prefers-reduced-motion: no-preference) {
+      scale: calc(1 + var(--swipe-armed) * (var(--motion-scale-arm) - 1));
+    }
+  }
+}

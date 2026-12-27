@@ -250,6 +250,8 @@ export type WorkbenchEventHandlers = {
     unread_by_session?: Record<string, number>;
     /** Server-classified category for every unread Session (including partner topics). */
     category_by_session?: Record<string, InboxCategory>;
+    /** Sessions explicitly marked unread by the reader. */
+    marked_unread?: string[];
     /** With the topic list on: the place of every unread chat of that list. */
     unread_projects?: Record<string, string | null>;
   }) => void;
@@ -596,6 +598,8 @@ export type InboxFeedResult = {
   unread_by_session: Record<string, number>;
   /** Server-classified category for every unread Session (including partner topics). */
   category_by_session?: Record<string, InboxCategory>;
+  /** Sessions explicitly marked unread by the reader. */
+  marked_unread?: string[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */
