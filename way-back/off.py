@@ -98,6 +98,7 @@ def plain(text):
     def named(found):
         return names.setdefault(found[0], f"<id{len(names)}>")
     text = re.sub(r'("client_message_id\\?": ?\\?")[0-9a-f]{16}', r"\1RANDOM", text)
+    text = re.sub(r'(_at\\?": ?)\d{10}(?:\.\d+)?', r"\1CLOCK", text)
     text = text.replace(str(WORK), "WORK").replace(str(NEW), "VENV")
     text = re.sub(r"\b(?:ses|trn_|msg_|toolu_|proj_|agt_|dlv_|med_|top)[a-z0-9_-]{10,}\b|\bsha256:[0-9a-f]{64}\b|\b[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b", named, text)
     text = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z| ?UTC[+-]\d\d:\d\d|[+-]\d\d:\d\d)?", "TIME", text)
@@ -152,6 +153,9 @@ def main():
     send(chat, "Write to the other one. ACT-write")
     turn_over(chat)
     turn_over(other["id"])
+    # The other one did not write back: its receipt comes to this chat by itself, and the fork is to take it along each time.
+    until(lambda: rows("SELECT 1 FROM messages WHERE session_id=? AND author='harness' AND content_text LIKE '%Answer to letter%'", chat), 90, "the receipt is there")
+    turn_over(chat)
     fork = api(f"sessions/{chat}/fork", {})
     fork = fork.get("session", fork)["id"]
     send(fork, "In the fork. ACT-fork")
