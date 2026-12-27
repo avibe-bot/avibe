@@ -1,4 +1,4 @@
-name: Mark Unread Real-Service Smoke (#6687 + #6689)
+name: Mark Unread Real-Service Smoke
 
 on:
   push:

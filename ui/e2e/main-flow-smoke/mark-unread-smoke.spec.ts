@@ -20,17 +20,30 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type CDPSession, type Page } from '@playwright/test';
-import en from '../../src/i18n/en.json';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
   installBrowserLoopbackGuard,
   type HarnessInfo,
 } from './harnessClient';
+
+const en = JSON.parse(
+  readFileSync(path.resolve(process.cwd(), 'src/i18n/en.json'), 'utf8'),
+) as {
+  workbench: {
+    inbox: {
+      filterAll: string;
+      filterUnread: string;
+      markUnread: string;
+      markRead: string;
+    };
+  };
+};
 
 const REPO_ROOT = path.resolve(process.cwd(), '..');
 const HARNESS_SCRIPT = path.join(REPO_ROOT, 'tests', 'e2e', 'drivers', 'mark_unread_smoke_harness.py');
