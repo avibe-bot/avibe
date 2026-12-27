@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { ReactNode } from 'react';
 import i18n from 'i18next';
 
-import { INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
+import { ApiError, INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
 import type { InboxSession } from './ApiContext';
 import { ToastContext } from './ToastContext';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
@@ -276,6 +276,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // is defined above the settle it then has to re-run. Same runner-ref shape as the
   // reads below.
   const settleWholeUnreadRef = useRef<() => void>(() => {});
+  const discardRevokedInboxRef = useRef<() => void>(() => {});
   // "No whole-account map currently describes this account." The unread map is the
   // one thing here with no demand gate at all — every route badges it — so this is
   // the debt that keeps it live independently of which read was supposed to pay it:
@@ -621,6 +622,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // A cached read went out less than its lifetime before it is handed over.
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
       const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE });
+      if (!result || !Array.isArray(result.sessions)) {
+        throw new Error('Invalid Inbox response');
+      }
       reconcileNativeNotifications(result.unread_by_session, asOf);
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       if (!feedCurrent) {
@@ -638,7 +642,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     } catch (err) {
       if (!retryAfterInvalidation()) {
         console.error('[inbox] refresh failed', err);
-        feedReadFailed();
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          discardRevokedInboxRef.current();
+        } else {
+          feedReadFailed();
+        }
       }
     } finally {
       if (refreshLoadingGenerationRef.current === loadingGeneration) setLoading(false);
@@ -676,6 +684,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     try {
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
       const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE, before: cursor });
+      if (!result || !Array.isArray(result.sessions)) {
+        throw new Error('Invalid Inbox page response');
+      }
       reconcileNativeNotifications(result.unread_by_session, asOf);
       if (!readOwnershipRef.current.isCurrent(read, 'inbox-feed')) {
         readAgain = readOwnershipRef.current.isLatestRead(read);
@@ -697,7 +708,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       readAgain =
         !readOwnershipRef.current.isCurrent(read, 'inbox-feed') &&
         readOwnershipRef.current.isLatestRead(read);
-      if (!readAgain) console.error('[inbox] load more failed', err);
+      if (!readAgain) {
+        console.error('[inbox] load more failed', err);
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          discardRevokedInboxRef.current();
+        }
+      }
     } finally {
       cursorReadsInFlightRef.current -= 1;
       // A click while this page was out started a pursuit of its own: carry that on.
@@ -951,8 +967,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         platform: 'avibe',
         limit,
         cache: false,
-        handleError: false,
+        quiet: true,
       });
+      if (!result || !Array.isArray(result.sessions)) {
+        throw new Error('Invalid Inbox reconcile response');
+      }
       reconcileNativeNotifications(result.unread_by_session, asOf);
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       const supersededByCursorRead =
@@ -1008,7 +1027,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     } catch (err) {
       if (!retryAfterInvalidation()) {
         console.error('[inbox] reconcile failed', err);
-        feedReadFailed();
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          discardRevokedInboxRef.current();
+        } else {
+          feedReadFailed();
+        }
       }
     } finally {
       wholeUnreadReadsInFlightRef.current.delete(read);
@@ -1052,18 +1075,32 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
             platform: 'avibe',
             limit: 1,
             cache: false,
-            handleError: false,
+            quiet: true,
             backgroundPush,
           });
+          if (
+            !result
+            || typeof result.unread_by_session !== 'object'
+            || result.unread_by_session === null
+            || Array.isArray(result.unread_by_session)
+          ) {
+            throw new Error('Invalid Inbox unread response');
+          }
           reconcileNativeNotifications(result.unread_by_session, asOf);
           if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-            applyWholeUnreadRead(read, result.unread_by_session ?? {});
+            applyWholeUnreadRead(read, result.unread_by_session);
           } else if (staleReadNeedsReread(read)) {
             unreadReadPendingRef.current = true;
           }
         } catch (err) {
-          if (staleReadNeedsReread(read)) unreadReadPendingRef.current = true;
-          else console.error('[inbox] refreshUnread failed', err);
+          if (staleReadNeedsReread(read)) {
+            unreadReadPendingRef.current = true;
+          } else {
+            console.error('[inbox] refreshUnread failed', err);
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              discardRevokedInboxRef.current();
+            }
+          }
         } finally {
           wholeUnreadReadsInFlightRef.current.delete(read);
         }
@@ -1112,6 +1149,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     applyNextCursor(null);
   }, [applyNextCursor]);
 
+  const discardRevokedInbox = useCallback(() => {
+    heldAllRef.current = null;
+    dismissHoldToast();
+    serverUnreadRef.current = {};
+    syncProjectedUnread();
+    setUnreadLoaded(false);
+    discardAuthorizedFeed();
+    setFeedStatus('failed');
+  }, [discardAuthorizedFeed, dismissHoldToast, syncProjectedUnread]);
+
   // Targeted reconcile for one session (contract A6 foreground restore): fetch
   // that exact session by id and upsert its card, so a restored session
   // reappears even when its activity sorts past the windowed reconcile()'s
@@ -1159,8 +1206,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
               onlySession: sessionId,
               limit: 1,
               cache: false,
-              handleError: false,
+              quiet: true,
             });
+            if (!result || !Array.isArray(result.sessions)) {
+              throw new Error('Invalid Inbox session response');
+            }
             reconcileNativeNotifications(result.unread_by_session, asOf);
             const supersededByPendingIntent = targetedReadPendingRef.current.has(sessionId);
             const row = result.sessions.find((s) => s.session_id === sessionId);
@@ -1189,6 +1239,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           } catch (err) {
             landed = false;
             console.error('[inbox] reconcileSession failed', err);
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              discardRevokedInboxRef.current();
+              return false;
+            }
           }
           if (!targetedReadPendingRef.current.has(sessionId)) return landed;
         }
@@ -1198,6 +1252,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     },
     [api, applySessionUnread, isFeedActive, oweWholeUnread],
   );
+  useLayoutEffect(() => {
+    discardRevokedInboxRef.current = discardRevokedInbox;
+  }, [discardRevokedInbox]);
   settleWholeUnreadRef.current = settleWholeUnread;
   unreadReadRunnerRef.current = () => void refreshUnread();
   refreshRunnerRef.current = () => void refresh();
