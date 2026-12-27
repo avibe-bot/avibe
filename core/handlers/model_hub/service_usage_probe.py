@@ -1251,8 +1251,10 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
-    async def route_eligible_for_held_trial(self, backend: str, model_id: str, *, quota_cut: dict | None = None) -> bool:
-        """An overdue quota wait may reach ordinary terminal failure, never a blocked hop."""
+    async def route_eligible_for_held_trial(
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+    ) -> bool | Callable[[dict | None], bool]:
+        """True for an open route; on a terminal route only due quota cuts share its FIFO."""
         try:
             route = await self._managed_recovery_route(backend, model_id)
             if not route or not route.inspected_hops:
@@ -1264,12 +1266,18 @@ class _ModelHubUsageAndProbeMixin:
                 for hop in route.inspected_hops
             ):
                 return False
-            if not any(hop.source_id == quota_cut.get("source_id") for hop in route.inspected_hops):
-                return False
-            if quota_cut.get("reset_at") and parse_model_hub_timestamp(quota_cut["reset_at"]) > self.now():
+            ids = {hop.source_id for hop in route.inspected_hops}
+            now = self.now()
+
+            def due(cut):
+                return bool(cut and cut.get("source_id") in ids and (
+                    not cut.get("reset_at") or parse_model_hub_timestamp(cut["reset_at"]) <= now
+                ))
+
+            if not due(quota_cut):
                 return False
             await asyncio.to_thread(self._ensure_config_writable)
-            return (await self.adapter.status()).health is EngineHealth.OK
+            return due if (await self.adapter.status()).health is EngineHealth.OK else False
         except Exception:
             return False
 
@@ -1667,7 +1675,8 @@ class _ModelHubUsageAndProbeMixin:
             else "needs_action"
         )
         saved = source.state_for(target_model_id) if target_model_id is not None else source.state
-        if saved.status == status and saved.detail_key == detail_key:
+        unchanged = saved.status == status and saved.detail_key == detail_key
+        if unchanged and (renewal is None or "blocked_at" in source.subscription_times):
             return False
         state = ModelHubSourceStateConfig(status=status, detail_key=detail_key)
         if renewal is not None:
@@ -1680,6 +1689,8 @@ class _ModelHubUsageAndProbeMixin:
             else replace(source, state=state),
         )
         persisted = await self._save_runtime_config(config, updated)
+        if unchanged:
+            return False  # Backfill an older mark without a second transition or event.
         if persisted and target_model_id is not None:
             self.recovery.succeeded(source, target_model_id)
         if persisted and (target_model_id is None or not any(

@@ -3790,7 +3790,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         blocked = source.state.detail_key == "models.source.needs_action.oauth_expired"
         if isinstance(report, SignInRequired):
             if blocked and "blocked_at" in times:
-                return bool(report.inference_at and report.inference_at > datetime.fromisoformat(times["blocked_at"]))
+                return bool(
+                    report.inference_at and report.occurred_at
+                    and report.inference_at > max(datetime.fromisoformat(times["blocked_at"]), report.occurred_at)
+                    and (not report.access_token_expires_at or report.access_token_expires_at > self.now())
+                )
             if source.manual_test_identity != identity_digest(source) and "served_at" not in times:
                 return True
             # Legacy Tests have no date. Never infer a refusal from the clock,

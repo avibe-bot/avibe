@@ -83,13 +83,45 @@ async def test_refusal_after_test_blocks_until_positive_recovery(tmp_path, hub, 
     if recovery == 'renewed':
         hub.row.update(renewal_verified=True, last_renewal_verified_at=later.isoformat())
     elif recovery == 'inference':
-        hub.row.update(inference_verified=True, last_inference_verified_at=later.isoformat())
+        hub.row.update(inference_verified=True, last_inference_verified_at=later.isoformat(),
+                       renewal_event={'occurred_at': (later - timedelta(seconds=5)).isoformat()})
     else:
         hub.row['access_token_expires_at'] = (later + timedelta(hours=4)).isoformat()
     service.now = lambda: later
     assert (await service.read_sources())[0]['state']['status'] == 'standby'
     assert (await service.read_sources())[0]['state']['status'] == 'standby'
     await service.resolve(**hub.route)
+
+
+@pytest.mark.parametrize('stale', ['refused', 'expired', 'undated'])
+async def test_stale_inference_cannot_reopen_a_refused_login(hub, stale):
+    await hub.service.read_sources()
+    served = hub.now + timedelta(minutes=1)
+    hub.row.update(inference_verified=True, last_inference_verified_at=served.isoformat())
+    if stale == 'refused':
+        hub.row['renewal_event']['occurred_at'] = (served + timedelta(seconds=1)).isoformat()
+    elif stale == 'expired':
+        hub.row['access_token_expires_at'] = served.isoformat()
+    else:
+        hub.row['renewal_event'] = None
+    hub.service.now = lambda: served + timedelta(minutes=1)
+    for _ in range(2):
+        assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
+    assert [e['kind'] for e in hub.service.events.list()] == ['needs_action']
+
+
+async def test_existing_expiry_gets_one_confirmation_and_no_duplicate_transition(hub):
+    from config.v2_config import ModelHubSourceStateConfig
+
+    hub.source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.oauth_expired')
+    confirm = hub.adapter.subscription_renewal_mark = AsyncMock(wraps=hub.adapter.subscription_renewal_mark)
+    for _ in range(2):
+        assert (await hub.service.read_sources())[0]['state']['status'] == 'needs_action'
+    assert sum(call.kwargs['confirm'] for call in confirm.await_args_list) == 1
+    assert not hub.service.events.list()
+    hub.row.update(requires_sign_in=False, renewal_verified=True,
+                   last_renewal_verified_at=(hub.now + timedelta(minutes=1)).isoformat())
+    assert (await hub.service.read_sources())[0]['state']['status'] == 'standby'
 
 
 async def test_spare_checked_from_existing_schedule_without_a_viewer(hub, monkeypatch):
@@ -221,6 +253,16 @@ async def test_quota_wait_after_terminal_refusal(hub, managers, case, timed, mon
     turn, _ = await _activate(gate)
     at = store._utc_instant(store.turn_now_iso())
     reset = (at + timedelta(hours=1)).isoformat()
+    if case == 'alone':
+        from tests.backend_failure_retry_helpers import seed_failed_notice
+        from tests.test_quota_continuation import _evidence
+        from tests.test_session_delivery_fsm import _seed_session
+
+        _seed_session(db, 'earlier')
+        with db.begin() as conn:
+            seed_failed_notice(conn, session_id='earlier', evidence=_evidence(
+                requested_model=model, reset_at=(at + timedelta(days=1)).isoformat(), source_id=hub.source.id,
+            ))
     _cut(gate, turn, requested_model=model, reset_at=reset if timed else None, source_id=hub.source.id)
     starts.clear()
     hub.service.now = lambda: at
@@ -276,6 +318,85 @@ async def test_quota_wait_after_terminal_refusal(hub, managers, case, timed, mon
                                   settled_by='result', evidence_kind='terminal_result')
     with db.connect() as conn:
         assert quota.pending(conn, observation.session_id) is None
+        if case == 'alone':
+            assert quota.pending(conn, 'earlier')['state'] == 'queued'
+
+
+@pytest.mark.parametrize('remaining', ['runnable', 'cooling', 'quota', 'terminal', 'signin'])
+async def test_three_due_sessions_share_one_route(hub, managers, remaining, monkeypatch):
+    """Run the nonterminal cases against the base with the identical delivery history."""
+    from config.v2_config import ModelHubSourceStateConfig
+    from core.handlers.model_hub.provenance import render_turn_outcome_copy
+    from storage import message_deliveries as store, quota_continuations as quota
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
+    from tests.test_session_delivery_fsm import _seed_session
+
+    gate, _, db, _, starts = managers
+    gate.controller.model_hub_service = hub.service
+    gate._outage_binding_matches = AsyncMock(return_value=True)
+    agent = hub.store.config.agents['codex']
+    model = agent.models[0].id
+    ids = [hub.source.id] if remaining in ('terminal', 'signin') else [hub.source.id, 'src_backup0001']
+    _set_claude_route_fixture(hub.store, tuple(ids), model)
+    agent.sources.order = ids
+    agent.routes[model] = hub.store.config.agents['claude'].routes.pop(model)
+    hub.source.models = [replace(hub.source.models[0], id=model)]
+    hub.source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.oauth_expired')
+    hub.store.config.sources[0] = hub.source
+    at = store._utc_instant(store.turn_now_iso())
+    reset = (at + timedelta(hours=1)).isoformat()
+    if remaining in ('cooling', 'quota'):
+        reason = 'quota_exhausted' if remaining == 'quota' else 'rate_limited'
+        hub.store.config.sources[1].model_states[model] = ModelHubSourceStateConfig(
+            status='cooldown', retry_at=(at + timedelta(hours=3)).isoformat(), detail_key=f'models.source.cooldown.{reason}',
+        )
+    for i in range(3):
+        sid = f'waiting-{i}'
+        _seed_session(db, sid)
+        with db.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence(
+                requested_model=model, reset_at=reset, source_id=hub.source.id,
+            ))
+    monkeypatch.setattr(store, 'turn_now_iso', lambda: (at + timedelta(hours=2)).isoformat())
+    hub.service.now = lambda: at + timedelta(hours=2)
+    hub.service.recovery.now = hub.service.now
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    by_id = {obs.delivery_id: obs for obs in observed}
+    with db.connect() as conn:
+        fifo = [by_id[row['id']] for row in store.outage_holds(conn, ('codex', model))]
+    assert len(fifo) == 3
+    outcomes = []
+    for obs in [*reversed(fifo[1:]), *fifo, *fifo]:
+        count = len(starts)
+        await gate.recover_outage_head(obs)
+        if len(starts) == count:
+            continue
+        assert len(starts) == count + 1
+        trial = starts[-1][0]
+        with db.connect() as conn:
+            assert store.get_turn(conn, trial)['session_id'] == obs.session_id
+        try:
+            await hub.service.resolve(backend='codex', model_id=model, request={})
+        except ModelHubError as exc:
+            assert exc.status == 409 and exc.turn_outcome.quota_cut is None
+            assert 'credential expired' in render_turn_outcome_copy(exc.turn_outcome, 'en')
+            outcome = 'failed'
+        else:
+            outcome = 'completed'
+        outcomes.append((obs.session_id, outcome))
+        gate._terminalize_durable_turn(trial, outcome, settled_by='result', evidence_kind='terminal_result')
+        if remaining == 'signin' and count == 0:
+            from core.handlers.model_hub.adapter import DiscoveredModel
+            hub.adapter.discover_models = AsyncMock(return_value=(DiscoveredModel(id=model),))
+            flow = (await hub.service.reauth_source(hub.source.id, {'acknowledge_irreversible': True}))['flow']['flow_id']
+            hub.adapter.flows[flow] = replace(hub.adapter.flows[flow], state='success', credential_ref=hub.source.credential_ref)
+            await hub.service.oauth_status(flow)
+    expected = {'runnable': ['completed'] * 3, 'terminal': ['failed'] * 3, 'signin': ['failed', 'completed', 'completed']}
+    assert outcomes == list(zip([o.session_id for o in fifo], expected.get(remaining, [])))
+    assert hub.adapter.invoke.await_count == expected.get(remaining, []).count('completed')
+    with db.connect() as conn:
+        assert all(bool(quota.pending(conn, o.session_id)) == (not outcomes) for o in fifo)
 
 
 async def test_inventory_cannot_overwrite_settings_saved_during_confirmation(tmp_path, hub, monkeypatch):

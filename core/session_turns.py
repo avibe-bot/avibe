@@ -12013,7 +12013,7 @@ class SessionTurnManager:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
     def _outage_candidates(
-        self, route: tuple[str, str], *, defer_quota: bool = False,
+        self, route: tuple[str, str], *, defer_quota: bool = False, eligible=True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
         with self._sqlite_engine().connect() as conn:
             generation = delivery_store.outage_hold_generation(conn, route)
@@ -12028,6 +12028,8 @@ class SessionTurnManager:
                     continue
                 ordering = delivery_store.ordering_head(conn, sid)
                 if ordering is not None and ordering["state"] != "queued":
+                    continue
+                if callable(eligible) and not eligible(self._held_quota_cut(conn, row)):
                     continue
                 candidates.append(row)
             return generation, candidates
@@ -12239,7 +12241,7 @@ class SessionTurnManager:
         if wait.get("native_channel") == "direct":
             return await quota.native_selection(self.controller, sid, route, "direct") is True
         return (await self._outage_binding_matches(sid, route)
-                and await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut))
+                and bool(await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)))
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:
         """A real Delivery supplies the prompt; the Hub still owns inference admission."""
@@ -12273,10 +12275,12 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
-        if not direct and ((owner and quota.deferred(owner, spaced))
-                           or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)):
+        if not direct and owner and quota.deferred(owner, spaced):
             return False
-        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
+        eligible = direct or await self.controller.model_hub_service.route_eligible_for_held_trial(*route, quota_cut=cut)
+        if not eligible:
+            return False
+        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced, eligible=eligible))
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])
