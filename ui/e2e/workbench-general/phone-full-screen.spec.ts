@@ -17,6 +17,30 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
     await page.route('**/api/session', (route) => route.fulfill({ json: {
       remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner', topic_list: true,
     } }));
+    await page.route('**/api/sessions', (route) => {
+      if (route.request().method() === 'POST') {
+        return route.fulfill({
+          status: 201,
+          json: { id: 'ses_fixture', title: '', status: 'active', project_id: null, visibility: 'foreground', metadata: { opened_empty_by: 'local' } },
+        });
+      }
+      return route.fulfill({ json: { sessions: [], next_before_id: null } });
+    });
+    await page.route('**/api/sessions/ses_fixture/bootstrap**', (route) => route.fulfill({
+      json: {
+        session: { id: 'ses_fixture', title: '', status: 'active', project_id: null, visibility: 'foreground', metadata: { opened_empty_by: 'local' } },
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [],
+        next_after_id: null,
+        next_before_id: null,
+        turn_state: { foreground: 'idle', background_activities: [] },
+        queued: [],
+        draft: { text: '', updated_at: null },
+      },
+    }));
     await page.route('**/api/sessions/ses_fixture**', (route) => route.fulfill({
       json: { id: 'ses_fixture', title: 'Fixture', status: 'active', project_id: null, metadata: {} },
     }));
@@ -41,7 +65,11 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
       return body.querySelector('iframe') !== null || (!/\bloading\b/i.test(body.textContent ?? '') && Boolean(body.textContent?.trim()));
     })).toBe(true);
     await expect(main.getByText('Something went wrong')).toHaveCount(0);
-    expect(new URL(page.url()).pathname).toBe(path);
+    if (path === '/topics/new') {
+      expect(new URL(page.url()).pathname).toMatch(/^\/chat\//);
+    } else {
+      expect(new URL(page.url()).pathname).toBe(path);
+    }
     const under = await main.evaluate((root, statusBar) => {
       const words = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const found: string[] = [];

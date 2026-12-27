@@ -223,7 +223,7 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
-import { readPendingTopic, resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
+import { resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {

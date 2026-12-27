@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, UploadCloud } from 'lucide-react';
 import clsx from 'clsx';
-import { useApi } from '../../context/ApiContext';
+import { useApi, type WorkbenchSessionUpdate } from '../../context/ApiContext';
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
@@ -358,6 +358,8 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // as long as the page is open — so EVERY message lands live, including agent
 // replies the user didn't trigger (scheduled task / watch / proactive). Sending
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
+const scheduledEmptyTopicDiscards = new Map<string, number>();
+
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
   const { t, i18n } = useTranslation();
@@ -3050,7 +3052,18 @@ export const ChatPage: React.FC = () => {
     markPendingTopicAdopted(sessionId);
     if (routePatch && Object.keys(routePatch).length > 0) {
       editedSessionIdRef.current = created.id;
-      void api.updateSession(created.id, routePatch).catch(() => undefined);
+      const updatePayload: WorkbenchSessionUpdate = {
+        ...(routePatch.agent_id !== undefined ? { agent_id: routePatch.agent_id } : {}),
+        ...(routePatch.agent_name !== undefined ? { agent_name: routePatch.agent_name } : {}),
+        ...(routePatch.agent_backend !== undefined ? { agent_backend: routePatch.agent_backend ?? undefined } : {}),
+        ...(routePatch.agent_variant !== undefined ? { agent_variant: routePatch.agent_variant } : {}),
+        ...(routePatch.model !== undefined ? { model: routePatch.model } : {}),
+        ...(routePatch.reasoning_effort !== undefined ? { reasoning_effort: routePatch.reasoning_effort } : {}),
+        ...(routePatch.speed !== undefined ? { speed: routePatch.speed } : {}),
+      };
+      if (Object.keys(updatePayload).length > 0) {
+        void api.updateSession(created.id, updatePayload).catch(() => undefined);
+      }
     }
     navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
   }, [api, isPendingCreate, navigate, pendingRouteOverride, pendingTopic, sessionId]);
@@ -5184,8 +5197,8 @@ export const ChatPage: React.FC = () => {
                 kind: res.kind,
                 mime: res.mime,
                 size: res.size,
-                width: res.width,
-                height: res.height,
+                width: res.width ?? undefined,
+                height: res.height ?? undefined,
               });
             } catch {
               return false;
@@ -5242,49 +5255,56 @@ export const ChatPage: React.FC = () => {
   }, [sendMessage, sessionId, writable]);
 
   // Leaving an untouched empty topic silently deletes it on the server; unsent text, attachments,
-  // voice capture, quotes, messages, or any edit keep it.
-  const emptyLeaveStateRef = useRef({
-    session: null as WorkbenchSession | null,
-    messagesCount: 0,
-    working: false,
-    pendingCount: 0,
-    hasDraftQuote: false,
-  });
-  emptyLeaveStateRef.current = {
+  // voice capture, quotes, messages, or any edit keep it. Deferred via a 0ms timer cancelled on
+  // remount so React StrictMode's mount -> cleanup -> remount cycle never discards a live topic.
+  const emptyLeaveStateRef = useLatestRef({
     session,
     messagesCount: messages.length,
     working,
     pendingCount: queueRows.length + undecidedSendRows.length + steerRows.length,
     hasDraftQuote: Boolean(sessionId && sessionDraftQuotes.get(sessionId)),
-  };
+  });
   useEffect(() => {
     const leavingId = sessionId;
+    if (leavingId) {
+      const scheduled = scheduledEmptyTopicDiscards.get(leavingId);
+      if (scheduled !== undefined) {
+        window.clearTimeout(scheduled);
+        scheduledEmptyTopicDiscards.delete(leavingId);
+      }
+    }
     return () => {
       if (!leavingId) return;
-      if (isPendingTopicId(leavingId)) {
-        const current = readPendingTopic(leavingId);
-        if (current && !current.adopted && !composerRef.current?.hasUnsentContent() && !emptyLeaveStateRef.current.hasDraftQuote) {
-          discardPendingTopic(leavingId, api);
+      const hasComposerContent = Boolean(composerRef.current?.hasUnsentContent());
+      const snapshot = emptyLeaveStateRef.current;
+      const editedHere = editedSessionIdRef.current === leavingId;
+      const timer = window.setTimeout(() => {
+        scheduledEmptyTopicDiscards.delete(leavingId);
+        if (isPendingTopicId(leavingId)) {
+          const current = readPendingTopic(leavingId);
+          if (current && !current.adopted && !hasComposerContent && !snapshot.hasDraftQuote) {
+            discardPendingTopic(leavingId, api);
+          }
+          return;
         }
-        return;
-      }
-      const st = emptyLeaveStateRef.current;
-      const meta = st.session?.id === leavingId ? (st.session.metadata as Record<string, unknown> | undefined) : undefined;
-      const openedEmpty = typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0;
-      if (
-        openedEmpty
-        && st.messagesCount === 0
-        && !st.working
-        && st.pendingCount === 0
-        && !st.hasDraftQuote
-        && editedSessionIdRef.current !== leavingId
-        && !composerRef.current?.hasUnsentContent()
-        && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
-      ) {
-        void api.discardEmptySession(leavingId, { keepalive: true });
-      }
+        const meta = snapshot.session?.id === leavingId ? (snapshot.session.metadata as Record<string, unknown> | undefined) : undefined;
+        const openedEmpty = typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0;
+        if (
+          openedEmpty
+          && snapshot.messagesCount === 0
+          && !snapshot.working
+          && snapshot.pendingCount === 0
+          && !snapshot.hasDraftQuote
+          && !editedHere
+          && !hasComposerContent
+          && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
+        ) {
+          void api.discardEmptySession(leavingId, { keepalive: true });
+        }
+      }, 0);
+      scheduledEmptyTopicDiscards.set(leavingId, timer);
     };
-  }, [api, sessionId]);
+  }, [api, emptyLeaveStateRef, sessionId]);
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 
   const transcriptFind = useMemo(

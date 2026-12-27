@@ -1172,6 +1172,13 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
 
   beforeEach(async () => {
     vi.useRealTimers();
+    for (const name of ['ResizeObserver', 'IntersectionObserver']) {
+      vi.stubGlobal(name, class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+    }
     tellTopicListSwitch(true);
     setLocalSnapshotPrincipal('local');
     resetPendingTopicsForTests();

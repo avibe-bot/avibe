@@ -232,6 +232,7 @@ function UseNewSessionMediaHarness() {
   const [searchParams] = useSearchParams();
   const surfaceActive = useRouteSurfaceActive();
   const [pendingNav, setPendingNav] = useState<string | null>(null);
+  const navigatedRef = useRef<string | null>(null);
   const sendingRef = useRef(false);
   const initialProjectId = searchParams.get('project');
   const ns = useNewSession({
@@ -244,10 +245,9 @@ function UseNewSessionMediaHarness() {
     errorText: t,
   });
   useEffect(() => {
-    if (!surfaceActive || !pendingNav) return;
-    const id = pendingNav;
-    setPendingNav(null);
-    navigate(`/chat/${encodeURIComponent(id)}`, { replace: true });
+    if (!surfaceActive || !pendingNav || navigatedRef.current === pendingNav) return;
+    navigatedRef.current = pendingNav;
+    navigate(`/chat/${encodeURIComponent(pendingNav)}`, { replace: true });
   }, [navigate, pendingNav, surfaceActive]);
   const handleSend = useCallback(async (
     text: string,
