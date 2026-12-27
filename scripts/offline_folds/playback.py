@@ -271,12 +271,14 @@ class Playback:
         rows = await self.store.load(SID)
         self.concurrent = await asyncio.to_thread(self.inventory.verify, rows, phase.early)
         view = context_view(rows)
-        if view.checkpoint is None or view.messages[0] != view.checkpoint:
-            raise Halt('no checkpoint')
-        # Only the scripted suffix, never the model-generated checkpoint. Match
-        # historical partner speech too: it is a fake call, not a TextBlock.
+        if view.checkpoint is None or sum(m is view.checkpoint for m in view.messages) != 1:
+            raise Halt('no unique checkpoint')
+        # Include pinned inputs before the checkpoint as well as the suffix.
+        # Only exclude the checkpoint itself, never historical scripted speech.
         words = []
-        for message in view.messages[1:]:
+        for message in view.messages:
+            if message is view.checkpoint:
+                continue
             for block in message.content:
                 if isinstance(block, TextBlock):
                     words.append(block.text)
