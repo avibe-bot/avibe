@@ -1427,6 +1427,7 @@ def test_watch_update_renames_and_retargets_watch(tmp_path: Path, capsys) -> Non
     assert payload["definition"]["name"] == "Watch deploy"
     assert payload["definition"]["session_id"] == session_id
     assert payload["definition"]["message"] == "Deploy finished."
+    assert store.get_watch(watch.id).metadata["words"]["by"] is None  # Whose they are now: at a terminal, nobody's by name.
     assert {"session_key", "post_to", "deliver_key", "prefix"}.isdisjoint(payload["definition"])
     assert payload["definition"]["mode"] == "forever"
     assert payload["definition"]["timeout_seconds"] == 1200

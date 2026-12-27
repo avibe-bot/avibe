@@ -312,6 +312,8 @@ class TaskExecutionStore:
             COMMAND_SNAPSHOT_METADATA_KEY: command_snapshot(task),
             "on_failure": task.on_failure if task.has_command else None,
             "created_by": metadata.get("created_by"),
+            "words": metadata.get("words"),
+            "plan": metadata.get("plan"),  # Gone where somebody else changed the words (``core.session_plans.reworded``).
         }
         prior = request.metadata or {}
         changes = {key: value for key, value in facts.items() if prior.get(key) != value}
