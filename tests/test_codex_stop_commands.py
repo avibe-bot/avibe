@@ -36,9 +36,9 @@ class Server:
         await self.transport._dispatch({'method': 'item/completed' if ended else 'item/started',
                                         'params': {'threadId': thread, 'turnId': turn, 'item': item}})
 
-    async def finish(self, turn, status):
+    async def finish(self, turn, status, *, thread='thread'):
         await self.transport._dispatch({'method': 'turn/completed',
-                                        'params': {'threadId': 'thread', 'turn': {'id': turn, 'status': status}}})
+                                        'params': {'threadId': thread, 'turn': {'id': turn, 'status': status}}})
 
     def is_closing(self):
         return False
@@ -50,7 +50,7 @@ class Server:
         message = self.message
         method, params = message['method'], message['params']
         if method == 'turn/interrupt':
-            assert params == {'threadId': 'thread', 'turnId': 'now'}
+            assert params == {'threadId': self.thread, 'turnId': 'now'}
             self.interrupt_id = message['id']
             self.interrupt.set()
         elif method == 'thread/backgroundTerminals/terminate':
@@ -67,11 +67,13 @@ class Server:
         else:
             pytest.fail(f'Unexpected RPC: {method}')
 
-    async def stop(self):
+    async def stop(self, thread='thread'):
+        self.thread = thread
+        self.interrupt.clear()
         agent = object.__new__(CodexAgent)
         agent._turn_registry = CodexTurnRegistry()
         agent._event_handler = CodexEventHandler(agent)
-        agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: 'thread')
+        agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: thread)
         agent._user_stopped_turn_ids = set()
         agent._remove_ack_reaction = AsyncMock()
         agent.controller = SimpleNamespace(emit_agent_message=AsyncMock())
@@ -114,7 +116,8 @@ async def test_stop_ends_only_outstanding_commands_started_by_the_interrupted_tu
     assert server.running == {('thread', '1000'), ('another', '2000'), ('thread', '4000')}
 
 
-async def test_process_number_reused_while_termination_waits_for_the_pipe():
+@pytest.mark.parametrize('late', ['reuse', 'closed', 'completed'])
+async def test_command_gone_while_termination_waits_for_the_pipe(late, caplog):
     server = Server()
     await server.command('now', '2000')
     stop = await server.stop()
@@ -123,10 +126,49 @@ async def test_process_number_reused_while_termination_waits_for_the_pipe():
         await server.transport._dispatch({'id': server.interrupt_id, 'result': {}})
         assert await asyncio.wait_for(stop, 1)
         await until(lambda: server.transport._pending)
-        await server.command('next', '2000')
+        if late == 'reuse':
+            await server.command('next', '2000')
+        elif late == 'closed':
+            await server.transport._dispatch({'method': 'thread/closed', 'params': {'threadId': 'thread'}})
+        else:
+            await server.command('now', '2000', ended=True)
     await until(lambda: not server.transport._pending)
     assert not server.targets
-    assert ('thread', '2000') in server.running
+    assert 'may still be running' not in caplog.text
+
+
+@pytest.mark.parametrize('joined', [False, True])
+async def test_interrupt_still_takes_effect_after_its_caller_was_cancelled(joined):
+    server = Server()
+    await server.command('now', '2000')
+    stop = await server.stop()
+    first = server.interrupt_id
+    second = await server.stop() if joined else None
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+    await server.finish('now', 'interrupted')
+    await server.transport._dispatch({'id': first, 'result': {}})
+    if second:
+        await server.transport._dispatch({'id': server.interrupt_id, 'result': {}})
+        assert await second
+    await until(lambda: server.targets)
+    assert server.targets == [('thread', '2000')]
+
+
+async def test_unloaded_thread_does_not_disable_stop_for_the_other_sessions(caplog):
+    server = Server()
+    for thread, reply in [('gone', {'error': {'code': -32600, 'message': 'thread not found: gone'}}),
+                          ('live', {'result': {'terminated': True}})]:
+        server.terminate_reply = reply
+        await server.command('now', '2000', thread=thread)
+        stop = await server.stop(thread)
+        await server.finish('now', 'interrupted', thread=thread)
+        await server.transport._dispatch({'id': server.interrupt_id, 'result': {}})
+        assert await stop
+        await until(lambda: not server.transport._terminal_tasks)
+    assert server.targets == [('gone', '2000'), ('live', '2000')]
+    assert caplog.text.count('may still be running') == 1
 
 
 @pytest.mark.parametrize('outcome', ['refused', 'completed', 'failed'])
@@ -148,6 +190,7 @@ async def test_no_termination_if_interrupt_refused_or_normal_end_won(outcome):
 
 
 @pytest.mark.parametrize('reply', [None, {'error': {'code': -32601}}, {'error': {'code': -32000}},
+                                   {'error': {'code': -32600, 'message': 'Invalid request: unknown variant'}},
                                    {'result': {'terminated': False}}, {'result': {}}])
 async def test_unconfirmed_termination_warns_without_holding_stop_or_next_turn(reply, caplog):
     server = Server()
@@ -162,7 +205,7 @@ async def test_unconfirmed_termination_warns_without_holding_stop_or_next_turn(r
     result = await asyncio.wait_for(server.transport.send_request('turn/start', {'threadId': 'thread'}), 1)
     assert result['turn']['id'] == 'next'
     await until(lambda: 'may still be running' in caplog.text and not server.transport._pending)
-    if reply == {'error': {'code': -32601}}:
+    if reply and reply.get('error', {}).get('code') in (-32600, -32601):
         assert caplog.text.count('may still be running') == 1
     else:
         assert sorted(server.targets) == [('thread', '2000'), ('thread', '3000')]
