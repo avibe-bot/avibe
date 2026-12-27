@@ -135,7 +135,7 @@ async def test_order_mask_and_round_trip(ready, engine, session, transcript, mon
         assert [r['text'] for r in rows] == expected
         assert all(row.get('edited') for row in rows[:4] + rows[-1:])
         assert allocated == [row['id'] for row in rows[:4] + rows[-1:]]
-        assert all('number' not in row for row in rows)
+        assert all('number' in row for row in rows if row['type'] in room_numbers.WORD_TYPES)
         assert rows[-2]['id'] == last.row_id and 'edited' not in rows[-2]
         assert page(before_id=rows[3]['id'], limit=2) == rows[1:3]
         assert page(after_id=rows[3]['id'], limit=2) == rows[4:6]
