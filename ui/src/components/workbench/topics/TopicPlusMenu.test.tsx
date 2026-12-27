@@ -119,7 +119,10 @@ describe('the plus of the one list', () => {
 
     fireEvent.click(face('product'));
     expect(where()).toMatch(/^\/chat\/__new_/);
-    expect(mocks.createSession).toHaveBeenCalledWith({ partner: 'product', project_id: null, reuse_empty: true });
+    expect(mocks.createSession).toHaveBeenCalledWith(
+      { partner: 'product', project_id: null, reuse_empty: true },
+      { handleError: false },
+    );
   });
 
   it('keeps every face at its place, whoever he spoke with last', () => {
@@ -158,7 +161,10 @@ describe('the plus of the one list', () => {
     pressPlus();
     fireEvent.click(face(''));
     expect(where()).toMatch(/^\/chat\/__new_/);
-    expect(mocks.createSession).toHaveBeenCalledWith({ project_id: null, reuse_empty: true });
+    expect(mocks.createSession).toHaveBeenCalledWith(
+      { project_id: null, reuse_empty: true },
+      { handleError: false },
+    );
   });
 
   it('beside a Project says so, puts the topic there, and offers no new Project', () => {
@@ -168,7 +174,10 @@ describe('the plus of the one list', () => {
     expect(screen.queryByText('新项目')).toBeNull();
     fireEvent.click(face('cso'));
     expect(where()).toMatch(/^\/chat\/__new_/);
-    expect(mocks.createSession).toHaveBeenCalledWith({ partner: 'cso', project_id: 'proj_a', reuse_empty: true });
+    expect(mocks.createSession).toHaveBeenCalledWith(
+      { partner: 'cso', project_id: 'proj_a', reuse_empty: true },
+      { handleError: false },
+    );
   });
 
   it('closes with a second press of the same plus', async () => {
@@ -197,7 +206,10 @@ describe('the plus of the one list', () => {
     show(<TopicPlusMenu />);
     pressPlus();
     expect(where()).toMatch(/^\/chat\/__new_/);
-    expect(mocks.createSession).toHaveBeenCalledWith({ project_id: null, reuse_empty: true });
+    expect(mocks.createSession).toHaveBeenCalledWith(
+      { project_id: null, reuse_empty: true },
+      { handleError: false },
+    );
   });
 
   it('keeps places while the partners are not read yet, and offers no main partner that cannot answer', async () => {

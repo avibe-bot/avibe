@@ -95,7 +95,6 @@ import {
   clearAdoptedSession,
   composerKeyForSession,
   discardPendingTopic,
-  hasPendingUserState,
   isPendingTopicId,
   markPendingTopicAdopted,
   openedEmptyTokenOf,

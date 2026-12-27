@@ -195,11 +195,6 @@ class SSEBroker:
         only_user_key = data.get("only_user_key") if isinstance(data, dict) else None
         if not isinstance(only_user_key, str) or not only_user_key:
             only_user_key = None
-        wire_data = (
-            {k: v for k, v in data.items() if k != "only_user_key"}
-            if only_user_key is not None and isinstance(data, dict)
-            else data
-        )
         # Snapshot under the lock so a concurrent subscribe/unsubscribe on
         # the event loop thread cannot mutate the dict mid-iteration.
         with self._lock:
@@ -209,8 +204,8 @@ class SSEBroker:
                 subscriptions = list(self._subscribers.values())
             else:
                 ids = self._general
-                if event_type in {"show.event", "show.dispatch"} and isinstance(wire_data, dict):
-                    session_id = wire_data.get("session_id")
+                if event_type in {"show.event", "show.dispatch"} and isinstance(data, dict):
+                    session_id = data.get("session_id")
                     if isinstance(session_id, str) and session_id and session_id in self._show:
                         ids = ids | self._show[session_id]
                 subscriptions = [self._subscribers[key] for key in ids]
@@ -218,7 +213,9 @@ class SSEBroker:
                 subscriptions = [sub for sub in subscriptions if sub.user_key == only_user_key]
         if not subscriptions:
             return
-        payload = json.dumps({"type": event_type, "data": wire_data}, sort_keys=True, separators=(",", ":"))
+        # Retain ``only_user_key`` on the queued internal frame so delivery authorization
+        # recognizes deleted creator-private events; ui_server strips it before wire emission.
+        payload = json.dumps({"type": event_type, "data": data}, sort_keys=True, separators=(",", ":"))
         for subscription in subscriptions:
             try:
                 loop.call_soon_threadsafe(self._put_nowait, subscription, event_type, payload)

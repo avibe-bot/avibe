@@ -358,7 +358,14 @@ def test_sse_broker_filters_only_user_key_before_queue_fanout():
             assert alice_q.qsize() > 0
             ev_type, raw = alice_q.get_nowait()
             assert ev_type == "session.activity"
-            assert "only_user_key" not in json.loads(raw)["data"]
+            # Broker retains only_user_key on internal frame for delivery auth; ui_server strips before wire emission.
+            alice_ctx = AuthorizationContext(instance_role="member", subject="alice", is_remote=True)
+            bob_ctx = AuthorizationContext(instance_role="member", subject="bob", is_remote=True)
+            assert _workbench_event_visible_to_context(alice_ctx, ev_type, raw) is True
+            assert _workbench_event_visible_to_context(bob_ctx, ev_type, raw) is False
+            delivered = _workbench_payload_for_delivery(alice_ctx, ev_type, raw)
+            assert delivered is not None
+            assert "only_user_key" not in json.loads(delivered)["data"]
         finally:
             b.unsubscribe(alice_id)
             b.unsubscribe(bob_id)

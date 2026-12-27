@@ -14,7 +14,7 @@
  * unmount cleanup never drops user work when `composerRef.current` is already null.
  */
 import type { ApiContextType, WorkbenchSession, WorkbenchSessionCreate, WorkbenchSessionUpdate } from '@/context/ApiContext';
-import { ApiError } from '@/lib/apiClient/errors';
+import { ApiError } from '@/lib/apiClient/transport';
 import { parseServerLocalizedRejection, serverLocalizedRejectionMessage } from '@/context/apiErrorParse';
 import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 
@@ -22,27 +22,42 @@ export const PENDING_TOPIC_PREFIX = '__new_';
 const LEGACY_DRAFT_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
 const LEGACY_ADDRESSEE_MARK = '::with:';
 
+function draftStorageKeyFor(partner: string | null, projectId: string | null): string {
+  const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
+  const principal = getLocalSnapshotPrincipal() ?? '__anon__';
+  const scope = who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
+  return `${LEGACY_DRAFT_KEY_PREFIX}${scope}`;
+}
+
 /**
  * One-time migration for unsent drafts left in sessionStorage by the retired NewTopicPage
- * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`). Reads and clears the matching
- * legacy entry so a tab reload or `+` tap carries the user's words into the new topic.
+ * (`avibe:new-topic-draft:v1:<principal>[::with:<addressee>]`), and recovery for drafts
+ * persisted when a failed pending creation is left before retrying.
  */
 export function takeLegacyNewTopicDraft(partner: string | null, projectId: string | null): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const who = projectId === null ? partner : `${partner ?? ''}@${projectId}`;
-    const principal = getLocalSnapshotPrincipal() ?? '__anon__';
-    const scope = who === null ? principal : `${principal}${LEGACY_ADDRESSEE_MARK}${who}`;
-    const key = `${LEGACY_DRAFT_KEY_PREFIX}${scope}`;
+    const key = draftStorageKeyFor(partner, projectId);
     const saved = window.sessionStorage.getItem(key);
     if (typeof saved === 'string' && saved.length > 0) {
       window.sessionStorage.removeItem(key);
       return saved;
     }
   } catch {
-    // Restricted storage environments carry no legacy draft to migrate.
+    // Restricted storage environments carry no draft to migrate.
   }
   return null;
+}
+
+function savePendingDraftForRecovery(partner: string | null, projectId: string | null, text: string): void {
+  if (!text.trim()) return;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(draftStorageKeyFor(partner, projectId), text);
+    }
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
 }
 
 export type PendingTopicStatus = 'creating' | 'resolved' | 'failed';
@@ -271,6 +286,9 @@ function runCreate(
     })
     .catch((err: unknown) => {
       if (entry.discarded) {
+        if (entry.draftText.trim().length > 0) {
+          savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
+        }
         entries.delete(entry.id);
         notify();
         return null;
@@ -357,8 +375,9 @@ export function discardPendingTopic(
       entries.delete(pendingId);
     }
     // If still creating, runCreate().then() will persistAbandonedEdits instead of discarding.
-    // If failed, drop the pending entry cleanly (no server row exists).
+    // If failed, persist unsent words into sessionStorage so reopening the same place restores them.
     else if (entry.status === 'failed') {
+      savePendingDraftForRecovery(entry.partner, entry.projectId, entry.draftText);
       entries.delete(pendingId);
     }
     notify();

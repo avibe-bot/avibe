@@ -12979,8 +12979,9 @@ def sessions_create():
             if reuse_empty and allow_empty_lifecycle:
                 from sqlalchemy import select
                 from storage import project_access_service as _pas
-                from storage.models import scopes
+                from storage.models import scope_settings, scopes
 
+                reuse_agent_id, reuse_agent_name = agent_id, agent_name
                 if not root:
                     if conn.scalar(select(scopes.c.id).where(scopes.c.id == scope_id)) is None:
                         raise workbench_sessions_service.ProjectNotFoundError(project_id)
@@ -12988,13 +12989,27 @@ def sessions_create():
                         raise workbench_sessions_service.ProjectAccessDeniedError
                     if not _pas.is_active_project(conn, project_id):
                         raise workbench_sessions_service.ProjectArchivedError(project_id)
+                    # Mirror create_session's Project default inheritance so reuse matches the
+                    # exact agent_id/agent_name columns persisted for this Project.
+                    if not reuse_agent_id and not reuse_agent_name and not agent_backend:
+                        proj_default = conn.execute(
+                            select(scope_settings.c.agent_name, scope_settings.c.agent_backend)
+                            .where(scope_settings.c.scope_id == scope_id)
+                        ).first()
+                        if proj_default and proj_default.agent_name and proj_default.agent_backend:
+                            try:
+                                resolved = _workbench_selected_identity(conn, project_id, None, proj_default.agent_name)
+                                reuse_agent_id = resolved["id"]
+                                reuse_agent_name = resolved["name"]
+                            except LookupError:
+                                reuse_agent_name = proj_default.agent_name
                 reused_id = empty_topic.find_reusable(
                     conn,
                     auth_context,
                     scope_id=scope_id,
                     partner_agent_id=None,
-                    agent_id=agent_id,
-                    agent_name=agent_name,
+                    agent_id=reuse_agent_id,
+                    agent_name=reuse_agent_name,
                 )
             if reused_id is not None:
                 session = workbench_sessions_service.get_session(

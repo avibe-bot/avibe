@@ -35,7 +35,7 @@ import { UnsavedChangesProvider } from '@/context/UnsavedChangesProvider';
 import { WindowManagerProvider } from '@/context/WindowManagerProvider';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
-import { ApiError } from '@/lib/apiClient/errors';
+import { ApiError } from '@/lib/apiClient/transport';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import {
   buildPendingUpdatePayload,
@@ -245,6 +245,26 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     expect(entry.draftText).toBe('unsent words before upgrade');
     expect(window.sessionStorage.getItem(legacyKey)).toBeNull();
     await entry.promise;
+  });
+
+  it('persists unsent words on a failed creation leave and restores them on the next attempt', async () => {
+    setLocalSnapshotPrincipal('local');
+    const createSession = vi
+      .fn<ApiContextType['createSession']>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(makeSession('top_recovered', { project_id: 'proj_rec' }));
+    const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
+    const api = { createSession, discardEmptySession };
+
+    const first = startPendingTopicCreate({ api, partner: 'main', projectId: 'proj_rec' });
+    await first.promise;
+    updatePendingTopicDraft(first.id, 'must survive failed leave');
+    discardPendingTopic(first.id, api);
+
+    const second = startPendingTopicCreate({ api, partner: 'main', projectId: 'proj_rec' });
+    expect(second.initialDraft).toBe('must survive failed leave');
+    expect(second.draftText).toBe('must survive failed leave');
+    await second.promise;
   });
 
   it('redirects legacy /topics/new links into immediate /chat/<pending> creation, or / when disabled', async () => {

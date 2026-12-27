@@ -908,6 +908,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // intentionally stay in this mount's state and disappear on navigation.
   // When a pending topic adopts its real sessionId on the same mounted Composer
   // (undefined -> realId), preserve in-memory staged attachments instead of wiping them.
+  // Split from voiceKey restoration so finishing a voice take (voiceKey: homeVoiceKey -> realId)
+  // never resets staged attachments while sessionId stays on the same adopted chat.
   useEffect(() => {
     const prevSessionId = prevSessionIdRef.current;
     prevSessionIdRef.current = sessionId;
@@ -932,14 +934,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       setAttachments(restored);
     }
     attachmentsHydratedRef.current = true;
+  }, [sessionId]);
+
+  useEffect(() => {
     setRealtimeAnnouncement('');
-    if (!adoptedFromPending || !voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))) {
+    if (!voiceSessionLocksDraft(voiceSessionsById.get(homeVoiceKey))) {
       setVoiceRetainedSession(null);
       setRestoringRecording(
         voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
       );
     }
-  }, [homeVoiceKey, sessionId, voiceKey]);
+  }, [homeVoiceKey, voiceKey]);
 
   useEffect(() => {
     onAttachmentsChange?.(attachments);
