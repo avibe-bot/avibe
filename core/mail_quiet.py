@@ -134,13 +134,15 @@ def read(conn, book, names, uid=None, *, strangers=False):
 
             facts["blockable"] = row.peer_instance_id != NOBODY and not holds(conn, book.scope, row.peer_instance_id)
         same = (c.stranger if strangers else c.quiet) == (row.stranger if strangers else row.quiet)
-        older = conn.execute(_current(book.scope, c.id, func.count().over(), box=box & same).where(
+        older = conn.scalar(_current(book.scope, c.id, box=box & same).where(
             c.peer_instance_id == row.peer_instance_id, tuple_(c.date, c.id) < (row.date, row.id),
-        ).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
+        ).order_by(c.date.desc(), c.id.desc()).limit(1))
+        # As many as the list shows beside it when he taps the line: newer ones too, for whatever reason they lie here.
+        others = conn.scalar(_current(book.scope, func.count(), box=box).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id))
         return dict(id=uid, **_sender(row), to=_receiver(row, names), at=row.date, verified=True,
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
                     first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
-                    older=older[0] if older else None, more=older[1] if older else 0,
+                    older=older, more=others,
                     gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat(), **facts)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
