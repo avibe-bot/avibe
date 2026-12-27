@@ -421,6 +421,14 @@ describe('isSinceLineDue', () => {
     expect(isSinceLineDue({ ...dueBase(), read_at: null }, true)).toBe(false);
   });
 
+  it('is true when a partner\'s message is unread again because he had read the words before, and false for one only he sent', () => {
+    const moved = { ...dueBase(), author: 'agent', read_at: null, delivered_at: '2026-12-22T07:42:03Z' };
+    expect(isSinceLineDue(moved, true)).toBe(true);
+    expect(isSinceLineDue({ ...moved, seen_revision: 2 }, true)).toBe(false);
+    expect(isSinceLineDue({ ...moved, read_at: '2026-12-22T08:00:00Z' }, true)).toBe(false);
+    expect(isSinceLineDue({ ...moved, author: 'user' }, true)).toBe(false);
+  });
+
   it('is false when read after or at the exact moment of the rewrite', () => {
     expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:45:00Z' }, true)).toBe(false);
     expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:42:00Z' }, true)).toBe(false);

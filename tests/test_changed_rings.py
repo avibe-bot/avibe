@@ -208,6 +208,18 @@ async def test_one_that_stands_before_him_does_not_jump_away(talk, here, clocked
     assert _texts(owner, here).index("One, corrected") == (0 if reads else 2)
 
 
+async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_one_came(talk, here, rung):  # noqa: F811
+    engine, owner, _ = talk
+    first, *_ = await _said(talk, here, rung)
+    for enabled in (False, True):
+        assert owner("PUT", "/api/settings/experimental/topic-list", payload={"enabled": enabled}).status_code == 200
+    assert _call(engine, _ref(first, here), "late")["code"] == "superseded"
+    await step(engine, "turn_said", "Four", address=here, words="Four")
+    fourth = [row for row in page(owner, here)["messages"] if row["author"] == "agent"][-1]
+    assert _call(engine, _ref(first, here), "late")["code"] == "superseded"
+    assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
+
+
 @pytest.mark.parametrize("newest", [True, False])
 async def test_the_partner_hears_which_of_them_he_had_seen_older(talk, here, rung, newest):  # noqa: F811
     engine, owner, wakes = talk

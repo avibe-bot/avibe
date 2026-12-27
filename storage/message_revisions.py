@@ -389,14 +389,20 @@ def standing(conn: Connection, sid: str, mid: str, author: str, generation: str,
     """What stands in the way of changing this message, as its head would say it. None: nothing gives the right to.
 
     Every word of the partner's since the person's last one may be changed. The chat keeps a head for the latest of
-    them; the others tell the same facts by their own row, under the freeze of that head.
+    them; the others tell the same facts by their own row, under the freeze of that head. One from before topics were
+    last turned on has none.
     """
+    from storage.messages_service import canonical_message_timestamp
+
     head = conn.exec_driver_sql('''SELECT message_id, state, revision, freeze_delivery_id, reason FROM message_revision_heads
         WHERE session_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
         (sid, author, generation, root)).first()
     if not head or head.message_id == mid:
         return head
-    row = conn.exec_driver_sql('SELECT content_text, content_json, metadata_json FROM messages WHERE id=?', (mid,)).one()
+    row = conn.exec_driver_sql('SELECT content_text, content_json, metadata_json, created_at FROM messages WHERE id=?', (mid,)).one()
+    since = topic_list_setting.settings(conn).get('since')
+    if since and canonical_message_timestamp(row.created_at) < canonical_message_timestamp(since):
+        return None
     content = json.loads(row.content_json or '{}')
     reason = None if number else _unsupported(
         dict(text=row.content_text or '', content=content, metadata=json.loads(row.metadata_json or '{}')), files=False, secrets=False)
