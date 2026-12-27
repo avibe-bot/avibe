@@ -160,6 +160,20 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
     return True
 
 
+def only_letters(conn: Connection, turn_id: str) -> bool:
+    """Whether nothing but letters and read receipts came in: each names the Session behind it, and nobody waits here.
+
+    A Task, a Watch or a plan is another matter: what it finds may have to be told, and there nobody has asked either.
+    """
+    from storage.session_delegations import IDLE_NOTICE_ACTOR_PREFIX
+
+    came = conn.execute(sql(
+        "SELECT EXISTS (SELECT 1 FROM agent_runs r WHERE r.delivery_id = d.id AND r.run_type = 'agent_run' "
+        " AND (r.source_kind = 'agent' OR r.source_kind = 'callback' AND substr(r.source_actor, 1, length(:idle)) = :idle)) "
+        "FROM message_deliveries d WHERE d.turn_id = :turn"), {"turn": turn_id, "idle": IDLE_NOTICE_ACTOR_PREFIX}).scalars().all()
+    return bool(came) and all(came)
+
+
 def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     """The place of the line in the memory of the Session, while it is the last thing that came in during this Turn.
 
@@ -197,16 +211,19 @@ def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) ->
     return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 
 
-def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, str] | None:
+def bring_back(conn: Connection, session_id: str, turn_id: str, *, slip: bool = False) -> tuple[str, str] | None:
     """The line for words that are lost, kept as an input of this very Turn: its row and its text. None when they are not.
 
+    ``slip``: a whole one stood in this final message. Who writes one knows that nobody reads it, so the prose beside it
+    is no answer that went astray, unless somebody may be waiting for one (Product, 2026-12-27).
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
     from storage import messages_service
     from storage.session_delegations import turn_took_person_input
 
     heard = _heard_last(conn, turn_id)
-    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id)):
+    person = heard is not None or turn_took_person_input(conn, turn_id)
+    if not reached_nobody(conn, turn_id, person=person) or (slip and not person and only_letters(conn, turn_id)):
         return None
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(

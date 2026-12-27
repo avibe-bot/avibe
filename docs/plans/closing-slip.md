@@ -29,7 +29,9 @@ process that dies in between sets the same plans again by name, and nothing twic
 If the last text still has words and they reached nobody, they come back to the Session once, as an input of the same
 Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
 person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
-was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
+was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. So is prose beside a
+whole slip where only letters or read receipts came in (`only_letters`): brought back, it became a message nobody needed.
+After a Task, a Watch or a plan it does come back, since what they find may have to be told. ADDRESS is where
 the person of this Turn spoke last; for a chat app the command is `reply` with its room.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no

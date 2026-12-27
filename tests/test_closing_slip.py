@@ -141,6 +141,48 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     assert 'Nobody reads' not in repr(published)
 
 
+LETTER, RECEIPT = ('agent_run', 'agent', 'sesk8m4q2p7x'), ('agent_run', 'callback', 'delegation-idle:sesk8m4q2p7x')
+FAILED, TASK, WATCH = ('agent_run', 'callback', 'run_1:notice:failed'), ('scheduled', 'scheduler', None), ('watch', 'watch', None)
+
+
+@pytest.mark.parametrize('came,final,comes_back', [
+    ([LETTER], f'Checked, all is well.\n{SLIP}', False), ([RECEIPT], f'Checked, all is well.\n{SLIP}', False), ([LETTER, RECEIPT], f'Checked.\n{SLIP}', False),
+    # Without a whole slip it may believe that somebody reads this.
+    ([LETTER], 'Checked, all is well.', True), ([LETTER], 'Checked.\n{"did": "it", "next"', True),
+    # What one of these finds may have to be told, and nobody has asked there either.
+    ([TASK], f'There is a new file.\n{SLIP}', True), ([WATCH], f'It is green.\n{SLIP}', True), ([LETTER, TASK], f'There is a new file.\n{SLIP}', True),
+    ([FAILED], f'It broke.\n{SLIP}', True), ([], f'Checked.\n{SLIP}', True),
+    ([('scheduled', 'agent', 'sesk8m4q2p7x')], f'There is a new file.\n{SLIP}', True),  # A Task that a Session started by hand.
+])
+async def test_prose_beside_a_slip_is_left_alone_where_only_letters_came(engine, slip, tmp_path, came, final, comes_back):  # noqa: F811
+    """Product, 2026-12-27: brought back, such a sentence only became a message that nobody needed."""
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant(SLIP))]], session_id=SID)
+    request = harness.request('For you to know', author='harness', author_name='agent_run', metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'agent_run'}}})
+    tid = _turn(request.context)
+    with engine.begin() as conn:
+        for number, (run_type, kind, actor) in enumerate(came):
+            delivery = f'dlv_{tid}' if not number else f'dlv_joined_{number}'
+            if number:
+                harness.add_input(conn, delivery, 'And this', author='harness', author_name='agent_run', message_kind='unknown')
+                conn.exec_driver_sql("UPDATE message_deliveries SET turn_id=?, state='claimed', turn_role='initial', turn_position=? WHERE id=?", (tid, number, delivery))
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, source_actor, delivery_id, created_at, updated_at, metadata_json) "
+                                 "VALUES (?, ?, 'running', ?, ?, ?, ?, 'n', 'n', '{}')", (f'run_{number}', run_type, SID, kind, actor, delivery))
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == (2 if comes_back else 1)
+    with engine.connect() as conn:
+        assert not closing_slip.only_letters(conn, 'a Turn nobody knows')
+
+
+async def test_a_person_who_asked_beside_a_letter_is_still_answered(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))], [Done(assistant(SLIP))]], session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, source_actor, delivery_id, created_at, updated_at, metadata_json) "
+                             "VALUES ('run_x', 'agent_run', 'running', ?, 'agent', 'sesk8m4q2p7x', ?, 'n', 'n', '{}')", (SID, f'dlv_{_turn(request.context)}'))
+    await harness.agent.handle_message(request)
+    assert len(harness.provider.requests) == 2
+
+
 async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_path, monkeypatch):  # noqa: F811
     """A prompt still cached from before asks for no slip, and every silent Turn would end in prose."""
     monkeypatch.undo()
