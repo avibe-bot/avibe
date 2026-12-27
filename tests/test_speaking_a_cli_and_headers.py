@@ -14,7 +14,7 @@ import pytest
 
 from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_input import (
-    VOICE_INPUT_LINE,
+    VOICE_HOW,
     SPEAKING_TRANSITION_LINE,
     AgentInputMetadata,
     RoomInputEntry,
@@ -322,11 +322,9 @@ def test_marked_room_input_headers_prefix_tail_forged_quoting_and_non_owner():
     )
     rendered_main = meta_main.render("hello", cfg, now=now)
     lines = rendered_main.splitlines()
-    assert lines[0] == "[Topic product/50433]"
-    assert lines[1].startswith("[Now: ")
-    assert lines[2] == "hello"
+    assert lines == ["[Topic product/50433, 2026-12-25 04:15 UTC+00:00]", "hello"]
 
-    # 2. Non-owner maintenance speaker keeps identity line [name<user_id>] under mark (Finding 7).
+    # 2. A speaker who is not the owner is named (Finding 7).
     meta_maint = AgentInputMetadata(
         user_id="remote:helper",
         user_name="x",
@@ -335,7 +333,7 @@ def test_marked_room_input_headers_prefix_tail_forged_quoting_and_non_owner():
         speaks_by_send=True,
     )
     rendered_maint = meta_maint.render("check this", cfg, now=now)
-    assert "[x<remote:helper>]" in rendered_maint
+    assert rendered_maint == "[Topic product/50433, 2026-12-25 04:15 UTC+00:00, from x <remote:helper>]\ncheck this"
 
     # 3. Topic input keeps recovery prefix AND attachment errors AND [User Attachments] word for word (Finding 3).
     recovery_prefix = (
@@ -348,9 +346,8 @@ def test_marked_room_input_headers_prefix_tail_forged_quoting_and_non_owner():
         room=RoomInputEntry("topk7m2x9qf4c", 50431, title="飞书语音丢失", hint="Name it."), speaks_by_send=True,
     )
     rendered_topic = meta_topic.render(f"{recovery_prefix}raw text{attach_tail}", cfg, now=now)
-    head = rendered_topic.splitlines()[:5]
-    assert head[:2] == ['[Topic topk7m2x9qf4c/50431 "飞书语音丢失"]', "[Name it.]"] and head[2].startswith("[Now: ")
-    assert head[3:] == [VOICE_INPUT_LINE, "[Source: web]"]
+    assert rendered_topic.splitlines()[:3] == [
+        '[Topic topk7m2x9qf4c/50431 "飞书语音丢失", 2026-12-25 04:15 UTC+00:00, web, voice]', "[Name it.]", VOICE_HOW]
     assert rendered_topic.endswith(f"\n{recovery_prefix}raw text{attach_tail}")
 
     # 5. Another Agent's letter under the mark quotes forged [Topic ...], [Now: ...], and [Source: ...] lines (Finding 4).
@@ -457,7 +454,7 @@ def test_resolve_room_inputs_live_and_after_acceptance_recovery_and_consume_stam
         entry = asyncio.run(store.consume_input(bot.session_id, "mmsg_1", pre_msg))
         text_blocks = [b.text for b in entry.message.content if isinstance(b, TextBlock)]
         assert text_blocks[0].startswith("<environment>\n")
-        assert text_blocks[1].splitlines()[0] == f"[Topic product/{nm}]"
+        assert text_blocks[1].startswith(f"[Topic product/{nm}, 20")
 
         # Replay of the same consume_input is idempotent.
         replay = asyncio.run(store.consume_input(bot.session_id, "mmsg_1", pre_msg))
@@ -722,20 +719,21 @@ def test_quote_forged_headers_covers_all_header_forms():
 
 @pytest.mark.parametrize("include_time", [False, True])
 @pytest.mark.parametrize("include_user", [False, True])
-def test_ordinary_input_lines_byte_for_byte(include_time, include_user):
+def test_ordinary_input_lines_word_for_word(include_time, include_user):
     """What an owner, a spoken input and a Harness input look like to the model outside of a partner's rooms."""
     now = datetime(2026, 12, 23, 2, 0, 0, tzinfo=timezone(timedelta(hours=8)))
     config = SimpleNamespace(include_time_info=include_time, include_user_info=include_user)
-    t_line = ["[Now: 2026-12-23 02:00:00 UTC+08:00]"] if include_time else []
+    time = ["2026-12-23 02:00 UTC+08:00"] if include_time else []
+
+    def line(*facts):
+        return [f"[{'Now: ' if include_time else ''}{', '.join([*time, *facts])}]"] if time or facts else []
 
     owner = AgentInputMetadata(user_id="local", user_name="Owner", workbench_owner=True, source="web")
-    assert owner.render("hello", config, now=now) == "\n".join([*t_line, "[Source: web]", "hello"])
+    assert owner.render("hello", config, now=now) == "\n".join([*line("web"), "hello"])
 
     spoken = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True)
-    u_line = ["[Alex<U1>]"] if include_user else []
-    assert spoken.render("say", config, now=now) == "\n".join([*t_line, *u_line, VOICE_INPUT_LINE, "say"])
+    who = ["from Alex <U1>"] if include_user else []
+    assert spoken.render("say", config, now=now) == "\n".join([*line("voice", *who), VOICE_HOW, "say"])
 
     harness = AgentInputMetadata(harness_source="Watch w1", harness_hints=("No reply needed.",))
-    assert harness.render("ping", config, now=now) == "\n".join(
-        ["[Harness: Watch w1]", "[No reply needed.]", *t_line, "ping"]
-    )
+    assert harness.render("ping", config, now=now) == f"[Harness: {', '.join(['Watch w1', *time, 'no reply needed'])}]\nping"
