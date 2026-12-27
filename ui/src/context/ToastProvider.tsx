@@ -3,7 +3,7 @@ import i18n from 'i18next';
 import { AlertTriangle, CheckCircle, XCircle, X } from 'lucide-react';
 
 import { canAnimate, motionTiming, playFlip, prefersReducedMotion, readMotionMs, readMotionNumber, releaseVelocity, springTiming, trackGesture, type GestureSample } from '../lib/motion';
-import { ToastContext, type ToastOptions, type ToastType } from './ToastContext';
+import { ToastContext, type ToastDismissReason, type ToastOptions, type ToastType } from './ToastContext';
 import { shouldCoalesceToast, type ToastAction } from './toastCoalesce';
 
 interface Toast {
@@ -46,6 +46,14 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
   // replace that toast in place without showing a repeat counter.
   const replacedRef = useRef<Map<string, RecentToast>>(new Map());
   const timersRef = useRef<Set<ToastTimer>>(new Set());
+  const onDismissRef = useRef<Map<number, (reason: ToastDismissReason) => void>>(new Map());
+
+  const fireOnDismiss = useCallback((id: number, reason: ToastDismissReason) => {
+    const handler = onDismissRef.current.get(id);
+    if (!handler) return;
+    onDismissRef.current.delete(id);
+    handler(reason);
+  }, []);
 
   const scheduleTimer = useCallback((callback: () => void, delay: number): ToastTimer => {
     let timer = 0;
@@ -67,6 +75,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
     timersRef.current.clear();
     recentRef.current.clear();
     replacedRef.current.clear();
+    onDismissRef.current.clear();
   }, []);
 
   // A dismissed toast leaves before it is gone (docs/plans/web-ui-motion.md M9): `ToastCard` plays its
@@ -78,88 +87,9 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const showToast = useCallback(
-    (message: string, type: ToastType = 'success', action?: ToastAction, options?: ToastOptions) => {
-      const now = Date.now();
-      const replaceKey = options?.replaceKey;
-      const plainMs = options?.durationMs ?? PLAIN_TOAST_MS;
-      if (replaceKey) {
-        const delay = action ? ACTION_TOAST_MS : plainMs;
-        const existing = replacedRef.current.get(replaceKey);
-        const id = existing ? existing.id : ++toastId;
-        if (existing) {
-          cancelTimer(existing.timer);
-          setToasts((prev) =>
-            prev.some((t) => t.id === id)
-              ? prev.map((t) => (t.id === id ? { ...t, message, type, repeats: 0, action, leaving: false } : t))
-              : [...prev, { id, message, type, repeats: 0, action }],
-          );
-        } else {
-          setToasts((prev) => [...prev, { id, message, type, repeats: 0, action }]);
-        }
-        const timer = scheduleTimer(() => {
-          leave(id);
-          const tracked = replacedRef.current.get(replaceKey);
-          if (tracked && tracked.id === id) replacedRef.current.delete(replaceKey);
-        }, delay);
-        replacedRef.current.set(replaceKey, { id, expiresAt: now + delay, timer });
-        return;
-      }
-
-      // Coalesce duplicate messages from polling / retry loops. The user
-      // sees one toast with a "(×N)" badge instead of a wall of identical
-      // popups; this matters most for transient 503s during daemon restarts.
-      // Actionable toasts opt out (see shouldCoalesceToast).
-      const existing = recentRef.current.get(message);
-      if (shouldCoalesceToast(!!action, existing, now)) {
-        cancelTimer(existing!.timer);
-        setToasts((prev) =>
-          prev.map((t) => (t.id === existing!.id ? { ...t, repeats: t.repeats + 1, type } : t)),
-        );
-        const timer = scheduleTimer(() => {
-          leave(existing!.id);
-          const tracked = recentRef.current.get(message);
-          if (tracked && tracked.id === existing!.id) recentRef.current.delete(message);
-        }, plainMs);
-        recentRef.current.set(message, {
-          id: existing!.id,
-          expiresAt: now + DEDUPE_WINDOW_MS,
-          timer,
-        });
-        return;
-      }
-      const id = ++toastId;
-      // Only track plain toasts for dedupe; actionable ones are always distinct.
-      setToasts((prev) => [...prev, { id, message, type, repeats: 0, action }]);
-
-      // Auto dismiss (longer for actionable toasts so undo is reachable).
-      const timer = scheduleTimer(() => {
-        leave(id);
-        // Best-effort cleanup of the dedupe map — the entry may have been
-        // re-issued under a different id during the window.
-        const tracked = recentRef.current.get(message);
-        if (tracked && tracked.id === id) recentRef.current.delete(message);
-      }, action ? ACTION_TOAST_MS : plainMs);
-      if (!action) recentRef.current.set(message, {
-        id,
-        expiresAt: now + DEDUPE_WINDOW_MS,
-        timer,
-      });
-    },
-    [cancelTimer, scheduleTimer, leave],
-  );
-
-  useEffect(() => {
-    const attachmentSaved = (event: Event) => {
-      const name: unknown = (event as CustomEvent).detail;
-      if (typeof name === 'string') showToast(i18n.t('chat.media.savedToDownloads', { name }));
-      else if (name === null) showToast(i18n.t('chat.media.saveFailed'), 'error');
-    };
-    window.addEventListener('avibe:attachment-saved', attachmentSaved);
-    return () => window.removeEventListener('avibe:attachment-saved', attachmentSaved);
-  }, [showToast]);
-
-  const dismissToast = useCallback((id: number) => {
+  const dismissToast = useCallback((id: number, reason: ToastDismissReason | 'action' | 'silent' = 'dismiss') => {
+    if (reason === 'action' || reason === 'silent') onDismissRef.current.delete(id);
+    else fireOnDismiss(id, reason);
     leave(id);
     for (const [message, tracked] of recentRef.current) {
       if (tracked.id !== id) continue;
@@ -173,7 +103,102 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
       replacedRef.current.delete(key);
       break;
     }
-  }, [cancelTimer, leave]);
+  }, [cancelTimer, fireOnDismiss, leave]);
+
+  const showToast = useCallback(
+    (message: string, type: ToastType = 'success', action?: ToastAction, options?: ToastOptions) => {
+      const now = Date.now();
+      const replaceKey = options?.replaceKey;
+      const plainMs = options?.durationMs ?? PLAIN_TOAST_MS;
+      const onDismiss = options?.onDismiss;
+      if (replaceKey) {
+        const delay = action ? ACTION_TOAST_MS : plainMs;
+        const existing = replacedRef.current.get(replaceKey);
+        const id = existing ? existing.id : ++toastId;
+        if (existing) {
+          cancelTimer(existing.timer);
+          fireOnDismiss(existing.id, 'replace');
+          setToasts((prev) =>
+            prev.some((t) => t.id === id)
+              ? prev.map((t) => (t.id === id ? { ...t, message, type, repeats: 0, action, leaving: false } : t))
+              : [...prev, { id, message, type, repeats: 0, action }],
+          );
+        } else {
+          setToasts((prev) => [...prev, { id, message, type, repeats: 0, action }]);
+        }
+        if (onDismiss) onDismissRef.current.set(id, onDismiss);
+        else onDismissRef.current.delete(id);
+        const timer = scheduleTimer(() => {
+          fireOnDismiss(id, 'timeout');
+          leave(id);
+          const tracked = replacedRef.current.get(replaceKey);
+          if (tracked && tracked.id === id) replacedRef.current.delete(replaceKey);
+        }, delay);
+        replacedRef.current.set(replaceKey, { id, expiresAt: now + delay, timer });
+        return () => {
+          const tracked = replacedRef.current.get(replaceKey);
+          if (tracked && tracked.id === id) dismissToast(id, 'silent');
+        };
+      }
+
+      // Coalesce duplicate messages from polling / retry loops. The user
+      // sees one toast with a "(×N)" badge instead of a wall of identical
+      // popups; this matters most for transient 503s during daemon restarts.
+      // Actionable toasts opt out (see shouldCoalesceToast).
+      const existing = recentRef.current.get(message);
+      if (shouldCoalesceToast(!!action, existing, now)) {
+        cancelTimer(existing!.timer);
+        if (onDismiss) onDismissRef.current.set(existing!.id, onDismiss);
+        setToasts((prev) =>
+          prev.map((t) => (t.id === existing!.id ? { ...t, repeats: t.repeats + 1, type } : t)),
+        );
+        const timer = scheduleTimer(() => {
+          fireOnDismiss(existing!.id, 'timeout');
+          leave(existing!.id);
+          const tracked = recentRef.current.get(message);
+          if (tracked && tracked.id === existing!.id) recentRef.current.delete(message);
+        }, plainMs);
+        recentRef.current.set(message, {
+          id: existing!.id,
+          expiresAt: now + DEDUPE_WINDOW_MS,
+          timer,
+        });
+        const coalescedId = existing!.id;
+        return () => dismissToast(coalescedId, 'silent');
+      }
+      const id = ++toastId;
+      if (onDismiss) onDismissRef.current.set(id, onDismiss);
+      // Only track plain toasts for dedupe; actionable ones are always distinct.
+      setToasts((prev) => [...prev, { id, message, type, repeats: 0, action }]);
+
+      // Auto dismiss (longer for actionable toasts so undo is reachable).
+      const timer = scheduleTimer(() => {
+        fireOnDismiss(id, 'timeout');
+        leave(id);
+        // Best-effort cleanup of the dedupe map — the entry may have been
+        // re-issued under a different id during the window.
+        const tracked = recentRef.current.get(message);
+        if (tracked && tracked.id === id) recentRef.current.delete(message);
+      }, action ? ACTION_TOAST_MS : plainMs);
+      if (!action) recentRef.current.set(message, {
+        id,
+        expiresAt: now + DEDUPE_WINDOW_MS,
+        timer,
+      });
+      return () => dismissToast(id, 'silent');
+    },
+    [cancelTimer, dismissToast, fireOnDismiss, leave, scheduleTimer],
+  );
+
+  useEffect(() => {
+    const attachmentSaved = (event: Event) => {
+      const name: unknown = (event as CustomEvent).detail;
+      if (typeof name === 'string') showToast(i18n.t('chat.media.savedToDownloads', { name }));
+      else if (name === null) showToast(i18n.t('chat.media.saveFailed'), 'error');
+    };
+    window.addEventListener('avibe:attachment-saved', attachmentSaved);
+    return () => window.removeEventListener('avibe:attachment-saved', attachmentSaved);
+  }, [showToast]);
 
   // Stable value identity so the ~34 consumers of useToast don't re-render every
   // time a toast is added/removed/auto-dismissed (which re-renders this provider):
@@ -243,8 +268,9 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
             {toast.action && (
               <button
                 onClick={() => {
+                  onDismissRef.current.delete(toast.id);
                   toast.action!.onClick();
-                  dismissToast(toast.id);
+                  dismissToast(toast.id, 'action');
                 }}
                 className="ml-1 shrink-0 rounded px-1.5 py-0.5 text-xs font-semibold underline underline-offset-2 hover:opacity-80"
               >

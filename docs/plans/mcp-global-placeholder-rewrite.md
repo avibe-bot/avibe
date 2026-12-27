@@ -4,7 +4,8 @@
 
 Global Avibe-owned and project definitions accept `${VAR}` in URL, env values,
 and header values. Missing variables persist and appear as `needs_config` with
-names. One Configure flow (owner-only Web and CLI) updates private values;
+names. One Configure flow (Member-floor Web and CLI: Owners and Members; Viewers refused) updates private values;
+note that connecting or approving an MCP server can run programs on the host machine.
 successful discovery alone makes tools callable. Failed discovery leaves the
 valid definition manageable but non-callable. Native imports and released global
 normalized definition files remain compatible. Literal URL credentials are not

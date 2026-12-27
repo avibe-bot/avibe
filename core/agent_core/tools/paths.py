@@ -26,7 +26,7 @@ from urllib.parse import unquote
 from core.agent_core.tools import folder_words, windows_files
 from core.agent_core.tools.args import ToolInputError, error_result
 from core.agent_core.tools.base import ToolResult
-from core.folder_health import FolderTimeout, read_folder
+from core.folder_health import FolderTimeout, allow_processing_time, folder_step, read_folder
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.read_attribution import track_read_op
 
@@ -338,6 +338,7 @@ async def folder_steps(root: str, steps: Generator[Future | None, None, T], *,
             await asyncio.shield(asyncio.wrap_future(value))
 
 
+_FLUSH_SECONDS = 30.0
 _mutations = threading.Lock()
 _owners: dict[str, 'Mutation'] = {}
 
@@ -355,6 +356,15 @@ class Mutation:
         elapsed = time.monotonic() - self.began
         if self.expired or elapsed >= 3:
             raise FolderTimeout(self.root, started=False, seconds=int(elapsed))
+
+    def begin_flush(self) -> None:
+        # Even an already-published Windows rewrite must be flushed.
+        allow_processing_time(_FLUSH_SECONDS, flushing=True)
+
+    def end_flush(self) -> None:
+        # Fence an expired worker before either clock restarts.
+        folder_step()
+        self.began = time.monotonic()
 
     def publish(self) -> None:
         # Last check before rename (Windows: first in-place write). No syscall under the lock.

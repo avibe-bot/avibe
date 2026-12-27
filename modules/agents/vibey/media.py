@@ -36,11 +36,12 @@ from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z
 from core.live_database_files import require_non_database_file
 from core.attachment_io import attachment_bytes
+from core.agent_core.ai.image_limits import LOSSLESS_WEBP_MIN_BYTES, png_upload
 from core.agent_core.ai.provider import MediaUnavailable
 from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import agent_sessions, media_objects, runtime_records
+from storage.models import agent_sessions, media_objects, runtime_records, state_meta
 
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 #: How old a file no row registers must be before ``sweep`` removes it: longer than any Turn holds a save it has not
@@ -73,6 +74,85 @@ class MediaSnapshots:
         if path.parent == self._root and path.stem != await asyncio.to_thread(_digest, data):
             raise MediaUnavailable(f"media {media_token} no longer matches its snapshot")
         return data, mime
+
+    async def png_model_copy(self, token: str, raw: bytes) -> tuple[bytes, str | None] | None:
+        """Resolve a new token once, on the cancellable send path, after verifying the original."""
+        key = _upload_key(token)
+
+        def lookup():
+            with self._engine.connect() as conn:
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+
+        try:
+            value = await asyncio.to_thread(lookup)
+            if value == "null":
+                try:
+                    upload = await self._prepare_copy(raw)
+                    value = await asyncio.to_thread(self._settle_copy, token, upload)
+                except Exception:
+                    # If storing the copy failed, commit ordinary fitting instead. Cancellation
+                    # before the first send leaves the decision pending for the next loader.
+                    value = await asyncio.to_thread(self._settle_copy, token, None)
+            if not value:
+                return None
+            digest, size, note = json.loads(value)
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not (note is None or isinstance(note, str)):
+                return None
+            if type(size) is not int or size <= 0:
+                return None
+            data = await attachment_bytes(self._root / f"{digest}.webp", max_bytes=size)
+            if await asyncio.to_thread(_digest, data) == digest:
+                return data, note
+        except Exception:
+            pass  # optional evidence cannot lose the original
+        return None
+
+    async def _prepare_copy(self, raw: bytes):
+        candidate = await asyncio.to_thread(png_upload, raw)
+        if not candidate:
+            return None
+        encoded, note = candidate
+        digest = await asyncio.to_thread(_digest, encoded)
+
+        def store():
+            path = self._store(encoded, "image/webp", digest)
+            return path, media_service.prepare_reply_file(str(path), "image"), note
+
+        return await read_folder(self._root, store)
+
+    def _settle_copy(self, token: str, upload) -> str | None:
+        """The first committed decision wins, including no copy. Never hold a writer during encoding."""
+        key = _upload_key(token)
+        with self._engine.begin() as conn:
+            removed = conn.execute(state_meta.delete().where(state_meta.c.key == key, state_meta.c.value_json == "null"))
+            if not removed.rowcount:
+                return conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+            if not upload:
+                return None
+            original = media_service.get_by_token(conn, token)
+            if not original or original.get("revoked_at") or not original.get("session_id"):
+                return None
+            path, info, note = upload
+            media_service.register(
+                conn, scope_id=original["scope_id"], session_id=original["session_id"], kind="image",
+                source="agent_model_copy", local_path=str(path), content_type="image/webp", prepared=info,
+            )
+            value = json.dumps([path.stem, info[1], note])
+            conn.execute(state_meta.insert().values(key=key, value_json=value, updated_at=utc_now_iso_z()))
+            return value
+
+    def image_cut(self, scope: tuple[str, str, str], marker: list[str] | None = None) -> list[str] | None:
+        """Only occurrence hashes, never paths, text, media tokens or the Source identity."""
+        key = "image_cut:" + _digest(json.dumps(scope).encode())
+        with self._engine.begin() as conn:
+            if marker is None:
+                raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+                return json.loads(raw) if raw else None
+            stmt = insert(state_meta).values(key=key, value_json=json.dumps(marker), updated_at=utc_now_iso_z())
+            conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_={
+                "value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at,
+            }))
+            return marker
 
     def refused_images(self, identity: str, add: set[str] | None = None) -> set[str]:
         """One bounded, atomic record outside the transcript, invisible to older readers."""
@@ -113,6 +193,11 @@ class MediaSnapshots:
             return path, media_service.prepare_reply_file(str(path), 'image')
 
         path, prepared = await read_folder(self._root, store)
+        if mime_type == "image/png" and len(data) >= LOSSLESS_WEBP_MIN_BYTES:
+            try:
+                return await asyncio.to_thread(self._register, path, prepared, mime_type, session_id, name, pending=True)
+            except Exception:
+                pass  # optional metadata must not cost the original
         return await asyncio.to_thread(self._register, path, prepared, mime_type, session_id, name)
 
     async def snapshot_file(
@@ -217,11 +302,18 @@ class MediaSnapshots:
             return None
         return info.st_size if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff else None
 
-    def _register(self, path: Path, prepared, mime_type: str, session_id: str, name: Optional[str]) -> str:
+    def _register(self, path: Path, prepared, mime_type: str, session_id: str, name: Optional[str], *, pending=False) -> str:
         with self._engine.begin() as conn:
             scope_id = conn.execute(
                 select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id)
             ).scalar_one_or_none()
+
+            def bind(token: str) -> None:
+                # JSON null means pending. Absence means original fit forever, including all old tokens.
+                conn.execute(state_meta.insert().values(
+                    key=_upload_key(token), value_json="null", updated_at=utc_now_iso_z(),
+                ))
+
             return media_service.register(
                 conn,
                 scope_id=scope_id,
@@ -232,7 +324,12 @@ class MediaSnapshots:
                 file_name=name or path.name,
                 content_type=mime_type,
                 prepared=prepared,
+                on_create=bind if pending else None,
             )
+
+
+def _upload_key(token: str) -> str:
+    return "image_upload:" + _digest(token.encode())
 
 
 def _digest(data: bytes) -> str:

@@ -124,7 +124,7 @@ function withoutWithdrawnQuotes(current: WorkbenchMessage[], source: WorkbenchMe
   const quotes = (row: WorkbenchMessage) => row.quote?.message_id === source.id && row.quote.state === 'ok';
   if (!current.some(quotes)) return current;
   return current.map((row) => (
-    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, kind: undefined, name: undefined } } : row
+    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, shown: undefined, sentences: undefined, kind: undefined, name: undefined } } : row
   ));
 }
 
@@ -134,10 +134,38 @@ const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
     ? held.quote
     : next.quote
 );
-/** `next` in the place of `held`, by any road: an event, a read, a window swapped in. */
-export const withoutReturnedWords = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => (
-  quoteAfter(held, next) === next.quote ? next : { ...next, quote: held.quote }
+/** The emojis by the later of two copies. */
+const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
+  const { reactions, reactions_count } = (next.reactions_count ?? 0) < (held.reactions_count ?? 0) ? held : next;
+  return { reactions, reactions_count };
+};
+/** The sign by the later of two copies: what a Stop put back goes out anew, and that nothing came of it stays so. */
+const seenAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
+  const [had, has] = [held.seen_at ?? '', next.seen_at ?? ''];
+  const { seen_at, seen_over } = had > has || (had === has && held.seen_over) ? held : next;
+  return { seen_at, seen_over };
+};
+/** `next` in the place of `held`, by any road: an event, a read, a window swapped in. What was changed since that copy
+ *  was made stays: words that were taken back, emojis, the sign. */
+export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => {
+  const emojis = reactionsAfter(held, next);
+  const sign = seenAfter(held, next);
+  if (quoteAfter(held, next) === next.quote && emojis.reactions_count === next.reactions_count
+    && sign.seen_at === next.seen_at && sign.seen_over === next.seen_over) return next;
+  return { ...next, quote: quoteAfter(held, next), ...emojis, ...sign };
+};
+/** The instance's answer to a tap, unless the row has heard of a later change already. */
+export const withStanding = (held: WorkbenchMessage, stands: Pick<WorkbenchMessage, 'reactions' | 'reactions_count'>): WorkbenchMessage => (
+  { ...held, ...reactionsAfter(held, { ...held, ...stands }) }
 );
+const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(reactionsAfter(held, read)) !== JSON.stringify(reactionsAfter(held, held))
+);
+
+const seenChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(seenAfter(held, read)) !== JSON.stringify(seenAfter(held, held))
+);
+
 const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
   JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
 );
@@ -160,7 +188,7 @@ function replaceById(current: WorkbenchMessage[], index: number, incoming: Workb
   // A line about the partner that is no longer true.
   if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
   const next = current.slice();
-  next[index] = withoutReturnedWords(current[index], incoming);
+  next[index] = inPlaceOf(current[index], incoming);
   return next;
 }
 
@@ -198,8 +226,9 @@ export function patchReadProvenance(
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
-    (existing.seen_at == null && incoming.seen_at != null) ||
+    seenChanged(existing, incoming) ||
     quoteChanged(existing, incoming) ||
+    reactionsChanged(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -220,9 +249,10 @@ export function patchReadProvenance(
       ...(existing.author_id == null && incoming.author_id != null
         ? { author_id: incoming.author_id }
         : {}),
-      ...(existing.seen_at == null && incoming.seen_at != null ? { seen_at: incoming.seen_at } : {}),
+      ...(seenChanged(existing, incoming) ? seenAfter(existing, incoming) : {}),
       // Also when the read has none any more: the message it quoted left the chat.
       ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
+      ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming) : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }
@@ -234,7 +264,7 @@ export function preserveProvenanceOnReplacement(
   existing: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
-  const replacement = withoutReturnedWords(existing, incoming);
+  const replacement = inPlaceOf(existing, incoming);
   const existingMetadata = existing.metadata ?? {};
   const replacementMetadata = replacement.metadata ?? {};
   let metadata = replacementMetadata;
@@ -352,7 +382,7 @@ export function fenceWindowAgainstHeld(
   if (held.length === 0 || incoming.length === 0) return incoming;
   let guarded: Map<string, WorkbenchMessage> | null = null;
   for (const row of held) {
-    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn') {
+    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn' || row.reactions_count || row.seen_at) {
       guarded ??= new Map();
       guarded.set(row.id, row);
     }

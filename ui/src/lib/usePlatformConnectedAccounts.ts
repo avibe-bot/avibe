@@ -32,8 +32,8 @@ export function usePlatformConnectedAccounts() {
   const visible = useDocumentVisible();
   const { capabilities, remote, instanceKind, instanceRole, readerPrincipal, provisional } =
     useInstanceAuthorization();
-  const isOwner = capabilities.is_instance_owner === true && !provisional;
-  const scopeKey = `${getApiObjectId(api)}:${remote ? 'remote' : 'local'}:${instanceKind ?? ''}:${readerPrincipal ?? ''}:${instanceRole ?? ''}:${isOwner ? '1' : '0'}`;
+  const canManage = capabilities.can_manage_instance === true && !provisional;
+  const scopeKey = `${getApiObjectId(api)}:${remote ? 'remote' : 'local'}:${instanceKind ?? ''}:${readerPrincipal ?? ''}:${instanceRole ?? ''}:${canManage ? '1' : '0'}`;
 
   const [snapshot, setSnapshot] = useState<{
     key: string;
@@ -44,7 +44,7 @@ export function usePlatformConnectedAccounts() {
   const requestIdRef = useRef(0);
 
   const fetchLatest = useCallback(() => {
-    if (!isOwner || typeof api.getPlatformConnectedAccounts !== 'function') return;
+    if (!canManage || typeof api.getPlatformConnectedAccounts !== 'function') return;
     const generation = generationRef.current;
     const requestId = ++requestIdRef.current;
     Promise.resolve(api.getPlatformConnectedAccounts())
@@ -56,11 +56,11 @@ export function usePlatformConnectedAccounts() {
         if (generation !== generationRef.current || requestId !== requestIdRef.current) return;
         setSnapshot({ key: scopeKey, accounts: EMPTY_ACCOUNTS });
       });
-  }, [api, isOwner, scopeKey]);
+  }, [api, canManage, scopeKey]);
 
   useEffect(() => {
     generationRef.current += 1;
-    if (!isOwner || !visible || typeof api.getPlatformConnectedAccounts !== 'function') return;
+    if (!canManage || !visible || typeof api.getPlatformConnectedAccounts !== 'function') return;
     const generation = generationRef.current;
     const read = () => {
       const requestId = ++requestIdRef.current;
@@ -80,9 +80,9 @@ export function usePlatformConnectedAccounts() {
       generationRef.current += 1;
       window.clearInterval(timer);
     };
-  }, [api, isOwner, scopeKey, visible]);
+  }, [api, canManage, scopeKey, visible]);
 
-  const accounts = isOwner && snapshot.key === scopeKey ? snapshot.accounts : EMPTY_ACCOUNTS;
+  const accounts = canManage && snapshot.key === scopeKey ? snapshot.accounts : EMPTY_ACCOUNTS;
 
   return { accounts, refresh: fetchLatest };
 }

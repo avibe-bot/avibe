@@ -25,7 +25,7 @@ vi.mock('../../lib/relativeTime', () => ({
 const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
-  actions: { refresh: () => Promise.resolve(), loadMore: () => Promise.resolve(), markRead: () => Promise.resolve(true) },
+  actions: { refresh: () => Promise.resolve(), loadMore: () => Promise.resolve(), markRead: () => Promise.resolve(true), markAllRead: () => {}, commitMarkAllRead: () => {} },
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
@@ -50,6 +50,7 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 const row = (id: string, at: string): InboxSession => ({
   session_id: id, title: id, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
   last_activity_at: at, last_message_author: 'agent',
+  summary: { text: `Reply in ${id}` },
   preview_text: `Reply in ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 const page = () => (
@@ -60,7 +61,7 @@ const page = () => (
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'], now: Date.UTC(2026, 10, 6, 8, 0, 0) });
-  writeInboxFilter('all', 0);
+  writeInboxFilter('all');
   feed.inboxSessions = ['a', 'b', 'c'].map((id) => row(id, `2026-11-06T07:5${id.charCodeAt(0) - 97}:00Z`));
   feed.unreadBySession = { a: 1, b: 1, c: 1 };
   relative.calls = [];
@@ -75,11 +76,11 @@ describe('Inbox cards', () => {
     const view = render(page());
     expect(relative.calls).toHaveLength(3);
     relative.calls = [];
-    // b gets a reply and moves to the top; a and c arrive as new, equal objects.
+    // b gets a reply and moves to the top; a and c arrive as new objects with equal `summary` content.
     feed.inboxSessions = [
-      { ...row('b', '2026-11-06T08:00:00Z'), preview_text: 'A new reply', unread_count: 2 },
-      { ...feed.inboxSessions[0] },
-      { ...feed.inboxSessions[2] },
+      { ...row('b', '2026-11-06T08:00:00Z'), summary: { text: 'A new reply' }, preview_text: 'A new reply', unread_count: 2 },
+      { ...feed.inboxSessions[0], summary: { text: 'Reply in a' } },
+      { ...feed.inboxSessions[2], summary: { text: 'Reply in c' } },
     ];
     feed.unreadBySession = { ...feed.unreadBySession, b: 2 };
     view.rerender(page());

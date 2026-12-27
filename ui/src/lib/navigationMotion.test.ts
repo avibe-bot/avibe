@@ -36,7 +36,20 @@ function stubViewTransitions() {
   return started;
 }
 
-const routes = ['/', '/inbox', '/projects', '/apps/show/:sessionId', '/chat/:sessionId'].map((path) => ({ path, element: null }));
+const routes = [
+  '/',
+  '/inbox',
+  '/projects',
+  '/agents',
+  '/contacts',
+  '/contacts/:handle',
+  '/skills',
+  '/harness',
+  '/vaults',
+  '/balance/:id',
+  '/apps/show/:sessionId',
+  '/chat/:sessionId',
+].map((path) => ({ path, element: null }));
 
 /**
  * A router with the motion installed, and the motion each navigation ran with (`undefined`: a cut). `system`
@@ -108,6 +121,32 @@ describe('navigation motion', () => {
     await router.navigate('/chat/ses_b');
     await router.navigate('/projects');
     expect(motions).toEqual([undefined, 'push', undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it('cuts between same-level Abilities pages and pushes/pops chat from Contacts and partner cards', async () => {
+    const { router, motions } = setup('/agents');
+    await router.navigate('/contacts');
+    await router.navigate('/skills');
+    await router.navigate('/vaults');
+    await router.navigate('/contacts');
+    await router.navigate('/harness');
+    await router.navigate('/contacts/main');
+    await router.navigate('/chat/ses_main');
+    await router.navigate(-1);
+    await router.navigate('/agents');
+    await router.navigate('/balance/bal_1');
+    expect(motions).toEqual([
+      undefined, // /agents -> /contacts (same level: cut)
+      undefined, // /contacts -> /skills (same level: cut)
+      undefined, // /skills -> /vaults (same level: cut)
+      undefined, // /vaults -> /contacts (same level: cut)
+      undefined, // /contacts -> /harness (cut)
+      undefined, // /harness -> /contacts/main (cut)
+      'push', // /contacts/main -> /chat/ses_main (phone chat open)
+      'pop', // Back -> /contacts/main
+      undefined, // /contacts/main -> /agents (cut)
+      undefined, // /agents -> /balance/bal_1 (cut)
+    ]);
   });
 
   it('cross-fades one conversation into another on any screen', async () => {

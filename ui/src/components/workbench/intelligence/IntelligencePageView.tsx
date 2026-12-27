@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { ArrowLeftRight, Bot as BotIcon, ChevronRight, Plus } from 'lucide-react';
+import { ArrowLeftRight, Bot as BotIcon, ChevronRight, FileText, Plus } from 'lucide-react';
 
 import { formatMoney } from '@/components/settings/models/balanceProjection';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
@@ -349,7 +349,9 @@ export function BalanceRow({
                 })}
               </span>
             </span>
-            {balance.staleFetchedAtMs !== null ? (
+            {balance.unreadKey !== null ? (
+              <span className="text-xs text-muted">{t(balance.unreadKey as never) as string}</span>
+            ) : balance.staleFetchedAtMs !== null ? (
               <span className="text-xs text-muted">
                 {t('intelligence.balance.staleFigure', {
                   age: formatAge(t, balance.staleFetchedAtMs, now),
@@ -640,6 +642,8 @@ export interface IntelligencePageViewProps {
   selectedHandle?: string | null;
   detail?: ReactNode;
   onAddPartner?: () => void;
+  /** The instructions every Agent and partner reads; absent for a reader who may not change them. */
+  onGlobalPrompts?: () => void;
   onSelectPartner?: (partner: IntelligencePartnerRow) => void;
   onOpenQuota?: (to: string, quota: IntelligenceQuotaRow) => void;
   onOpenBalance?: (to: string, balance: IntelligenceBalanceRow) => void;
@@ -670,6 +674,7 @@ export function IntelligencePageView({
   selectedHandle = null,
   detail,
   onAddPartner,
+  onGlobalPrompts,
   onSelectPartner,
   onOpenQuota,
   onOpenBalance,
@@ -703,11 +708,21 @@ export function IntelligencePageView({
       title={t('intelligence.title')}
       subtitle={stateText}
       actions={
-        canManageBots ? (
-          <Button variant="secondary" size="xs" onClick={onAddPartner}>
-            <Plus />
-            {t('intelligence.add')}
-          </Button>
+        onGlobalPrompts || canManageBots ? (
+          <>
+            {onGlobalPrompts ? (
+              <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
+                <FileText className="size-3.5" />
+                <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
+              </Button>
+            ) : null}
+            {canManageBots ? (
+              <Button variant="secondary" size="xs" onClick={onAddPartner}>
+                <Plus />
+                {t('intelligence.add')}
+              </Button>
+            ) : null}
+          </>
         ) : undefined
       }
     />

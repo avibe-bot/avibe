@@ -247,6 +247,7 @@ SPEC_EST_SEC: dict[tuple[str, str], int] = {
     ("chat-interactions", "interactions.spec.ts"): 35,
     ("chat-interactions", "attachment-download.spec.ts"): 65,
     ("chat-interactions", "composerKeyboard.spec.ts"): 40,
+    ("chat-interactions", "reactions.spec.ts"): 45,
     ("chat-scroll", "motion.spec.ts"): 310,
     ("chat-scroll", "unread.spec.ts"): 75,
     ("chat-scroll", "open.spec.ts"): 55,
@@ -428,6 +429,19 @@ FIXTURE_GROUPS: tuple[FixtureGroup, ...] = (
         ),
         specs=(("chat-interactions", "layout-interactions.spec.ts"),),
         fixture_files=("ui/e2e/chat-interactions/fixture.tsx", "ui/e2e/chat-interactions/fixture.html"),
+    ),
+    FixtureGroup(
+        name="chat-interactions:reactions",
+        suite="chat-interactions",
+        roots=(
+            "src/components/workbench/MessageMarks.tsx",
+            "src/lib/drawings.ts",
+        ),
+        specs=(("chat-interactions", "reactions.spec.ts"),),
+        fixture_files=(
+            "ui/e2e/chat-interactions/reactions-fixture.tsx",
+            "ui/e2e/chat-interactions/reactions-fixture.html",
+        ),
     ),
     FixtureGroup(
         name="chat-interactions:attachments",

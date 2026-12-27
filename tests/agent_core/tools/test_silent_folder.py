@@ -110,6 +110,9 @@ async def test_timed_out_mutation_keeps_ownership_until_cleanup(tmp_path, make_c
     if os.name != 'nt':
         (tmp_path / 'alias').symlink_to(root, target_is_directory=True)
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    # Keep the blocked-sync test short while exercising expiration, not
+    # ordinary slow writeback (covered by the real four-second flush test).
+    monkeypatch.setattr('core.agent_core.tools.paths._FLUSH_SECONDS', .4)
     function = 'replace' if op == 'publish' else 'fsync'
     if os.name == 'nt' and op == 'publish':
         function = 'write'

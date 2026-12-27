@@ -1376,6 +1376,9 @@ export const VaultsPage: React.FC = () => {
       const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
         popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
         browser_fallback: t('vaults.reveal.browserFallback'),
+        passkey_wrong_credential: t('errors.passkey_wrong_credential'),
+        passkey_uv_missing: t('errors.passkey_uv_missing'),
+        passkey_prf_mismatch: t('errors.passkey_prf_mismatch'),
         rebox_unavailable: t('vaults.standardUpgrade.errors.reboxUnavailable'),
         sandbox_unavailable: t('vaults.standardUpgrade.errors.sandboxUnavailable'),
         expired: t('vaults.standardUpgrade.errors.expired'),
@@ -1564,6 +1567,9 @@ export const VaultsPage: React.FC = () => {
         const messageByReason: Partial<Record<StandardRevealFailure, string>> = {
           popup_blocked: t('vaults.standardReveal.errors.popupBlocked'),
           browser_fallback: t('vaults.reveal.browserFallback'),
+          passkey_wrong_credential: t('errors.passkey_wrong_credential'),
+          passkey_uv_missing: t('errors.passkey_uv_missing'),
+          passkey_prf_mismatch: t('errors.passkey_prf_mismatch'),
           binary_value: t('vaults.standardReveal.errors.binaryValue'),
           rebox_unavailable: t('vaults.standardReveal.errors.reboxUnavailable'),
           sandbox_unavailable: t('vaults.standardReveal.errors.sandboxUnavailable'),

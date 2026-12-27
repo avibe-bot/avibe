@@ -55,9 +55,9 @@ _SITE_RE = re.compile(r"^https?://")
 _PATH_RE = re.compile(r"^(?:~|\.\.?)?/[A-Za-z0-9_.-]+/")
 
 _PICTURE_RE = re.compile(r"^!\[([^\]]*)\]\([^)]*\)$")
-_INLINE_IMG_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_MD_REF_LINK_RE = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+_INLINE_IMG_RE = re.compile(r"!\[([^\[\]]*)\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\([^)]+\)")
+_MD_REF_LINK_RE = re.compile(r"\[([^\[\]]+)\]\[[^\[\]]*\]")
 _MD_BLOCK_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|>\s+)")
 _MD_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)(?:\[[ xX]\](?:\s+|$))?")
 _MD_WRAP_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
@@ -216,6 +216,54 @@ def summarize_plain_line(line: str, *, cap: float = SUMMARY_CAP) -> Summary:
         if atom in _COMMAS:
             comma = len(kept) - 1
     return Summary(text=_TRAILING_CLAUSE_RE.sub("", "".join(kept).strip()))
+
+
+def first_lines(text: str) -> list[tuple[str, str]]:
+    """Keep alternatives until a line has words even without its mentions."""
+    from core.mention_resolution import omit_mention_markers
+    from storage import messages_service
+
+    lines = []
+    for line in messages_service._FIND_SECRET_REQ_RE.sub("", text).splitlines():
+        if messages_service._FIND_MD_FENCE_RE.match(line) or messages_service._FIND_MD_REF_DEF_RE.match(line):
+            continue
+        picture = match_picture_line(line)
+        if picture is not None:
+            lines.append(("image", strip_markdown_line(picture)))
+            break
+        cleaned = strip_markdown_line(line)
+        if cleaned:
+            lines.append(("text", cleaned))
+            if has_word_char(omit_mention_markers(cleaned)):
+                break
+    return lines
+
+
+def resolve_names(conn, lines, context, *, previews=(), language=None):
+    """One batch for cleaned lines and any full previews, never persisted labels."""
+    from core.mention_resolution import ResolvedMentions, extract_mention_candidates, resolve_mentions_in_conn
+
+    if conn is None:
+        return ResolvedMentions()  # Broadcast: no reader yet.
+    texts = [text for candidates in lines for _, text in candidates]
+    texts.extend(previews)
+    found = [extract_mention_candidates(text, include_bare_sessions=True) for text in texts]
+    sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
+    return resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names,
+                                    authorization_context=context, language=language)
+
+
+def for_reader(lines: list[tuple[str, str]], known) -> dict[str, str] | None:
+    """Resolve before cutting: a private name may disappear, or a visible one may be long."""
+    from core.mention_resolution import omit_mention_markers, render_mentions_as_text
+
+    for kind, raw in lines:
+        resolved = omit_mention_markers(render_mentions_as_text(raw, known))
+        if kind == "image":
+            return {"text": summarize_image(resolved).text, "kind": "image"}
+        if has_word_char(resolved):
+            return {"text": summarize_plain_line(resolved).text}
+    return None
 
 
 def summarize(text: str, *, cap: float = SUMMARY_CAP) -> Summary:

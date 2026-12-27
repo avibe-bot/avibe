@@ -80,6 +80,9 @@ describe('turnOffAskBeforeSigning', () => {
 
   it.each([
     ['passkey_cancelled', 'cancelled'],
+    ['passkey_wrong_credential', 'passkey_wrong_credential'],
+    ['passkey_uv_missing', 'passkey_uv_missing'],
+    ['passkey_prf_mismatch', 'passkey_prf_mismatch'],
     ['authorization_cancelled', 'cancelled'],
     // The codes the pinned build (fc013b75) actually emits for a closed, blocked or silent window.
     ['authorization_window_closed', 'cancelled'],

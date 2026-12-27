@@ -58,6 +58,12 @@ export function resetClock(at: number, now: number, locale: string, tomorrow: (t
 }
 
 /** A key the host turned away, whatever became of the others: only a person can mend that. */
+/** Why nothing was read. Of several keys on a relay, the row of the refused one says that it was. */
+export const balanceFailureKey = (account: BalanceAccount): string => {
+  const refusedOne = account.kind === 'relay' && account.sources.length > 1 && account.error_key === 'models.balance.error.refused';
+  return (refusedOne ? null : account.error_key) ?? 'models.balance.error.unavailable';
+};
+
 export const keyRefused = (source: BalanceSource): boolean => source.state !== 'ok' && source.error_key === 'models.balance.error.refused';
 
 export const limitWasReset = (limit: BalanceLimit, now: number): boolean => limit.resets_at !== null && Date.parse(limit.resets_at) <= now;

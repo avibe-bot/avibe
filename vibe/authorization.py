@@ -135,22 +135,26 @@ _MEMBER_WORKBENCH_EVENTS = frozenset({"queue.updated", "voice.consent.updated", 
 OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
     "people and roles": (
         r"PUT /api/permissions/.+|\w+ /api/bind-codes(/.+)?|DELETE /api/users/.+|POST /api/users/[^/]+/admin"
-        r"|GET /api/setup/first-bind-code", ()),
+        r"|GET /api/setup/first-bind-code"
+        # WeChat QR login auto-binds the scanned account (first becomes IM admin); agent-onboarding bulk-claims
+        # policy-less Agents under private Organization ACLs. Both change who has access.
+        r"|POST /api/wechat/qr_login/(start|poll)|\w+ /api/agent-onboarding", ()),
     "unbinding, transfer and the address": (
         r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?",
         (("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
     "Passkey and Protected": (
-        r"POST /api/vault/(setup|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
+        r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
         r"|GET /api/vault/agent/status",
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
-        r"|\w+ /api/devices/(connection|host/.+)",
-        (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"), ("device",))),  # A voice device.
+        r"|\w+ /api/devices/host/.+|\w+ /api/settings/experimental/voicebox(/.+)?",
+        (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
+         ("device",), ("remote", "direct", "relay", "public-trial"))),  # A voice device, and host-only relay enrollment.
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
         r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(unlinked-health/)?[^/]+/(health/)?revoke", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.
-    "no person at all": (r"POST /api/internal/.+", ()),
+    "no person at all": (r"POST /api/internal/.+|POST /api/remote-access/direct/(suspend|release)", ()),
 }
 _OWNER_ONLY_HTTP = re.compile("|".join(requests for requests, _ in OWNER_ONLY.values()))
 
@@ -746,6 +750,28 @@ _MEMBER_HTTP_RULES = tuple(
         ("GET", r"^/api/dependencies$"),
         ("POST", r"^/api/dependencies/[^/]+/install$"),
         ("GET", r"^/api/dependencies/[^/]+/install/[^/]+$"),
+        ("POST", r"^/api/dependencies/model-hub-engine/(?:update|check|auto-update)$"),
+        # Restore points, context rewrite, and experimental switches (Voicebox stays Owner-only in OWNER_ONLY).
+        ("GET", r"^/api/sessions/[^/]+/restore-points$"),
+        ("POST", r"^/api/sessions/[^/]+/restore-points(?:/(?:preview-return|return))?$"),
+        ("PATCH", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
+        ("DELETE", r"^/api/sessions/[^/]+/restore-points/[^/]+$"),
+        ("POST", r"^/api/sessions/[^/]+/context-rewrite/(?:detail|list|preview-edit|save)$"),
+        ("GET", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter(?:/(?:sessions|log(?:/(?:by-call|[^/]+))?))?)$"),
+        ("PUT", r"^/api/settings/experimental/(?:restore-points|context-rewrite|session-whiteboard|topic-list|source-filter)$"),
+        ("DELETE", r"^/api/settings/experimental/source-filter/log(?:/[^/]+)?$"),
+        # MCP Hub management; /api/mcp/oauth/callback stays Viewer/public below.
+        ("POST", r"^/api/mcp(?:/discover)?$"),
+        ("DELETE", r"^/api/mcp/[^/]+$"),
+        ("POST", r"^/api/mcp/[^/]+/(?:refresh|approve|configure|oauth/(?:complete|logout))$"),
+        ("GET", r"^/api/mcp/[^/]+/oauth/start$"),
+        # Chat app verification, temporary setup WS, and connected accounts (WeChat QR auto-bind stays Owner-only).
+        ("GET", r"^/api/platforms/connected-accounts$"),
+        ("POST", r"^/api/(?:slack|discord|telegram|lark)/auth_test$"),
+        ("POST", r"^/api/lark/temp_ws/(?:start|stop)$"),
+        # Direct connection and tunnel settings (pairing/unbind/address/host LAN stay Owner-only).
+        ("GET", r"^/api/devices/connection$"),
+        ("PATCH", r"^/api/devices/connection$"),
         ("GET", r"^/api/backend/codex/auth$"),
         ("POST", r"^/api/backend/codex/auth$"),
         ("GET", r"^/api/backend/claude/auth$"),
@@ -820,6 +846,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
+        ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/reaction$"),
         ("POST", r"^/api/sessions/[^/]+/quota-continuations/[^/]+/cancel$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
@@ -877,9 +904,6 @@ def http_authorization_policy(
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
-    if path == "/api/platforms/connected-accounts":
-        # Live IM identities are not part of the Viewer-readable platform catalog.
-        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")
     if any(
@@ -887,11 +911,6 @@ def http_authorization_policy(
         for rule_method, pattern in _VIEWER_HTTP_MUTATION_RULES
     ):
         return HttpAuthorizationPolicy("viewer")
-    if normalized_method == "POST" and (
-        re.fullmatch(r"/api/(slack|discord|telegram|lark)/auth_test", path)
-        or path in {"/api/lark/temp_ws/start", "/api/lark/temp_ws/stop"}
-    ):
-        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("member")
     if _path_in_namespaces(path, (_REMOTE_ACCESS_HTTP_NAMESPACE,)):

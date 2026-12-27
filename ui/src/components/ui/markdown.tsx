@@ -5,7 +5,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Check, Copy, WrapText } from 'lucide-react';
+import { Check, Copy, Quote, WrapText } from 'lucide-react';
 
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
@@ -19,6 +19,8 @@ import {
   type TextEdit,
 } from '@/lib/citations';
 import { inAppChatPath } from '@/lib/applicationRoutes';
+import { closeQuotes } from '@/lib/messageQuotes';
+import type { QuotedSentence } from '@/lib/apiClient/types/sessions';
 import { isProxyMediaUrl, readMediaDims } from '@/lib/mediaProxy';
 import { isAbsoluteWindowsFileHref, resolveLocalFileLink, type LocalFileLinkTarget } from '@/lib/localFileLinks';
 import {
@@ -581,6 +583,9 @@ const EMPTY_SESSION_REF_MAP = new Map<string, SessionReference>();
 const EMPTY_AGENT_REF_MAP = new Map<string, AgentReference>();
 
 type MarkdownRenderContextValue = {
+  /** The quotes that can be tapped, by the line they begin on. */
+  sentences?: Map<number, QuotedSentence>;
+  onOpenSentence?: (sentence: QuotedSentence) => void;
   interactive: boolean;
   secretRequests: boolean;
   binding: CitationBinding | null;
@@ -758,7 +763,41 @@ const MarkdownStaticInputNode: NonNullable<Components['input']> = ({ checked }) 
   <span aria-hidden="true" data-task-box={checked ? 'checked' : ''}>{checked ? '☑ ' : '☐ '}</span>
 );
 
+// A sentence of a message in this chat goes there on a tap (ui/design: chat/quote). Any other quote is only text.
+function MarkdownBlockquoteNode({ node, children }: { node?: unknown; children?: React.ReactNode }) {
+  const { sentences, onOpenSentence } = React.useContext(MarkdownRenderContext);
+  const line = (node as { position?: { start?: { line?: number } } } | undefined)?.position?.start?.line;
+  const sentence = line === undefined ? undefined : sentences?.get(line);
+  if (!sentence) return <blockquote {...sourceSpanProps(node)}>{children}</blockquote>;
+  const open = () => {
+    // Words selected in it are for copying.
+    if (window.getSelection()?.isCollapsed !== false) onOpenSentence?.(sentence);
+  };
+  return (
+    <blockquote
+      {...sourceSpanProps(node)}
+      data-message-quote=""
+      role="button"
+      tabIndex={0}
+      onClick={(event) => {
+        // A link or a mention in it keeps its own tap.
+        if (event.target instanceof Element && event.target.closest('a, button, [role="button"]') === event.currentTarget) open();
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        open();
+      }}
+      className="vr-quoted-sentence"
+    >
+      <Quote className="mt-1 size-3 shrink-0" aria-hidden="true" />
+      <div className="line-clamp-2 min-w-0 break-words">{children}</div>
+    </blockquote>
+  );
+}
+
 const INTERACTIVE_COMPONENTS: Components = {
+  blockquote: MarkdownBlockquoteNode,
   img: MarkdownImgNode,
   a: MarkdownAnchorNode,
   table: MarkdownTableNode,
@@ -1035,6 +1074,9 @@ export type MarkdownProps = {
   /** Opt-in for revise-latest Bot rows: preserve stable keys and DOM nodes for unchanged
    *  start/end top-level blocks across rewrites and tag each with `data-rev-block-key`. */
   stableBlocks?: boolean;
+  /** Which `> ` lines are words of a message in this chat (`MessageQuote.sentences`), and what a tap on one does. */
+  sentences?: readonly QuotedSentence[];
+  onOpenSentence?: (sentence: QuotedSentence) => void;
 };
 
 export const Markdown = React.memo(function Markdown({
@@ -1052,6 +1094,8 @@ export const Markdown = React.memo(function Markdown({
   findQuery,
   findActiveOccurrence = null,
   stableBlocks = false,
+  sentences,
+  onOpenSentence,
 }: MarkdownProps) {
   const sessionRefMap = React.useMemo(() => {
     if (!references?.length) return EMPTY_SESSION_REF_MAP;
@@ -1077,6 +1121,14 @@ export const Markdown = React.memo(function Markdown({
     let text = content;
     let binding = citations ?? null;
     const passes: TextEdit[][] = [];
+    let quoted: Map<number, QuotedSentence> | undefined;
+    if (sentences?.length) {
+      const pass = closeQuotes(text, sentences);
+      text = pass.text;
+      quoted = pass.at;
+      binding = remapCitations(binding, pass.edits);
+      passes.push(pass.edits);
+    }
     // Run secret-request detection BEFORE mention rewriting so user-editable
     // Session or Bot titles (e.g. a Session titled `$<API_KEY>`) inserted by
     // `linkifyMentions` can never manufacture a SecretRequestCard.
@@ -1096,8 +1148,8 @@ export const Markdown = React.memo(function Markdown({
       binding = remapCitations(binding, pass.edits);
       passes.push(pass.edits);
     }
-    return { text, binding, passes };
-  }, [content, references, agentMentions, secretRequests, citations]);
+    return { text, binding, passes, quoted };
+  }, [content, references, agentMentions, secretRequests, citations, sentences]);
   const rootElRef = React.useRef<HTMLDivElement | null>(null);
   const stableBlockKeysRef = React.useRef<readonly string[] | null>(null);
   const activeMarksRef = React.useRef<HTMLElement[]>([]);
@@ -1123,6 +1175,7 @@ export const Markdown = React.memo(function Markdown({
     () =>
       interactive &&
       !secretRequests &&
+      !prepared.quoted &&
       !prepared.binding &&
       !readOnly &&
       localFileWorkdir === undefined &&
@@ -1132,6 +1185,8 @@ export const Markdown = React.memo(function Markdown({
         ? DEFAULT_MARKDOWN_RENDER_CONTEXT
         : {
             interactive,
+            sentences: prepared.quoted,
+            onOpenSentence,
             secretRequests,
             binding: prepared.binding,
             readOnly,
@@ -1140,7 +1195,7 @@ export const Markdown = React.memo(function Markdown({
             sessionRefMap,
             agentRefMap,
           },
-    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
+    [interactive, prepared.quoted, onOpenSentence, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
   );
   const components = interactive ? INTERACTIVE_COMPONENTS : STATIC_COMPONENTS;
 

@@ -24,14 +24,29 @@ import { isDesktopViewport } from './useIsDesktop';
 export type NavMotion = 'push' | 'pop' | 'fade';
 
 /** The phone's lists a conversation is opened from: the tab pages, Search, Archived, and the home. */
-const LIST_PATHS = new Set(['/', '/inbox', '/projects', '/archived', '/search', '/agents', '/skills', '/harness', '/vaults']);
+const LIST_PATHS = new Set([
+  '/',
+  '/inbox',
+  '/projects',
+  '/archived',
+  '/search',
+  '/agents',
+  '/contacts',
+  '/skills',
+  '/harness',
+  '/vaults',
+]);
+
+/** A partner's card (`/contacts/<handle>`) can open that partner's conversation directly. */
+const isContactCardPath = (path: string) => /^\/contacts\/[^/]+$/.test(path);
 
 /** How long after our own Back asks for a history step that step may land and still count as ours. */
 export const APP_TRAVERSAL_WINDOW_MS = 1000;
 /** After a history step the system took, how long no transition starts, unless the reader acts first. */
 export const QUIET_AFTER_SYSTEM_TRAVERSAL_MS = 600;
 
-const isListPath = (path: string) => LIST_PATHS.has(path) || isTopicsPlaceRoutePath(path);
+const isListPath = (path: string) =>
+  LIST_PATHS.has(path) || isTopicsPlaceRoutePath(path) || isContactCardPath(path);
 
 /** How a navigation between two paths moves, before reduced motion; `null` for a cut. */
 export function navMotionBetween(from: string, to: string, phone: boolean): NavMotion | null {

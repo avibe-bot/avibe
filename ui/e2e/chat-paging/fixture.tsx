@@ -95,9 +95,13 @@ export function Fixture() {
         readOnly
         followingTailRef={followingTailRef}
         footer={params.has('nested') ? (
-          <div data-testid="nested-scroller" tabIndex={0} className="h-40 overflow-y-auto">
-            {Array.from({ length: 30 }, (_, index) => <p key={index}>Activity line {index + 1}</p>)}
-          </div>
+          <>
+            <div data-testid="nested-scroller" tabIndex={0} className="h-40 overflow-y-auto">
+              {Array.from({ length: 30 }, (_, index) => <p key={index}>Activity line {index + 1}</p>)}
+            </div>
+            {/* Keep the transcript overflowing so #6548's under-full auto-fill stays idle while nested-scroller stays visible at scrollTop === 0. */}
+            <div className="h-[100dvh]" aria-hidden="true" />
+          </>
         ) : undefined}
       />
     </div>

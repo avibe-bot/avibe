@@ -66,6 +66,7 @@ def _fast_gate_needs(
     dispatch = dict.fromkeys(LINUX, "run")
     needs: dict = {name: {"result": "success"} for name in LINUX}
     needs["ui-browser-targeted"] = {"result": browser_result}
+    needs["desktop-clippy"] = {"result": "skipped"}
     needs["changes"] = {
         "result": "success",
         "outputs": {
@@ -80,6 +81,7 @@ def _fast_gate_needs(
             "ui_test_selected_files": "[]",
             "ui_browser_targeted_mode": browser_mode,
             "ui_browser_targeted_specs": browser_specs,
+            "desktop_clippy": "skip",
         },
     }
     return needs

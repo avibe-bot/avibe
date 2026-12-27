@@ -9,13 +9,9 @@ import {
   ChevronRight,
   Eye,
   History,
-  Plus,
-  Play,
-  Pause,
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
-  Trash2,
   XCircle,
   Loader2,
   Clock,
@@ -24,8 +20,6 @@ import {
   MessageSquare,
   MessageSquareOff,
   ArrowUpRight,
-  Filter,
-  X,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -34,10 +28,9 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
-import { DEFAULT_TAB, harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
+import { harnessRunsEmptyStateKey, TAB_ORDER, type TabKey } from './harnessTabs';
 import type {
   HarnessDefinitionCounts,
-  HarnessDefinitionStatus,
   HarnessRun,
   HarnessRunCounts,
   HarnessRunStatus,
@@ -52,8 +45,6 @@ import { formatElapsed, runElapsedSeconds } from '../../lib/agentGraph';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useVisibleNow } from '../../lib/useVisibleNow';
 import { PlatformIcon } from '../visual/PlatformIcon';
-import { CreateViaChatDialog } from './CreateViaChatDialog';
-import type { CreateViaChatKind } from './CreateViaChatDialog';
 import { CapabilityTabs } from './CapabilityTabs';
 import { useIncrementalList } from './useIncrementalList';
 import { SearchBox } from '../ui/search-box';
@@ -67,19 +58,13 @@ import {
   runTypeOptions,
 } from './harnessRuns';
 import {
-  DEFAULT_DEFINITION_STATUS,
-  DEFINITION_STATUS_FILTERS,
   definitionActiveCount,
-  definitionChipLabel,
   definitionEndedByWaiter,
   definitionExitCodeTone,
   definitionHealth,
   definitionFailureSummaryKey,
   definitionProcessingHealth,
-  definitionRowLine,
   definitionRowTitle,
-  definitionStatusCount,
-  definitionSurvivesToggle,
   formatCommandLine,
   formatWallTime,
   humanizeCron,
@@ -94,11 +79,7 @@ import {
   taskTimeout,
   waiterExpectedAlive,
 } from './harnessLifecycle';
-import type {
-  HarnessDefinitionKind,
-  HarnessLifecycleState,
-  HarnessRowAlert,
-} from './harnessLifecycle';
+import type { HarnessDefinitionKind } from './harnessLifecycle';
 import {
   agentDisplayName,
   harnessBackendLabel,
@@ -147,16 +128,11 @@ function formatTimeout(
   return t('harness.detail.timeoutSeconds', { seconds });
 }
 
-// Status segments per tab. Definitions filter by what they are doing; runs by
-// execution outcome. One control renders whichever set the tab needs.
+// Run outcome status segments.
 const RUN_STATUS_FILTERS = ['all', 'queued', 'running', 'succeeded', 'failed', 'canceled'] as const;
 const RUN_STATUS_OPTIONS = RUN_STATUS_FILTERS.map((value) => ({
   value,
   labelKey: `harness.runStatus.${value}` as const,
-}));
-const DEFINITION_STATUS_OPTIONS = DEFINITION_STATUS_FILTERS.map((value) => ({
-  value,
-  labelKey: `harness.statusFilter.${value}` as const,
 }));
 
 // ``default`` hides heartbeats, ``all`` shows every type, anything else is an
@@ -186,12 +162,6 @@ const EMPTY_RUN_COUNTS: HarnessRunCounts = {
   canceled: 0,
 };
 
-type Selection =
-  | { kind: 'task'; id: string }
-  | { kind: 'watch'; id: string }
-  | { kind: 'run'; id: string }
-  | null;
-
 export const HarnessPage: React.FC = () => {
   const { t } = useTranslation();
   const api = useApi();
@@ -200,60 +170,32 @@ export const HarnessPage: React.FC = () => {
   // switch must read as read-only instead of silently reverting.
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
-  const [tab, setTab] = useState<TabKey>(DEFAULT_TAB);
-  const [tasks, setTasks] = useState<HarnessTask[]>([]);
-  const [watches, setWatches] = useState<HarnessWatch[]>([]);
   const [runs, setRuns] = useState<HarnessRun[]>([]);
   const [taskCounts, setTaskCounts] = useState<HarnessDefinitionCounts>(EMPTY_DEFINITION_COUNTS);
   const [watchCounts, setWatchCounts] = useState<HarnessDefinitionCounts>(EMPTY_DEFINITION_COUNTS);
   const [runCounts, setRunCounts] = useState<HarnessRunCounts>(EMPTY_RUN_COUNTS);
-  const [queryTaskCounts, setQueryTaskCounts] = useState<HarnessDefinitionCounts>(EMPTY_DEFINITION_COUNTS);
-  const [queryWatchCounts, setQueryWatchCounts] = useState<HarnessDefinitionCounts>(EMPTY_DEFINITION_COUNTS);
   // Filter-scoped run counts (the tab badge stays global). Same filters feed
   // this and the list, so the "shown / total" hint can never contradict the rows.
   const [queryRunCounts, setQueryRunCounts] = useState<HarnessRunCounts>(EMPTY_RUN_COUNTS);
-  const [tasksHasMore, setTasksHasMore] = useState(false);
-  const [watchesHasMore, setWatchesHasMore] = useState(false);
   const [runsHasMore, setRunsHasMore] = useState(false);
   // Run types the ledger actually holds, so the selector can offer one that
   // predates or postdates RUN_TYPES instead of stranding those rows under All.
   const [presentRunTypes, setPresentRunTypes] = useState<string[]>([]);
-  const [tasksPage, setTasksPage] = useState(1);
-  const [watchesPage, setWatchesPage] = useState(1);
   const [runsPage, setRunsPage] = useState(1);
-  const [selection, setSelection] = useState<Selection>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<HarnessRun | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [agentsByName, setAgentsByName] = useState<Record<string, VibeAgentBrief>>({});
-  // Per-id pending state so the row's toggle / delete buttons can show a
-  // spinner without disabling siblings.
-  const [pendingMutation, setPendingMutation] = useState<Record<string, boolean>>({});
-  const [createKind, setCreateKind] = useState<CreateViaChatKind | null>(null);
-  // Search + status filter live on the page so the same controls work
-  // for tasks and watches; reset between tab switches happens via
-  // setSelection(null) below.
   const [search, setSearch] = useState('');
-  // Default to what is actually working right now (waiting + running). The
-  // previous default was "enabled", which read a switch as a state: it buried a
-  // running task among rows merely left switched on, and swept 1,156 retired
-  // one-shots into the same "disabled" bucket as the handful the user paused
-  // on purpose. The filtered-count hint keeps the narrowing visible.
-  const [statusFilter, setStatusFilter] = useState<HarnessDefinitionStatus>(DEFAULT_DEFINITION_STATUS);
-  // Runs filter by outcome, not by enabled/disabled, so they need their own
-  // status state. Default "all": a run history with the failures filtered out
-  // by default would hide exactly what the user came to look at.
+  // Default "all": a run history with the failures filtered out by default
+  // would hide exactly what the user came to look at.
   const [runStatusFilter, setRunStatusFilter] = useState<HarnessRunStatus | 'all'>('all');
   const [runTypeFilter, setRunTypeFilter] = useState<RunTypeFilter>('default');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const refreshSeq = useRef(0);
   const agentRefreshSeq = useRef(0);
-  // URL scope from the background-work banner (spec req 4): ?tab / ?session /
-  // ?run deep-link into a session-scoped tab (removable "只看本会话" chip) or a
-  // specific run. One-way URL -> state, keyed per-param so a user's tab click
-  // (which doesn't touch the URL) is never clobbered by a re-sync.
   const [searchParams, setSearchParams] = useSearchParams();
-  const [sessionFilter, setSessionFilter] = useState<string | undefined>(undefined);
   // Global background-work banner toggle (spec req 2), persisted server-side.
   const [bannerEnabled, setBannerEnabled] = useState(true);
   const [bannerPending, setBannerPending] = useState(false);
@@ -263,58 +205,9 @@ export const HarnessPage: React.FC = () => {
     return () => window.clearTimeout(timeout);
   }, [search]);
 
-  const tabParam = searchParams.get('tab');
-  const sessionParam = searchParams.get('session');
   const runParam = searchParams.get('run');
-  const definitionParam = searchParams.get('definition');
   useEffect(() => {
-    setTab(harnessTabFromParam(tabParam));
-  }, [tabParam]);
-  // ?definition=<id> — a run row's trigger chip pointing back at the task/watch
-  // that produced it. Seeding the search box (rather than a hidden filter) keeps
-  // the narrowing visible and removable; the definition search already matches
-  // on id. "all" is required because the originating definition may well be
-  // disabled by now. The param is consumed on arrival so clicking the same chip
-  // again re-applies it after the user has cleared the box by hand.
-  useEffect(() => {
-    if (!definitionParam) return;
-    setSearch(definitionParam);
-    setDebouncedSearch(definitionParam);
-    setStatusFilter('all');
-    setTasksPage(1);
-    setWatchesPage(1);
-    // The point of the link is to reveal the definition in the list, so the run
-    // detail the user came from has to close. Below `lg`, `hasSelection` hides
-    // the list outright — leaving it open means the link shows everything
-    // except the thing it promised. The ?run effect below can't cover this: a
-    // row click selects without writing ?run, so the param never changes and
-    // that effect never re-fires. Clearing here is what makes the chip work
-    // from a clicked row, which is how it is actually reached.
-    setSelection(null);
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete('definition');
-        return next;
-      },
-      { replace: true },
-    );
-  }, [definitionParam, setSearchParams]);
-  useEffect(() => {
-    setSessionFilter(sessionParam || undefined);
-    setTasksPage(1);
-    setWatchesPage(1);
-  }, [sessionParam]);
-  useEffect(() => {
-    if (runParam) {
-      setSelection({ kind: 'run', id: runParam });
-    } else {
-      // A deep-link that drops ?run (e.g. browser back/forward from a run link
-      // to a watch/task session link) must not leave the previous run's detail
-      // panel open on the new tab. Only clear a stale RUN anchor — a task/watch
-      // row the user clicked stays selected.
-      setSelection((prev) => (prev?.kind === 'run' ? null : prev));
-    }
+    setSelectedRunId(runParam || null);
   }, [runParam]);
 
   // Global banner toggle: read once, default ON on any error.
@@ -352,18 +245,6 @@ export const HarnessPage: React.FC = () => {
     [api, canManageBanner],
   );
 
-  const clearSessionFilter = useCallback(() => {
-    setSessionFilter(undefined);
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete('session');
-        return next;
-      },
-      { replace: true },
-    );
-  }, [setSearchParams]);
-
   const sseRefreshTimerRef = useRef<number | null>(null);
   const sseRefreshMaxTimerRef = useRef<number | null>(null);
 
@@ -391,14 +272,12 @@ export const HarnessPage: React.FC = () => {
     const query = debouncedSearch || undefined;
     try {
       const result = await api.getHarnessBootstrap({
-        tab,
-        status: tab === 'runs' ? (runStatusFilter === 'all' ? undefined : runStatusFilter) : statusFilter,
-        run_type: tab === 'runs' && runTypeFilter !== 'default' && runTypeFilter !== 'all' ? runTypeFilter : undefined,
-        exclude_run_type: tab === 'runs' && runTypeFilter === 'default' ? DEFAULT_HIDDEN_RUN_TYPES : undefined,
+        tab: 'runs',
+        status: runStatusFilter === 'all' ? undefined : runStatusFilter,
+        run_type: runTypeFilter !== 'default' && runTypeFilter !== 'all' ? runTypeFilter : undefined,
+        exclude_run_type: runTypeFilter === 'default' ? DEFAULT_HIDDEN_RUN_TYPES : undefined,
         query,
-        // Session scope applies to definition tabs; runs anchor by ?run instead.
-        session_id: tab === 'tasks' || tab === 'watches' ? sessionFilter : undefined,
-        page: tab === 'tasks' ? tasksPage : tab === 'watches' ? watchesPage : runsPage,
+        page: runsPage,
         limit: PAGE_LIMIT,
       });
       if (!isCurrent()) return;
@@ -406,23 +285,11 @@ export const HarnessPage: React.FC = () => {
       setTaskCounts(result.counts.tasks);
       setWatchCounts(result.counts.watches);
       setRunCounts(result.counts.runs);
-      if (tab === 'tasks') {
-        const page = result.page as Awaited<ReturnType<typeof api.listHarnessTasks>>;
-        setTasks(page.tasks);
-        setQueryTaskCounts(page.counts);
-        setTasksHasMore(page.has_more);
-      } else if (tab === 'watches') {
-        const page = result.page as Awaited<ReturnType<typeof api.listHarnessWatches>>;
-        setWatches(page.watches);
-        setQueryWatchCounts(page.counts);
-        setWatchesHasMore(page.has_more);
-      } else if (tab === 'runs') {
-        const page = result.page as Awaited<ReturnType<typeof api.listHarnessRuns>>;
-        setRuns(page.runs);
-        setQueryRunCounts(page.counts);
-        setRunsHasMore(page.has_more);
-        if (page.run_types) setPresentRunTypes(page.run_types);
-      }
+      const page = result.page as Awaited<ReturnType<typeof api.listHarnessRuns>>;
+      setRuns(page.runs ?? []);
+      setQueryRunCounts(page.counts);
+      setRunsHasMore(page.has_more);
+      if (page.run_types) setPresentRunTypes(page.run_types);
     } catch (err) {
       if (!isCurrent()) return;
       setError(errorMessage(err) ?? String(err));
@@ -432,14 +299,9 @@ export const HarnessPage: React.FC = () => {
   }, [
     api,
     clearScheduledSseRefresh,
-    tab,
     debouncedSearch,
-    statusFilter,
     runStatusFilter,
     runTypeFilter,
-    sessionFilter,
-    tasksPage,
-    watchesPage,
     runsPage,
   ]);
   const refreshRef = useLatestRef(refresh);
@@ -503,116 +365,16 @@ export const HarnessPage: React.FC = () => {
     };
   }, [api, clearScheduledSseRefresh, refreshAgentsRef, scheduleSseRefresh]);
 
-  const markPending = useCallback((id: string, value: boolean) => {
-    setPendingMutation((prev) => {
-      const next = { ...prev };
-      if (value) next[id] = true;
-      else delete next[id];
-      return next;
-    });
-  }, []);
-
-  const statusFilterRef = useLatestRef(statusFilter);
-  const tasksCountRef = useLatestRef(tasks.length);
-  const tasksPageRef = useLatestRef(tasksPage);
-  const watchesCountRef = useLatestRef(watches.length);
-  const watchesPageRef = useLatestRef(watchesPage);
-
-  const toggleTaskEnabled = useCallback(
-    async (task: HarnessTask) => {
-      markPending(task.id, true);
-      // Optimistic toggle so the pill flips instantly; rollback on error.
-      const next = !task.enabled;
-      setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, enabled: next } : t)));
-      try {
-        await api.setHarnessTaskEnabled(task.id, next);
-        if (!definitionSurvivesToggle(statusFilterRef.current, next, task)) {
-          setSelection((prev) => (prev?.kind === 'task' && prev.id === task.id ? null : prev));
-        }
-        await refreshRef.current();
-      } catch (err) {
-        setError(errorMessage(err) ?? String(err));
-        setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, enabled: task.enabled } : t)));
-      } finally {
-        markPending(task.id, false);
-      }
-    },
-    [api, markPending, refreshRef, statusFilterRef],
-  );
-
-  const deleteTask = useCallback(
-    async (task: HarnessTask) => {
-      const confirmed = window.confirm(
-        t('harness.row.deleteConfirmTask', { name: task.name || task.id }),
-      );
-      if (!confirmed) return;
-      markPending(task.id, true);
-      try {
-        await api.deleteHarnessTask(task.id);
-        setSelection((prev) => (prev?.kind === 'task' && prev.id === task.id ? null : prev));
-        if (tasksCountRef.current === 1 && tasksPageRef.current > 1) setTasksPage((page) => Math.max(1, page - 1));
-        else await refreshRef.current();
-      } catch (err) {
-        setError(errorMessage(err) ?? String(err));
-      } finally {
-        markPending(task.id, false);
-      }
-    },
-    [api, markPending, refreshRef, t, tasksCountRef, tasksPageRef],
-  );
-
-  const toggleWatchEnabled = useCallback(
-    async (watch: HarnessWatch) => {
-      markPending(watch.id, true);
-      const next = !watch.enabled;
-      setWatches((prev) => prev.map((w) => (w.id === watch.id ? { ...w, enabled: next } : w)));
-      try {
-        await api.setHarnessWatchEnabled(watch.id, next);
-        if (!definitionSurvivesToggle(statusFilterRef.current, next, watch)) {
-          setSelection((prev) => (prev?.kind === 'watch' && prev.id === watch.id ? null : prev));
-        }
-        await refreshRef.current();
-      } catch (err) {
-        setError(errorMessage(err) ?? String(err));
-        setWatches((prev) => prev.map((w) => (w.id === watch.id ? { ...w, enabled: watch.enabled } : w)));
-      } finally {
-        markPending(watch.id, false);
-      }
-    },
-    [api, markPending, refreshRef, statusFilterRef],
-  );
-
-  const deleteWatch = useCallback(
-    async (watch: HarnessWatch) => {
-      const confirmed = window.confirm(
-        t('harness.row.deleteConfirmWatch', { name: watch.name || watch.id }),
-      );
-      if (!confirmed) return;
-      markPending(watch.id, true);
-      try {
-        await api.deleteHarnessWatch(watch.id);
-        setSelection((prev) => (prev?.kind === 'watch' && prev.id === watch.id ? null : prev));
-        if (watchesCountRef.current === 1 && watchesPageRef.current > 1) setWatchesPage((page) => Math.max(1, page - 1));
-        else await refreshRef.current();
-      } catch (err) {
-        setError(errorMessage(err) ?? String(err));
-      } finally {
-        markPending(watch.id, false);
-      }
-    },
-    [api, markPending, refreshRef, t, watchesCountRef, watchesPageRef],
-  );
-
   // Fetch run detail (stdout/stderr) whenever a run is selected so the
   // detail panel always shows the full body, not just the list excerpt.
   useEffect(() => {
-    if (selection?.kind !== 'run') {
+    if (!selectedRunId) {
       setSelectedRun(null);
       return;
     }
     let cancelled = false;
     api
-      .getHarnessRun(selection.id)
+      .getHarnessRun(selectedRunId)
       .then((result) => {
         if (!cancelled && result.ok) setSelectedRun(result.run);
       })
@@ -622,12 +384,8 @@ export const HarnessPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [api, selection]);
+  }, [api, selectedRunId]);
 
-  // A tab badge counts what the tab opens on, never more. Tasks and watches
-  // open on 进行中, so their badges say how much is live — not how many rows
-  // exist, most of which are retired one-shots nobody is waiting on. Runs open
-  // unfiltered, so ``all`` already is that tab's default view.
   const counts = useMemo(
     () => ({
       tasks: definitionActiveCount(taskCounts),
@@ -637,96 +395,38 @@ export const HarnessPage: React.FC = () => {
     [taskCounts, watchCounts, runCounts.all],
   );
 
-  const tasksById = useMemo(() => {
-    const map = new Map<string, HarnessTask>();
-    for (const task of tasks) map.set(task.id, task);
-    return map;
-  }, [tasks]);
-  const watchesById = useMemo(() => {
-    const map = new Map<string, HarnessWatch>();
-    for (const watch of watches) map.set(watch.id, watch);
-    return map;
-  }, [watches]);
-
-  const selectedTask = useMemo(
-    () => (selection?.kind === 'task' ? tasksById.get(selection.id) ?? null : null),
-    [selection, tasksById],
-  );
-  const selectedWatch = useMemo(
-    () => (selection?.kind === 'watch' ? watchesById.get(selection.id) ?? null : null),
-    [selection, watchesById],
-  );
-  const selectedTaskRef = useLatestRef(selectedTask);
-  const selectedWatchRef = useLatestRef(selectedWatch);
-
-  const hasSelection = !!(selectedTask || selectedWatch || selectedRun);
-  const isRunsTab = tab === 'runs';
-  // One filter row, three tabs. Runs swap in outcome statuses and add a type
-  // selector; everything else (search, the shown/total hint) is shared.
-  const statusOptions = isRunsTab ? RUN_STATUS_OPTIONS : DEFINITION_STATUS_OPTIONS;
+  const hasSelection = !!selectedRun;
   const availableRunTypes = useMemo(() => runTypeOptions(presentRunTypes), [presentRunTypes]);
-  const activeStatus: string = isRunsTab ? runStatusFilter : statusFilter;
-  const queryDefinitionCounts = tab === 'tasks' ? queryTaskCounts : queryWatchCounts;
-  const totalForTab = isRunsTab ? queryRunCounts.all : queryDefinitionCounts.total;
-  // How many rows a chip stands for. A definition chip is a *set* of lifecycle
-  // states, so its size is a sum rather than a lookup — ``definitionStatusCount``
-  // owns that arithmetic. Every chip carries this (§4.1): a filter row that
-  // shows only labels makes the user click each one in turn to learn what the
-  // server already told the page.
+  const totalForTab = queryRunCounts.all;
   const statusCount = useCallback(
-    (option: string) =>
-      isRunsTab
-        ? (queryRunCounts as Record<string, number>)[option] ?? 0
-        : definitionStatusCount(queryDefinitionCounts, option),
-    [isRunsTab, queryRunCounts, queryDefinitionCounts],
+    (option: string) => (queryRunCounts as Record<string, number>)[option] ?? 0,
+    [queryRunCounts],
   );
-  const shownForTab = statusCount(activeStatus);
+  const shownForTab = statusCount(runStatusFilter);
   // The shown/total hint only says something when a status narrows the set.
   // The run-type default is stated by the selector itself ("Default (no
   // heartbeats)"), so it needs no second, always-equal "3200/3200" readout.
-  const filtersActive = !!search || activeStatus !== 'all';
+  const filtersActive = !!search || runStatusFilter !== 'all';
 
   const resetPaging = useCallback(() => {
-    setTasksPage(1);
-    setWatchesPage(1);
     setRunsPage(1);
-    setSelection(null);
+    setSelectedRunId(null);
   }, []);
 
   const onStatusFilterChange = useCallback(
     (option: string) => {
-      if (isRunsTab) setRunStatusFilter(option as HarnessRunStatus | 'all');
-      else setStatusFilter(option as HarnessDefinitionStatus);
+      setRunStatusFilter(option as HarnessRunStatus | 'all');
       resetPaging();
     },
-    [isRunsTab, resetPaging],
+    [resetPaging],
   );
 
-  const onSelectTask = useCallback((id: string) => setSelection({ kind: 'task', id }), []);
-  const onSelectWatch = useCallback((id: string) => setSelection({ kind: 'watch', id }), []);
-  const onSelectRun = useCallback((id: string) => setSelection({ kind: 'run', id }), []);
-  const onTasksPageChange = useCallback((page: number) => {
-    setTasksPage(page);
-    setSelection(null);
-  }, []);
-  const onWatchesPageChange = useCallback((page: number) => {
-    setWatchesPage(page);
-    setSelection(null);
-  }, []);
+  const onSelectRun = useCallback((id: string) => setSelectedRunId(id), []);
   const onRunsPageChange = useCallback((page: number) => {
     setRunsPage(page);
-    setSelection(null);
+    setSelectedRunId(null);
   }, []);
-  const onToggleSelectedTask = useCallback(() => {
-    if (selectedTaskRef.current) void toggleTaskEnabled(selectedTaskRef.current);
-  }, [selectedTaskRef, toggleTaskEnabled]);
-  const onToggleSelectedWatch = useCallback(() => {
-    if (selectedWatchRef.current) void toggleWatchEnabled(selectedWatchRef.current);
-  }, [selectedWatchRef, toggleWatchEnabled]);
-  const onCloseCreate = useCallback(() => setCreateKind(null), []);
-  const onClearSelection = useCallback(() => setSelection(null), []);
-  const tasksResetKey = `${tasksPage}\0${debouncedSearch}\0${statusFilter}\0${sessionFilter ?? ''}`;
-  const watchesResetKey = `${watchesPage}\0${debouncedSearch}\0${statusFilter}\0${sessionFilter ?? ''}`;
+  const onClearSelection = useCallback(() => setSelectedRunId(null), []);
   const runsResetKey = `${runsPage}\0${debouncedSearch}\0${runStatusFilter}\0${runTypeFilter}`;
   const onSearchChange = useCallback((next: string) => {
     setSearch(next);
@@ -746,20 +446,9 @@ export const HarnessPage: React.FC = () => {
           <Activity className="size-5" />
         </div>
         <div className="flex flex-1 flex-col">
-          <h1 className="text-2xl font-bold text-foreground">{t('harness.title')}</h1>
+          <h1 className="text-2xl font-bold text-foreground">{t('waits.runsRow')}</h1>
           <p className="text-[13px] text-muted">{t('harness.subtitle')}</p>
         </div>
-        {(tab === 'tasks' || tab === 'watches') && (
-          <Button
-            type="button"
-            variant="brand-violet"
-            size="xs"
-            onClick={() => setCreateKind(tab === 'tasks' ? 'task' : 'watch')}
-          >
-            <Plus />
-            {t('harness.create')}
-          </Button>
-        )}
         <Button type="button" variant="outline" size="xs" onClick={() => refresh()} disabled={loading}>
           <RefreshCw className={clsx('size-3.5', loading && 'animate-spin')} />
           {t('common.refresh')}
@@ -783,18 +472,28 @@ export const HarnessPage: React.FC = () => {
         />
       </div>
 
-      {/* Tab row */}
+      {/* Tab row: Tasks and Watches are doors back to `/harness` (`WaitsPage`). */}
       <div className="flex items-center gap-0 overflow-x-auto border-b border-border">
         {TAB_ORDER.map((key) => {
-          const active = tab === key;
+          const active = key === 'runs';
           const count = counts[key];
           return (
             <button
               key={key}
               type="button"
               onClick={() => {
-                setTab(key);
-                setSelection(null);
+                setSelectedRunId(null);
+                if (key !== 'runs') {
+                  setSearchParams(
+                    (prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.delete('tab');
+                      next.delete('run');
+                      return next;
+                    },
+                    { replace: false },
+                  );
+                }
               }}
               className={clsx(
                 'flex shrink-0 items-center gap-2 whitespace-nowrap px-4 py-3 text-[13px] transition',
@@ -818,25 +517,23 @@ export const HarnessPage: React.FC = () => {
         })}
       </div>
 
-      {/* Search + status filter, shared by every list tab. Runs swap the
-          lifecycle segments for outcome statuses and add a type selector; all
-          three narrow server-side. */}
+      {/* Search + outcome status filter + run type selector */}
       <div className="flex flex-wrap items-center gap-2.5">
         <SearchBox
           value={search}
           onValueChange={onSearchChange}
-          placeholder={t(isRunsTab ? 'harness.searchRunsPlaceholder' : 'harness.searchPlaceholder')}
+          placeholder={t('harness.searchRunsPlaceholder')}
           className="w-full sm:w-[320px]"
         />
         <div className="flex rounded-md border border-edge bg-surface p-0.5 shadow-elevation-0">
-          {statusOptions.map(({ value: opt, labelKey }) => (
+          {RUN_STATUS_OPTIONS.map(({ value: opt, labelKey }) => (
             <button
               key={opt}
               type="button"
               onClick={() => onStatusFilterChange(opt)}
               className={clsx(
                 'rounded px-2.5 py-1 text-[11px] font-medium transition',
-                activeStatus === opt
+                runStatusFilter === opt
                   ? 'bg-violet/[0.12] text-violet-ink'
                   : 'text-muted hover:text-foreground',
               )}
@@ -845,7 +542,7 @@ export const HarnessPage: React.FC = () => {
               <span
                 className={clsx(
                   'ml-1 tabular-nums',
-                  activeStatus === opt ? 'text-violet-ink/70' : 'text-muted/70',
+                  runStatusFilter === opt ? 'text-violet-ink/70' : 'text-muted/70',
                 )}
               >
                 {statusCount(opt)}
@@ -853,42 +550,23 @@ export const HarnessPage: React.FC = () => {
             </button>
           ))}
         </div>
-        {isRunsTab && (
-          // Heartbeat rows are hidden by default (plan D1). The selector is
-          // where that default is stated and undone — it must never read as
-          // an unfiltered list that happens to be short.
-          <select
-            value={runTypeFilter}
-            onChange={onRunTypeFilterChange}
-            aria-label={t('harness.runTypeFilter.label')}
-            className="h-9 rounded-md border border-field-edge bg-field px-2.5 text-[11px] font-medium text-foreground outline-none transition-colors focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <option value="default">{t('harness.runTypeFilter.default')}</option>
-            <option value="all">{t('harness.runTypeFilter.all')}</option>
-            {availableRunTypes.map((type) => (
-              <option key={type} value={type}>
-                {runTypeLabel(type, t)}
-              </option>
-            ))}
-          </select>
-        )}
-        {sessionFilter && (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan/30 bg-cyan/[0.10] py-1 pl-2.5 pr-1.5 text-[11px] font-medium text-cyan-ink">
-            <Filter className="size-3 shrink-0" />
-            <span className="max-w-[180px] truncate">
-              {t('harness.sessionFilter.chip', { id: sessionFilter })}
-            </span>
-            <button
-              type="button"
-              onClick={clearSessionFilter}
-              aria-label={t('harness.sessionFilter.clear')}
-              title={t('harness.sessionFilter.clear')}
-              className="rounded-full p-0.5 text-cyan-ink/80 transition-colors hover:bg-cyan/20 hover:text-cyan-ink"
-            >
-              <X className="size-3" />
-            </button>
-          </span>
-        )}
+        {/* Heartbeat rows are hidden by default (plan D1). The selector is
+            where that default is stated and undone — it must never read as
+            an unfiltered list that happens to be short. */}
+        <select
+          value={runTypeFilter}
+          onChange={onRunTypeFilterChange}
+          aria-label={t('harness.runTypeFilter.label')}
+          className="h-9 rounded-md border border-field-edge bg-field px-2.5 text-[11px] font-medium text-foreground outline-none transition-colors focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <option value="default">{t('harness.runTypeFilter.default')}</option>
+          <option value="all">{t('harness.runTypeFilter.all')}</option>
+          {availableRunTypes.map((type) => (
+            <option key={type} value={type}>
+              {runTypeLabel(type, t)}
+            </option>
+          ))}
+        </select>
         {filtersActive && (
           <span className="ml-auto font-mono text-[10px] text-muted">
             {t('harness.filtered', { shown: shownForTab, total: totalForTab })}
@@ -903,7 +581,7 @@ export const HarnessPage: React.FC = () => {
       )}
 
       {/* Body — list takes the leftover space; detail card only renders
-          when something is selected. ``minmax(0,1fr)`` keeps the list
+          when a run is selected. ``minmax(0,1fr)`` keeps the list
           column from refusing to shrink, which was letting long rows
           push the right-side card past the viewport edge. */}
       <div
@@ -913,55 +591,21 @@ export const HarnessPage: React.FC = () => {
         )}
       >
         <div className={clsx('flex min-w-0 flex-col gap-2', hasSelection && 'max-lg:hidden')}>
-          {tab === 'tasks' && (
-            <TasksList
-              tasks={tasks}
-              loading={loading}
-              hasStoredRows={taskCounts.total > 0}
-              selectedId={selection?.kind === 'task' ? selection.id : null}
-              onSelect={onSelectTask}
-              onToggleEnabled={toggleTaskEnabled}
-              onDelete={deleteTask}
-              pending={pendingMutation}
-              page={tasksPage}
-              hasMore={tasksHasMore}
-              onPageChange={onTasksPageChange}
-              sliceResetKey={tasksResetKey}
-            />
-          )}
-          {tab === 'watches' && (
-            <WatchesList
-              watches={watches}
-              loading={loading}
-              hasStoredRows={watchCounts.total > 0}
-              selectedId={selection?.kind === 'watch' ? selection.id : null}
-              onSelect={onSelectWatch}
-              onToggleEnabled={toggleWatchEnabled}
-              onDelete={deleteWatch}
-              pending={pendingMutation}
-              page={watchesPage}
-              hasMore={watchesHasMore}
-              onPageChange={onWatchesPageChange}
-              sliceResetKey={watchesResetKey}
-            />
-          )}
-          {tab === 'runs' && (
-            <RunsList
-              runs={runs}
-              agentsByName={agentsByName}
-              loading={loading}
-              hasStoredRows={runCounts.all > 0}
-              selectedId={selection?.kind === 'run' ? selection.id : null}
-              onSelect={onSelectRun}
-              page={runsPage}
-              hasMore={runsHasMore}
-              onPageChange={onRunsPageChange}
-              sliceResetKey={runsResetKey}
-            />
-          )}
+          <RunsList
+            runs={runs}
+            agentsByName={agentsByName}
+            loading={loading}
+            hasStoredRows={runCounts.all > 0}
+            selectedId={selectedRunId}
+            onSelect={onSelectRun}
+            page={runsPage}
+            hasMore={runsHasMore}
+            onPageChange={onRunsPageChange}
+            sliceResetKey={runsResetKey}
+          />
         </div>
 
-        {hasSelection && (
+        {hasSelection && selectedRun && (
           <div className="flex min-w-0 flex-col gap-3 self-start rounded-xl border border-edge bg-surface p-5 shadow-elevation-0">
             <Button
               type="button"
@@ -973,30 +617,10 @@ export const HarnessPage: React.FC = () => {
               <ArrowLeft className="size-3.5" />
               {t('common.back')}
             </Button>
-            {selectedTask ? (
-              <TaskDetail
-                task={selectedTask}
-                agent={agentsByName[selectedTask.agent_name ?? '']}
-                onToggleEnabled={onToggleSelectedTask}
-                pending={!!pendingMutation[selectedTask.id]}
-              />
-            ) : selectedWatch ? (
-              <WatchDetail
-                watch={selectedWatch}
-                agent={agentsByName[selectedWatch.agent_name ?? '']}
-                onToggleEnabled={onToggleSelectedWatch}
-                pending={!!pendingMutation[selectedWatch.id]}
-              />
-            ) : selectedRun ? (
-              <RunDetail run={selectedRun} agent={agentsByName[selectedRun.agent_name ?? '']} />
-            ) : null}
+            <RunDetail run={selectedRun} agent={agentsByName[selectedRun.agent_name ?? '']} />
           </div>
         )}
       </div>
-
-      {createKind && (
-        <CreateViaChatDialog kind={createKind} onClose={onCloseCreate} />
-      )}
     </div>
   );
 };
@@ -1050,112 +674,8 @@ const HarnessPager: React.FC<HarnessPagerProps> = memo(function HarnessPager({ p
 });
 
 // ---------------------------------------------------------------------------
-// Tasks tab
+// Exported badges & detail panes (used by tests & other surfaces)
 // ---------------------------------------------------------------------------
-
-interface TasksListProps {
-  tasks: HarnessTask[];
-  loading: boolean;
-  hasStoredRows: boolean;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-  onToggleEnabled: (task: HarnessTask) => void;
-  onDelete: (task: HarnessTask) => void;
-  pending: Record<string, boolean>;
-  page: number;
-  hasMore: boolean;
-  onPageChange: (page: number) => void;
-  sliceResetKey: string;
-}
-
-const TasksList: React.FC<TasksListProps> = memo(function TasksList({
-  tasks,
-  loading,
-  hasStoredRows,
-  selectedId,
-  onSelect,
-  onToggleEnabled,
-  onDelete,
-  pending,
-  page,
-  hasMore,
-  onPageChange,
-  sliceResetKey,
-}) {
-  const { t } = useTranslation();
-  const now = useVisibleNow();
-  const selectedIndex = useMemo(
-    () => (selectedId ? tasks.findIndex((task) => task.id === selectedId) : -1),
-    [selectedId, tasks],
-  );
-  const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
-    tasks.length,
-    sliceResetKey,
-    { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
-  );
-  const visibleTasks = useMemo(() => tasks.slice(0, visibleCount), [tasks, visibleCount]);
-
-  if (tasks.length === 0 && !loading) return <EmptyState i18nKey={harnessEmptyStateKey('tasks', hasStoredRows)} />;
-  return (
-    <>
-      {visibleTasks.map((task) => (
-        <DefinitionRow
-          key={task.id}
-          row={task}
-          kind="task"
-          active={selectedId === task.id}
-          pending={!!pending[task.id]}
-          now={now}
-          onSelect={onSelect}
-          onToggle={onToggleEnabled}
-          onDelete={onDelete}
-        />
-      ))}
-      {hasMoreSlice && (
-        <div ref={sentinelRef} className="flex justify-center py-2">
-          <Button type="button" variant="outline" size="xs" onClick={loadMore}>
-            {t('workbench.inbox.loadMore')}
-          </Button>
-        </div>
-      )}
-      {tasks.length === 0 && loading && <div className="px-4 py-6 text-[12px] text-muted">{t('common.loading')}</div>}
-      <HarnessPager page={page} hasMore={hasMore} onPageChange={onPageChange} />
-    </>
-  );
-});
-
-// One row shape for both definition tabs: a task and a watch differ in what
-// their second line *says*, never in how the row is built. ``definitionRowLine``
-// owns that difference so this component stays a single anatomy.
-const STATE_DOT_CLASS: Record<HarnessLifecycleState, string> = {
-  running: 'bg-mint shadow-glow-dot-mint',
-  waiting: 'bg-cyan',
-  paused: 'bg-muted/70',
-  finished: 'bg-border-strong',
-};
-
-// A state this client has no colour for still gets a dot — the row keeps its
-// shape, and the second line names the state in words either way.
-function stateDotClass(state: HarnessLifecycleState | null): string {
-  return (state && STATE_DOT_CLASS[state]) || 'bg-muted/70';
-}
-
-const ALERT_CLASS: Record<HarnessRowAlert, string> = {
-  error: 'text-pink-ink',
-  timeout: 'text-amber',
-  // A waiter that is supposed to be waiting but whose process is gone. It is
-  // not an error the store recorded — it is the absence of one, which is
-  // exactly why nothing used to show it.
-  dead: 'text-pink-ink',
-  // Recovered but not clean: the newest verdict succeeded while a failure is
-  // still in the window. Amber rather than pink — it is a "look at this", not a
-  // "this is broken right now".
-  degraded: 'text-amber',
-  // Health could not be read at all. Muted, because the fault is in the
-  // reporting path rather than in the definition — but present, because the
-  // alternative is a row that looks like it passed.
-  unknown: 'text-muted',
-};
 
 // Derived health, on the LIST row rather than only in the detail pane. A cron
 // task failing every night used to render identically to one succeeding every
@@ -1246,146 +766,6 @@ export const TaskKindBadge: React.FC<{ row: HarnessTask | HarnessWatch; kind: Ha
     );
   },
 );
-
-interface DefinitionRowProps<T extends HarnessTask | HarnessWatch> {
-  row: T;
-  kind: HarnessDefinitionKind;
-  active: boolean;
-  pending: boolean;
-  now: number;
-  onSelect: (id: string) => void;
-  onToggle: (row: T) => void;
-  onDelete: (row: T) => void;
-}
-
-function DefinitionRowInner<T extends HarnessTask | HarnessWatch>({
-  row,
-  kind,
-  active,
-  pending,
-  now,
-  onSelect,
-  onToggle,
-  onDelete,
-}: DefinitionRowProps<T>) {
-  const { t } = useTranslation();
-  const handleSelect = useCallback(() => onSelect(row.id), [onSelect, row.id]);
-  const handleToggle = useCallback(() => onToggle(row), [onToggle, row]);
-  const handleDelete = useCallback(() => onDelete(row), [onDelete, row]);
-  // A command task has no name and no message to fall back to — its ``prompt``
-  // is empty by construction — so the existing chain landed on the kind label
-  // and every unnamed command task in the list rendered as the word "Task".
-  // The command is what identifies it, exactly as ``_watch_display_name`` uses
-  // it for a watch; it goes in the last slot of the same chain rather than
-  // ahead of the user's own name.
-  const title = definitionRowTitle(
-    row,
-    kind === 'task' && taskIsCommand(row) ? taskCommandPreview(row) : t(`harness.kind.${kind}`),
-  );
-  const chip = definitionChipLabel(row, kind, t);
-  const line = definitionRowLine(row, kind, t, now);
-  return (
-    <div
-      className={clsx(
-        'group/row flex min-w-0 items-center gap-3 rounded-lg border px-4 py-3 transition',
-        active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
-      )}
-    >
-      <button type="button" onClick={handleSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
-        <span
-          aria-hidden
-          className={clsx('size-2 shrink-0 rounded-full', stateDotClass(row.lifecycle_state))}
-        />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex min-w-0 items-center gap-2">
-            {/* Truncation is CSS, never a slice: search matches the full
-                title and the detail panel shows it whole. */}
-            <span className="truncate text-[14px] font-semibold text-foreground" title={title}>
-              {title}
-            </span>
-            <TaskKindBadge row={row} kind={kind} />
-            {chip && (
-              <Badge variant="secondary" className="shrink-0 font-mono text-[9px] uppercase">
-                {chip}
-              </Badge>
-            )}
-            <HealthBadge row={row} />
-            {kind === 'watch' && <ProcessingHealthBadge row={row as HarnessWatch} />}
-          </div>
-          <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted">
-            {line.alert && <AlertTriangle className={clsx('size-3 shrink-0', ALERT_CLASS[line.alert])} />}
-            <span className={clsx('truncate', line.alert && ALERT_CLASS[line.alert])}>{line.primary}</span>
-            {line.secondary && (
-              <span className="shrink-0 truncate font-mono text-[10px] text-muted">· {line.secondary}</span>
-            )}
-          </div>
-        </div>
-      </button>
-      <RowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
-    </div>
-  );
-}
-
-const DefinitionRow = memo(DefinitionRowInner) as typeof DefinitionRowInner;
-
-interface RowActionsProps {
-  enabled: boolean;
-  pending: boolean;
-  onToggle: () => void;
-  onDelete: () => void;
-}
-
-// Desktop-only hover action cluster. Mobile opens the detail panel first, where
-// destructive/enable controls are explicit instead of invisible row hit targets.
-const RowActions: React.FC<RowActionsProps> = memo(function RowActions({ enabled, pending, onToggle, onDelete }) {
-  const { t } = useTranslation();
-  return (
-    <div className="pointer-events-none hidden items-center gap-1 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 md:flex">
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggle();
-        }}
-        disabled={pending}
-        aria-label={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        title={enabled ? t('harness.row.disable') : t('harness.row.enable')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border transition',
-          enabled
-            ? 'border-edge text-muted hover:text-foreground bg-field hover:bg-field-hover'
-            : 'border-mint/40 bg-mint/[0.08] text-mint-ink hover:brightness-110',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        {pending ? (
-          <Loader2 className="size-3 animate-spin" />
-        ) : enabled ? (
-          <Pause className="size-3" />
-        ) : (
-          <Play className="size-3" />
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onDelete();
-        }}
-        disabled={pending}
-        aria-label={t('harness.row.delete')}
-        title={t('harness.row.delete')}
-        className={clsx(
-          'flex size-7 items-center justify-center rounded-md border border-edge text-muted transition bg-field hover:bg-field-hover',
-          'hover:border-pink/40 hover:bg-pink/[0.08] hover:text-pink-ink',
-          pending && 'cursor-wait opacity-60',
-        )}
-      >
-        <Trash2 className="size-3" />
-      </button>
-    </div>
-  );
-});
 
 /** What to print for a command task that stores no working directory of its own.
  *
@@ -1630,83 +1010,6 @@ export const TaskDetail: React.FC<TaskDetailProps> = memo(function TaskDetail({ 
   );
 });
 
-// ---------------------------------------------------------------------------
-// Watches tab
-// ---------------------------------------------------------------------------
-
-interface WatchesListProps {
-  watches: HarnessWatch[];
-  loading: boolean;
-  hasStoredRows: boolean;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-  onToggleEnabled: (watch: HarnessWatch) => void;
-  onDelete: (watch: HarnessWatch) => void;
-  pending: Record<string, boolean>;
-  page: number;
-  hasMore: boolean;
-  onPageChange: (page: number) => void;
-  sliceResetKey: string;
-}
-
-const WatchesList: React.FC<WatchesListProps> = memo(function WatchesList({
-  watches,
-  loading,
-  hasStoredRows,
-  selectedId,
-  onSelect,
-  onToggleEnabled,
-  onDelete,
-  pending,
-  page,
-  hasMore,
-  onPageChange,
-  sliceResetKey,
-}) {
-  const { t } = useTranslation();
-  const now = useVisibleNow();
-  const selectedIndex = useMemo(
-    () => (selectedId ? watches.findIndex((watch) => watch.id === selectedId) : -1),
-    [selectedId, watches],
-  );
-  const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
-    watches.length,
-    sliceResetKey,
-    { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
-  );
-  const visibleWatches = useMemo(() => watches.slice(0, visibleCount), [watches, visibleCount]);
-
-  if (watches.length === 0 && !loading) {
-    return <EmptyState i18nKey={harnessEmptyStateKey('watches', hasStoredRows)} />;
-  }
-  return (
-    <>
-      {visibleWatches.map((watch) => (
-        <DefinitionRow
-          key={watch.id}
-          row={watch}
-          kind="watch"
-          active={selectedId === watch.id}
-          pending={!!pending[watch.id]}
-          now={now}
-          onSelect={onSelect}
-          onToggle={onToggleEnabled}
-          onDelete={onDelete}
-        />
-      ))}
-      {hasMoreSlice && (
-        <div ref={sentinelRef} className="flex justify-center py-2">
-          <Button type="button" variant="outline" size="xs" onClick={loadMore}>
-            {t('workbench.inbox.loadMore')}
-          </Button>
-        </div>
-      )}
-      {watches.length === 0 && loading && <div className="px-4 py-6 text-[12px] text-muted">{t('common.loading')}</div>}
-      <HarnessPager page={page} hasMore={hasMore} onPageChange={onPageChange} />
-    </>
-  );
-});
-
 interface WatchDetailProps {
   watch: HarnessWatch;
   agent?: VibeAgentBrief;
@@ -1934,7 +1237,7 @@ const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   );
   const visibleRuns = useMemo(() => runs.slice(0, visibleCount), [runs, visibleCount]);
 
-  if (runs.length === 0 && !loading) return <EmptyState i18nKey={harnessEmptyStateKey('runs', hasStoredRows)} />;
+  if (runs.length === 0 && !loading) return <EmptyState i18nKey={harnessRunsEmptyStateKey(hasStoredRows)} />;
   return (
     <>
       {visibleRuns.map((run) => (

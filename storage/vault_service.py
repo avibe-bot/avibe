@@ -12601,7 +12601,11 @@ def list_audit(
     if requested_limit == 0:
         return []
     if _audit_fast_path_allowed(context):
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         rows = [dict(row) for row in conn.execute(query.limit(requested_limit)).mappings()]
@@ -12618,7 +12622,11 @@ def list_audit(
     access_by_name: dict[str, bool] = {}
     tombstone_policies: dict[str, tuple[bool, Any]] = {}
     while len(accessible_rows) < requested_limit:
-        query = select(vault_audit).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        query = (
+            select(vault_audit)
+            .where(vault_audit.c.event != PASSKEY_UNLOCK_FAILED_AUDIT_EVENT)
+            .order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc())
+        )
         if secret_name is not None:
             query = query.where(vault_audit.c.secret_name == secret_name)
         if cursor is not None:
@@ -12654,3 +12662,103 @@ def list_audit(
         if len(batch) < batch_size:
             break
     return [_audit_public_row(row) for row in accessible_rows]
+
+
+PASSKEY_UNLOCK_FAILED_AUDIT_EVENT = "vault-passkey-unlock-failed"
+_PASSKEY_DIAGNOSTIC_KEYS = frozenset(
+    {"outcome_code", "device_class", "source_surface", "browser_family", "os_version", "browser_version"}
+)
+_PASSKEY_DIAGNOSTIC_OUTCOME_CODES: dict[str, str] = {
+    code: code
+    for code in (
+        "passkey_wrong_credential",
+        "passkey_uv_missing",
+        "passkey_prf_mismatch",
+        "passkey_cancelled",
+        "passkey_prf_unavailable",
+        "unlock_failed",
+    )
+}
+_PASSKEY_DIAGNOSTIC_DEVICE_CLASSES: dict[str, str] = {
+    value: value for value in ("ios", "ipados", "macos", "windows", "linux", "android", "other")
+}
+_PASSKEY_DIAGNOSTIC_SOURCE_SURFACES: dict[str, str] = {
+    value: value for value in ("web", "ios_app", "desktop_app")
+}
+_PASSKEY_DIAGNOSTIC_BROWSER_FAMILIES: dict[str, str] = {
+    value: value for value in ("safari", "chrome", "edge", "firefox", "ios_app", "desktop_app", "other")
+}
+_PASSKEY_DIAGNOSTIC_VERSION_RE = re.compile(r"\A[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}\Z")
+
+
+def _validate_passkey_diagnostic_version(value: Any, *, force_unknown: bool = False) -> str:
+    if type(value) is not str:
+        raise ValueError("invalid passkey diagnostic version")
+    if value == "unknown":
+        return "unknown"
+    if force_unknown:
+        raise ValueError("web passkey diagnostics must report unknown os_version")
+    if not _PASSKEY_DIAGNOSTIC_VERSION_RE.fullmatch(value):
+        raise ValueError("invalid passkey diagnostic version")
+    return value
+
+
+def validate_passkey_unlock_diagnostic(payload: Any) -> dict[str, str]:
+    """Validate and rebuild a closed passkey unlock diagnostic payload.
+
+    Rejects unknown keys, missing keys, non-string values, free text, non-ASCII
+    digits, and web requests carrying an os_version other than ``"unknown"``.
+    """
+    if not isinstance(payload, dict) or payload.keys() != _PASSKEY_DIAGNOSTIC_KEYS:
+        raise ValueError("invalid passkey diagnostic payload")
+    raw_outcome = payload["outcome_code"]
+    raw_device = payload["device_class"]
+    raw_surface = payload["source_surface"]
+    raw_browser = payload["browser_family"]
+    if (
+        type(raw_outcome) is not str
+        or type(raw_device) is not str
+        or type(raw_surface) is not str
+        or type(raw_browser) is not str
+    ):
+        raise ValueError("invalid passkey diagnostic payload")
+    outcome_code = _PASSKEY_DIAGNOSTIC_OUTCOME_CODES.get(raw_outcome)
+    device_class = _PASSKEY_DIAGNOSTIC_DEVICE_CLASSES.get(raw_device)
+    source_surface = _PASSKEY_DIAGNOSTIC_SOURCE_SURFACES.get(raw_surface)
+    browser_family = _PASSKEY_DIAGNOSTIC_BROWSER_FAMILIES.get(raw_browser)
+    if not (outcome_code and device_class and source_surface and browser_family):
+        raise ValueError("invalid passkey diagnostic payload")
+    os_version = _validate_passkey_diagnostic_version(
+        payload["os_version"],
+        force_unknown=(source_surface == "web"),
+    )
+    browser_version = _validate_passkey_diagnostic_version(payload["browser_version"])
+    return {
+        "outcome_code": outcome_code,
+        "device_class": device_class,
+        "source_surface": source_surface,
+        "browser_family": browser_family,
+        "os_version": os_version,
+        "browser_version": browser_version,
+    }
+
+
+def record_passkey_unlock_diagnostic(
+    conn: Connection,
+    payload: Any,
+    *,
+    user_context: Any = None,
+) -> dict[str, str]:
+    """Persist one closed-schema passkey unlock failure record into ``vault_audit``."""
+    require_instance_owner_access(user_context=user_context)
+    record = validate_passkey_unlock_diagnostic(payload)
+    audit(
+        conn,
+        PASSKEY_UNLOCK_FAILED_AUDIT_EVENT,
+        secret_name=None,
+        requester=None,
+        delivery=record,
+        request_id=None,
+        grant_id=None,
+    )
+    return record

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
-import { INBOX_REVERT_AFTER_MS, type InboxFilter } from '../../lib/inboxFilterMemory';
+import type { InboxFilter } from '../../lib/inboxFilterMemory';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '../../lib/mobileProjectsListMemory';
 
 type Snapshot = {
@@ -13,6 +13,8 @@ type Snapshot = {
 // One Inbox -> Chat return, tied to its history entry, not every future visit.
 // Keep only geometry and IDs; the Inbox provider already owns the loaded pages.
 let saved: Snapshot | null = null;
+/** An older position is no longer where the reader was: the list starts at its top. */
+export const POSITION_KEPT_MS = 60 * 60 * 1000;
 
 /** The cards on the page: not the copies the list's motion draws of a card while it leaves or moves
  *  (`FlipList`), which are pictures of a whole row, its card included. */
@@ -41,7 +43,7 @@ export function useInboxScrollRestoration(
     const snapshot = pending.current;
     if (!snapshot) return;
     if (snapshot.entryKey !== entryKey || snapshot.filter !== filter
-      || Date.now() - snapshot.savedAt > INBOX_REVERT_AFTER_MS) {
+      || Date.now() - snapshot.savedAt > POSITION_KEPT_MS) {
       pending.current = null;
       return;
     }

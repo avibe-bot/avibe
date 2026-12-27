@@ -4,12 +4,6 @@
     "noSessions": "暂无话题",
     "sessions": "{{count}} 个话题"
   },
-  "topics": {
-    "summary": {
-      "image": "图片",
-      "imageNamed": "图片：{{name}}"
-    }
-  },
   "newSession": {
     "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开对话查看，避免重复发送。",
     "inspectSession": "查看对话",
@@ -94,17 +88,8 @@
       "newChat": "新建话题"
     },
     "inbox": {
-      "emptyBody": "Agent 有新回复时，会显示在这里。",
       "moreUnreadBeyond": "还有未读对话在后面的分页里，点击「加载更多」查看。",
       "moreUnreadInFull": "有未读对话不在这个预览里，打开完整收件箱查看。"
-    },
-    "modules": {
-      "agents": {
-        "description": "全局 Avibe Agent 注册表 —— Claude / OpenCode / Codex 各自的变体，开话题时可选。"
-      },
-      "inbox": {
-        "description": "跨项目汇聚所有 Avibe 对话的通知。"
-      }
     },
     "notifications": {
       "sessions": "话题消息",
@@ -120,9 +105,6 @@
     }
   },
   "agents": {
-    "running": {
-      "openChat": "打开话题"
-    },
     "runDialog": {
       "title": "用此 Agent 开一个话题",
       "description": "选个项目，话题会建在里面并直接打开。",
@@ -158,7 +140,7 @@
         "endGone": "该对话已不在运行。"
       }
     },
-    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从 Agent 列表中消失，但已有对话和自动化仍会使用已保存的配置。"
+    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从「Agent 模板」里消失，但已有对话和自动化仍会使用已保存的配置。"
   },
   "projectSettings": {
     "description": "设置该项目的工作目录，以及在该项目下新建话题默认使用的 Agent。",
@@ -289,10 +271,6 @@
   "harness": {
     "bannerToggle": {
       "description": "在对话底部显示进行中的后台任务。"
-    },
-    "sessionFilter": {
-      "chip": "仅看：本对话 {{id}}",
-      "clear": "移除对话筛选"
     },
     "detail": {
       "session": "关联对话",

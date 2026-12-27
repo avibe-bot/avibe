@@ -942,6 +942,8 @@ describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
       refresh: async () => undefined,
       loadMore: async () => undefined,
       markRead: async () => true,
+      markAllRead: () => undefined,
+      commitMarkAllRead: () => undefined,
       activateFeed: () => () => undefined,
     } as InboxState;
 

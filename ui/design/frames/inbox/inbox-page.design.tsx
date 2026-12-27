@@ -18,7 +18,7 @@ const rows = [
 ];
 const unread = { ses_cso: 2, ses_demo_cache: 3, ses_pm: 1, ses_demo_pr: 2 };
 const populated = workbenchFixtures({}, { inboxSessions: rows, unreadBySession: unread });
-const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt: 0 }) };
+const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all' }) };
 
 // The first page has not arrived and nothing is cached (ui/design: system/skeleton/*). Beside each, the
 // same page once it did, at the same size.
@@ -95,6 +95,7 @@ const designFrames = frames([
     status: 'shipped',
     route: '/inbox',
     fixtures: workbenchFixtures({}, { inboxSessions: rows.map((row) => ({ ...row, unread: false, unread_count: 0 })) }),
+    click: ['[data-inbox-filter="unread"]'],
     render: consolePage(page),
   },
   {

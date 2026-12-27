@@ -18,9 +18,19 @@ const open = async (page: Page, query = '') => {
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, json: { error: 'No backend in this fixture' } }));
   await page.goto(`/e2e/chat-paging/fixture.html${query}`);
   await expect(scroller(page)).toBeVisible();
-  if (new URLSearchParams(query).get('count') !== '1') {
-    await expect.poll(() => scroller(page).evaluate((el) => el.scrollTop)).toBeGreaterThan(120);
-  }
+  await expect.poll(() => scroller(page).evaluate((el) => el.scrollTop)).toBeGreaterThan(120);
+};
+// Reach the hard top on an overflowing transcript (an under-full transcript
+// auto-fills by itself since #6548) via one empty page, then let the drag
+// gesture settle before measuring the input under test.
+const reachTopWithEmptyPage = async (page: Page) => {
+  await dragToTop(page);
+  await expect(fixture(page)).toHaveAttribute('data-loads', '1');
+  await expect(page.getByRole('status', { name: copy('chat.loadingOlder') })).toHaveCount(0);
+  await page.waitForTimeout(250);
+  expect(await loads(page)).toBe(1);
+  expect(await scroller(page).evaluate((el) => el.scrollTop)).toBe(0);
+  return 1;
 };
 
 test('each upward visit loads one page and preserves the reader through the retained-window cap', async ({ page }, testInfo) => {
@@ -92,18 +102,19 @@ test('offers an explicit retry for a failed page and then restores the reader', 
 });
 
 test('consumes one continuous gesture even when every response is empty and immediate', async ({ page, isMobile }) => {
-  await open(page, '?count=1&empty=10&delay=0');
+  await open(page, '?empty=10&delay=0');
+  const base = await reachTopWithEmptyPage(page);
   if (isMobile) {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 180, y: 200 }] });
     for (const y of [250, 300, 350]) {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 180, y }] });
       await page.waitForTimeout(70);
-      expect(await loads(page)).toBe(1);
+      expect(await loads(page)).toBe(base + 1);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await page.waitForTimeout(250);
-    expect(await loads(page)).toBe(1);
+    expect(await loads(page)).toBe(base + 1);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 180, y: 200 }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 180, y: 250 }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
@@ -113,30 +124,32 @@ test('consumes one continuous gesture even when every response is empty and imme
     for (const delta of [-150, -100, -50]) {
       await page.mouse.wheel(0, delta);
       await page.waitForTimeout(70);
-      expect(await loads(page)).toBe(1);
+      expect(await loads(page)).toBe(base + 1);
     }
     await page.waitForTimeout(250);
     await page.mouse.wheel(0, -100);
   }
-  await expect(fixture(page)).toHaveAttribute('data-loads', '2');
+  await expect(fixture(page)).toHaveAttribute('data-loads', String(base + 2));
 });
 
 test('reaches the transcript with Tab and pages once per key press', async ({ page }) => {
-  await open(page, '?count=1&empty=10&delay=0');
+  await open(page, '?empty=10&delay=0');
+  const base = await reachTopWithEmptyPage(page);
   await page.keyboard.press('Tab');
   await expect(scroller(page)).toBeFocused();
   await page.keyboard.down('PageUp');
-  await expect(fixture(page)).toHaveAttribute('data-loads', '1');
+  await expect(fixture(page)).toHaveAttribute('data-loads', String(base + 1));
   await page.keyboard.down('PageUp');
   await page.waitForTimeout(100);
-  expect(await loads(page)).toBe(1);
+  expect(await loads(page)).toBe(base + 1);
   await page.keyboard.up('PageUp');
   await page.keyboard.press('PageUp');
-  await expect(fixture(page)).toHaveAttribute('data-loads', '2');
+  await expect(fixture(page)).toHaveAttribute('data-loads', String(base + 2));
 });
 
 test('scrolls nested content without paging the surrounding transcript', async ({ page, isMobile }) => {
   await open(page, '?count=1&nested=1&empty=10&delay=0');
+  const base = await reachTopWithEmptyPage(page);
   const nested = page.getByTestId('nested-scroller');
   await nested.evaluate((el) => { el.scrollTop = 150; });
   expect(await scroller(page).evaluate((el) => el.scrollTop)).toBe(0);
@@ -156,10 +169,10 @@ test('scrolls nested content without paging the surrounding transcript', async (
     await expect.poll(() => nested.evaluate((el) => el.scrollTop)).toBeLessThan(150);
   }
   await page.waitForTimeout(200);
-  expect(await loads(page)).toBe(0);
+  expect(await loads(page)).toBe(base);
   await nested.focus();
   await nested.evaluate((el) => { el.scrollTop = 300; });
   await page.keyboard.press('PageUp');
   await expect.poll(() => nested.evaluate((el) => el.scrollTop)).toBeLessThan(300);
-  expect(await loads(page)).toBe(0);
+  expect(await loads(page)).toBe(base);
 });

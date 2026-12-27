@@ -116,6 +116,8 @@ const inboxValue: InboxState = {
   refresh: async () => {},
   loadMore: async () => {},
   markRead: async () => true,
+  markAllRead: () => {},
+  commitMarkAllRead: () => {},
   activateFeed: () => () => {},
 };
 

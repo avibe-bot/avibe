@@ -5,7 +5,7 @@ import {
   patchReadProvenance,
   preserveProvenanceOnReplacement,
   revisionOf,
-  withoutReturnedWords,
+  inPlaceOf,
 } from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
@@ -163,7 +163,7 @@ export const insertMessageOrdered = (
     const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
     if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
-    next[existingIndex] = withoutReturnedWords(held, msg);
+    next[existingIndex] = inPlaceOf(held, msg);
     next.sort(byCreatedThenId);
     return next;
   }

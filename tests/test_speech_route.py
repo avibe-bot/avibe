@@ -29,7 +29,7 @@ async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
         return await fn()
 
     agent = SimpleNamespace(session_id=call.session_id, cwd='.', env={ENV: 'inherited'},
-                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked,
+                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked, defer_command_path=False,
                             _scope=SimpleNamespace(call=invoke), _cleanup=AsyncMock())
     block = ToolCallBlock(call.tool_call_id, name, {'command': 'true', 'watch': watch})
     outcome = await Agent._execute(agent, SimpleNamespace(execute=execute), block, call, AsyncMock())

@@ -1977,6 +1977,7 @@ async def drive_sse_stream(
     translate: WireTranslator,
     image_trial: ImageTrial | None = None,
     refused: Callable[[ProviderError], bool] | None = None,
+    on_upload: Callable[[], Awaitable[None]] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
@@ -2075,13 +2076,17 @@ async def drive_sse_stream(
                 )
             # HTTPX now owns the exact bytes used for upload and failure capture.
             del json_body
-            if request is not None and not cancel.cancelled:
+            oversized = bool(request is not None and trial and trial.body and trial.body.over(len(request.content)))
+            if request is not None and not cancel.cancelled and not oversized:
                 if on_encoded is not None:
                     on_encoded(request.content)
                 if on_send is not None:
                     on_send(len(request.content))
             if cancel.cancelled or request is None:
                 candidate = assembler.aborted(cancel.reason)
+            elif oversized:
+                candidate = ProviderError("overflow", "request_too_large", False, oversized_bytes=len(request.content),
+                                          partial=assembler.partial() if assembler.streamed else None)
             else:
                 body_bytes = len(request.content)
                 if capture_artifact:
@@ -2093,6 +2098,8 @@ async def drive_sse_stream(
                 # Retain the opening task even if cancellation wins the await:
                 # its successful result still belongs to this driver's finally.
                 opening = asyncio.create_task(client.send(request, stream=True))
+                if on_upload is not None:
+                    await on_upload()
                 response = await _await_network(
                     opening,
                     cancel,
@@ -2159,7 +2166,7 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
-                            if (trial and trial.sent and 400 <= response.status_code < 500
+                            if (trial and trial.sent and response.status_code != 413 and 400 <= response.status_code < 500
                                     and candidate.kind in ("invalid_request", "overflow")):
                                 error = (json_object(body or "") or {}).get("error")
                                 image_error = error if isinstance(error, dict) else {}
@@ -2505,7 +2512,15 @@ async def prepare_messages(
             endpoint=endpoint,
             speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel, endpoint, image_trial)
+        messages = transformed.messages
+        budget = image_trial.body if image_trial else None
+        if budget:
+            messages = await _await_injected(asyncio.to_thread(
+                budget.project, messages, media_loader, endpoint.source_identity if endpoint else None,
+            ), cancel)
+        loaded_images = await load_images(messages, media_loader, cancel, endpoint, image_trial)
+        if budget:
+            budget.measured(loaded_images)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2520,7 +2535,6 @@ async def prepare_messages(
             continuable=False,
         )
     # Project before protocol-specific rendering: some tool formats separate text from images.
-    messages = transformed.messages
     missing = {token: TextBlock(image.note) for token, image in loaded_images.items() if image.data is None and image.note}
     if missing:
         def project(message):
@@ -2599,9 +2613,16 @@ async def load_images(
         except MediaUnavailable:
             loaded[token] = unreadable(block)
             continue
-        task = (asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent)
-                if trial else asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline))
-        loaded[token] = await _await_injected(task, cancel)
+        copy = getattr(media_loader, "png_model_copy", None) if mime_type == "image/png" else None
+        rendition = await _await_injected(copy(token, raw), cancel) if copy else None
+        if trial:
+            task = asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent, rendition)
+        elif rendition:
+            task = asyncio.to_thread(fit_image, rendition[0], "image/webp", jpeg_deadline)
+        else:
+            task = asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline)
+        image = await _await_injected(task, cancel)
+        loaded[token] = image._replace(note=rendition[1]) if not trial and rendition and image.data else image
     return loaded
 
 

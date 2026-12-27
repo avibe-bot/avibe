@@ -13085,20 +13085,116 @@ def test_startup_dependency_reconcile_waits_until_the_ui_host_is_ready(monkeypat
     assert calls == ["reconcile"]
 
 
-def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog):
+def _opening_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith('Show opening ')]
+
+
+def test_show_opening_outcomes_and_files(monkeypatch, tmp_path, caplog):
+    caplog.set_level('INFO')
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    _save_config(tmp_path)
+    share = _create_show_page('opening', 'public')
+    _create_show_page('closedpage', 'offline')
+    (paths.get_show_page_dir('opening') / 'NOTICE').write_text('asset')
+    remote = dict(base_url='https://alex.avibe.bot', environ_base=_remote_peer())
+    client = app.test_client()
+    manager = _FakeShowRuntimeManager()
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        assert client.get('/show/opening/route', headers={'Accept': 'text/html'}, **remote).status_code == 302
+        assert client.get('/show/opening/route', headers={'Sec-Fetch-Mode': 'navigate'}, **remote).status_code == 401
+        assert client.get('/show/closedpage/').status_code == 401
+        assert client.get('/p/unknown-share/').status_code == 404
+        assert client.get(f'/p/{share}/point?form=private', headers={'User-Agent': 'Mozilla/5.0'}, **remote).status_code == 200
+        assert client.get('/show/opening/NOTICE').status_code == 200
+        manager.fail = True
+        recovery = client.get('/show/opening/route', headers={'Accept': 'text/html'})
+        assert recovery.status_code == 200 and b'Loading Show Page' in recovery.content
+    finally:
+        set_show_runtime_manager_for_tests(None)
+    lines = _opening_lines(caplog)
+    assert [int(re.search(r'status=(\d+)', line)[1]) for line in lines] == [302, 401, 401, 404, 200, 200]
+    assert 'accept=any mode=navigate' in lines[1] and 'via=tunnel' in lines[1]
+    assert 'name=point ' in lines[4] and 'client=browser via=tunnel' in lines[4]
+    assert not any(value in ''.join(lines) for value in (share, 'unknown-share', 'private', 'NOTICE'))
+
+
+def test_show_opening_asgi_privacy_and_cap(monkeypatch, caplog):
+    from vibe import ui_server
+
+    caplog.set_level('INFO')
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(ui_server, 'time', clock)
+    now = 10
+
+    async def answer(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 403})
+        await send({'type': 'http.response.body', 'body': b'done'})
+
+    wrapped = ui_server._ShowOpeningLog(answer)
+
+    async def hit(name, method='GET', **headers):
+        async def send(message):
+            if message['type'] == 'http.response.body':
+                assert len(_opening_lines(caplog)) == before and message['body'] == b'done'
+
+        before = len(_opening_lines(caplog))
+        scope = {'type': 'http', 'method': method, 'path': '/p/share-secret/' + name, 'query_string': b'q=secret',
+                 'client': ('192.0.2.7', 1234), ui_server.DIRECT_INGRESS_SCOPE_KEY: object(),
+                 'headers': [(k.replace('_', '-').encode(), v.encode()) for k, v in headers.items()]}
+        await wrapped(scope, None, send)
+
+    async def run():
+        nonlocal now
+        for name in ['app.js', 'photo.png', 'api/users', '__show/events', 'src/widget']:
+            await hit(name, accept='text/html')
+        await hit('file.xyz')
+        await hit('picture', sec_fetch_dest='image')
+        await hit('point', method='POST')
+        assert not _opening_lines(caplog)
+        await hit('x\ny.ext', 'HEAD', user_agent='AvibeiOS/1 secret', sec_fetch_dest='iframe')
+        await hit('share-secret', accept='text/html;q=1,secret', user_agent='AvibeDesktop/1 secret')
+        await hit('user@example.com', sec_fetch_mode='navigate', sec_fetch_dest='secret')
+        await hit('a' * 120 + 'secret', accept='secret')
+        for _ in range(9):
+            await hit('point')
+        assert len(_opening_lines(caplog)) == 10
+        now += 60
+        await hit('next')
+
+    asyncio.run(run())
+    lines = _opening_lines(caplog)
+    assert len(lines) == 11 and 'skipped=3' in lines[-1]
+
+    async def cancelled(scope, receive, send):
+        raise asyncio.CancelledError
+
+    wrapped = ui_server._ShowOpeningLog(cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hit('point'))
+    assert 'status=no_response' in _opening_lines(caplog)[-1]
+    assert r'name=x\ny.ext status=403 accept=none mode=none dest=iframe client=ios via=direct' in lines[0]
+    assert 'name=<redacted>' in lines[1] and 'client=desktop' in lines[1]
+    assert 'dest=other client=other' in lines[2] and 'accept=other' in lines[3]
+    assert not any(value in ''.join(lines) for value in ('secret', '@', '192.0.2.7', '\n'))
+
+
+@pytest.mark.parametrize('entry', ['', 'index.html'])
+def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog, entry):
     caplog.set_level("INFO")
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
-    _create_show_page("ses123", "private")
+    _create_show_page("openingentry", "private")
     manager = _FakeShowRuntimeManager(body=b"<html><body><div id=\"root\">ready</div></body></html>")
     set_show_runtime_manager_for_tests(manager)
     try:
-        response = app.test_client().get("/show/ses123/", base_url="http://127.0.0.1:5123")
+        response = app.test_client().get(f"/show/openingentry/{entry}", base_url="http://127.0.0.1:5123")
     finally:
         set_show_runtime_manager_for_tests(None)
 
     assert response.status_code == 200
-    assert "Show Runtime proxy GET /sessions/ses123/app/ session=ses123 asset=<entry>" in caplog.text
+    lines = _opening_lines(caplog)
+    assert len(lines) == 1 and f'name={entry or "<entry>"} status=200' in lines[0] and 'via=local ms=' in lines[0]
 
 
 def test_private_show_page_hmr_websocket_requires_private_page(monkeypatch, tmp_path):

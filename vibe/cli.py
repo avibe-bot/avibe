@@ -1194,10 +1194,10 @@ def cmd_debug_request_preview(args) -> int:
     from vibe.internal_client import request_preview
 
     try:
-        require_instance_role(None, "owner")
+        require_instance_role(None, "member")
         response = asyncio.run(request_preview(args.session_id, context_seq=args.context_seq))
         if response["status_code"] != 200:
-            print("Request preview failed; check Owner access, the Vibey Session and current model configuration.", file=sys.stderr)
+            print("Request preview failed; check Member access, the Vibey Session and current model configuration.", file=sys.stderr)
             return 1
         payload = response["body"]
         # An allowlist makes future IPC payload growth unable to leak diagnostic contents to stdout.
@@ -1532,7 +1532,8 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
     note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
-    print(f"{handle}: speaking by vibe send is {state}{word}{note}.")
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    print(f"{handle}: {what} is {state}{word}{note}.")
     return 0
 
 
@@ -19365,7 +19366,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # authored files, and have no role contract to repair here.
     ("screenshot",): None,
     ("debug", "prompt", "export"): None,
-    ("debug", "request", "preview"): "owner",
+    ("debug", "request", "preview"): "member",
     # Runtime, configuration and retention are operational management.
     (): "member",
     ("start",): "member",
@@ -19386,11 +19387,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
-    ("remote", "direct", "on"): "owner",
-    ("remote", "direct", "off"): "owner",
+    ("remote", "direct", "on"): "member",
+    ("remote", "direct", "off"): "member",
     ("remote", "direct", "status"): "member",
     ("remote", "direct", "relay", "public-trial"): "owner",
-    ("remote", "direct", "install"): "owner",
+    ("remote", "direct", "install"): "member",
     # Launch at login writes a login item on this machine, outside the instance.
     ("autostart", "on"): "owner",
     ("autostart", "off"): "owner",
@@ -19520,20 +19521,18 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("data", "query"): "member",
     ("data", "cache"): "member",
     ("data", "skill-usage"): "member",
-    # Kept model requests hold whole prompts, tool definitions and output of every Session, as raw bytes: Owner
-    # only, listing included.
-    ("model-requests", "list"): "owner",
-    ("model-requests", "show"): "owner",
-    ("model-requests", "export"): "owner",
+    ("model-requests", "list"): "member",
+    ("model-requests", "show"): "member",
+    ("model-requests", "export"): "member",
     ("data", "retention"): "member",
     ("data", "slim"): "member",
-    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py): discovery and
-    # calls at Editor like Skills, management Owner-only. This floor is reached
-    # only if argparse ever dispatches it. ``mcp-add`` / ``mcp-discover`` are
-    # listed in ``vibe --help`` with add_help=False and also dispatched from argv.
-    ("mcp",): "owner",
-    ("mcp-add",): "owner",
-    ("mcp-discover",): "owner",
+    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py) at Member.
+    # This floor is reached only if argparse ever dispatches it. ``mcp-add`` /
+    # ``mcp-discover`` are listed in ``vibe --help`` with add_help=False and also
+    # dispatched from argv.
+    ("mcp",): "member",
+    ("mcp-add",): "member",
+    ("mcp-discover",): "member",
     ("device",): "owner",
 }
 # `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
@@ -19661,6 +19660,10 @@ def _mail_operation(args, invocation: _ServiceInvocation):
 
 
 def _room_operation(args, invocation: _ServiceInvocation):
+    if args.room_command == "react":
+        from core.handlers.room_reactions import room_reaction
+
+        return room_reaction(args, invocation)
     from core.handlers.room_revisions import room_operation
 
     return room_operation(args, invocation)
@@ -19679,6 +19682,14 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.handle == '+slip':
+        # Internal, for all partners at once: the final message is a slip for the system (``core.closing_slip``).
+        with invocation.stores.session_engine.begin() as conn:
+            old = enabled = turn_speech.slip_enabled(conn)
+            if args.value is not None:
+                sessions.reserve_write_lock(conn)
+                turn_speech.set_slip(conn, enabled := args.value == 'on')
+        return dict(ok=True, enabled=enabled, changed=enabled != old, running=False)
     sid = bot_session_id(args.handle)
     with invocation.stores.session_engine.begin() as conn:
         if args.value is not None:
@@ -19724,6 +19735,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "mail.purge": _mail_operation,
     "room.rewrite": _room_operation,
     "room.withdraw": _room_operation,
+    "room.react": _room_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),

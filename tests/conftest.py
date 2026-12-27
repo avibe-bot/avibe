@@ -636,20 +636,40 @@ def precut_registry(tmp_path, _sqlite_state_template_factory, registry_shape):
 @pytest.fixture
 def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
     """A graph/model pair for source controls of migrations through the parent."""
-    from tests.fixtures.registry_positions import parent_writer_context
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+    from tests.fixtures.registry_positions import install_parent_writer
 
-    with parent_writer_context(monkeypatch, tmp_path):
+    # Install directly on the test's monkeypatch (not a nested context) so any
+    # further monkeypatch.setattr(migrations, "alembic_dir", ...) inside a test
+    # unwinds in LIFO order back to the real repo graph rather than restoring
+    # this fixture's temporary parent-writer-alembic lambda after teardown.
+    install_parent_writer(monkeypatch, tmp_path)
+    try:
         yield
+    finally:
+        dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+        importer._installed_schema_revision.cache_clear()
+        importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture
 def original_cut_graph(monkeypatch, tmp_path):
-    from tests.fixtures.registry_positions import parent_writer_context
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+    from tests.fixtures.registry_positions import install_parent_writer
 
-    with parent_writer_context(monkeypatch, tmp_path, through_cut=True) as graph:
-        # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
-        graph.resolve().relative_to(tmp_path.resolve())
+    graph = install_parent_writer(monkeypatch, tmp_path, through_cut=True)
+    # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
+    graph.resolve().relative_to(tmp_path.resolve())
+    try:
         yield graph
+    finally:
+        dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+        importer._installed_schema_revision.cache_clear()
+        importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture

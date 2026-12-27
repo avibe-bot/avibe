@@ -153,7 +153,8 @@ vi.mock('../context/StatusContext', () => ({
     return { status, control: statusControl };
   },
 }));
-vi.mock('../context/WorkbenchInboxContext', () => ({
+vi.mock('../context/WorkbenchInboxContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../context/WorkbenchInboxContext')>()),
   useWorkbenchInbox: () => {
     useSyncExternalStore(
       (listener) => {
@@ -1716,11 +1717,11 @@ describe('AppShell remote Apps access', () => {
     }
   });
 
-  it('redirects a Member away from Owner-only Settings › Experimental routes without mounting them', async () => {
+  it('redirects a Member away from Owner-only Voicebox while allowing other Settings › Experimental routes, and blocks Viewers from all', async () => {
     instanceAuth.capabilities.can_manage_instance = true;
     instanceAuth.capabilities.is_instance_owner = false;
 
-    for (const path of ['/settings/experimental', '/settings/experimental/source-filter', '/settings/experimental/voicebox']) {
+    for (const path of ['/settings/experimental', '/settings/experimental/source-filter']) {
       cleanup();
       render(
         <MemoryRouter initialEntries={[path]}>
@@ -1733,9 +1734,39 @@ describe('AppShell remote Apps access', () => {
           </Routes>
         </MemoryRouter>,
       );
-      expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
-      expect(screen.queryByTestId('experimental-surface')).toBeNull();
+      expect(await screen.findByTestId('experimental-surface')).toBeTruthy();
     }
+
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/settings/experimental/voicebox']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/experimental/*" element={<div data-testid="experimental-surface" />} />
+            <Route path="settings/experimental" element={<div data-testid="experimental-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+    expect(screen.queryByTestId('experimental-surface')).toBeNull();
+
+    instanceAuth.capabilities.can_manage_instance = false;
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/settings/experimental']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/experimental/*" element={<div data-testid="experimental-surface" />} />
+            <Route path="settings/experimental" element={<div data-testid="experimental-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+    expect(screen.queryByTestId('experimental-surface')).toBeNull();
   });
 
   it('redirects lower roles away from Settings › Computer Use without mounting it, while allowing instance managers', async () => {

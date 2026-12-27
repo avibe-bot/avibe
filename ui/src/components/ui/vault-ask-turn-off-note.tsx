@@ -9,6 +9,9 @@ import { Button } from './button';
 
 const FAILURE_KEYS = {
   popup_blocked: 'vaults.askOff.popupBlocked',
+  passkey_wrong_credential: 'errors.passkey_wrong_credential',
+  passkey_uv_missing: 'errors.passkey_uv_missing',
+  passkey_prf_mismatch: 'errors.passkey_prf_mismatch',
   setup_required: 'vaults.askOff.setupRequired',
   factor_unavailable: 'vaults.askOff.factorUnavailable',
   legacy_registration: 'vaults.askOff.legacyRegistration',
@@ -53,7 +56,11 @@ export function AskTurnOffNote({ state, onSetup, className }: { state: AskTurnOf
   }
   // Red only when something actually went wrong; a timeout, a clock to fix, a change elsewhere or
   // a Passkey that can't do this yet are said in the neutral tone.
-  const warn = state.failure === 'failed';
+  const warn =
+    state.failure === 'failed'
+    || state.failure === 'passkey_wrong_credential'
+    || state.failure === 'passkey_uv_missing'
+    || state.failure === 'passkey_prf_mismatch';
   return (
     <span role={warn ? 'alert' : 'note'} className={cn('text-[11.5px]', warn ? 'text-destructive-ink' : 'text-muted', className)}>
       {t(FAILURE_KEYS[state.failure])}

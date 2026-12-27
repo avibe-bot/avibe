@@ -735,6 +735,12 @@
     "doctor": "Doctor",
     "inbox": "Inbox",
     "capabilities": "Capabilities",
+    "abilities": {
+      "intelligence": "Intelligence",
+      "contacts": "Contacts",
+      "skills": "Skills",
+      "vaults": "Vaults"
+    },
     "more": "More",
     "apps": "Apps",
     "workbench": "Workbench",
@@ -1235,6 +1241,7 @@
       "installing": "Installing…",
       "installed": "{{name}} is ready.",
       "installFailed": "Install failed.",
+      "emojiCredit": "Emoji drawings <set>Noto Emoji</set> · Google · <license>CC BY 4.0</license> · modified",
       "backendsTitle": "Agent backends",
       "backendsDetail": "Claude · OpenCode · Codex · Antigravity — managed in the Backends tab.",
       "manageBackends": "Manage in Backends",
@@ -4003,13 +4010,13 @@
         "ownedPointerFile": "From an instruction file — view-only here. Edit the file. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerSkills": "Catalog of installed skills — view-only here. Install or turn off skills on the Skills page. This session updates after about half an hour of no activity, or when the conversation is condensed.",
         "ownedPointerMcp": "Catalog of MCP servers — view-only here. Add or remove servers in MCP settings. This session updates after about half an hour of no activity, or when the conversation is condensed.",
-        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in Agent settings; changes apply on the next turn.",
+        "ownedPointerAgent": "Custom instructions for this Agent — view-only here. Edit them in its settings under Intelligence; changes apply on the next turn.",
         "copyPath": "Copy path",
         "pathCopied": "Copied",
         "openFile": "Open file",
         "openSkillsPage": "Open Skills",
         "openMcpPage": "Open MCP settings",
-        "openAgentsPage": "Open Agent settings",
+        "openAgentsPage": "Open Intelligence",
         "insertTitle": "Add message",
         "insertDraftEmpty": "Type message text to insert…",
         "insertAfterHeading": "Insert after \"{{label}}\"",
@@ -4035,7 +4042,7 @@
           "emptyEditText": "Edited or added message text cannot be blank."
         },
         "errors": {
-          "notOwner": "Only the instance owner can use context rewrite. Sign in as the owner.",
+          "notOwner": "You do not have permission to use context rewrite.",
           "featureOff": "Context rewrite is off. Turn it on in Settings › Experimental.",
           "notFound": "Session not found. It may have been deleted. Go back and pick another.",
           "notVibey": "Context rewrite is available for Vibey sessions only. Pick a Vibey session.",
@@ -4551,6 +4558,9 @@
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
     "passkey_change_in_flight": "A passkey change is in progress. Finish or cancel it before continuing.",
+    "passkey_wrong_credential": "That isn't this vault's passkey. Try again with another one.",
+    "passkey_uv_missing": "Verification didn't finish. Try again.",
+    "passkey_prf_mismatch": "This device can't open the vault: verification worked, but the passkey gave a different result. Use another of your devices for now.",
     "vault_secret_access_denied": "Only the instance owner can perform this Vault action.",
     "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
@@ -5049,7 +5059,7 @@
           "ask": "Draw this week’s project progress as a page"
         },
         "tasks": {
-          "title": "Tasks and Watches",
+          "title": "Timers & waits",
           "why": "Run on a schedule, or when something happens.",
           "ask": "Every morning at 9, summarize yesterday’s progress across the projects for me"
         },
@@ -5170,7 +5180,7 @@
     "sessionFork": "Fork session",
     "sessionForkUnavailable": "This session has no native agent session to fork yet.",
     "sessionHideToBackground": "Hide to background",
-    "sessionHiddenToast": "Hidden to background · Find it in Agents → Runs",
+    "sessionHiddenToast": "Hidden to background · Find it under Intelligence, Running",
     "sessionShowInForeground": "Show in foreground",
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
@@ -5229,11 +5239,7 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "New chat"
     },
     "search": {
       "roleYou": "You",
@@ -5259,19 +5265,17 @@
       "title": "Inbox",
       "headerCount": "{{unread}} unread · {{total}} total",
       "markAllRead": "Mark all read",
+      "allMarkedRead": "All marked read",
       "markRead": "Mark read",
       "swipeRead": "Read",
       "viewAll": "Open full inbox",
-      "refresh": "Refresh",
       "filterLabel": "Show",
       "filterUnread": "Unread",
       "filterAll": "All",
       "empty": "Nothing in your inbox yet — agent replies will surface here.",
       "emptyTitle": "Inbox is empty",
-      "emptyBody": "When an agent posts back from a session, it shows up here.",
-      "allClearTitle": "All caught up",
+      "allClearTitle": "All caught up.",
       "loadError": "Couldn't load the Inbox.",
-      "allClearBody": "No unread agent messages right now. Switch to \"All\" to browse history.",
       "backToCanvas": "Back to canvas",
       "you": "You",
       "loadMore": "Load more",
@@ -5311,33 +5315,6 @@
       "navUnreadAndRequests": "Inbox, {{count}} unread, {{requests}}",
       "navQuiet": "Inbox, unread with notifications off"
     },
-    "modules": {
-      "inbox": {
-        "eyebrow": "Inbox",
-        "title": "Inbox",
-        "description": "Cross-project notifications from every Avibe session."
-      },
-      "agents": {
-        "eyebrow": "Agents",
-        "title": "Agents",
-        "description": "Global registry of every Avibe Agent — Claude / OpenCode / Codex variants you can pick when starting a session."
-      },
-      "skills": {
-        "eyebrow": "Skills",
-        "title": "Skills",
-        "description": "Manage Agent Skills (global + project-scoped) on top of the askill CLI."
-      },
-      "harness": {
-        "eyebrow": "Harness",
-        "title": "Harness",
-        "description": "Background tasks, watches, webhooks, and the run history of all three. Created by chatting with an Agent."
-      },
-      "vaults": {
-        "eyebrow": "Vaults",
-        "title": "Vaults",
-        "description": "Secrets and API keys that the Agent can pull into ENV / .env without you copy-pasting."
-      }
-    },
     "notifications": {
       "title": "Notifications",
       "description": "Pushed to devices with notifications on, and counted in app badges.",
@@ -5350,7 +5327,6 @@
       "moreSettings": "More notification settings",
       "back": "Back to Inbox",
       "open": "Notification settings",
-      "button": "Notifications: {{mode}}",
       "mode": {
         "all": "All",
         "bots": "Bots only",
@@ -5873,11 +5849,11 @@
     "requireBindEnabledByBot": "Turned on when you bind a Bot; you can turn it off",
     "placeGroup": "this group",
     "placeTopic": "this topic",
-    "botSentenceBoundMention": "Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceBoundAll": "Messages from bound users in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceAnyoneMention": "Messages from anyone who @mentions {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceAnyoneAll": "Messages from anyone in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
-    "botSentenceDmAdmin": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; this admin is treated as you.",
+    "botSentenceBoundMention": "Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceBoundAll": "Messages from bound users in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceAnyoneMention": "Messages from anyone who @mentions {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceAnyoneAll": "Messages from anyone in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
+    "botSentenceDmAdmin": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; this admin is treated as the owner.",
     "botSentenceDmMember": "Direct messages from {{user}} go into the same conversation you have with {{bot}}; it knows this is not you and judges how far to help. Teach it how it should act.",
     "requireMention": "Require @mention",
     "requireBind": "Bound only",
@@ -6245,12 +6221,11 @@
   "agents": {
     "title": "Agents",
     "subtitle": "{{count}} Agents",
-    "subtitleWithBots": "{{bots}} Bots · {{agents}} Agents",
     "remoteReadOnly": "Read-only",
     "remoteReadOnlyHint": "This resource is read-only in remote mode.",
     "tabs": {
-      "definitions": "Definitions",
-      "running": "Runs"
+      "definitions": "Templates",
+      "running": "Running"
     },
     "onboarding": {
       "title": "Organization access",
@@ -6276,17 +6251,9 @@
       }
     },
     "running": {
-      "empty": "No agents are currently running.",
-      "unreachableTitle": "Runtime unreachable",
-      "unreachableBody": "The Avibe controller is not responding. Start the service and try again.",
       "stateActive": "active",
       "stateIdle": "idle",
       "stateOrphan": "orphan",
-      "orphan": "orphan process",
-      "busy": "busy {{elapsed}}",
-      "idleElapsed": "idle {{elapsed}}",
-      "openChat": "Open chat",
-      "agentInitiated": "agent",
       "endActive": "Stop",
       "endIdle": "Disconnect",
       "endOrphan": "Kill process",
@@ -6314,7 +6281,9 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions"
+        "showBackground": "Show background sessions",
+        "fromPartner": "Started by {{name}}",
+        "clearFrom": "Show all"
       },
       "window": {
         "1h": "Last 1h",
@@ -6346,7 +6315,7 @@
         "watchActiveLabel": "Watching",
         "enabledToast": "Enabled",
         "disabledToast": "Disabled",
-        "openInHarness": "Open in Harness",
+        "openInHarness": "Open in Timers & waits",
         "toggleFailed": "Couldn't update — try again."
       },
       "search": {
@@ -6395,18 +6364,16 @@
           "skipped": "callback skipped"
         },
         "runsTitle": "Runs · this session",
-        "viewAllInHarness": "View all in Harness",
+        "viewAllInHarness": "View the full run history",
         "openChat": "Open chat · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
-        "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
         "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },
-    "showDisabled": "Show disabled",
     "statusDisabled": "disabled",
     "newAgent": "New agent",
     "import": "Import",
@@ -6416,16 +6383,12 @@
     "importNoneFound": "No {{backend}} agents found on disk to import.",
     "renameSuccess": "Agent renamed",
     "searchPlaceholder": "Search agents…",
-    "searchPlaceholderWithBots": "Search Bots and Agents…",
     "backendFilterLabel": "Backend:",
     "backendAll": "All",
     "noSearchMatch": "No matching agents.",
-    "noSearchMatchWithBots": "No Bots or Agents match.",
     "noConfig": "No model or system prompt configured",
     "empty": "No agents yet. Create one to start a conversation.",
-    "selectPrompt": "Select an agent to view its configuration.",
-    "makeDefault": "Make default",
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing sessions and automations keep their saved configuration.",
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
       "on": "On",
@@ -6463,12 +6426,10 @@
       "description": "Description",
       "descriptionPlaceholder": "What this agent is for…",
       "model": "Model",
-      "modelPlaceholder": "e.g. claude-sonnet-4-6",
       "effort": "Reasoning effort",
       "effortRefused": "No provider accepts {{effort}} now, so the agent was not created. Check the effort and create it again.",
       "effortUnconfirmed": "Model Hub could not confirm the effort just now, so the agent was not created. Try again.",
       "systemPrompt": "System prompt",
-      "systemPromptHint": "Optional",
       "systemPromptPlaceholder": "Optional. Prepended to every conversation that uses this agent.",
       "submit": "Create agent"
     }
@@ -6497,7 +6458,7 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "body": "Its conversation and memory are kept, and it returns to the Agent templates. Make it a Bot again to pick up where you left off.",
       "stops": {
         "waits_one": "The {{count}} Task or Watch it set stops",
         "waits_other": "The {{count}} Tasks and Watches it set stop",
@@ -6549,7 +6510,7 @@
       "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
-      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
+      "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one first under Intelligence, Agent templates.",
       "pickAgent": "Choose an Agent.",
       "create": "Add Bot",
       "set": "Set as Bot",
@@ -6789,8 +6750,7 @@
     "sectionHint": "· {{hint}}"
   },
   "harness": {
-    "title": "Harness",
-    "subtitle": "Scheduled tasks, watches, and the run history of both.",
+    "subtitle": "Timers, waits, and the record of every run.",
     "create": "Create",
     "searchPlaceholder": "Search…",
     "searchRunsPlaceholder": "Search runs…",
@@ -6798,7 +6758,6 @@
       "all": "All",
       "active": "Live",
       "waiting": "Waiting",
-      "running": "Running",
       "paused": "Paused",
       "finished": "Finished"
     },
@@ -6832,23 +6791,15 @@
       "description": "Show in-progress background tasks at the bottom of chats.",
       "readOnlyHint": "This banner is a shared instance setting; your role cannot change it."
     },
-    "sessionFilter": {
-      "chip": "Only: this session {{id}}",
-      "clear": "Clear session filter"
-    },
-    "selectPrompt": "Select a row to view its full configuration.",
-    "emptyTasks": "No scheduled tasks. Ask an agent to create one.",
-    "emptyWatches": "No watches running. Ask an agent to start one.",
     "emptyRuns": "No runs yet. They appear here once a task or watch fires.",
     "noTaskMatches": "No tasks match this view. Clear the filters or search.",
-    "noWatchMatches": "No watches match this view. Clear the filters or search.",
     "noRunMatches": "No runs match this view. Clear the filters or search.",
     "unknownSchedule": "unknown schedule",
     "pageLabel": "page {{page}}",
     "tabs": {
-      "tasks": "Tasks",
-      "watches": "Watches",
-      "runs": "Runs"
+      "tasks": "Timers",
+      "watches": "Waits",
+      "runs": "Run history"
     },
     "detail": {
       "schedule": "Schedule",
@@ -6862,7 +6813,6 @@
       "followUp": "Follow-up message",
       "runtime": "Runtime",
       "eventProcessing": "Event processing",
-      "lastError": "Last error",
       "pauseReason": "Pause reason",
       "type": "Type",
       "triggeredBy": "Triggered by",
@@ -6873,7 +6823,7 @@
       "session": "Session",
       "sessionPolicy": "Session mode",
       "delivery": "Delivery",
-      "openInAgents": "Open in Agents",
+      "openInAgents": "Open in Agent templates",
       "agentInherit": "Inherits default agent",
       "sessionNone": "No bound session",
       "sessionDeleted": "Session deleted",
@@ -7014,8 +6964,8 @@
   },
   "waits": {
     "title": "Timers & waits",
-    "subtitle": "What partners and sessions scheduled for themselves: wake on time, or wait for something to happen.",
-    "emptyAll": "Nothing scheduled yet. Tell a partner what you want to schedule or wait for.",
+    "subtitle": "What Bots and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "emptyAll": "Nothing scheduled yet. Tell a Bot what you want to schedule or wait for.",
     "kind": {
       "task": "Timer",
       "watch": "Wait"
@@ -7038,6 +6988,7 @@
       "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
     },
     "runsRow": "Run history",
+    "emptyWaiting": "Nothing is waiting right now.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7212,7 +7163,7 @@
     },
     "titlePlaceholder": "Session title",
     "pickAgent": "Pick an agent",
-    "noAgents": "No enabled agents. Create one on the Agents page.",
+    "noAgents": "No enabled agents. Create one under Intelligence, Agent templates.",
     "modelPlaceholder": "Model override",
     "changesPersist": "changes apply on the next reply",
     "sessionOverrideHint": "New sessions inherit the project's defaults; changes here apply immediately and only to this session.",
@@ -7316,7 +7267,7 @@
         "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
         "not_found": "That restore point could not be found. Refresh the list.",
         "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
-        "not_owner": "Only the instance owner can manage restore points. Ask the owner, or sign in as the owner.",
+        "not_owner": "You do not have permission to manage restore points.",
         "invalid_payload": "Enter a name up to 160 characters with no control characters."
       }
     },
@@ -7334,11 +7285,18 @@
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
     "seen": "Seen",
+    "reactionTimes": "{{emoji}} {{times}}",
+    "react": {
+      "more": "More emojis",
+      "failed": "The emoji was not saved. Try again.",
+      "changed": "This message has just changed. Read it first."
+    },
     "quote": {
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
-      "back": "Back to where you were"
+      "back": "Back to where you were",
+      "drop": "Remove the quote"
     },
     "scrollToBottom": "Scroll to latest",
     "unreadDivider": "Unread",
@@ -7380,7 +7338,7 @@
     },
     "collapse": "Collapse",
     "harnessGroup": {
-      "count": "{{count}} Harness messages",
+      "count": "{{count}} background messages",
       "latest": "Latest",
       "expand": "Expand",
       "collapseCount": "Collapse these {{count}}"
@@ -7575,8 +7533,8 @@
       "running": "Background tasks · {{count}}",
       "delivering": "Delivering background output · {{count}}",
       "toggle": "Toggle background tasks",
-      "manageInHarness": "Manage in Harness",
-      "openHarness": "Open in Harness · {{kind}}",
+      "manageInHarness": "Manage in Timers & waits",
+      "openHarness": "Open · {{kind}}",
       "status": {
         "running": "Running"
       },
@@ -9013,10 +8971,9 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
-      "memberDoes": "Can start chats, manage this Avibe, and have Agents run commands on the computer Avibe runs on. Any file you can open there, they can have an Agent open.",
+      "memberDoes": "Can do what you can: read every Project, every Show Page and every word you and your Bots have exchanged, and have Agents run commands on the computer Avibe runs on. Cannot add or remove people, or unlink or transfer this Avibe.",
       "reads": {
-        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
-        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content."
       },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
@@ -9730,7 +9687,7 @@
       "not_generated": "Not generated"
     },
     "stateMissing": "{{state}}: {{names}}",
-    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until an Owner approves it.",
+    "pendingApprovalHint": "This server is defined in the project repository. Its tools stay off until it is approved.",
     "needsConfigHint": "Set these variables to finish setup: {{names}}",
     "notGeneratedHint": "The tools have not been generated for the current definition. Refresh to connect and generate them.",
     "approve": "Approve",
@@ -10630,6 +10587,10 @@
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
+    "summary": {
+      "image": "Image",
+      "imageNamed": "Image: {{name}}"
+    },
     "ended": "Topic ended",
     "endedPlaceholder": "Write here and the topic comes back",
     "menu": {
@@ -10898,19 +10859,14 @@
       "loadFailed": "Cannot read the list right now; trying again soon."
     },
     "header": {
-      "nothingNew": "Nothing new.",
-      "problemWaits_one": "{{count}} timer has a problem.",
-      "problemWaits_other": "{{count}} timers have a problem.",
       "waitingRequests_one": "{{count}} friend request waiting.",
-      "waitingRequests_other": "{{count}} friend requests waiting.",
-      "bothParts": "{{first}} {{second}}"
+      "waitingRequests_other": "{{count}} friend requests waiting."
     },
     "partner": {
       "lastTurnFailed": "Last turn failed"
     },
     "waitsRow": {
-      "label": "Timers and waits",
-      "problem": "{{count}} failing"
+      "label": "Timers & waits"
     },
     "card": {
       "openConversation": "Open conversation",
@@ -11003,6 +10959,7 @@
         "summaryWithNote": "{{when}}, {{by}}: “{{note}}”",
         "summaryPlain": "{{when}}, {{by}}",
         "waitingNote": "Once they agree, both sides can write to each other.",
+        "waitingNoteWakes": "After they agree, letters wake the Bots on both sides.",
         "heldBackNote": "It will be sent automatically once keys can be verified.",
         "withdraw": "Withdraw request",
         "withdrawing": "Withdrawing…",
@@ -11033,6 +10990,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "1 wants to write to your Bots. Letters arrive only after you agree.",
         "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
+        "subtitleIncomingWakes_one": "1 wants to be friends. After you agree, its letters wake your Bots.",
+        "subtitleIncomingWakes_other": "{{count}} want to be friends. After you agree, their letters wake your Bots.",
         "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
         "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
         "staleChanged": "This request is no longer waiting."

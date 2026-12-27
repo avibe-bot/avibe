@@ -75,6 +75,44 @@ describe('LanguageSwitcher keeps only what the reader picks', () => {
   });
 });
 
+describe('LanguageSwitcher menu', () => {
+  it('stands outside the box it was opened from, above a phone sheet, and Escape closes it', async () => {
+    const user = userEvent.setup();
+    const { container } = renderSwitcher();
+    const trigger = screen.getByRole('button', { name: 'language.en' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    await user.click(trigger);
+    const menu = screen.getByRole('listbox');
+    // A sheet that scrolls would cut a menu drawn inside it.
+    expect(container.contains(menu)).toBe(false);
+    expect(menu.className).toContain('z-[70]');
+    expect(screen.getByRole('option', { name: 'language.en' }).getAttribute('aria-selected')).toBe('true');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+});
+
+describe('LanguageSwitcher over a sheet', () => {
+  it('closes on a press beside it and takes that press for itself', async () => {
+    const closeSheet = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <button type="button" data-testid="backdrop" onClick={closeSheet} />
+        <LanguageSwitcher />
+      </ToastProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'language.en' }));
+    // The sheet's backdrop takes no pointer while the menu is open, so the press lands on the page.
+    await expect(user.click(screen.getByTestId('backdrop'))).rejects.toThrow(/pointer-events/);
+    await userEvent.setup({ pointerEventsCheck: 0 }).click(document.documentElement);
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(closeSheet).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId('backdrop'));
+    expect(closeSheet).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('LanguageSwitcher role-aware persistence', () => {
   it('keeps a member browser preference without reading or writing the instance default', async () => {
     authorization.capabilities.can_manage_instance = false;

@@ -15,13 +15,14 @@ import { ErrorBoundary } from './components/ui/error-boundary';
 import { PetWindow } from './pet/PetWindow';
 import { Workbench } from './components/Workbench';
 import { SearchPage } from './components/workbench/SearchPage';
+import { AgentsRoute } from './components/workbench/AgentsRoute';
+import { HarnessRoute } from './components/workbench/HarnessRoute';
 import {
-  AgentsPage,
   ArchivedChatsPage,
   BalancePage,
   ChannelList,
   ChatPage,
-  HarnessPage,
+  ContactsPage,
   InboxPage,
   LazyAccessBlocked,
   NewTopicPage,
@@ -1237,27 +1238,27 @@ const settingsRoute = () => (
     <Route path="access" element={<PermissionsPage />} />
     <Route
       path="experimental"
-      element={<InstanceOwnerGate><SettingsExperimentalPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsExperimentalPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter"
-      element={<InstanceOwnerGate><SettingsSourceFilterPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log/:entryId"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context"
-      element={<InstanceOwnerGate><ContextRewriteSessionPickerPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewriteSessionPickerPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context/:sessionId"
-      element={<InstanceOwnerGate><ContextRewritePage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewritePage /></InstanceManageGate>}
     />
     <Route
       path="experimental/voicebox"
@@ -1265,7 +1266,7 @@ const settingsRoute = () => (
     />
     <Route
       path="experimental/topics"
-      element={<InstanceOwnerGate><SettingsTopicListPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
     />
   </Route>
 );
@@ -1288,15 +1289,18 @@ const WorkbenchRouteSurface = () => {
     <Route path="/setup" element={<Wizard />} />
     <Route path="/setup/remote-access" element={<SetupRemoteAccess />} />
 
-    {/* Workbench mode — `/` is the canvas root, the five capability
-        entries (Inbox + Agents/Skills/Harness/Vaults) live alongside it. */}
+    {/* Workbench mode — `/` is the canvas root, the four Abilities entries
+        (智能 `/agents`, 通讯录 `/contacts`, 技能 `/skills`, 保险库 `/vaults`)
+        plus 定时和等待 (`/harness`) live alongside Inbox and Projects. */}
     <Route path="/" element={<Workbench />} />
     <Route path="/inbox" element={<InboxPage onOpenSearch={openSearch} />} />
     <Route path="/search" element={<SearchPage />} />
-    <Route path="/agents" element={<AgentsPage />} />
+    <Route path="/agents" element={<AgentsRoute />} />
+    <Route path="/contacts" element={<ContactsPage />} />
+    <Route path="/contacts/:handle" element={<ContactsPage />} />
     <Route path="/balance/:id" element={<InstanceManageGate><ModelHubCapabilityGate><BalancePage /></ModelHubCapabilityGate></InstanceManageGate>} />
     <Route path="/skills" element={<SkillsPage />} />
-    <Route path="/harness" element={<HarnessPage />} />
+    <Route path="/harness" element={<HarnessRoute />} />
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
     <Route path="/archived" element={<ArchivedChatsPage />} />

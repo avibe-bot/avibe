@@ -28,6 +28,9 @@ type Vault = ReturnType<typeof useProtectedVault>;
 /** Map thrown codes / WebAuthn DOMExceptions to a friendly localized message. `setup`: the panel is
  *  setting up a first passkey (where a new one can be saved elsewhere), not unlocking with one. */
 function friendlyError(t: TFunction, raw: string, setup: boolean): string {
+  if (raw === 'passkey_wrong_credential' || raw === 'passkey_uv_missing' || raw === 'passkey_prf_mismatch') {
+    return t(`errors.${raw}`);
+  }
   if (raw.includes('passkey-prf-unavailable')) {
     return t(setup ? 'vaults.protectedUnlock.errors.prfUnavailable' : 'vaults.protectedUnlock.errors.prfUnavailableUnlock');
   }

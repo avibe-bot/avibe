@@ -23,16 +23,18 @@ def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
     path = "/api/settings/experimental/topic-list"
     changes = []
     monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append((kind, data)))
-    for role in ("viewer", "member"):
+    for role in ("viewer",):
         client = management_http(role)
         for verb in ("GET", "PUT"):
             assert client(verb, path, payload={"enabled": True}).status_code == 403
+    member = management_http("member")
+    assert member("GET", path).get_json() == {"enabled": False}
     owner = management_http("owner")
     assert "topic_list" not in owner("GET", "/api/session").get_json()
     assert owner("GET", path).get_json() == {"enabled": False}
-    assert owner("PUT", path, payload={"enabled": 1}).status_code == 400
+    assert member("PUT", path, payload={"enabled": 1}).status_code == 400
     assert not changes
-    assert owner("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
+    assert member("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
     assert changes == [("experiments.changed", {"topic_list": True})]
     assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
 
@@ -444,7 +446,7 @@ def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state
         _answer(conn, chat, "internal note", kind="assistant")
         _answer(conn, hidden, "secret")
         conn.execute(messages.update().where(messages.c.id == withdrawn).values(delivered_at="2099-01-01"))
-    data = {"session_id": chat, "preview_text": "old"}
+    data = {"session_id": chat, "preview_text": "old", "summary": {"text": "old"}}
     topic_list_setting.subscribe(db)
     with event_counter(db) as reads:
         assert _event("inbox.session.updated", data) == data
@@ -679,6 +681,62 @@ def test_page_cost_does_not_follow_history_or_open_rows(isolated_state):
         assert not any("SCAN messages" in line or "TEMP B-TREE FOR ORDER BY" in line for line in plans)
 
 
+def test_inbox_summary_uses_the_notice_and_the_current_reader(management_http, tmp_path):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        public = _create(conn, tmp_path / 'public')
+        private = _create(conn, tmp_path / 'private')
+        _restrict(conn, private, [])
+        sid = _chat(conn, public)
+        other = _chat(conn, private, title='Private room', session_id='seslongprivatereferencewithmorethanthirtytwoletters')
+        _answer(conn, sid, 'Older answer')
+        text = f'**#<{other}>**\nNotice here. More details.'
+        notice = _answer(conn, sid, text, kind='notify', content={'references': [{'kind': 'session', 'title': 'stale'}]})
+        footer_sid = _chat(conn, public)
+        _answer(conn, footer_sid, f'#<{other}>\nFooter', content={'result_footer': 'Footer'})
+        raw = [messages_service.get_inbox_session(conn, key) for key in (sid, footer_sid)]
+    assert 'Private room' not in str(raw)
+    for role, context, expected in [
+        ('owner', instance_owner_context(), [{'text': 'Private room'}] * 2),
+        ('viewer', AuthorizationContext(instance_role='viewer', is_remote=True, subject='viewer'),
+         [{'text': 'Notice here'}, None]),
+    ]:
+        feed = management_http(role)('GET', '/api/inbox').get_json()['sessions']
+        cards = {row['session_id']: row for row in feed}
+        for item, summary in zip(raw, expected):
+            card = cards[item['session_id']]
+            event = _event('inbox.session.updated', dict(item, summary={'text': 'stale'}), context)
+            assert event['summary'] == card['summary'] == summary
+            assert event['preview_text'] == card['preview_text']
+            assert event['preview_message_id'] == card['preview_message_id'] == item['preview_message_id']
+            assert '_summary_end' not in card and '_summary_end' not in event
+        assert cards[sid]['preview_message_id'] == notice
+        assert cards[sid]['preview_text'].endswith('Notice here. More details.')
+
+
+def test_inbox_preview_is_a_read_boundary_even_without_revision_coordinates(management_http, tmp_path):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        sid = _chat(conn, _create(conn, tmp_path / 'chat'))
+        _answer(conn, sid, 'First')
+        _answer(conn, sid, 'Second')
+        anchor = _answer(conn, sid, 'Output', kind='output')
+        raw = messages_service.get_inbox_session(conn, sid)
+    viewer = management_http('viewer')
+    card, = viewer('GET', f'/api/inbox?session={sid}').get_json()['sessions']
+    event = _event('inbox.session.updated', raw, AuthorizationContext(instance_role='viewer'))
+    for row in (event, card):
+        assert row['unread_count'] == 2 and row['preview_message_id'] == anchor
+        assert 'message_id' not in row and 'revision' not in row
+    with db.begin() as conn:
+        later = _answer(conn, sid, 'New reply')
+    response = viewer('POST', f'/api/sessions/{sid}/mark-read', payload={'until_message_id': card['preview_message_id']})
+    assert response.status_code == 200
+    with db.connect() as conn:
+        unread = select(messages.c.id).where(messages.c.session_id == sid, messages.c.read_at.is_(None))
+        assert conn.execute(unread).scalars().all() == [later]
+
+
 def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state):
     """Both ways a sentence reaches the page — list snapshot/row read and live activity_fields event —
     run the exact same summary rule, including standalone pictures and private mention omission."""
@@ -704,7 +762,12 @@ def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state
     with db.connect() as conn:
         snap = topic_list.snapshot(conn, owner, opened=[f"{project['id']}:20"])
         by_id = {row["id"]: row["sentence"] for row in snap["open"][project["id"]]["rows"]}
+        cards = {row['session_id']: row for row in messages_service.list_inbox_sessions(
+            conn, authorization_context=owner)['sessions']}
         for sid, expected in sids:
+            assert cards[sid]['summary'] == expected
+            card = messages_service.get_inbox_session(conn, sid)
+            assert _event('inbox.session.updated', card)['summary'] == expected
             from_snap = by_id[sid]
             from_row = topic_list.read_row(conn, owner, sid)["row"]["sentence"]
             from_live = topic_list.activity_fields(conn, owner, sid, answer=True)["sentence"]

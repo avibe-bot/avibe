@@ -78,6 +78,17 @@ def test_designer_cases(lang: str, raw: str, kind: str, expected_text: str, expe
     assert summary_width(displayed) <= SUMMARY_CAP
 
 
+def test_summary_skips_unclosed_link_labels_without_rescanning_the_tail() -> None:
+    from time import thread_time
+    from storage.topic_summary import first_lines
+
+    # A single scan is cheap. Allow ample CPU time without counting other workers' load.
+    start = thread_time()
+    for prefix in ('[', '!['):
+        assert first_lines(prefix * 40_000 + '\nReady')[-1] == ('text', 'Ready')
+    assert thread_time() - start < 2
+
+
 def test_image_prefix_counts_within_cap_for_both_languages() -> None:
     # A 12-character Chinese alt name fits with both 「图片：」(3) and "Image: " (3.5): 12 + 3.5 = 15.5 <= 16.
     fits_zh = summarize("![一二三四五六七八九十甲乙](/api/media/img1)")

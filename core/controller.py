@@ -3324,6 +3324,17 @@ class Controller:
                 "Message search index maintenance failed (%s, sqlite_code=%s)",
                 type(original).__name__, code if type(code) is int else None,
             )
+        if not self._message_search_pending and not (cancel_event and cancel_event.is_set()):
+            # The search index first: people wait for it. Then the copy of the words, at the same unhurried pace.
+            from storage import message_search_words
+
+            try:
+                self._message_search_pending = message_search_words.run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event) == "pending"
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning("Filling the copy of the words failed (%s, sqlite_code=%s)",
+                               type(original).__name__, code if type(code) is int else None)
         now = time.monotonic()
         if now < getattr(self, "_next_trace_retention_check", 0):
             return {"status": "not_due"}

@@ -5,18 +5,19 @@ import { Ellipsis } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Input } from '@/components/ui/input';
-import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
-import type { TopicRowData, TopicSentence } from '@/lib/topicList/types';
+import { useSeenChat } from '@/lib/seenChats';
+import type { TopicRowData } from '@/lib/topicList/types';
 
-import { TextLine } from '../mobileProjectCardsSkeleton';
+import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
+import { ConversationRowBody } from '../ConversationRowContent';
 import { SessionPinIndicator } from '../SessionPinIndicator';
-import { TopicCount } from './TopicCount';
+import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
@@ -25,21 +26,6 @@ import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 export { TOPIC_LONG_PRESS_MS };
 /** Pointer travel threshold (px) that cancels a pending long press (scroll/drag). */
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
-
-const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
-const SENTENCE_WIDTHS = ['w-[56%]', 'w-[42%]', 'w-[50%]', 'w-[36%]', 'w-[46%]'];
-
-function formatTopicSentence(
-  sentence: TopicSentence | null,
-  t: ReturnType<typeof useTranslation>['t'],
-): string {
-  if (!sentence) return '';
-  const text = sentence.text.trim();
-  if (sentence.kind === 'image') {
-    return text ? t('topics.summary.imageNamed', { name: text }) : t('topics.summary.image');
-  }
-  return text;
-}
 
 function useResponderName(topic: TopicRowData): string {
   const { botForHandle, displayName } = useBots();
@@ -138,6 +124,7 @@ export const TopicRow = memo(function TopicRow({
 }) {
   const { t, i18n } = useTranslation();
   const responder = useResponderName(topic);
+  const seen = useSeenChat(topic.id);
   const linkRef = useRef<HTMLAnchorElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
@@ -170,7 +157,7 @@ export const TopicRow = memo(function TopicRow({
 
   const displayTitle = topic.title?.trim() || t('workbench.untitledSession');
   const relativeTime = formatRelativeTime(topic.sorted_at, t);
-  const sentence = formatTopicSentence(topic.sentence, t);
+  const sentence = formatRowSummary(topic.sentence, t);
   const statusLabel =
     topic.agent_status === 'running' || topic.agent_status === 'failed'
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
@@ -180,7 +167,7 @@ export const TopicRow = memo(function TopicRow({
     displayTitle,
     responder,
     statusLabel,
-    unread > 0 ? t('topics.unreadCount', { count: unread }) : null,
+    unread > 0 ? t('topics.unreadCount', { count: unread }) : seen ? t('chat.seen') : null,
     relativeTime,
   ].filter((part): part is string => Boolean(part));
   const ariaLabel = new Intl.ListFormat(i18n?.resolvedLanguage ?? i18n?.language ?? 'en', {
@@ -270,35 +257,39 @@ export const TopicRow = memo(function TopicRow({
         onContextMenu={handleContextMenu}
         onKeyDown={handleKeyDown}
         className={clsx(
-          'press press-surface flex min-h-[3.375rem] min-w-0 flex-1 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
+          CONVERSATION_ROW_SURFACE_CLASS,
+          'select-none [-webkit-touch-callout:none]',
         )}
       >
-        <TopicFace topic={topic} size={24} className="pointer-events-none" />
-        <span className="pointer-events-none flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex items-center gap-2">
+        <ConversationRowBody
+          pointerEventsNone
+          face={<TopicFace topic={topic} size={24} className="pointer-events-none" />}
+          title={(
             <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
               {displayTitle}
             </span>
-            {topic.context_edited === true && (
-              <span
-                data-session-context-edited=""
-                className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
-              >
-                {t('chat.contextEditedShortBadge')}
-              </span>
-            )}
-            <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-            <TopicCount count={unread} />
-          </span>
-          <span className="flex items-baseline gap-4">
-            <span className="min-w-0 flex-1 truncate text-scope-body leading-4 text-muted">
-              {sentence}
-            </span>
+          )}
+          line1End={(
+            <>
+              {topic.context_edited === true && (
+                <span
+                  data-session-context-edited=""
+                  className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
+                >
+                  {t('chat.contextEditedShortBadge')}
+                </span>
+              )}
+              <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
+              <RowSign count={unread} seen={seen} />
+            </>
+          )}
+          summary={sentence}
+          time={(
             <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
               {relativeTime}
             </span>
-          </span>
-        </span>
+          )}
+        />
       </Link>
       {onMenu && hasTopicRowMenuActions(topic) && (
         <button
@@ -315,32 +306,3 @@ export const TopicRow = memo(function TopicRow({
     </div>
   );
 });
-
-/** Skeleton rows matching `TopicRow`'s exact 54px (`min-h-[3.375rem]`) height, 24px face, and two-line layout. */
-export function TopicRowsSkeleton({ rows }: { rows: number }) {
-  const { t } = useTranslation();
-  return (
-    <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-0.5 rounded-lg">
-      {Array.from({ length: rows }, (_, index) => (
-        <div key={index} className="flex min-h-[3.375rem] items-center gap-2.5 px-3 py-2">
-          <Skeleton className="size-6 shrink-0 rounded-full" />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <div className="flex items-center gap-2">
-              <TextLine
-                textClass="flex-1 text-scope-row leading-5"
-                barClass={clsx('h-2.5', TITLE_WIDTHS[index % TITLE_WIDTHS.length])}
-              />
-            </div>
-            <div className="flex items-baseline gap-4">
-              <TextLine
-                textClass="min-w-0 flex-1 text-scope-body leading-4"
-                barClass={clsx('h-2', SENTENCE_WIDTHS[index % SENTENCE_WIDTHS.length])}
-              />
-              <TextLine textClass="shrink-0 text-scope-meta leading-4" barClass="h-2 w-7" />
-            </div>
-          </div>
-        </div>
-      ))}
-    </SkeletonShimmer>
-  );
-}
