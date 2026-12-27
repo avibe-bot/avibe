@@ -156,7 +156,7 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
 
     def answered(*deliveries):
         with engine.connect() as conn:
-            return [plan['name'] for plan, _ in plans._answered(conn, SID, list(deliveries))]
+            return [plan['name'] for plan in plans._answered(conn, SID, list(deliveries))]
 
     send(owner, elsewhere, 'About something else', key='one')
     send(owner, here, 'Yes', key='two')
@@ -164,6 +164,9 @@ def test_an_answer_is_known_by_its_number_and_a_persons_by_its_room(write, talk)
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-26T23:59:00Z' WHERE id = ?", (wakes[1]['id'],))
     assert answered(wakes[1]['id']) == []  # He had said that before he was asked.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00.100000Z' WHERE id = ?", (wakes[1]['id'],))
+    assert answered(wakes[1]['id']) == []  # In the same second, where more is known.
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at = '2026-12-27T00:00:00Z' WHERE id = ?", (wakes[1]['id'],))
     for number, found in ((other, []), (mine, ['letter'])):
@@ -228,17 +231,18 @@ def _waits(write, **who):
     _letter(write.engine, 'sesk8m4q2p7x', SID, answers=number, delivery='dlv_answer')
     _turn_row(write.engine, 'turn_now', datetime.now(timezone.utc) - timedelta(seconds=1))
     return SimpleNamespace(
-        look=lambda *ids, accepted_by=None: _look(write.engine, ids, accepted_by), accept=lambda *ids: _accepts(write.engine, ids))
+        look=lambda *ids: _look(write.engine, ids), again=lambda message: _look(write.engine, ['dlv_first'], message_id=message, accepted_by='turn_now'),
+        accept=lambda *ids: _accepts(write.engine, ids))
 
 
-def _look(engine, ids, accepted_by):
+def _look(engine, ids, **accepted):
     with engine.connect() as conn:
-        return plans.before(conn, SID, list(ids), accepted_by=accepted_by, zone=SHANGHAI)
+        return plans.before(conn, SID, list(ids), zone=SHANGHAI, **accepted)
 
 
 def _accepts(engine, ids):
     with engine.begin() as conn:
-        plans.take_over(conn, SID, list(ids))
+        plans.take_over(conn, SID, list(ids), 'msg_merged')
 
 
 TELL, ORDER = '[Next, written by you 12-27 11:00]\nTell him\n', '[Next, written by you 12-27 11:00]\nThen order it\n'
@@ -248,11 +252,11 @@ def test_every_plan_of_an_answer_comes_before_it_and_only_there(write):
     answer = _waits(write)
     # Looked at as often as somebody likes: only the Turn that accepts the answer takes the plans.
     assert answer.look('dlv_other') == [] and answer.look('dlv_first', 'dlv_answer') == answer.look('dlv_answer') == [TELL, ORDER]
-    assert len(write.standing()) == 2 and answer.look('dlv_answer', accepted_by='turn_now') == []
+    assert len(write.standing()) == 2 and answer.again('msg_merged') == []
     answer.accept('dlv_first', 'dlv_answer')
     assert write.standing() == {} and answer.look('dlv_answer') == []
-    # Read again after a restart that input still has them, and no other one.
-    assert answer.look('dlv_answer', accepted_by='turn_now') == [TELL, ORDER] and answer.look('dlv_first', accepted_by='turn_now') == []
+    # Several inputs become one message. Read again after a restart it still has them, by whichever of them, and no other one has.
+    assert answer.again('msg_merged') == [TELL, ORDER] and answer.again('msg_other') == []
 
 
 def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write):
@@ -262,7 +266,7 @@ def test_a_plan_of_somebody_with_less_rights_is_not_told_in_anothers_turn(write)
     [ask] = write.standing().values()  # It comes now, as its own Task, with its own rights.
     assert datetime.fromisoformat(ask['run_at']) <= datetime.now(timezone.utc) and ask['of']['sub'] == 'm1'
     assert plans.alone(ask, zone=SHANGHAI) == '[Next, written by you 12-27 11:00; the answer came]'
-    assert answer.look('dlv_answer', accepted_by='turn_now') == [TELL]
+    assert answer.again('msg_merged') == [TELL]
 
 
 def test_the_answer_is_found_from_the_input_on(write):
@@ -282,9 +286,9 @@ def test_the_answer_is_found_from_the_input_on(write):
     assert not [step for step in steps if 'ix_agent_messages_in' in step], steps  # All the letters it ever got.
 
 
-@pytest.mark.parametrize('state', ['queued', 'claimed', 'accepted'])
-def test_the_clock_waits_while_the_answer_is_on_its_way(write, state):
-    """Else both would bring the plan: the input that is being prepared, and the Task that is due."""
+@pytest.mark.parametrize('state,days', [('queued', 0), ('claimed', 0), ('accepted', 0), ('queued', 2)])
+def test_the_clock_waits_while_the_answer_is_on_its_way(write, state, days):
+    """Else both would bring the plan: the input that is being prepared, and the Task that is due. One that is stuck stops nothing."""
     answer = _waits(write)
     ask = write.standing()['ask']
     with write.engine.begin() as conn:
@@ -292,11 +296,11 @@ def test_the_clock_waits_while_the_answer_is_on_its_way(write, state):
         conn.exec_driver_sql('PRAGMA ignore_check_constraints=ON')
         columns = conn.exec_driver_sql('PRAGMA table_info(message_deliveries)').all()
         row = {column[1]: ('{}' if 'json' in column[1] else 0 if 'INT' in column[2].upper() else 'x') for column in columns if column[3] and column[4] is None}
-        row.update(id='dlv_answer', session_id=SID, state=state)
+        row.update(id='dlv_answer', session_id=SID, state=state, submitted_at=f'{NOW - timedelta(days=days):%Y-%m-%dT%H:%M:%SZ}')
         conn.exec_driver_sql(f"INSERT INTO message_deliveries ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
         due = plans.put_off(conn, SID, ask['id'], NOW)
     later = write.standing()['ask']
-    if state == 'accepted':
+    if state == 'accepted' or days:
         assert not due and later == ask
     else:
         assert due and datetime.fromisoformat(later['run_at']) == NOW + timedelta(minutes=1) and not later.get('held') and later['patient']
@@ -444,6 +448,53 @@ def test_with_the_key_off_no_input_changes_for_a_plan_that_stands(write, talk, o
         assert lines() == (line,) and list(write.standing()) == ['new']
     else:
         assert lines() is None and list(write.standing()) == ['ask']
+
+
+@pytest.mark.parametrize('fault', ['take_over', 'told_with', 'statement', 'metadata'])
+def test_his_message_never_hangs_on_a_plan(write, talk, monkeypatch, fault):  # noqa: F811
+    """The gate deputy's scene: whatever goes wrong with the plan, the Turn accepts the input, and the plan stands."""
+    from core import closing_slip
+    from storage import turn_speech
+    from tests.test_partner_topic_talk import accept, start
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, SID, True)
+        turn_speech.set_slip(conn, True)
+    here = create(owner, 'main')
+    with engine.begin() as conn:
+        said = conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at) VALUES ('msg_x', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z')", (SID, here)).lastrowid
+    assert write(ask={'after': f'{here}/{said}', 'message': 'Then order it'}) == []
+    send(owner, here, 'Yes, the blue one')
+    tid = start(engine, wakes)
+
+    def breaks(conn, *_):
+        conn.exec_driver_sql("UPDATE run_definitions SET message = 'half done'")
+        conn.exec_driver_sql('SELECT nothing FROM nowhere') if fault == 'statement' else {}['of']
+
+    if fault == 'metadata':
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE run_definitions SET metadata_json = json_set(metadata_json, '$.resource_user_context', 'no object')")
+    else:
+        monkeypatch.setattr(closing_slip if fault == 'told_with' else plans, 'told_with' if fault == 'told_with' else 'take_over', breaks)
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    with engine.connect() as conn:
+        assert message_deliveries.get_delivery(conn, wakes[0]['id'])['state'] == 'accepted' and message_deliveries.get_turn(conn, tid)['state'] == 'active'
+    assert write.standing()['ask']['message'] == 'Then order it'
+
+
+def test_a_brake_that_fails_lets_the_plan_come(partner_run, monkeypatch):
+    """Else it would be due, fail and be due again, without a pause."""
+    engine, controller, keep = partner_run
+    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec='minutes')
+    assert keep(quote={'at': tomorrow, 'message': 'x'}) == []
+    [task] = controller.scheduled_task_service.store.list_tasks()
+    monkeypatch.setattr(plans, 'held_until', lambda *_: {}['turns'])
+    assert controller.scheduled_task_service.request_store.enqueue_task_run(
+        task.id, source_kind='scheduler', task=task, suppress_scheduler_successor=True, expected_run_at=task.run_at,
+        expected_timezone=task.timezone, expected_updated_at=task.updated_at, expected_job_id='job') is not None
+    assert _standing(engine) == {}
 
 
 async def test_a_machine_that_slept_through_a_plan_runs_it_late(partner_run):

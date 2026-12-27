@@ -24,7 +24,7 @@ DID_LIMIT = 2000
 NET = "closing_net"
 #: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
-_OPENS = re.compile(r'[\[{](?=\s*["\[{}])')
+_OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
 _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
@@ -74,7 +74,8 @@ def read(said: str) -> Slip:
         start = opening.start()
         if not _SLIP.match(said, start):
             if (end := _behind(said, start, len(said))) is None:
-                break  # Words to the end, with all that stands in them.
+                broken = broken or _SLIP.search(said, start) is not None  # It may stand inside an answer: it is not taken.
+                break
             begin = end
             continue
         before = said[at:start]
@@ -134,7 +135,8 @@ def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, 
 
     raw = conn.execute(sql(
         f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
-        "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next')) "
+        "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
+        " OR context_seq = (SELECT max(context_seq) FROM messages WHERE session_id = :sid)) "  # The last may be cut in its first key.
         "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
     slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
     return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
@@ -236,18 +238,18 @@ def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any
             who.set_line(conn, session_id, (doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…") or None, now)
 
 
-def untold(conn: Connection, session_id: str, delivery_ids: list[str], *, accepted: bool) -> list[str]:
-    """Those lines, for the next input: until one is accepted for any, then for that one, also when it is read again."""
+def untold(conn: Connection, session_id: str, message_id: str | None) -> list[str]:
+    """Those lines, for the next input. Once a Turn has accepted one as a message they are its own, also when it is read again."""
     row = conn.execute(sql(
         f"SELECT json_extract(metadata_json, '$.{TAKEN}.told'), json_extract(metadata_json, '$.{TAKEN}.told_with') FROM messages "
         "WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    return json.loads(row[0]) if row and row[0] and (row[1] in delivery_ids if accepted else row[1] is None) else []
+    return json.loads(row[0]) if row and row[0] and row[1] == message_id else []
 
 
-def told_with(conn: Connection, session_id: str, delivery_id: str) -> None:
-    """In the transaction that accepts the input."""
+def told_with(conn: Connection, session_id: str, message_id: str) -> None:
+    """In the transaction that accepts the input as this message."""
     conn.execute(sql(
         f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told_with', :input) WHERE id = ("
         " SELECT id FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"
         f") AND json_type(metadata_json, '$.{TAKEN}.told') = 'array' AND json_extract(metadata_json, '$.{TAKEN}.told_with') IS NULL"),
-        {"input": delivery_id, "sid": session_id})
+        {"input": message_id, "sid": session_id})

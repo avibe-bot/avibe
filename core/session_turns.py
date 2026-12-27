@@ -3987,10 +3987,10 @@ class SessionTurnManager:
         from core import closing_slip, session_plans
 
         ids = [str(row["id"]) for row in deliveries]
-        accepted_by = deliveries[0]["turn_id"] if deliveries[0]["state"] == "accepted" else None
+        message, turn = (deliveries[0]["message_id"], deliveries[0]["turn_id"]) if deliveries[0]["state"] == "accepted" else (None, None)
         try:
-            told = closing_slip.untold(conn, session_id, ids, accepted=accepted_by is not None)
-            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, accepted_by=accepted_by))
+            told = closing_slip.untold(conn, session_id, message)
+            return tuple([f"[{line}]" for line in told] + session_plans.before(conn, session_id, ids, message_id=message, accepted_by=turn))
         except Exception:
             logger.warning("Could not read the plans of Session=%s", session_id, exc_info=True)
             return ()

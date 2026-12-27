@@ -2237,8 +2237,9 @@ def _speech_accepted(conn, turn, rows) -> None:
         from core import closing_slip, session_plans
 
         ids = [str(row["id"]) for row in rows]
-        session_plans.take_over(conn, turn["session_id"], ids)
-        closing_slip.told_with(conn, turn["session_id"], ids[0])
+        with session_plans.aside(conn, turn["session_id"]):  # The input is what counts.
+            session_plans.take_over(conn, turn["session_id"], ids, rows[0]["message_id"])
+            closing_slip.told_with(conn, turn["session_id"], rows[0]["message_id"])
 
 
 def _materialize_browser_custody(conn, turn, rows):

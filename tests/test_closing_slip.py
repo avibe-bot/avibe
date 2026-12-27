@@ -51,8 +51,10 @@ DOING = {'doing': 'the quote', 'did': 'read the letter'}
     # What stands inside an answer is the answer's. Behind it a slip is one again.
     ('{"answer": {"next": {"a": null}}, "did": "x"}', {}, '{"answer": {"next": {"a": null}}, "did": "x"}'),
     ('[{"did": "x"}, {"next": {"a": null}}]', {}, '[{"did": "x"}, {"next": {"a": null}}]'),
+    *((f'[{first}, {{"next": {{"a": null}}}}]', {}, f'[{first}, {{"next": {{"a": null}}}}]') for first in ('1', '-2.5', 'true', 'false', 'null', '[]')),
+    (f'- [ ] one [1]\n- [x] two\n{SLIP}', DOING, '- [ ] one [1]\n- [x] two'),
     ('{"answer": {"did": "y"}}\n{"did": "x"}', {'did': 'x'}, '{"answer": {"did": "y"}}'),
-    ('Is {this} it? {"a', {}, 'Is {this} it? {"a'), ('Look: {"a": [1, {"did": "x"}', {}, 'Look: {"a": [1, {"did": "x"}'),
+    ('Is {this} it? {"a', {}, 'Is {this} it? {"a'), 
     ('Sent.\n{}', {}, 'Sent.'), ('```json\n{}\n```', {}, ''), ('An empty {} here', {}, 'An empty {} here'),
 ])
 def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
@@ -62,6 +64,8 @@ def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
 @pytest.mark.parametrize('said,prose', [
     # Cut off, also inside its first key: nobody is shown a half, and none is taken.
     ('{"doing": ', ''), ('Sent.\n{"doing": "the quo', 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', 'Sent.'), ('Sent.\n{"doi', 'Sent.'), ('Sent.\n```json\n{', 'Sent.'),
+    # Behind a bracket that stays open it may be part of an answer: it is not taken, and not cut out of the words.
+    ('Look: {"a": [1, {"did": "x"}', 'Look: {"a": [1, {"did": "x"}'), ('In [0, 10) it is.\n{"did": "x"}', 'In [0, 10) it is.\n{"did": "x"}'),
     # A fence bounds what stands in it, also without its last bracket.
     ('```json\n{"did": "a"\n```\nIt is 42.', 'It is 42.'), ('{"did": "a",}\nIt is 42.', 'It is 42.'), ('It is 42.\n```json\n{"did": "a" "next": {"x": null}}\n```', 'It is 42.'), ('{"did": "a",}', ''),
 ])
@@ -286,18 +290,25 @@ async def test_what_was_not_kept_is_told_once(engine, slip, tmp_path, monkeypatc
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     broken = 'Your last slip was not read: it is not valid JSON.'
 
-    def told(*ids, accepted=False):
+    def told(message=None):
         with engine.connect() as conn:
-            return closing_slip.untold(conn, SID, list(ids), accepted=accepted)
+            return closing_slip.untold(conn, SID, message)
 
-    # For the next input, until a Turn accepts one. Then that one keeps it, also when a restart reads it again, and no other.
-    assert told('dlv_1') == told('dlv_2') == [broken, why]
+    # For the next input, until a Turn accepts one. Then that message keeps it, also when a restart reads it again, and no other.
+    assert told() == [broken, why] and told('msg_1') == []
     with engine.begin() as conn:
-        closing_slip.told_with(conn, SID, 'dlv_1')
-        closing_slip.told_with(conn, SID, 'dlv_joined')
-    assert told('dlv_joined') == told('dlv_joined', accepted=True) == [] and told('dlv_1', accepted=True) == [broken, why]
+        closing_slip.told_with(conn, SID, 'msg_1')
+        closing_slip.told_with(conn, SID, 'msg_joined')
+    assert told() == told('msg_joined') == [] and told('msg_1') == [broken, why]
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
-    assert told('dlv_1', accepted=True) == told('dlv_3') == []
+    assert told('msg_1') == told() == []
+
+
+async def test_a_slip_cut_in_its_first_key_is_told_too(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('{"doi'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, None) == ['Your last slip was not read: it is not valid JSON.']
 
 
 class _Held:

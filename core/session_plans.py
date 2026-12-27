@@ -5,11 +5,12 @@ where every waiting message is. It is set by the road of ``vibe task add --at``:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 import json
 import logging
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
@@ -29,6 +30,18 @@ PATIENCE = timedelta(days=7)
 #: So many Turns in a row may begin from its own plans with nothing from outside between them; then one an hour. It
 #: slows and never stops, and nothing is dropped (Product, 2026-12-27).
 IN_A_ROW, THEN_EVERY = 5, timedelta(hours=1)
+
+
+@contextmanager
+def aside(conn: Connection, session_id: str) -> Iterator[None]:
+    """For what goes along in somebody else's transaction: a fault in here is undone and logged, and that one goes on."""
+    try:
+        with conn.begin_nested():
+            yield
+    except Exception:
+        if not conn.connection.driver_connection.in_transaction:
+            raise  # SQLite has rolled back everything, the other's part too.
+        logger.warning("The plans of Session=%s were left as they stand", session_id, exc_info=True)
 
 
 class NotKept(ValueError):
@@ -144,23 +157,24 @@ def keep(engine: Any, session_id: str, turn_id: str, plans: Mapping[str, Any], *
     return told
 
 
-def _answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[tuple[dict[str, Any], str]]:
-    """The plans whose message one of these inputs answers, each with that input: by its number, or by what a person says in
-    that room after it."""
+def _answered(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[dict[str, Any]]:
+    """The plans whose message one of these inputs answers: by its number, or by what a person says in that room after it."""
     waiting = [plan for plan in standing(conn, session_id).values() if plan.get("after")]
     if not waiting or not delivery_ids:
         return []
     values = {"ids": json.dumps(delivery_ids), "sid": session_id, "waiting": json.dumps([plan["after"] for plan in waiting])}
     # From the few inputs on, never from all the Session ever got.
-    found = dict(conn.execute(sql(
-        "SELECT a.answers, d.value FROM json_each(:ids) d CROSS JOIN agent_runs r ON r.delivery_id = d.value "
-        "CROSS JOIN agent_messages a ON a.run_id = r.id WHERE a.receiver_session_id = :sid AND a.answers IS NOT NULL"), values).all())
+    found = set(conn.execute(sql(
+        "SELECT a.answers FROM json_each(:ids) d CROSS JOIN agent_runs r ON r.delivery_id = d.value "
+        "CROSS JOIN agent_messages a ON a.run_id = r.id WHERE a.receiver_session_id = :sid AND a.answers IS NOT NULL"), values).scalars())
     found.update(conn.execute(sql(
-        "SELECT a.number, m.id FROM json_each(:waiting) w CROSS JOIN agent_messages a ON a.number = w.value AND a.held_state = 'room' "
+        "SELECT a.number FROM json_each(:waiting) w CROSS JOIN agent_messages a ON a.number = w.value AND a.held_state = 'room' "
         "CROSS JOIN json_each(:ids) d CROSS JOIN message_deliveries m ON m.id = d.value AND coalesce(m.room_id, m.session_id) = a.receiver_session_id "
-        "WHERE strftime('%s', m.submitted_at) >= strftime('%s', a.created_at) "  # An input's time has whole seconds.
-        "AND coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user'"), values).all())
-    return [(plan, found[plan["after"]]) for plan in waiting if plan["after"] in found]
+        # The time of an input often has whole seconds only.
+        "WHERE CASE WHEN instr(m.submitted_at, '.') THEN julianday(m.submitted_at) >= julianday(a.created_at) "
+        " ELSE strftime('%s', m.submitted_at) >= strftime('%s', a.created_at) END "
+        "AND coalesce(json_extract(m.snapshot_json, '$.author'), (SELECT author FROM messages WHERE id = m.message_id)) = 'user'"), values).scalars())
+    return [plan for plan in waiting if plan["after"] in found]
 
 
 def _for_any_turn(plan: Mapping[str, Any]) -> bool:
@@ -168,35 +182,36 @@ def _for_any_turn(plan: Mapping[str, Any]) -> bool:
     return plan["of"] is None or plan["of"].get("vibe_instance_role") == "owner"
 
 
-def before(conn: Connection, session_id: str, delivery_ids: list[str], *, accepted_by: str | None = None, zone: Any = None) -> list[str]:
+def before(conn: Connection, session_id: str, delivery_ids: list[str], *, message_id: str | None = None, accepted_by: str | None = None,
+           zone: Any = None) -> list[str]:
     """The words of each plan that one of these inputs answers, to stand before it. Only a look: ``take_over`` decides.
 
-    An input that a Turn has accepted has those it took over, also when it is read again after a restart, and gets no
-    new ones. None of them ended before that Turn began, which bounds the search.
+    What a Turn has ``accepted_by`` now as a message has those it took over, also when it is read again after a restart,
+    and gets no new ones. None of them ended before that Turn began, which bounds the search.
     """
     if accepted_by is None:
-        plans = [plan for plan, _ in _answered(conn, session_id, delivery_ids) if _for_any_turn(plan)]
+        plans = [plan for plan in _answered(conn, session_id, delivery_ids) if _for_any_turn(plan)]
     else:
         plans = [{**json.loads(metadata)[PLAN], "message": message} for message, metadata in conn.execute(sql(
             "SELECT coalesce(message, prompt), metadata_json FROM run_definitions WHERE session_id = :sid AND enabled = 0 "
             "AND deleted_at IS NULL AND retired_at >= (SELECT created_at FROM session_turns WHERE id = :turn) "
-            f"AND json_extract(metadata_json, '$.{PLAN}.came_with') IN (SELECT value FROM json_each(:ids)) ORDER BY run_at, id"),
-            {"sid": session_id, "ids": json.dumps(delivery_ids), "turn": accepted_by}).all()]
+            f"AND json_extract(metadata_json, '$.{PLAN}.came_with') = :message ORDER BY run_at, id"),
+            {"sid": session_id, "message": message_id, "turn": accepted_by}).all()]
     return [f"{header(plan, zone=zone)}\n{plan['message']}\n" for plan in plans]
 
 
-def take_over(conn: Connection, session_id: str, delivery_ids: list[str]) -> None:
-    """In the very transaction that accepts the answer: the plan has come with it, and the clock finds none.
+def take_over(conn: Connection, session_id: str, delivery_ids: list[str], message_id: str) -> None:
+    """In the very transaction that accepts these inputs as one message: the plan has come with it, and the clock finds none.
 
     One that is not told in this Turn comes now, as its own Task, with its own rights.
     """
     now = datetime.now(timezone.utc).isoformat()
-    for plan, input_id in _answered(conn, session_id, delivery_ids):
+    for plan in _answered(conn, session_id, delivery_ids):
         change = ("enabled = 0, retired_at = :now, retirement_reason = 'schedule_consumed', "
-                  f"metadata_json = json_set(metadata_json, '$.{PLAN}.came_with', :input)") if _for_any_turn(plan) else (
+                  f"metadata_json = json_set(metadata_json, '$.{PLAN}.came_with', :message)") if _for_any_turn(plan) else (
                   f"run_at = :now, metadata_json = json_set(json_remove(metadata_json, '$.{PLAN}.patient', '$.{PLAN}.after'), "
                   f"'$.{PLAN}.came', 'the answer came')")
-        conn.execute(sql(f"UPDATE run_definitions SET updated_at = :now, {change} WHERE id = :id"), {"id": plan["id"], "now": now, "input": input_id})
+        conn.execute(sql(f"UPDATE run_definitions SET updated_at = :now, {change} WHERE id = :id"), {"id": plan["id"], "now": now, "message": message_id})
 
 
 #: A Run that is a plan of its Session. ``r`` is the Run.
@@ -227,13 +242,14 @@ def held_until(conn: Connection, session_id: str, now: datetime) -> datetime | N
 def put_off(conn: Connection, session_id: str, task_id: str, now: datetime | None = None) -> bool:
     """Whether a plan that is due comes later, decided in the transaction that would queue it.
 
-    It waits while the answer it wants is on its way to a Turn, which then takes it over; and it waits behind its likes.
+    It waits while the answer it wants is on its way to a Turn, which then takes it over, but not for one that has not moved
+    for a day; and it waits behind its likes.
     """
     now = now or datetime.now(timezone.utc)
     coming = conn.execute(sql(
-        "SELECT id FROM message_deliveries WHERE session_id = :sid AND state IN (SELECT value FROM json_each(:states))"),
-        {"sid": session_id, "states": json.dumps([state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"])}).scalars().all()
-    if any(plan["id"] == task_id for plan, _ in _answered(conn, session_id, coming)):
+        "SELECT id FROM message_deliveries WHERE session_id = :sid AND state IN (SELECT value FROM json_each(:states)) AND submitted_at >= :since"),
+        {"sid": session_id, "since": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"), "states": json.dumps([state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"])}).scalars().all()
+    if any(plan["id"] == task_id for plan in _answered(conn, session_id, coming)):
         until, clock = now + timedelta(minutes=1), None
     elif until := held_until(conn, session_id, now):
         clock = f"held until {until.astimezone():%H:%M}"
