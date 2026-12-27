@@ -7329,9 +7329,11 @@ extension NavigationPolicyTests {
         await fulfillment(of: [retryRequestArrived.expectation], timeout: 15)
 
         try await waitUntil("Popup presentation settled before dismiss") { !nav.isBeingPresented }
-        nav.dismiss(animated: false)
+        let done = try XCTUnwrap(popupController.navigationItem.leftBarButtonItem)
+        let doneAction = try XCTUnwrap(done.action)
+        _ = (done.target as AnyObject?)?.perform(doneAction, with: done)
         try await waitUntil("Popup dismissed") {
-            controller.presentedViewController == nil
+            controller.presentedViewController == nil && !nav.isBeingDismissed
         }
         releaseRetry.signal()
         try await Task.sleep(for: .milliseconds(300))
