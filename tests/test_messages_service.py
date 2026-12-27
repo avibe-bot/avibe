@@ -1506,8 +1506,8 @@ def test_list_inbox_sessions_per_session_feed(isolated_state):
         # ses_b: two result replies, the second unread → most recent activity, unread=1.
         _insert_msg(conn, scope_id, "ses_b", "agent", "B1", "2026-05-30T10:01:00Z")
         _insert_msg(conn, scope_id, "ses_b", "agent", "B2", "2026-05-30T10:10:00Z", read=False)
-        # An intermediate assistant message arrives LAST — it must bump the
-        # activity clock (sort key) but NOT become the preview (preview = result).
+        # An intermediate assistant message arrives LAST. Neither the clock
+        # nor the preview should take it for words in this room.
         _insert_msg(
             conn, scope_id, "ses_b", "agent", "thinking…", "2026-05-30T10:11:00Z",
             read=False, msg_type="assistant",
@@ -1524,6 +1524,7 @@ def test_list_inbox_sessions_per_session_feed(isolated_state):
 
     b, a = rows[0], rows[1]
     assert b["title"] == "Beta" and b["project_name"] == "My Project" and b["project_id"] == "proj_test"
+    assert b['last_activity_at'] == b['preview_at'] == '2026-05-30T10:10:00Z'
     assert b["preview_text"] == "B2" and b["unread_count"] == 1 and b["unread"] is True
     assert (b["agent_backend"], b["partner"]) == ("claude", None)
     assert "replied" not in b
@@ -1719,7 +1720,8 @@ def test_list_inbox_sessions_silent_completion_keeps_last_visible_preview(isolat
     assert row["preview_text"] == "R1"  # preview stays the last VISIBLE reply
 
 
-def test_list_inbox_sessions_harness_prompt_moves_activity_not_preview(isolated_state):
+@pytest.mark.parametrize(('author', 'kind'), [('harness', 'harness'), ('user', 'agent_initiated'), ('agent', 'assistant')])
+def test_inbox_ignores_a_letter_reaction_or_hidden_final(isolated_state, author, kind):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1729,16 +1731,17 @@ def test_list_inbox_sessions_harness_prompt_moves_activity_not_preview(isolated_
             conn,
             scope_id,
             "ses_harness",
-            "harness",
-            "scheduled follow-up",
+            author,
+            "unshown input or work",
             "2026-05-30T10:01:00Z",
-            msg_type=messages_service.HARNESS_TYPE,
+            msg_type=kind,
+            metadata={"reaction": True} if kind == 'agent_initiated' else {},
         )
 
     with engine.connect() as conn:
         pending = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
 
-    assert pending["last_message_author"] == "harness"
+    assert (pending["last_activity_at"], pending["last_message_author"]) == ("2026-05-30T10:00:00Z", "agent")
     assert pending["preview_text"] == "R1"
 
     with engine.begin() as conn:
@@ -1747,11 +1750,11 @@ def test_list_inbox_sessions_harness_prompt_moves_activity_not_preview(isolated_
         completed = messages_service.list_inbox_sessions(conn, platform="avibe")["sessions"][0]
 
     assert completed["preview_text"] == "R2"
+    assert completed["last_activity_at"] == "2026-05-30T10:02:00Z"
 
 
-def test_list_inbox_sessions_counts_dispatching_annotation_as_harness_activity(
-    isolated_state,
-):
+@pytest.mark.parametrize('author', ['harness', 'user', 'agent'])
+def test_list_inbox_sessions_counts_annotations_in_both_directions(isolated_state, author):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = _seed_scope(conn)
@@ -1768,7 +1771,7 @@ def test_list_inbox_sessions_counts_dispatching_annotation_as_harness_activity(
             conn,
             scope_id,
             "ses_annotation",
-            "harness",
+            author,
             "review this heading",
             "2026-05-30T10:01:00Z",
             msg_type=messages_service.ANNOTATION_TYPE,
@@ -1780,7 +1783,26 @@ def test_list_inbox_sessions_counts_dispatching_annotation_as_harness_activity(
             platform="avibe",
         )["sessions"][0]
 
-    assert pending["last_message_author"] == "harness"
+    assert (pending["last_activity_at"], pending["last_message_author"]) == ("2026-05-30T10:01:00Z", author)
+
+
+def test_inbox_ties_use_visible_message_id_then_session_id(isolated_state):
+    engine = create_sqlite_engine()
+    at = '2026-05-30T10:00:00Z'
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        for sid, letter in [('ses_a', 'z'), ('ses_b', 'a'), ('ses_c', 'z')]:
+            _seed_titled_session(conn, scope, sid, sid)
+            _insert_msg(conn, scope, sid, 'agent', 'reply', at, msg_id='m' + sid)
+            _insert_msg(conn, scope, sid, 'user', 'sent', at, msg_id=letter + sid)
+        _insert_msg(conn, scope, 'ses_a', 'agent', 'step', '2026-05-30T11:00:00Z', msg_type='assistant')
+        _insert_msg(conn, scope, 'ses_b', 'harness', 'letter', at, msg_id='zz', msg_type='harness')
+        first = messages_service.list_inbox_sessions(conn, platform='avibe', limit=2)
+        assert first['next_cursor'] == at + '|ses_b'
+        last = messages_service.list_inbox_sessions(conn, platform='avibe', limit=2, before=first['next_cursor'])
+        assert last['next_cursor'] is None
+        assert [(r['session_id'], r['last_message_author']) for r in first['sessions'] + last['sessions']] == [
+            ('ses_c', 'user'), ('ses_b', 'agent'), ('ses_a', 'user')]
 
 
 def test_list_inbox_sessions_uses_transcript_acceptance_order(isolated_state):

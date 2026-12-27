@@ -522,6 +522,30 @@ def test_live_reader_follows_confirmed_placement_revocation_and_project_archive(
     check(False)
 
 
+def test_work_in_a_topic_does_not_move_the_main_inbox_card(topic, partner, management_http):
+    from storage import messages_service, topic_list
+    from storage.models import messages
+
+    sid, pid = topic
+    main = partner[0].session_id
+    with get_cached_sqlite_engine().begin() as conn:
+        for room, author, kind, at in [
+            (main, 'agent', 'result', '2026-12-10T12:00:00Z'),
+            (sid, 'agent', 'result', '2026-12-10T12:05:00Z'),
+            (sid, 'user', 'user', '2026-12-10T12:10:00Z'),
+            (main, 'agent', 'assistant', '2026-12-10T13:00:00Z'),
+        ]:
+            row = messages_service.append(conn, scope_id=None, session_id=room, platform='avibe',
+                                          author=author, message_type=kind, text=kind)
+            conn.execute(messages.update().where(messages.c.id == row['id']).values(created_at=at))
+        page = topic_list.snapshot(conn, instance_owner_context(), place=pid)
+        assert page['rows'][0]['sorted_at'] == '2026-12-10T12:10:00Z'
+    cards = management_http('owner')('GET', '/api/inbox').get_json()['sessions']
+    assert [(r['session_id'], r['last_activity_at'], r['last_message_author']) for r in cards
+            if r['session_id'] in (main, sid)] == [
+        (sid, '2026-12-10T12:10:00Z', 'user'), (main, '2026-12-10T12:00:00Z', 'agent')]
+
+
 def test_owner_inbox_unread_badge_and_push(topic, management_http):
     from core.web_push_notifications import _badge_count_for_user_key, _owners_hidden_from_session
     from storage import messages_service
