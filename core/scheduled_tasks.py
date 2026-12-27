@@ -2164,7 +2164,9 @@ class ScheduledTaskService:
         return request_recovery_stop
 
     async def _admit(self) -> bool:
-        held = await runtime.check_service_lease() if self._requires_service_lease else None
+        if not self._requires_service_lease:
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease()
         return self._running is not False and self._owns_service_instance(held)
 
     def _owns_service_instance(self, held: bool | None = None) -> bool:

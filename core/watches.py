@@ -2400,9 +2400,9 @@ class ManagedWatchService:
         self._write_runtime_state()
 
     async def _admit(self) -> bool:
-        if self._requires_service_lease and getattr(self.controller, 'shutdown_requested', False):
+        if not self._requires_service_lease or getattr(self.controller, 'shutdown_requested', False):
             return self._owns_service_instance()
-        held = await runtime.check_service_lease() if self._requires_service_lease else None
+        held = await runtime.check_service_lease()
         return self._owns_service_instance(lease_held=held) and self._running
 
     def _owns_service_instance(self, *, lease_held: Optional[bool] = None) -> bool:
