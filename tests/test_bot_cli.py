@@ -443,10 +443,6 @@ def test_a_message_to_a_bot_tells_it_where_to_report(home, capsys, monkeypatch):
         # Outside an Agent shell there is no sender to tell.
         (None, "cso", [], (None, None)),
         (None, None, ["--agent", "main"], (None, None)),
-        # A new Session is given work.
-        ("ses_main", None, ["--agent", "vibey", "--no-reply"], "invalid_no_reply_policy"),
-        ("ses_main", None, ["--fork-self", "--no-reply"], "invalid_no_reply_policy"),
-        ("ses_main", None, ["--fork-session", "ses_cso", "--no-reply"], "invalid_no_reply_policy"),
     ],
 )
 def test_who_is_told_of_a_failure(home, capsys, monkeypatch, caller, to, argv, route):
@@ -458,9 +454,6 @@ def test_who_is_told_of_a_failure(home, capsys, monkeypatch, caller, to, argv, r
     if caller:
         monkeypatch.setenv("AVIBE_SESSION_ID", caller)
     result, payload, store = _agent_run(home, capsys, [*argv, *([] if to else ["--message", "hi"])], to=to)
-    if isinstance(route, str):
-        assert (result, payload["code"]) == (1, route)
-        return
     assert result == 0, payload
     stored = store.get_run(payload["run"]["id"])
     assert (stored["callback_session_id"], (stored["metadata"] or {}).get("callback_mode")) == route

@@ -658,7 +658,7 @@ def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     accept("assign", "child", "m1")
     assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
-    run(db, "ask", "lead", "agent_run", "running", "child")
+    run(db, "ask", "lead", "agent_run", "succeeded", "child")
     accept("ask", "lead", "m2")
     assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
     # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.

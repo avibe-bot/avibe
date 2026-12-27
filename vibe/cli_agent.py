@@ -636,13 +636,6 @@ def _validate_run_session_policy(args, *, help_command: str) -> str:
     same_scope = bool(getattr(args, "same_scope", False))
     scope_id = (getattr(args, "scope_id", None) or "").strip()
     project = (getattr(args, "project", None) or "").strip()
-    if getattr(args, "no_reply", False):
-        raise cli.TaskCliError(
-            "--no-reply is for a message to somebody who is there already",
-            code="invalid_no_reply_policy",
-            hint="Use it with `vibe send`. A new Session is given work, and answers.",
-            help_command=help_command,
-        )
     if sum(bool(value) for value in (same_scope, bool(scope_id), bool(project))) > 1:
         raise cli.TaskCliError(
             "use only one of --same-scope, --scope-id, or --project",
