@@ -20,10 +20,33 @@ const { values } = parseArgs({
 if (!values.manifest) throw new Error("--manifest is required")
 const stayMs = Number(values["stay-ms"])
 const manifest = JSON.parse(await readFile(values.manifest, "utf8"))
-const { origin, remoteOrigin, restartUrl, pages } = manifest
+const { origin, remoteOrigin, restartUrl, headersUrl, pages } = manifest
 
-async function openAndCheck(browser, label, url, check, contextOptions = {}) {
-  const context = await browser.newContext(contextOptions)
+async function installWildcardAccept(context) {
+  await context.route("**/*", async (route) => {
+    const req = route.request()
+    if (!req.isNavigationRequest()) {
+      await route.continue()
+      return
+    }
+    const headers = { ...await req.allHeaders() }
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "accept") delete headers[key]
+    }
+    headers.accept = "*/*"
+    await route.continue({ headers })
+  })
+}
+
+async function readServerNavHeaders() {
+  const res = await fetch(headersUrl)
+  assert.equal(res.status, 200)
+  return res.json()
+}
+
+async function openAndCheck(browser, label, url, check, { wildcardAccept = false } = {}) {
+  const context = await browser.newContext()
+  if (wildcardAccept) await installWildcardAccept(context)
   const page = await context.newPage()
   const consoleErrors = []
   const pageErrors = []
@@ -340,47 +363,56 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
   }
 }
 
-async function checkOwnRouteNavigation(browser, engine, surface, baseUrl, contextOptions = {}, tag = "11") {
+async function checkOwnRouteNavigation(browser, engine, surface, baseUrl, options = {}, tag = "11") {
+  const verifyWire = async (label) => {
+    if (!options.wildcardAccept) return
+    const srv = await readServerNavHeaders()
+    assert.equal(srv.accept, "*/*", `${label}: server must receive Accept: */*, got ${JSON.stringify(srv)}`)
+    assert(
+      srv.secFetchDest === "document" || srv.secFetchMode === "navigate",
+      `${label}: server must receive browser Sec-Fetch navigation metadata, got ${JSON.stringify(srv)}`
+    )
+  }
   // Direct open with one parameter.
   await openAndCheck(browser, `${engine}:${tag}-route-1param:${surface}`, `${baseUrl}point?form=b`, async (page) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
-  }, contextOptions)
+    await verifyWire(`${engine}:${tag}-route-1param:${surface}`)
+  }, options)
   // Direct open with two parameters, then reload.
   await openAndCheck(browser, `${engine}:${tag}-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page, { reloadCleanly }) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
     await waitForText(page, "#route-view", "view=detail")
+    await verifyWire(`${engine}:${tag}-route-2params:${surface}`)
     const reloadResp = await reloadCleanly()
     assert(reloadResp && reloadResp.status() === 200, `${engine}:${tag}-route-reload:${surface}: expected 200, got ${reloadResp?.status()}`)
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=b")
     await waitForText(page, "#route-view", "view=detail")
-  }, contextOptions)
+    await verifyWire(`${engine}:${tag}-route-reload:${surface}`)
+  }, options)
   // Direct open with trailing slash and parameter.
   await openAndCheck(browser, `${engine}:${tag}-route-slash:${surface}`, `${baseUrl}point/?form=c`, async (page) => {
     await waitForText(page, "#route-heading", "Own Route Point")
     await waitForText(page, "#route-form", "form=c")
-  }, contextOptions)
+    await verifyWire(`${engine}:${tag}-route-slash:${surface}`)
+  }, options)
 }
 
-async function openRedirectSample(browser, url, contextOptions = {}) {
-  const context = await browser.newContext(contextOptions)
-  await context.route("https://backend.test/**", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: "<!doctype html><h1>Auth Stub</h1>" })
-  )
+async function openRedirectSample(browser, url, { wildcardAccept = false } = {}) {
+  const context = await browser.newContext()
+  if (wildcardAccept) await installWildcardAccept(context)
   const page = await context.newPage()
   const pageErrors = []
   let firstResp = null
-  let firstReqHeaders = null
   page.on("pageerror", (err) => { pageErrors.push(String(err)) })
   page.on("response", (res) => {
     if (!firstResp && res.url() === url) {
       firstResp = {
         status: res.status(),
         location: res.headers()["location"] ?? "",
-        contentType: (res.headers()["content-type"] ?? "").toLowerCase(),
-        request: res.request()
+        contentType: (res.headers()["content-type"] ?? "").toLowerCase()
       }
     }
   })
@@ -392,23 +424,13 @@ async function openRedirectSample(browser, url, contextOptions = {}) {
       // keep the captured 302 response once we already observed the redirect hop.
       if (!firstResp || firstResp.status !== 302) throw err
     }
-    if (firstResp?.request) {
-      firstReqHeaders = await firstResp.request.allHeaders().catch(() => null)
-    }
-    const finalUrl = page.url()
+    const serverHeaders = await readServerNavHeaders()
     assert.deepEqual(pageErrors, [], `page errors on ${url}`)
     return {
       status: firstResp?.status ?? 0,
       location: firstResp?.location ?? "",
       contentType: firstResp?.contentType ?? "",
-      finalUrl,
-      reqHeaders: firstReqHeaders
-        ? {
-            accept: firstReqHeaders["accept"] ?? "",
-            secFetchDest: firstReqHeaders["sec-fetch-dest"] ?? "",
-            secFetchMode: firstReqHeaders["sec-fetch-mode"] ?? ""
-          }
-        : null
+      serverHeaders
     }
   } finally {
     await context.close()
@@ -424,7 +446,12 @@ async function checkWildcardRedirectParity(browser, engine, kind, baseUrl, exact
   for (const [suffix, url] of routes) {
     const label = `${engine}:13-wildcard-${kind}-${suffix}`
     const htmlRes = await openRedirectSample(browser, url)
-    const wildRes = await openRedirectSample(browser, url, { extraHTTPHeaders: { Accept: "*/*" } })
+    const wildRes = await openRedirectSample(browser, url, { wildcardAccept: true })
+    assert.equal(wildRes.serverHeaders.accept, "*/*", `${label}: server must receive Accept: */*, got ${JSON.stringify(wildRes.serverHeaders)}`)
+    assert(
+      wildRes.serverHeaders.secFetchDest === "document" || wildRes.serverHeaders.secFetchMode === "navigate",
+      `${label}: server must receive browser Sec-Fetch navigation metadata, got ${JSON.stringify(wildRes.serverHeaders)}`
+    )
     assert.equal(htmlRes.status, 302, `${label}: baseline text/html expected 302, got ${JSON.stringify(htmlRes)}`)
     assert.equal(wildRes.status, 302, `${label}: Accept:*/* expected 302 matching text/html, got ${JSON.stringify(wildRes)}`)
     if (exactLocation) {
@@ -435,7 +462,7 @@ async function checkWildcardRedirectParity(browser, engine, kind, baseUrl, exact
       assert.equal(wildTarget.origin + wildTarget.pathname, htmlTarget.origin + htmlTarget.pathname, `${label}: redirect target mismatch`)
       assert(wildTarget.searchParams.get("state"), `${label}: missing state param in wildcard redirect`)
     }
-    console.log(`PASS ${label} (status=302 wild=${JSON.stringify(wildRes.reqHeaders)})`)
+    console.log(`PASS ${label} (status=302 srv=${JSON.stringify(wildRes.serverHeaders)})`)
   }
 }
 
@@ -548,7 +575,7 @@ try {
           engine,
           surface,
           `${origin}${pages.own_routes[pathKey]}`,
-          { extraHTTPHeaders: { Accept: "*/*" } },
+          { wildcardAccept: true },
           "13-wildcard"
         )
       } catch (err) {
