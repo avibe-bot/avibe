@@ -1,4 +1,4 @@
-"""The line of a Task that comes back says whose words it brings: a note of one's own is no yes of the user.
+"""The line of a Task or Watch that comes back says whose words it brings: a note of one's own is no yes of the user.
 
 Product, 2026-12-27: a small model wrote "delete the old drafts" as its own note, after the user had said "wait until I say
 so", and took it for his consent when it came back.
@@ -16,13 +16,13 @@ from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # no
 SET = "2026-11-28T04:15:00+00:00"  # 10:00 in Kathmandu.
 
 
-def task(engine, key, metadata, *, gone=False, since=None):
+def task(engine, key, metadata, *, gone=False, since=None, kind=("scheduled", "scheduler")):
     """``since``: what the Task says of its words by now, where they were changed after this Run had taken them along."""
-    row = _input(engine, key, "scheduled", "scheduler", "2026-11-29T12:10:14Z")
+    row = _input(engine, key, *kind, "2026-11-29T12:10:14Z")
     with engine.begin() as conn:
         if not gone:
             conn.execute(run_definitions.insert().values(
-                id=f"def-{key}", definition_type="scheduled", name=key, session_id=SID, message="Delete the old drafts", schedule_type="at",
+                id=f"def-{key}", definition_type=kind[0], name=key, session_id=SID, message="Delete the old drafts", schedule_type="at",
                 enabled=1, created_at=SET, updated_at="2026-11-29T00:00:00+00:00", metadata_json=json.dumps(since or metadata)))
         conn.execute(agent_runs.update().where(agent_runs.c.id == key).values(
             definition_id=f"def-{key}", metadata_json=json.dumps(metadata)))
@@ -83,3 +83,23 @@ def test_the_line_says_it_before_the_time(managers, steer):  # noqa: F811
     first = _render(manager, [task(engine, "one", by(SID))], steer=steer).splitlines()[0]
     assert first.startswith("[Harness: Task") and "written by you 11-28 10:00, not by the user, " in first, first
     assert rooms.address_of(SID) not in first
+
+
+@pytest.mark.parametrize("steer", [False, True])
+@pytest.mark.parametrize("metadata,says", [
+    (by(SID), ", written by you 11-28 10:00, not by the user"),
+    ({**by(SID), "words": {"by": "ses_product", "at": "2026-11-29T04:15:00+00:00"}}, ", written by product 11-29 10:00, not by the user"),
+    ({}, ""),  # Set at a terminal, or a command that a Turn left running: its report is nobody's words.
+])
+def test_the_line_of_a_watch_says_it_too(managers, metadata, says, steer):  # noqa: F811
+    """With the line it had, a small model acted against the user's word after a Watch as often as after a Task."""
+    manager, _, engine, *_ = managers
+    first = _render(manager, [task(engine, "one", metadata, kind=("watch", "watch"))], steer=steer).splitlines()[0]
+    assert first.startswith("[Harness: Watch" + says) and ("not by the user" in first) is bool(says), first
+
+
+@pytest.mark.parametrize("kind", [("agent_run", "agent"), ("agent_run", "cli"), ("scheduled", "cli")])
+def test_a_letter_and_a_task_started_by_hand_say_nothing_of_it(managers, kind):  # noqa: F811
+    task(managers[2], "one", by(SID), kind=kind)
+    with managers[2].connect() as conn:
+        assert harness_delivery.whose_note(conn, ["one"], SID) == {}
