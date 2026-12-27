@@ -2426,6 +2426,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadMore: (place) => void topics.readPlace(keyOf(place), { more: true }),
       reload: (place) => void (place === null ? topics.readList() : topics.readPlace(place)),
       move: topics.move,
+      search: topics.search,
       activate,
       show: showPlace,
     };

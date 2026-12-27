@@ -202,7 +202,11 @@ function nodeToMarkerText(node: LexicalNode, refs: MentionReference[]): string {
     }
     if (trigger === '#') {
       const sessionId = data.sessionId != null ? String(data.sessionId) : value;
-      refs.push({ kind: 'session', session_id: sessionId, title: value });
+      refs.push({
+        kind: 'session',
+        session_id: sessionId,
+        title: data.untitled === true ? null : value,
+      });
       return `#<${sessionId}>`;
     }
     return `${trigger}${value}`;
@@ -975,7 +979,23 @@ const MentionMenu = forwardRef<HTMLUListElement, BeautifulMentionsMenuProps>(
 MentionMenu.displayName = 'MentionMenu';
 
 const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps>(
-  ({ selected, item, itemValue: _itemValue, label: _label, ...props }, ref) => {
+  (
+    {
+      selected,
+      item,
+      itemValue: _itemValue,
+      label: _label,
+      sessionId: _sessionId,
+      untitled: _untitled,
+      kind: _kind,
+      handle: _handle,
+      agentId: _agentId,
+      backend: _backend,
+      groupStart: _groupStart,
+      ...props
+    },
+    ref,
+  ) => {
     const { t } = useTranslation();
     const data = (item.data ?? {}) as Record<string, string | number | boolean | null>;
     const isBot = item.trigger === '@' && data.kind === 'bot';
@@ -1062,6 +1082,8 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
   },
   ref,
 ) {
+  const { t } = useTranslation();
+  const tRef = useLatestRef(t);
   const menuOpenRef = useRef(false);
   const onChangeRef = useLatestRef(onChange);
   const onSubmitRef = useLatestRef(onSubmit);
@@ -1126,14 +1148,16 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
       }
       if (trigger === '#') {
         const sessions = await onSearchSessionsRef.current(query);
-        return sessions.map((s) => ({
-          value: s.title && s.title.trim() ? s.title : s.session_id,
-          sessionId: s.session_id,
-        }));
+        return sessions.map((s): BeautifulMentionsItem => {
+          const title = s.title?.trim() ?? '';
+          return title
+            ? { value: title, sessionId: s.session_id }
+            : { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true };
+        });
       }
       return [];
     },
-    [onSearchAgentsRef, onSearchSessionsRef],
+    [onSearchAgentsRef, onSearchSessionsRef, tRef],
   );
 
   // Lexical reads `initialConfig` once, at mount; a fresh object on later
@@ -1186,6 +1210,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
           // user-created (unresolved) mentions (the picker-selected-only contract).
           creatable={false}
           insertOnBlur={false}
+          showCurrentMentionsAsSuggestions={false}
           menuComponent={MentionMenu}
           menuItemComponent={MentionMenuItem}
           menuAnchorClassName="z-50"

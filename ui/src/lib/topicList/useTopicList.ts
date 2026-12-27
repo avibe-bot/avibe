@@ -23,6 +23,7 @@ export const NO_TOPIC_LIST: TopicList = {
   loadMore: () => undefined,
   reload: () => undefined,
   move: async () => 'failed',
+  search: async () => [],
 };
 
 export type TopicListStore = TopicList & {

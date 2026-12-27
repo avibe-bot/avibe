@@ -1157,4 +1157,37 @@ describe('the switch', () => {
     expect(ids(page, 'a')).toEqual(['a002', 'a001']);
     expect(server.asked()).toEqual(['list root:5 a:8']);
   });
+
+  it('searches through the one list, drops stale answers after a turnover, and announces switch-off', async () => {
+    const { page, server } = await openedPage((s) => {
+      s.put('top2222222222', { title: 'Deploy', place: 'a', pinned: true, at: at(10) });
+      s.put('top3333333333', { title: 'Deploy', place: 'b', at: at(30) });
+      s.put('top4444444444', { title: '', place: null, at: at(20) });
+    });
+
+    const rows = await page.list.search!({ q: 'deploy', limit: 12, exclude: 'top4444444444' });
+    expect(rows.map((row) => [row.id, row.title])).toEqual([
+      ['top2222222222', 'Deploy'],
+      ['top3333333333', 'Deploy'],
+    ]);
+
+    // A search still in flight across a switch turnover yields nothing from the old reader.
+    server.server.holding = true;
+    const inflight = page.list.search!({ q: '', limit: 12 });
+    const held = server.requests.pop()!;
+    act(() => page.turn(false));
+    held.release();
+    expect(await inflight).toEqual([]);
+    server.server.holding = false;
+
+    // Turning back on and receiving topic_list_disabled notifies the page.
+    act(() => page.turn(true));
+    await pass(SETTLED);
+    const heard = vi.fn();
+    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
+    server.server.failing = new ApiError('off', 409, 'topic_list_disabled');
+    await expect(page.list.search!({ q: 'a', limit: 12 })).rejects.toMatchObject({ code: 'topic_list_disabled' });
+    window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
 });

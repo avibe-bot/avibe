@@ -363,6 +363,43 @@ describe('linkifyMentions', () => {
     expect(text).toContain('![img](#<sesw34zgzgcvp>)');
     expect(text).toContain('[anchor](#sesw34zgzgcvp)');
   });
+
+  it('links resolved bracketed and bare #top... topics in agentReply mode while keeping unresolved or non-topic #top words literal', () => {
+    const input =
+      '请看 #topk7m2x9qf4c、`#topk7m2x9qf4c`、#<topm9n2p4q6r8>，忽略 #toppr7vate222、#top、#topic、/#topk7m2x9qf4c。';
+    const { text, edits } = linkifyMentions(
+      input,
+      [
+        { kind: 'session', session_id: 'topk7m2x9qf4c', title: '语音卡片', openable: true },
+        { kind: 'session', session_id: 'topm9n2p4q6r8', title: '另一位伙伴的话题', openable: true },
+      ],
+      { agentReply: true },
+    );
+
+    const replaced = verifyEdits(input, text, edits);
+    expect(replaced).toEqual([
+      ['#topk7m2x9qf4c', '[#语音卡片](avibe-mention:session:topk7m2x9qf4c)'],
+      ['`#topk7m2x9qf4c`', '[#语音卡片](avibe-mention:session:topk7m2x9qf4c)'],
+      ['#<topm9n2p4q6r8>', '[#另一位伙伴的话题](avibe-mention:session:topm9n2p4q6r8)'],
+    ]);
+    expect(text).toContain('#toppr7vate222');
+    expect(text).toContain('#top、#topic、/#topk7m2x9qf4c');
+  });
+
+  it('escapes stripped unauthorized #<top...> markers as literal text in user messages without turning them into chips', () => {
+    const input = 'Compare #<topk7m2x9qf4c>, #<toppr7vate222>, and #<ses6jr7c5h2q6>.';
+    const { text, edits } = linkifyMentions(input, [
+      { kind: 'session', session_id: 'topk7m2x9qf4c', title: 'Shared topic', openable: true },
+      { kind: 'session', session_id: 'ses6jr7c5h2q6', title: 'Bridge', openable: true },
+    ]);
+
+    const replaced = verifyEdits(input, text, edits);
+    expect(replaced).toEqual([
+      ['#<topk7m2x9qf4c>', '[#Shared topic](avibe-mention:session:topk7m2x9qf4c)'],
+      ['#<toppr7vate222>', '#\\<toppr7vate222>'],
+      ['#<ses6jr7c5h2q6>', '[#Bridge](avibe-mention:session:ses6jr7c5h2q6)'],
+    ]);
+  });
 });
 
 describe('referenceToMarker', () => {
@@ -370,21 +407,23 @@ describe('referenceToMarker', () => {
     expect(referenceToMarker({ kind: 'bot', handle: 'cso', display_name: '首席安全官' })).toBe('@<bot:cso>');
     expect(referenceToMarker({ kind: 'agent', name: 'reviewer' })).toBe('@<agent:reviewer>');
     expect(referenceToMarker({ kind: 'session', session_id: 'ses6jr7c5h2q6' })).toBe('#<ses6jr7c5h2q6>');
+    expect(referenceToMarker({ kind: 'session', session_id: 'topk7m2x9qf4c' })).toBe('#<topk7m2x9qf4c>');
   });
 });
 
 describe('formatMentionsPlainText', () => {
   it('replaces resolved Session, Bot, Agent, marker-destination link, and whole-span backticked mentions while preserving mixed code and unresolved ids', () => {
     const out = formatMentionsPlainText(
-      'Check [发版检查](#<sesw34zgzgcvp>), #sesuntitled01, @<bot:product>, @<agent:vibey>, @<vibey>, #<sesmissing99>, `#<sesw34zgzgcvp>`, `@<bot:product>`, `@<agent:vibey>`, and `vibe run #<sesw34zgzgcvp>`.',
+      'Check [发版检查](#<sesw34zgzgcvp>), #sesuntitled01, #topk7m2x9qf4c, #toppr7vate222, @<bot:product>, @<agent:vibey>, @<vibey>, #<sesmissing99>, `#<sesw34zgzgcvp>`, `@<bot:product>`, `@<agent:vibey>`, and `vibe run #<sesw34zgzgcvp>`.',
       [
         { kind: 'session', session_id: 'sesw34zgzgcvp', title: '登录跳转修复', openable: true },
         { kind: 'session', session_id: 'sesuntitled01', title: null, openable: true },
+        { kind: 'session', session_id: 'topk7m2x9qf4c', title: '语音卡片', openable: true },
         { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
         { kind: 'agent', name: 'vibey' },
       ],
       '未命名会话',
     );
-    expect(out).toBe('Check 登录跳转修复, 未命名会话, @产品伙伴, @vibey, @<vibey>, #<sesmissing99>, 登录跳转修复, @产品伙伴, @vibey, and `vibe run #<sesw34zgzgcvp>`.');
+    expect(out).toBe('Check 登录跳转修复, 未命名会话, 语音卡片, #toppr7vate222, @产品伙伴, @vibey, @<vibey>, #<sesmissing99>, 登录跳转修复, @产品伙伴, @vibey, and `vibe run #<sesw34zgzgcvp>`.');
   });
 });

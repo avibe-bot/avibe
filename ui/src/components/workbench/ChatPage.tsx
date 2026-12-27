@@ -83,6 +83,8 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
+import { useTopicList } from '../../lib/topicList/useTopicList';
 import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
@@ -651,6 +653,7 @@ export const ChatPage: React.FC = () => {
   );
   const aboveComposer = useMemo(() => (sessionId ? <DraftQuote sessionId={sessionId} onDrop={dropDraftQuote} /> : null), [sessionId, dropDraftQuote]);
   const topicListEnabled = useTopicListEnabled();
+  const topicList = useTopicList({ active: false });
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
   const askedPartner = topicListEnabled
     ? (topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined)?.handle ?? null
@@ -3752,11 +3755,20 @@ export const ChatPage: React.FC = () => {
     [agents, bots, botsListed, canManageBots, botDisplayName],
   );
 
-  // # reference source: recent active sessions machine-wide (excluding the current
-  // one); ≥2 chars switches to a global title search via the server-side ``q``.
+  // # reference source: when the topic list is on, search the reader's topic
+  // list (partner topics and ordinary chats in list order, excluding the chat
+  // he is in); when off, keep the existing active-session list and title search.
   const searchSessions = useCallback(
     async (query: string) => {
       const q = query.trim();
+      if (topicListEnabled && topicList.search) {
+        try {
+          const rows = await topicList.search({ q, limit: 12, exclude: sessionId });
+          return rows.map((row) => ({ session_id: row.id, title: row.title }));
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code !== TOPIC_LIST_DISABLED) throw error;
+        }
+      }
       const broad = q.length >= 2;
       const res = await api.listSessions(
         broad
@@ -3768,7 +3780,7 @@ export const ChatPage: React.FC = () => {
         .slice(0, broad ? 20 : 8)
         .map((s) => ({ session_id: s.id, title: s.title }));
     },
-    [api, sessionId],
+    [api, sessionId, topicList, topicListEnabled],
   );
 
   // One action path serves inline view changes and external launches. Every

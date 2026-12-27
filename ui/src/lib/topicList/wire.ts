@@ -1,6 +1,6 @@
 import type { WorkbenchProject } from '@/context/ApiContext';
 
-import type { TopicPlace, TopicRowData } from './types';
+import type { TopicPlace, TopicRowData, TopicSearchRow } from './types';
 
 // What `/api/topic-list` answers. The numbers of unread messages in here are for
 // the frames before the page's own unread map is there (see `unread.ts`).
@@ -12,6 +12,8 @@ export type TopicWireRow = TopicRowData & { unread: number };
 export type TopicRowsAnswer = { rows: TopicWireRow[]; next: string | null; unread_rest: number };
 
 export type TopicPageAnswer = TopicRowsAnswer & { total: number; unread: number };
+
+export type TopicSearchAnswer = { rows: TopicSearchRow[] };
 
 export type TopicListAnswer = {
   root: TopicPageAnswer;

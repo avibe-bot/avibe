@@ -2209,9 +2209,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     },
     insertSessionReference: (refSessionId: string, title?: string | null) => {
       if (voiceDraftLocked()) return;
-      // Same node a typed `#` pick yields: trigger `#`, label = title||id, data
-      // carries the stable sessionId → serializes to `#<id>` + a session ref.
-      mentionRef.current?.insertMention('#', title?.trim() || refSessionId, { sessionId: refSessionId });
+      // Same node a typed `#` pick yields: trigger `#`, label = title or untitled
+      // fallback, data carries the stable sessionId → serializes to `#<id>` + a session ref.
+      const trimmed = title?.trim() ?? '';
+      mentionRef.current?.insertMention('#', trimmed || t('workbench.untitledSession'), {
+        sessionId: refSessionId,
+        untitled: !trimmed,
+      });
     },
     appendText: (text: string) => {
       if (voiceDraftLocked()) return;

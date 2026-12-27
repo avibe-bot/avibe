@@ -523,6 +523,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'saveUsers',
   'saveVaultSettings',
   'searchMessages',
+  'searchTopicList',
   'sendQueuedNow',
   'sendSessionMessage',
   'sendWebPushTest',

@@ -534,6 +534,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",
