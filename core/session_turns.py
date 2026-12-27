@@ -16712,7 +16712,7 @@ class SessionTurnManager:
                     if claimed is None:
                         return False
                     if backend != "vibey":
-                        delivery_store.turn_speech.carry_on(conn, turn_token, payload.get("speaks_by_send") is True)
+                        delivery_store.speak_as_before(conn, turn_token, payload.get("speaks_by_send") is True)
                     durable = delivery_store.get_turn(conn, turn_token)
                 if durable is None:
                     return False
