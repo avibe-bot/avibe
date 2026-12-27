@@ -18,7 +18,8 @@ for the slip: a prompt still in the cache can be older than the setting, and the
 `core/closing_slip.py` parts every text of such a Turn into its slip and its words, before anybody is shown it: also
 the text beside a tool call and one that broke off. A slip opens with one of its own keys. An object that
 opens with another key, or a list, is an answer with all that stands in it. A fence is allowed. A slip that was cut off or is no valid JSON is neither
-shown nor taken, and the next input says so. Words behind it are kept, where its end can be found. The time to read a text grows
+shown nor taken, and the next input says so. Behind a bracket that stays open it may be part of an answer: it stays in
+the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
 are taken when the Turn ends: the plans first, then the rest with the mark that it was done, in one transaction. A
 process that dies in between sets the same plans again by name, and nothing twice.
@@ -49,9 +50,10 @@ same reader of times, the same rights, judged again when it starts. It comes bac
   `after` takes that one away.
 - `after` names a message this Session sent. It is answered by the letter that answers its number, or by what a person
   says in that room after it. The plan's words stand before the answer. Preparing an input only reads; the transaction
-  in which a Turn accepts it ends the Task and binds the words to that input, which still has them when a restart reads
-  it again. A steer that is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way
-  the clock waits. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
+  in which a Turn accepts it ends the Task and binds the words to the accepted message, which still has them when a
+  restart reads it again. A fault in that step is undone and logged, and the input is accepted all the same. A steer that
+  is refused, a withdrawal or a Stop leaves the plan standing, and while an answer is on its way the clock waits, for a
+  day at most. Without a time of its own a plan comes back after seven days, and its header says `no answer came`.
 - A plan carries the Turn that wrote it: one that ends again after a restart sets nothing twice.
 - A plan from the Turn of somebody with less rights than the owner is not told in another person's Turn. When its answer
   comes, it comes too, as its own Task with its own rights (`the answer came`).
