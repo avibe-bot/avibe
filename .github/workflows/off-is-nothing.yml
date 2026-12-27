@@ -1,0 +1,46 @@
+name: With the key off nothing changes
+
+# Runs only on this branch: one wheel installed twice, the second time with the product files of the PR as they stand on its base.
+on:
+  push:
+    branches: [check/off-is-nothing]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  off:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source way-back/off.env
+          git fetch -q origin "$MERGE" "$BASE"
+          gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name vibe-wheel-linux --dir wheel
+          echo "$SHA256  $(ls wheel/*.whl)" | sha256sum -c
+          for one in new old; do
+            uv venv --python 3.12 "$RUNNER_TEMP/$one"
+            uv pip install --python "$RUNNER_TEMP/$one/bin/python" wheel/*.whl
+            site=$(echo "$RUNNER_TEMP/$one"/lib/python*/site-packages)
+            commit=$([[ $one == new ]] && echo "$MERGE" || echo "$BASE")
+            for file in $(git diff --name-only "$BASE" "$MERGE" -- core modules storage vibe config); do
+              git show "$commit:$file" > "$site/$file"
+              echo "$one $(sha256sum < "$site/$file" | cut -c1-12) $file"
+            done
+          done
+          for one in old new; do
+            "$RUNNER_TEMP/$one/bin/python" way-back/off.py "$RUNNER_TEMP/$one" "$RUNNER_TEMP/$one" "$RUNNER_TEMP/work-$one" "$RUNNER_TEMP/$one.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            [[ "${PIPESTATUS[0]}" == 0 ]]
+          done
+          python3 way-back/off.py compare "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/new.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
