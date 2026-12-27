@@ -265,7 +265,7 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
     expect(slackTab.textContent).not.toContain('0');
 
     // Initial read fails with 400: still no 0 pill on either tab.
-    apiFetch.mockResolvedValue(jsonResponse({ ok: false, error: 'down' }, 400));
+    apiFetch.mockImplementation(async () => jsonResponse({ ok: false, error: 'down' }, 400));
     await act(async () => {
       for (const resolve of pending.splice(0)) {
         resolve(jsonResponse({ ok: false, error: 'down' }, 400));
@@ -277,7 +277,7 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
     expect(slackTab.textContent).not.toContain('0');
 
     // Retry succeeds: real count 1 appears on both tabs.
-    apiFetch.mockResolvedValue(jsonResponse({ ok: true, channels: [{ id: 'C1', name: 'general' }] }));
+    apiFetch.mockImplementation(async () => jsonResponse({ ok: true, channels: [{ id: 'C1', name: 'general' }] }));
     fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
     expect(await screen.findByText('general')).toBeTruthy();
     await waitFor(() => {
@@ -288,7 +288,8 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
 
   it('4) does not carry Slack failure flag onto an unconfigured platform tab in wizard mode', async () => {
     const api = buildRealSettingsApi();
-    apiFetch.mockResolvedValue(jsonResponse({ ok: false, error: 'slack failed' }, 400));
+    api.getSettings.mockResolvedValue({ channels: {}, agent_catalog: { agents: [] } });
+    apiFetch.mockImplementation(async () => jsonResponse({ ok: false, error: 'slack failed' }, 400));
     apiHolder.current = api;
 
     render(
@@ -328,7 +329,7 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
       channels: { C_BOT: { enabled: true, routing: { bot_handle: 'cso' } } },
       agent_catalog: { agents: [] },
     });
-    apiFetch.mockResolvedValue(jsonResponse({ ok: true, channels: [{ id: 'C_BOT', name: 'cso-room' }] }));
+    apiFetch.mockImplementation(async () => jsonResponse({ ok: true, channels: [{ id: 'C_BOT', name: 'cso-room' }] }));
     apiHolder.current = api;
 
     renderPage('/settings/platforms/groups?bot=cso');
@@ -458,5 +459,48 @@ describe('ChannelList failed-read isolation, All-tab fallback, tab counts, and c
     expect(tgTab.textContent).toContain('2');
     expect(tgTab.textContent).not.toContain('0');
     expect(screen.getByText(/channelList\.headerSummaryPlatform.*"active":2,"discovered":2/)).toBeTruthy();
+  });
+
+  it('8) keeps an in-flight platform read alive when the user clicks that platform tab while it is still loading', async () => {
+    const api = buildRealSettingsApi();
+    api.getConfig.mockResolvedValue({
+      platform: 'slack',
+      platforms: { enabled: ['slack'] },
+      slack: { has_bot_token: true, bot_token: 'xoxb-slack' },
+    });
+    api.getSettings.mockResolvedValue({
+      channels: { C_HOLD: { enabled: true, routing: {} } },
+      agent_catalog: { agents: [] },
+    });
+
+    const pending: Array<(r: Response) => void> = [];
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/slack/channels') {
+        return new Promise<Response>((resolve) => {
+          pending.push(resolve);
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+    apiHolder.current = api;
+
+    renderPage();
+
+    const slackTab = await screen.findByRole('button', { name: /Slack/i });
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(1));
+
+    // User clicks the Slack tab while the initial Slack read is still in flight.
+    fireEvent.click(slackTab);
+
+    // The held read resolves: its rows MUST land and stand on the Slack tab (never dropped to empty).
+    await act(async () => {
+      for (const resolve of pending.splice(0)) {
+        resolve(jsonResponse({ ok: true, channels: [{ id: 'C_HOLD', name: 'held-slack-room' }] }));
+      }
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('held-slack-room')).toBeTruthy();
+    expect(screen.queryByText('channelList.noChannelsLoaded')).toBeNull();
   });
 });

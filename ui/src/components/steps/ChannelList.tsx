@@ -302,7 +302,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }
       try {
         const settings = await api.getSettings(targetPlatform);
-        if (!cancelled) {
+        if (!cancelled && settings) {
           setConfig((current: any) => ({ ...current, agent_catalog: settings.agent_catalog || current.agent_catalog }));
           setConfigs(settings.channels || {});
           if (targetPlatform === 'telegram') setThreadConfigs(settings.threads || {});
@@ -524,7 +524,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
 
   useEffect(() => () => {
     invalidateChannelContext();
-  }, [platform, selectedGuild, pageTab, botToken, larkAppId, larkAppSecret, larkDomain]);
+  }, [platform, selectedGuild, botToken, larkAppId, larkAppSecret, larkDomain]);
 
   useEffect(() => {
     if (platform !== 'discord') return;
@@ -1145,10 +1145,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     try {
       const results = await Promise.all(
         platforms.map(async (p) => {
-          let channelsList: any[] | null = [];
+          let channelsList: any[] | null = null;
           let configsMap: Record<string, ChannelConfig> | null = null;
           let threadConfigsMap: Record<string, Record<string, ChannelConfig>> | null = null;
           let discordGuildId = '';
+          let asked = false;
           let refreshing = false;
           let failed = false;
           let refused = false;
@@ -1163,17 +1164,19 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               const appSecret = config.lark?.app_secret || '';
               const domain = config.lark?.domain || 'feishu';
               if (appId && hasChannelCredentials('lark')) {
+                asked = true;
                 const result = await api.larkChats(appId, appSecret, domain, force, showUnavailable, { quiet: true });
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
-                else { failed = true; channelsList = null; }
+                else failed = true;
               }
             } else if (p === 'telegram') {
               if (hasChannelCredentials('telegram')) {
+                asked = true;
                 const result = await api.telegramChats(false, showUnavailable);
                 if (result.ok) channelsList = result.channels || [];
-                else { failed = true; channelsList = null; }
+                else failed = true;
               }
             } else if (p === 'discord') {
               const allowlist = getDiscordGuildAllowlist(settings);
@@ -1181,6 +1184,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               discordGuildId = guildId;
               const token = config.discord?.bot_token || '';
               if (guildId && hasChannelCredentials('discord')) {
+                asked = true;
                 const result = await api.discordChannels(token, guildId, force, showUnavailable);
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
@@ -1188,16 +1192,16 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                   channelsList = (result.channels || []).filter((c: any) => c.type === 0 || c.type === 5);
                 } else {
                   failed = true;
-                  channelsList = null;
                 }
               }
             } else if (p === 'slack') {
               if (hasChannelCredentials('slack')) {
+                asked = true;
                 const result = await api.slackChannels(config.slack?.bot_token || '', false, force, showUnavailable);
                 recordRefreshMeta(p, result);
                 refreshing = Boolean(result.refreshing);
                 if (result.ok) channelsList = result.channels || [];
-                else { failed = true; channelsList = null; }
+                else failed = true;
               }
             }
           } catch (err) {
@@ -1209,7 +1213,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               threadConfigsMap = null;
             }
           }
-          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, discordGuildId, refreshing, failed, refused };
+          return { platform: p, channels: channelsList, configs: configsMap, threadConfigs: threadConfigsMap, discordGuildId, asked, refreshing, failed, refused };
         })
       );
       if (allPlatformsRequestVersionRef.current !== requestVersion) return;
@@ -1255,7 +1259,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }
       const discordResult = results.find((result) => result.platform === 'discord');
       if (discordResult) {
-        if (!discordResult.failed && discordResult.discordGuildId) {
+        if (discordResult.asked && !discordResult.failed && discordResult.discordGuildId) {
           setAllDiscordGuildId(discordResult.discordGuildId);
         } else if (discordResult.refused) {
           setAllDiscordGuildId('');
@@ -1283,7 +1287,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       setLoadedAllPlatforms((prev) => {
         const next = new Set(prev);
         for (const r of results) {
-          if (!r.failed) next.add(r.platform);
+          if (r.asked && !r.failed) next.add(r.platform);
           else if (r.refused) next.delete(r.platform);
         }
         return next;
