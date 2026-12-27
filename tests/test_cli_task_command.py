@@ -1559,6 +1559,9 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
     assert payload["definition"]["name"] == "Morning summary"
     assert payload["definition"]["cron"] == "*/30 * * * *"
     assert payload["definition"]["message"] == "updated"
+    # Whose words these are now, for the line they come back under (``whose_note``); at a terminal, nobody's by name.
+    words = store.get_task(task.id).metadata["words"]
+    assert words["by"] is None and words["at"][:19] >= task.created_at[:19]
 
 
 def test_task_update_rejects_agent_together_with_clear_agent(tmp_path: Path, sqlite_schema_db_factory) -> None:

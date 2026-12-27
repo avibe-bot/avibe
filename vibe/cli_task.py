@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from zoneinfo import ZoneInfo
 
@@ -978,6 +979,10 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             if message_changed
             else task.prompt
         )
+        if message_changed:
+            # Whose words these are now: its line says so when it comes back (``storage.harness_delivery.whose_note``).
+            caller = cli.caller_context_from_env(invocation.caller_env)
+            metadata["words"] = {"by": caller.session_id if caller else None, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
         schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
             args,

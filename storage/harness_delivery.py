@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -206,6 +207,32 @@ def _overtakes(conn: Connection, run) -> int:
         if index == 8 or is_reset_payload(seq, json.loads(payload)):
             return sum(s > seq for s in seqs)
     return len(seqs)
+
+
+def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str, str]:
+    """Who wrote the words of each Task that comes back, and when, said in its line: a note is nobody's consent.
+
+    A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
+    (Product, 2026-12-27). The Session that set a Task is on record with it; one set at a terminal names nobody. A plan
+    of a closing slip says so itself (``core.session_plans.header``).
+    """
+    from storage.rooms import address_of
+
+    result = {}
+    for run_id, created_at, author, changed in conn.exec_driver_sql("""
+        SELECT r.id, d.created_at, json_extract(coalesce(d.metadata_json, r.metadata_json), '$.created_by.caller.session_id'),
+               json_extract(coalesce(d.metadata_json, r.metadata_json), '$.words')
+        FROM json_each(?) j CROSS JOIN agent_runs r ON r.id = j.value LEFT JOIN run_definitions d ON d.id = r.definition_id
+        WHERE r.run_type = 'scheduled' AND r.source_kind = 'scheduler'
+          AND json_extract(coalesce(d.metadata_json, r.metadata_json), '$.plan') IS NULL""", (json.dumps(run_ids),)):
+        if changed:
+            author, created_at = (json.loads(changed).get(key) for key in ("by", "at"))
+        if not author:
+            continue
+        with suppress(ValueError, AttributeError):  # Without a time that can be read, the writer alone.
+            created_at = f"{datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
+        result[run_id] = " ".join(filter(None, ("written by", "you" if author == receiver else address_of(author), created_at))) + ", not by the user"
+    return result
 
 
 def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> dict[str, str]:
