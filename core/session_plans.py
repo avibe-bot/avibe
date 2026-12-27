@@ -143,3 +143,15 @@ def header(plan: Mapping[str, Any], *, came: str = "", zone: Any = None) -> str:
     """The first line of a plan that comes back: its Session's own words, and nobody's consent."""
     written = datetime.fromisoformat(plan["written_at"]).astimezone(zone).strftime("%m-%d %H:%M")
     return f"[Next, written by you {written}{f'; {came}' if came else ''}]"
+
+
+def before(conn: Connection, session_id: str, delivery_ids: list[str]) -> list[str]:
+    """The words of each plan that one of these inputs answers, to stand before it."""
+    return [f"{header(plan)}\n{plan['message']}\n" for plan in answered(conn, session_id, delivery_ids)]
+
+
+def done(conn: Connection, session_id: str, delivery_ids: list[str]) -> None:
+    """In the very transaction that takes the answer into a Turn, so that neither is lost without the other."""
+    for plan in answered(conn, session_id, delivery_ids):
+        conn.execute(sql("UPDATE run_definitions SET deleted_at = :now WHERE id = :id AND deleted_at IS NULL"),
+                     {"now": datetime.now(timezone.utc).isoformat(), "id": plan["id"]})

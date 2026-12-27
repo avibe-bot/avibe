@@ -176,3 +176,11 @@ def tell(conn: Connection, row_id: str, lines: list[str]) -> None:
     """What of the slip was not kept, for the next input of this Session and for no other."""
     conn.execute(sql(f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told', json(:lines)) WHERE id = :row"),
                  {"lines": json.dumps(lines, ensure_ascii=False), "row": row_id})
+
+
+def untold(conn: Connection, session_id: str, turn_id: str) -> list[str]:
+    """Those lines, while the answer they stand at is the last the Session gave: its next answer ends them."""
+    raw = conn.execute(sql(
+        f"SELECT json_extract(metadata_json, '$.{TAKEN}.told'), json_extract(metadata_json, '$.turn_id') FROM messages "
+        "WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
+    return json.loads(raw[0]) if raw and raw[0] and raw[1] != turn_id else []
