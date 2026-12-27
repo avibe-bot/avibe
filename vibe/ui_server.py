@@ -4459,7 +4459,7 @@ class _ShowOpeningLog:
         accept = accept_kind(','.join(headers.getlist('accept')))
         if dest in ('script', 'image', 'style', 'font', 'worker'):
             return
-        if name and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
+        if not _is_show_page_entry_asset(name) and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
             session = state.get('show_session') if status != 'no_response' else None
             if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
                                     and await is_page_file(paths.get_show_page_dir(session), name)):

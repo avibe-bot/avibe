@@ -13179,7 +13179,8 @@ def test_show_opening_asgi_privacy_and_cap(monkeypatch, caplog):
     assert not any(value in ''.join(lines) for value in ('secret', '@', '192.0.2.7', '\n'))
 
 
-def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize('entry', ['', 'index.html'])
+def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog, entry):
     caplog.set_level("INFO")
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
@@ -13187,13 +13188,13 @@ def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog):
     manager = _FakeShowRuntimeManager(body=b"<html><body><div id=\"root\">ready</div></body></html>")
     set_show_runtime_manager_for_tests(manager)
     try:
-        response = app.test_client().get("/show/openingentry/", base_url="http://127.0.0.1:5123")
+        response = app.test_client().get(f"/show/openingentry/{entry}", base_url="http://127.0.0.1:5123")
     finally:
         set_show_runtime_manager_for_tests(None)
 
     assert response.status_code == 200
     lines = _opening_lines(caplog)
-    assert len(lines) == 1 and 'name=<entry> status=200' in lines[0] and 'via=local ms=' in lines[0]
+    assert len(lines) == 1 and f'name={entry or "<entry>"} status=200' in lines[0] and 'via=local ms=' in lines[0]
 
 
 def test_private_show_page_hmr_websocket_requires_private_page(monkeypatch, tmp_path):
