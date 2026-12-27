@@ -35,7 +35,6 @@ export interface QuietLetterViewProps {
   letterId: string;
   /** Optional already-loaded letter (used by design frames; bypasses live fetch when provided). */
   initialLetter?: QuietLetter | null;
-  /** True when opened by tapping 「同一个地址还有 N 封」: if the older letter is gone, return to the list cleanly. */
   now: number;
   /** Whether the local partner roster has loaded (used to pre-disable removed recipients). */
   botsListed: boolean;
@@ -50,8 +49,8 @@ export interface QuietLetterViewProps {
   onAddPerson?: (address: string) => Promise<FriendsActionResult<unknown>>;
   onBlockStranger?: (letterId: string) => Promise<FriendsActionResult<void>>;
   onOpenSender?: (address: string) => void;
-  /** All that the same address wrote, as a list. */
-  onOpenSame?: () => void;
+  /** All that the same address wrote, as a list. `null` when that is the list he came from. */
+  onOpenSame?: (() => void) | null;
   /** Where Back leads, when that is not the box the letter lies in. */
   backLabel?: string;
   onOpenQuietBox?: () => void;
@@ -526,7 +525,7 @@ export function QuietLetterView({
         subject={letter.subject}
         text={letter.text}
         attachments={outside}
-        more={letter.more}
+        more={onOpenSame === null ? 0 : letter.more}
         onOpenMore={onOpenSame ?? onOpenQuietBox}
         actions={actions}
       />

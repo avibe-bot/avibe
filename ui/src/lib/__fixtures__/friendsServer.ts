@@ -651,7 +651,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       first: target.first === true,
       subject: target.subject,
       text: target.text,
-      more: olderLetters.length,
+      more: senderSorted.length - 1,
       older: olderLetters[0]?.id ?? null,
       gone_at: target.gone_at ?? `${target.gone_on}T00:00:00Z`,
       gone_on: target.gone_on,

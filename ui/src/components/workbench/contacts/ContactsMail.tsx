@@ -130,7 +130,7 @@ export function ContactsMail({
       onAddFriend={onAddFriend}
       onAddPerson={friends.addPerson && ((address) => friends.addPerson!({ address }))}
       onBlockStranger={friends.blockFriend}
-      onOpenSame={like ? onCloseLetter : () => onGo({ tab: open.box, card: null, bot: null, like: open.id, open: null })}
+      onOpenSame={like ? null : () => onGo({ tab: open.box, card: null, bot: null, like: open.id, open: null })}
       onOpenSender={(address) => {
         // The card its row names, before the address: another partner of the same Avibe writes from another one.
         const cards = [...friends.blocked, ...friends.friends];
