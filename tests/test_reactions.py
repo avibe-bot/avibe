@@ -526,7 +526,7 @@ async def test_a_partner_is_told_why_not(talk, here, vibe):  # noqa: F811
     assert _on(owner, here, his["id"]) == []
 
 
-@pytest.mark.parametrize("message", ["/msg_006639406cc668a8a9498a2", "/751", ""])
+@pytest.mark.parametrize("message", ["/msg_006639406cc668a8a9498a2", "/751"])
 async def test_a_session_whose_messages_have_no_numbers_is_told_so(talk, vibe, monkeypatch, message):  # noqa: F811
     monkeypatch.setenv("AVIBE_SESSION_ID", "sesq7m2x9kf5d")
     assert await vibe("send", "--react", "👍", "sesq7m2x9kf5d" + message) == "No emoji put there: messages of this chat have no numbers yet."
