@@ -191,14 +191,22 @@ def service(py, stage):
 def configure():
     log('source')
     api = '/api/models/agents/vibey/'
+    assert not call('/api/models/sources')['sources']
+    lab.dummy = secrets.token_hex(24)
     call('/api/models/sources', dict(kind='api_key', vendor='anthropic', protocol='anthropic',
                                     display_name='Synthetic', base_url=f'http://127.0.0.1:{lab.server_port}',
-                                    key=secrets.token_hex(24)))
+                                    key=lab.dummy))
     source, = call('/api/models/sources')['sources']
     sid = source['id']
-    call(api+'sources', {'order': [sid]}, 'PUT')
+    if call(api+'sources')['agent']['sources']['order'] != [sid]:
+        call(api+'sources', {'order': [sid]}, 'PUT')
+    log('source-added')
     catalog = call(api+'models')['agent']['catalog_models']
-    candidate = next(m for m in call(api+'models/candidates')['candidates']['providers'] if m['id'] == model)
+    candidate = next((m for m in catalog if m['id'] == model), None)
+    if candidate is None:
+        candidate = next(m for m in call(api+'models/candidates')['candidates']['providers'] if m['id'] == model)
+        supplier, = candidate['suppliers']
+        assert (supplier['source_id'], supplier['model_id']) == (sid, model)
     fields = ('id', 'display_name', 'origin', 'models_dev_id', 'context_window', 'max_output_tokens',
               'input_modalities', 'output_modalities', 'supports_tools', 'supports_reasoning', 'reasoning_efforts')
     baseline = [{k: m[k] for k in fields if k in m} for m in catalog]
@@ -237,21 +245,44 @@ class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
-        log('discovery', self.path.split('?')[0].endswith('/models'))
-        body = json.dumps(dict(data=[dict(id=model, type='model', display_name=model, created_at='2026-01-01T00:00:00Z')],
-                               has_more=False)).encode()
-        self.send_response(200)
+    def matches(self):
+        return self.headers.get('x-api-key') == lab.dummy or self.headers.get('Authorization') == 'Bearer ' + lab.dummy
+
+    def reply(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        listing = self.path.split('?')[0] == '/v1/models'
+        log('discovery', listing, self.matches())
+        if not self.matches():
+            return self.reply({}, 403)
+        if not listing:
+            return self.reply({}, 404)
+        self.reply(dict(data=[dict(id=model, type='model', display_name=model, created_at='2026-01-01T00:00:00Z')],
+                        has_more=False))
+
     def do_POST(self):
         try:
+            if not self.matches():
+                return self.reply({}, 403)
             n = int(self.headers['Content-Length'])
             assert 0 < n < 45 * 1024 * 1024
             req = json.loads(self.rfile.read(n))
+            path = self.path.split('?')[0]
+            if path == '/v1/messages/count_tokens':
+                return self.reply(dict(input_tokens=128))
+            if path != '/v1/messages':
+                return self.reply({}, 404)
+            if not req.get('model') or not req.get('messages'):
+                log('protocol-probe', n)
+                return self.reply(dict(type='error', error=dict(type='invalid_request_error', message='model is required')), 400)
+            if req.get('model') != model or not req.get('stream'):
+                return self.reply({}, 400)
             messages = req['messages']
             label = lab.label
             raw = json.dumps(messages, ensure_ascii=False)
@@ -329,7 +360,7 @@ def send(sid, label, *, attach=(), read=None, pad=0, hold=False):
         refs.append({'token': upload['token']})
         lab.originals[i] = upload['token']
     content = dict(text='synthetic-' + label + ' ' + 'x'*pad, attachments=refs)
-    call(f'/api/sessions/{sid}/messages', dict(content=content, client_message_id=secrets.token_hex(16)))
+    call(f'/api/sessions/{sid}/messages', dict(content=content, metadata=dict(client_message_id=secrets.token_hex(16))))
     if hold:
         wait(lab.entered.is_set, 'checkpoint-not-held')
         check(call(f'/api/sessions/{sid}/cancel', {}).get('ok'), 'stop')
