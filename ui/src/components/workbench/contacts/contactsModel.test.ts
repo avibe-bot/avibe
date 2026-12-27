@@ -16,7 +16,6 @@ import {
   partnerRunningPath,
   partnerSettingsPath,
   partnerWaitsPath,
-  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolvePartnerRowLine,
   resolveWaitsRowSummary,
@@ -124,46 +123,26 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
   });
 });
 
-describe('contactsModel: header sentence and waits row (book & book-first-day)', () => {
+describe('contactsModel: waits row (book & book-first-day)', () => {
   const tZh = createT('zh');
-  const tEn = createT('en');
 
-  it('shows failing count with full stop when > 0, "没有新的事。"/"Nothing new." when 0, and no line when unread, stale, or forbidden', () => {
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh)).toBe('2 个定时出了问题。');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 1 }, true, tEn)).toBe('1 timer has a problem.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tEn)).toBe('2 timers have a problem.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh)).toBe('没有新的事。');
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tZh)).toBe('没有新的事。');
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tEn)).toBe('Nothing new.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh, { stale: true })).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh, { stale: true })).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: null, problem: null }, true, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState(null, true, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, false, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, false, tZh)).toBeUndefined();
-  });
-
-  it('formats waits row and treats missing counts as unknown (undefined), never "0" or "没有"', () => {
+  it('formats waits row and treats missing counts as unknown (undefined), never "0" or "没有", and says nothing of failing timers', () => {
     expect(resolveWaitsRowSummary({ waiting: 274, problem: 2 }, true, tZh)).toEqual({
-      alert: '2 个出了问题',
       value: '274',
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary({ waiting: 0, problem: 0 }, true, tZh)).toEqual({
-      alert: undefined,
       value: '没有',
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary({ waiting: null, problem: null }, true, tZh)).toEqual({
-      alert: undefined,
       value: undefined,
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary(null, true, tZh, { loading: true })).toEqual({
-      alert: undefined,
       value: undefined,
       href: '/harness',
       loading: true,

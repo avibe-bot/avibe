@@ -14,7 +14,6 @@ export { AddFriendDialog, type AddFriendDialogProps } from './AddFriendDialog';
 export {
   buildPartnerListRows,
   contactCardPath,
-  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
   type PartnerCardModel,
@@ -34,7 +33,7 @@ export {
   formatShortLocalDate,
   monogramInitial,
   resolveActorPartnerName,
-  resolveContactsHeaderStateWithFriends,
+  resolveContactsHeaderState,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,

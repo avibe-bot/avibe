@@ -306,7 +306,6 @@ export function ContactsPageView({
               {waitsRow ? (
                 <ContactsValueRow
                   label={t('contacts.waitsRow.label')}
-                  alert={waitsRow.alert}
                   value={waitsRow.value}
                   loading={waitsRow.loading}
                   href={waitsRow.href}
