@@ -176,6 +176,16 @@ def _has_rows(conn: Connection, query) -> bool:
     return bool(conn.execute(select(exists(query))).scalar())
 
 
+def _run_fact(key: str):
+    return func.json_extract(case((func.json_valid(agent_runs.c.metadata_json) == 1, agent_runs.c.metadata_json)), f"$.{key}")
+
+
+#: Nobody has taken this letter in yet: only once somebody has does the pair say who owes an answer.
+_NOT_ACCEPTED = ~exists(select(message_deliveries.c.id).where(
+    message_deliveries.c.id == agent_runs.c.delivery_id, message_deliveries.c.state == "accepted",
+))
+
+
 def own_work_queries(session_id: str):
     """Session-keyed probes for what a Session is doing, is about to do, or waits for, besides a letter it can be told of.
 
@@ -204,7 +214,7 @@ def own_work_queries(session_id: str):
         ),
         select(agent_runs.c.id).where(
             literal_column("+agent_runs.source_kind") == "agent", agent_runs.c.source_actor == session_id,
-            agent_runs.c.status.in_(_LIVE_RUN_STATUSES),
+            agent_runs.c.status.in_(_LIVE_RUN_STATUSES), _NOT_ACCEPTED, func.coalesce(_run_fact("no_reply"), 0) != 1,
         ),
         # Decided and not yet told: the word is on its way.
         select(vault_requests.c.id).where(vault_requests.c.status == "pending", requester == session_id),
@@ -242,17 +252,9 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
 
     "On its way" means not yet accepted by A: once A accepted it, A has it, and A's
     own live Turn must not hold back a receipt for a newer dispatch (#4014 review).
-    An older callback can share a turn with a newer no-callback message. Live
-    callback children are bounded by A's live Runs before their metadata is read.
-    An idle receipt counts only for the dispatch it was sent for (``run_id``).
+    Live notices are bounded by A's live Runs before their metadata is read.
+    An idle notice counts only for the dispatch it was sent for (``run_id``).
     """
-    callback_mode = case((func.json_valid(agent_runs.c.metadata_json) == 1,
-                          func.json_extract(agent_runs.c.metadata_json, "$.callback_mode")))
-    source_session = case((func.json_valid(agent_runs.c.metadata_json) == 1,
-                           func.json_extract(agent_runs.c.metadata_json, "$.source_session_id")))
-    not_accepted = ~exists(select(message_deliveries.c.id).where(
-        message_deliveries.c.id == agent_runs.c.delivery_id, message_deliveries.c.state == "accepted",
-    ))
     # Exclude source-first history indexes from these two live probes. Unary
     # plus is a SQLite no-op here: the column and both compared values are text.
     source_kind = literal_column("+agent_runs.source_kind")
@@ -267,17 +269,16 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
         # B's own delegate may work for hours (#4014 review).
         select(agent_runs.c.id).where(
             source_kind == "agent", agent_runs.c.source_actor == recipient,
-            agent_runs.c.session_id == sender, live, not_accepted,
+            agent_runs.c.session_id == sender, live, _NOT_ACCEPTED,
         ),
         select(agent_runs.c.id).where(
             agent_runs.c.session_id == recipient, agent_runs.c.callback_session_id == sender,
             agent_runs.c.callback_status == "pending",
-            or_(func.coalesce(callback_mode, "") != "failure",
-                agent_runs.c.status.in_(("failed", "canceled", "cancelled", "interrupted"))),
+            agent_runs.c.status.in_(("failed", "canceled", "cancelled", "interrupted")),
         ),
         select(agent_runs.c.id).where(
             agent_runs.c.session_id == sender, live,
-            source_kind == "callback", source_session == recipient, not_accepted, own_receipt,
+            source_kind == "callback", _run_fact("source_session_id") == recipient, _NOT_ACCEPTED, own_receipt,
         ),
     )
 

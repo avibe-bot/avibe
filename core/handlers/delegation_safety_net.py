@@ -9,23 +9,19 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import update
 
-from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
 from storage.agent_session_rows import reserve_write_lock
 from storage.background import enqueue_run_in_connection, run_update_event_transaction
-from storage.models import agent_sessions, session_delegations
+from storage.models import session_delegations
 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 from storage.session_delegations import (
     IDLE_NOTICE_ACTOR_PREFIX,
     candidate_query,
     dispatch_still_busy,
-    dispatched_turn_reply,
     eligible_pair,
-    turn_took_person_input,
 )
-from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
     from core.scheduled_tasks import ScheduledTaskService
