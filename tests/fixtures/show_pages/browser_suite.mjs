@@ -328,6 +328,38 @@ async function checkRuntimeRestartOpenTabs(browser, engine, pageEntry) {
   }
 }
 
+async function checkOwnRouteNavigation(browser, engine, surface, baseUrl) {
+  // Direct open with one parameter.
+  await openAndCheck(browser, `${engine}:11-route-1param:${surface}`, `${baseUrl}point?form=b`, async (page) => {
+    await waitForText(page, "#route-heading", "Own Route Point")
+    await waitForText(page, "#route-form", "form=b")
+  })
+  // Direct open with two parameters, then reload.
+  await openAndCheck(browser, `${engine}:11-route-2params-reload:${surface}`, `${baseUrl}point?form=b&view=detail`, async (page) => {
+    await waitForText(page, "#route-heading", "Own Route Point")
+    await waitForText(page, "#route-form", "form=b")
+    await waitForText(page, "#route-view", "view=detail")
+    const reloadResp = await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 })
+    assert(reloadResp && reloadResp.status() === 200, `${engine}:11-route-reload:${surface}: expected 200, got ${reloadResp?.status()}`)
+    await waitForText(page, "#route-heading", "Own Route Point")
+    await waitForText(page, "#route-form", "form=b")
+    await waitForText(page, "#route-view", "view=detail")
+  })
+  // Direct open with trailing slash and parameter.
+  await openAndCheck(browser, `${engine}:11-route-slash:${surface}`, `${baseUrl}point/?form=c`, async (page) => {
+    await waitForText(page, "#route-heading", "Own Route Point")
+    await waitForText(page, "#route-form", "form=c")
+  })
+}
+
+async function checkOwnRouteFetch(browser, engine, surface, baseUrl) {
+  await openAndCheck(browser, `${engine}:11-route-fetch:${surface}`, `${baseUrl}point?form=b&doFetch=1`, async (page) => {
+    await waitForText(page, "#route-heading", "Own Route Point")
+    await waitForText(page, "#route-form", "form=b")
+    await waitForText(page, "#route-fetch", "fetched:200:b")
+  })
+}
+
 async function checkStayOpen(browser, engine, url) {
   await openAndCheck(browser, `${engine}:9-stay-open:public`, url, async (page) => {
     await waitForText(page, "#stay-heading", "Shared page open one minute")
@@ -359,13 +391,25 @@ try {
     await checkQueryParams(webkitBrowser, "webkit", surface, `${origin}${pages.query_params[pathKey]}`)
   }
 
+  // Case 11: own client routes with parameters (navigation + reload first, then fetch) in Chromium and WebKit.
+  for (const [browser, engine] of [[chromiumBrowser, "chromium"], [webkitBrowser, "webkit"]]) {
+    for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
+      await checkOwnRouteNavigation(browser, engine, surface, `${origin}${pages.own_routes[pathKey]}`)
+    }
+  }
+  for (const [browser, engine] of [[chromiumBrowser, "chromium"], [webkitBrowser, "webkit"]]) {
+    for (const [surface, pathKey] of [["show", "showPath"], ["public", "publicPath"]]) {
+      await checkOwnRouteFetch(browser, engine, surface, `${origin}${pages.own_routes[pathKey]}`)
+    }
+  }
+
   // Case 9: shared page /p/... left open for a minute in Chromium and WebKit in parallel.
   const stayUrl = `${origin}${pages.stay_open.publicPath}`
   await Promise.all([
     checkStayOpen(chromiumBrowser, "chromium", stayUrl),
     checkStayOpen(webkitBrowser, "webkit", stayUrl)
   ])
-  console.log("All Show Page browser checks passed (Chromium 1-10, WebKit 1, 6, 9).")
+  console.log("All Show Page browser checks passed (Chromium 1-11, WebKit 1, 6, 9, 11).")
 } finally {
   await Promise.allSettled([chromiumBrowser.close(), webkitBrowser.close()])
 }
