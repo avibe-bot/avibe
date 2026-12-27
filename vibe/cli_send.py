@@ -331,16 +331,7 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
 
 
 def _is_own_room_target(target_name: str, speech_call: str) -> bool:
-    if not speech_call or not target_name:
-        return False
-    from core.caller_context import caller_context_from_env
-    from storage.agent_session_rows import is_partner_topic
-    from storage.rooms import spoken_in
-
-    if is_partner_topic(target_name):
-        return True
-    caller = caller_context_from_env()
-    return caller is not None and spoken_in(caller.session_id, target_name) is not None
+    return bool(speech_call and target_name and _is_own_room(target_name))
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
@@ -681,20 +672,13 @@ _SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "un
 
 
 def _is_own_room(name: str) -> bool:
-    from core.bots import bot_handle_for_session_id
+    """A guess before the service decides: a topic, or the chat this Session has with the user."""
     from core.caller_context import caller_context_from_env
     from storage.agent_session_rows import is_partner_topic
+    from storage.rooms import spoken_in
 
     caller = caller_context_from_env()
-    return is_partner_topic(name) or bool(caller and name == bot_handle_for_session_id(caller.session_id))
-
-
-def _is_own_session(name: str) -> bool:
-    from core.bots import bot_handle_for_session_id
-    from core.caller_context import caller_context_from_env
-
-    caller = caller_context_from_env()
-    return bool(caller and name == caller.session_id and not bot_handle_for_session_id(name))
+    return is_partner_topic(name) or bool(caller and spoken_in(caller.session_id, name))
 
 
 #: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.
@@ -717,8 +701,6 @@ def _react(args: argparse.Namespace) -> int:
     if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen:
         return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
     own_room = _is_own_room(name)
-    if not own_room and _is_own_session(name):
-        return _error(f"{refused}: " + _NOT_REACTED["no_numbers"])
     if not number:
         return _error(f"{refused}: say which message, as in {_safe(name) or 'product'}/50433.")
     if not own_room:

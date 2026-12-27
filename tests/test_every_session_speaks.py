@@ -273,6 +273,31 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
         assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
 
 
+@pytest.mark.asyncio
+async def test_it_can_put_an_emoji_on_his_message(chat):
+    from types import SimpleNamespace
+
+    from core.handlers.room_reactions import room_reaction
+
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'Good work')
+    tid = await begin(engine, wakes[-1])
+    his = rows(engine, sid)[0]['id']
+    with engine.connect() as conn:
+        number = room_numbers.number_for(conn, sid, his)
+
+    def react(ref, who=sid):
+        return room_reaction(SimpleNamespace(emoji='👍', ref=ref), SimpleNamespace(caller_env={'AVIBE_SESSION_ID': who}, stores=SimpleNamespace(session_engine=engine)))
+
+    await step(engine, tid, 'a', person=sid)
+    assert react(f'{sid}/{number}')['changed'] and react(f'sesk8m4q2p7x/{number}')['code'] == 'not_his'
+    [message] = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert [each['emoji'] for each in message['reactions']] == ['👍']
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    assert react(f'{sid}/{number}')['code'] == 'no_numbers'
+
+
 @pytest.mark.parametrize('agent', [None, 'agt_first'])
 @pytest.mark.asyncio
 async def test_what_it_said_is_its_own_to_change_whatever_agent_it_has(chat, agent):

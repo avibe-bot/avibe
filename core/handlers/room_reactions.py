@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 
 from core import reactions
-from core.bots import bot_handle_for_session_id
 from core.caller_context import caller_context_from_env
 from core.handlers.room_revisions import _refused, _scope
 from core.reaction_emojis import EYES, known
@@ -14,25 +13,25 @@ from core.vibe_agents import VibeAgentAccessError
 from storage import message_deliveries, messages_service, message_reactions
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
-from storage.rooms import person_of, place
+from storage.rooms import person_of, place, spoken_in
 from storage.topic_list import put_away, put_away_for
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context
 
 
 def _locked(conn, bot_sid: str, ref: str, emoji: str) -> dict:
-    handle = bot_handle_for_session_id(bot_sid)
+    """``bot_sid``: the Session that puts it there."""
     try:
-        author = _scope(conn, bot_sid) if handle else None
+        own = _scope(conn, bot_sid)
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused("not_owner")
-    if not author:
-        return _refused("not_partner")
+    if not own:
+        return _refused("no_numbers")
     try:
         address = parse_address(ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = bot_sid if address.name == handle else address.name
-    if not address.answers or (chat != bot_sid and person_of(conn, chat) != bot_sid):
+    chat = spoken_in(bot_sid, address.name)
+    if not address.answers or not chat or (chat != bot_sid and person_of(conn, chat) != bot_sid):
         return _refused("not_his")
     if chat != bot_sid and put_away(conn, [chat]):
         facts = put_away_for(conn, default_authorization_context(), [chat])
