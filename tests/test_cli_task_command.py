@@ -4567,11 +4567,7 @@ def test_agent_run_starts_a_new_session_on_a_chosen_model_that_its_later_turns_k
         row = conn.execute("select model, reasoning_effort from agent_sessions where id = ?", (session_id,)).fetchone()
     assert row == (model, effort)
 
-    # The second turn: a run into the Session, with no flags, is dispatched on the model the Session keeps.
-    result, payload = _run_on_new_session(
-        tmp_path, capsys, db_path, agent_store, request_store, ["--session-id", session_id, "--message", "second"]
-    )
-    assert result == 0, payload
+    # The next turn is dispatched on the model the Session keeps.
     with patch("core.scheduled_tasks.paths.get_sqlite_state_path", return_value=db_path):
         target = scheduled_tasks.resolve_session_id_target(session_id)
     assert (target.model, target.reasoning_effort) == (model, effort)

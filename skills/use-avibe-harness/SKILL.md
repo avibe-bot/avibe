@@ -15,7 +15,7 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Bot | Standing member with one permanent Session and its own memory |
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
-| Topic | One room of a Bot with the user (`top...`), sharing its memory |
+| Topic | A Bot's room with the user (`top...`); same memory |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
 | Watch | Waiter that fires when an external condition becomes true |
 | Run | One execution: status, result, or error |
@@ -31,7 +31,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
 | See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
-| List, read, open, or manage a Bot's topics | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `archive`, `restore`); `vibe send top...` writes in one |
+| Topics of a Bot | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `archive`, `restore`); `vibe send top...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
@@ -43,9 +43,9 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-A result comes as a letter its author writes; nothing waits for one inline. A failure is told at once. Whoever owes you an answer and does nothing any more is named once: `product is idle, your 50412 "…" has no answer`. While its job, Watch, one-time Task or own unanswered letter runs, you hear nothing: look with `vibe who`. Inspect runs via `vibe runs show`.
+A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, and not while it works or waits for something (`vibe who`).
 
-`--no-reply` on `vibe send` tags `no reply needed`: nobody owes you an answer to it.
+`vibe send --no-reply`: nobody owes you an answer.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

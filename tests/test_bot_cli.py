@@ -248,7 +248,7 @@ def test_advisory_failure_never_changes_a_committed_send(home, monkeypatch):
             patch.object(cli.logger, 'warning') as logged:
         for op, fields in [('message.send', dict(address='receiver', queue=True)),
                            ('message.send', dict(address='receiver', later=True)),
-                           ('agent.run', dict(bot='receiver', queue=True))]:
+                           ('message.send', dict(address='ses_receiver', queue=True))]:
             response = control_request_sync(new_request(op, dict(message='private', no_reply=False, **fields)).to_payload())
             payload = response['payload']
             assert payload['ok'] and 'waiting' not in payload and 'waiting' not in payload.get('run', {})
