@@ -1,6 +1,7 @@
 import type { PickerAgentCatalog } from '../../../components/settings/models/types';
 import type { WebOAuthBackend } from '../../agentBackends';
 import { withApiDeadline } from '../../apiFetch';
+import { isAuthorizationRefusal } from '../authRefusal';
 import { ApiError, type ApiTransport } from '../transport';
 import { createInitialModelsApi } from './initialCoreApi';
 import type {
@@ -256,9 +257,10 @@ export function createModelsApi(transport: ApiTransport) {
     // Model pickers absorb the expected Owner-only refusal and retain typed-value
     // fallback. Keep that policy on this dedicated reader so direct options calls
     // still report access failures and no picker can forget the suppression.
-    readOpencodeOptionsForModelPicker: (): Promise<OpencodeOptionsResult> =>
+    readOpencodeOptionsForModelPicker: (options?: { quiet?: boolean }): Promise<OpencodeOptionsResult> =>
       postJson<OpencodeOptionsResult>('/api/opencode/options', { cwd: '~' }, {
         expectedCodes: ['instance_access_forbidden'],
+        ...(options?.quiet ? { quiet: true } : {}),
       }),
     saveOpencodeCustomProvider: (
       payload: OpencodeCustomProviderPayload,
@@ -314,14 +316,14 @@ export function createModelsApi(transport: ApiTransport) {
       cwd
         ? getJson(`/api/claude/agents?cwd=${encodeURIComponent(cwd)}`)
         : getJson('/api/claude/agents'),
-    claudeModels: (): Promise<{
+    claudeModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/claude/models'),
+    }> => getJson('/api/claude/models', options?.quiet ? { quiet: true } : undefined),
     codexAgents: (
       cwd?: string,
     ): Promise<{
@@ -331,24 +333,25 @@ export function createModelsApi(transport: ApiTransport) {
     }> => (cwd
       ? getJson(`/api/codex/agents?cwd=${encodeURIComponent(cwd)}`)
       : getJson('/api/codex/agents')),
-    codexModels: (): Promise<{
+    codexModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/codex/models'),
-    antigravityModels: (): Promise<{
+    }> => getJson('/api/codex/models', options?.quiet ? { quiet: true } : undefined),
+    antigravityModels: (options?: { quiet?: boolean }): Promise<{
       ok: boolean;
       models?: string[];
       reasoning_options?: Record<string, { value: string; label: string }[]>;
       model_labels?: Record<string, string>;
       catalog_refresh_pending?: boolean;
       error?: string;
-    }> => getJson('/api/antigravity/models'),
+    }> => getJson('/api/antigravity/models', options?.quiet ? { quiet: true } : undefined),
     // Direct mode, rolling upgrades, and a temporarily unreadable Hub catalog
     // all keep the existing native picker behavior without surfacing a toast.
+    // An authorization refusal (401/403) is rethrown so callers drop revoked rows.
     readModelHubAgentCatalogForModelPicker: (backend: string): Promise<PickerAgentCatalog | null> =>
       getJson(`/api/models/agents/${encodeURIComponent(backend)}/models`, { handleError: false })
         .then((payload) => {
@@ -357,7 +360,10 @@ export function createModelsApi(transport: ApiTransport) {
             ? (agent as PickerAgentCatalog)
             : null;
         })
-        .catch(() => null),
+        .catch((err) => {
+          if (isAuthorizationRefusal(err)) throw err;
+          return null;
+        }),
     // Per-partner effective model & routing status (`GET /api/models/bots`).
     // A 404 means the endpoint is not on the server yet: return `available: false`
     // without raising a toast so callers fall back without claiming "all well".

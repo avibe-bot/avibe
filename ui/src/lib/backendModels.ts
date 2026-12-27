@@ -245,11 +245,12 @@ export async function readHubBackendModels(
 export async function fetchBackendModels(
   api: ApiContextType,
   backend: string,
+  options?: { quiet?: boolean },
 ): Promise<BackendModels> {
   const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
   const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
   if (catalog) return catalog;
-  const native = await nativeBackendModels(api, backend);
+  const native = await nativeBackendModels(api, backend, options);
   return agent === null ? { ...native, hubUnread: true } : native;
 }
 
@@ -310,10 +311,15 @@ export async function fetchBackendPickerSummary(
   };
 }
 
-async function nativeBackendModels(api: ApiContextType, backend: string): Promise<BackendModels> {
+async function nativeBackendModels(
+  api: ApiContextType,
+  backend: string,
+  options?: { quiet?: boolean },
+): Promise<BackendModels> {
   if (!getBackendUiMeta(backend).capabilities.supports_cli) return { models: [] };
   if (backend === 'claude') {
-    const res = await api.claudeModels();
+    const res = options?.quiet ? await api.claudeModels({ quiet: true }) : await api.claudeModels();
+    if (res.ok === false) throw new Error(res.error || 'backend_models_unavailable');
     return {
       models: res.ok && res.models ? res.models : [],
       modelLabels: res.model_labels,
@@ -322,7 +328,8 @@ async function nativeBackendModels(api: ApiContextType, backend: string): Promis
     };
   }
   if (backend === 'codex') {
-    const res = await api.codexModels();
+    const res = options?.quiet ? await api.codexModels({ quiet: true }) : await api.codexModels();
+    if (res.ok === false) throw new Error(res.error || 'backend_models_unavailable');
     return {
       models: res.ok && res.models ? res.models : [],
       modelLabels: res.model_labels,
@@ -331,7 +338,8 @@ async function nativeBackendModels(api: ApiContextType, backend: string): Promis
     };
   }
   if (backend === 'antigravity') {
-    const res = await api.antigravityModels();
+    const res = options?.quiet ? await api.antigravityModels({ quiet: true }) : await api.antigravityModels();
+    if (res.ok === false) throw new Error(res.error || 'backend_models_unavailable');
     return {
       models: res.ok && res.models ? res.models : [],
       modelLabels: res.model_labels,
@@ -342,11 +350,16 @@ async function nativeBackendModels(api: ApiContextType, backend: string): Promis
   if (backend === 'opencode') {
     // Best-effort: this live catalog remains Owner-only because reading it may
     // start OpenCode. Lower ranks keep the existing typed-value fallback.
-    const res = await api.readOpencodeOptionsForModelPicker().catch((err) => {
+    const res = await (
+      options?.quiet
+        ? api.readOpencodeOptionsForModelPicker({ quiet: true })
+        : api.readOpencodeOptionsForModelPicker()
+    ).catch((err) => {
       if (err instanceof ApiError && err.code === 'instance_access_forbidden') return null;
       throw err;
     });
     if (!res) return { models: [] };
+    if (res.ok === false) throw new Error('backend_models_unavailable');
     const providers: unknown[] = res.ok && Array.isArray(res.data?.models?.providers)
       ? res.data.models.providers
       : [];
@@ -431,7 +444,8 @@ export function loadBackendModelsWithRefresh(
   api: ApiContextType,
   backend: string,
   onResult: (result: BackendModels) => void,
-  onInitialError?: () => void,
+  onInitialError?: (err?: unknown) => void,
+  options?: { quiet?: boolean },
 ): () => void {
   let cancelled = false;
   let delivered = false;
@@ -439,15 +453,15 @@ export function loadBackendModelsWithRefresh(
 
   const load = async (retriesRemaining: number) => {
     try {
-      const result = await fetchBackendModels(api, backend);
+      const result = await fetchBackendModels(api, backend, options);
       if (cancelled) return;
       delivered = true;
       onResult(result);
       if (result.catalogRefreshPending && retriesRemaining > 0) {
         timer = setTimeout(() => void load(retriesRemaining - 1), CATALOG_REFRESH_RETRY_DELAY_MS);
       }
-    } catch {
-      if (!cancelled && !delivered) onInitialError?.();
+    } catch (err) {
+      if (!cancelled && !delivered) onInitialError?.(err);
     }
   };
 

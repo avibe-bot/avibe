@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useNewSession } from '../../lib/useNewSession';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
+import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
 import { Composer } from './Composer';
 import { LazyNewProjectDialog } from './LazyNewProjectDialog';
@@ -155,7 +156,19 @@ export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose,
             disabled={ns.sending}
           />
 
-          {ns.error && (
+          {ns.agentsError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+            >
+              <span>{ns.agentsLoaded ? t('waits.loadError') : t('waits.loadErrorInitial')}</span>
+              <Button type="button" variant="outline" size="xs" onClick={ns.retryAgents}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          )}
+
+          {ns.error && (!ns.agentsError || ns.agentsLoaded || ns.projectsLoadError || Boolean(ns.uncertainSessionId) || ns.error !== t('newSession.loadError')) && (
             <div role="alert" className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
               {ns.error}
               {ns.uncertainSessionId && (
