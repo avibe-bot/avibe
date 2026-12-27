@@ -210,7 +210,7 @@ async def test_dispatcher_alone_gets_the_outcome(harness, outcome):
         h.lane._notify(pair)
     [report] = h.requests.list_pending()
     assert report.session_id == "sesA"
-    assert ("sample diagnostic" if outcome != "success" else "sesB is idle, your 1 has no answer.") in report.prompt
+    assert ("sample diagnostic" if outcome != "success" else "It is idle now and has not answered the message from here.") in report.prompt
     assert "finished work" not in report.prompt
     claimed = h.requests.claim(report.id)
     if outcome == "terminal":
@@ -739,7 +739,7 @@ def test_who_speaks_by_send_and_ends_without_a_word_is_told_of_like_anybody(harn
     assert h.requests.get_run(run.id)['status'] == 'succeeded'
     assert not [r for r in h.requests.list_runs() if r['source_kind'] == 'callback']
     # Its final message is shown to nobody, and the line holds nothing of it.
-    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "sesB is idle, your 1 has no answer."
+    assert h.lane._notify(_pair(h)) and _notices(h)[0]["prompt"] == "It is idle now and has not answered the message from here."
 
 
 def test_no_reply_is_ignored_only_for_itself_in_a_merged_batch(harness):

@@ -100,8 +100,8 @@ class DelegationSafetyNet:
                 "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                # What a person sees in the chat; to its Agent the line above says it all.
-                "prompt": self.service._t("harness.idleOwesAnswer" if number else "harness.idleOwesWork", who=who, number=number),
+                # What a person reads in the chat, below the title of the other one; to its Agent the line above says it all.
+                "prompt": self.service._t("harness.idleOwesAnswer" if number else "harness.idleOwesWork"),
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
             })
             # Once and outbox commit together. The queued notice now wakes A;
