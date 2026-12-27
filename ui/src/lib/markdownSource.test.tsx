@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Markdown } from '@/components/ui/markdown';
 import type { MentionReference } from '@/lib/mentions';
 import { selectedMarkdown, wholeMarkdownRange } from './markdownSource';
+import { markedPassages, placed } from './passages';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -184,6 +185,19 @@ describe('selectedMarkdown', () => {
     range.setEnd(...end(container));
 
     expect(selectedMarkdown(range, container)).toBe(expected);
+  });
+
+  it('copies out of a message with quoted words as if they were not drawn as such', () => {
+    const text = 'Is **that** 「one\ntwo」 like `this`?\n\nAnd 「three」.';
+    const passages = markedPassages(text, placed(text, ['one\ntwo', 'three'].map((words) => ({ message_id: 'a', text: words }))));
+    const { container } = render(<Markdown content={text} softBreaks passages={passages} onOpenPassage={() => undefined} />);
+    expect(container.querySelectorAll('[data-passage]')).toHaveLength(3);
+    const all = document.createRange();
+    all.selectNodeContents(container);
+    expect(selectedMarkdown(all, container)).toBe(text);
+    expect(selectedMarkdown(rangeOver(container, ['Is', 'before'], ['one', 'after']), container)).toBe('Is **that** 「one');
+    expect(selectedMarkdown(rangeOver(container, ['ne', 'before'], ['tw', 'after']), container)).toBe('ne\ntw');
+    expect(selectedMarkdown(rangeOver(container, ['And', 'before'], ['thr', 'after']), container)).toBe('And 「thr');
   });
 
   it('starts a selection after the end of the paragraph before it', () => {
