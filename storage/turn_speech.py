@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session_id
-from storage.models import agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
+from storage.models import agent_messages, agent_runs, agent_sessions, message_deliveries, messages, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
 
@@ -107,6 +107,21 @@ def all_reachable(conn: Connection, delivery_ids: list[str]) -> bool:
     return all(not posted and (kind in _NOBODY_WAITS or (kind == 'agent' and actor)) for kind, actor, posted in runs)
 
 
+def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
+    """Whether one of these inputs, or what it goes on with, was said in a topic: no final message can answer there, whoever
+    else waits in the same Turn."""
+    from storage import message_deliveries as store
+
+    return any(_private(row) for did in delivery_ids if (row := store.get_delivery(conn, did)))
+
+
+def _private(row) -> bool:
+    from storage import message_deliveries as store, quota_continuations
+
+    return bool(row['id'].startswith(store.TOPIC_INPUT) or (store.failure_retry_binding(row) or {}).get('retry_owner_only')
+                or any(cut.get('retry_owner_only') for cut in quota_continuations.cuts(row)))
+
+
 def may_join(conn: Connection, turn_id: str, delivery_ids: list[str]) -> bool:
     """An input whose sender waits for a final message has no place in a Turn that shows none. It gets a Turn of its own."""
     return not marked(conn, turn_id) or all_reachable(conn, delivery_ids)
@@ -121,7 +136,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     from storage import topic_list_setting
 
     if (backend != 'vibey' or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
-            or not in_web_chat(conn, session_id) or not all_reachable(conn, list(delivery_ids)) or not _ready()):
+            or not in_web_chat(conn, session_id) or not _ready()
+            or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
     if _learnt_the_old_way(conn, session_id):
@@ -144,9 +160,10 @@ def take_transition(conn: Connection, turn: dict) -> dict:
 
 
 def _showed_finals(conn, session_id, until=None) -> bool:
-    """``until``: only those a fork took along. A word that was sent has no place in the memory of its Session."""
-    m = messages.c
-    prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')))
+    """``until``: only those a fork took along. A word that was sent is none, and has no place in the memory of its Session."""
+    m, a = messages.c, agent_messages.c
+    sent = select(a.number).where(a.room_message_id == m.id, a.sender_turn_id.is_not(None)).exists()
+    prior = select(m.id).where(m.session_id == session_id, m.author == 'agent', m.type.in_(('result', 'output')), ~sent)
     if until is not None:
         prior = prior.where(m.context_seq <= until)
     return conn.scalar(prior.limit(1)) is not None
@@ -205,7 +222,7 @@ def read(engine, tid, key):
 
 def private_retry(conn: Connection, turn_id: str) -> bool:
     """Only server-owned Delivery history can carry private authority into a retry."""
-    from storage import message_deliveries as store, quota_continuations
+    from storage import message_deliveries as store
 
     if not marked(conn, turn_id):
         return False
@@ -213,10 +230,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
     rows = store.deliveries_for_turn(conn, turn_id)
     if turn['terminal_outcome'] == 'not_written':
         rows = rows + store.historical_initial_deliveries(conn, turn)
-    return turn['initial_delivery_id'].startswith(store.TOPIC_INPUT) or any(
-        row['id'].startswith(store.TOPIC_INPUT) or (store.failure_retry_binding(row) or {}).get('retry_owner_only')
-        or any(cut.get('retry_owner_only') for cut in quota_continuations.cuts(row))
-        for row in rows)
+    return turn['initial_delivery_id'].startswith(store.TOPIC_INPUT) or any(_private(row) for row in rows)
 
 
 def private_question(conn: Connection, turn_id: str) -> str | None:

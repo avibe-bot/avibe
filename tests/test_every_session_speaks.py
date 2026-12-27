@@ -117,6 +117,22 @@ async def test_an_old_chat_is_told_once_that_the_way_has_changed(chat):
     assert told and end(engine, tid)
 
 
+@pytest.mark.asyncio
+async def test_who_has_only_ever_sent_has_shown_no_final_message(chat):
+    engine, owner, wakes, sid = chat
+    send(owner, sid, 'One', key='one')
+    tid = await begin(engine, wakes[-1], 'turn_one')
+    await step(engine, tid, 'a', address=sid, words='Yes', person=sid)
+    assert end(engine, tid)
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, False)
+    send(owner, sid, 'Two', key='two')
+    assert end(engine, await begin(engine, wakes[-1], 'turn_two'))
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+        assert 'pending' not in turn_speech.snapshot(conn, sid, 'vibey')
+
+
 @pytest.mark.parametrize('how', ['refused', 'stopped'])
 @pytest.mark.asyncio
 async def test_a_turn_that_never_began_does_not_take_the_news_along(chat, how):
