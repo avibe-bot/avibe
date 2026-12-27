@@ -41,8 +41,27 @@ def test_first_message_title_boundary_for_chats_and_topics(text, title):
     ('[x] "q" \\', "(x) 'q' /"),
     ("a\u200b\u202eb", "ab"),
     ("", ""), (None, ""),
+    ("\u200c\u200d", ""), ("\u200d\nThen words", "Then words"), ("\u0301\u0301", ""),
+    ("\u200b" * 500 + "Late", "Late"), ("Words\n\u200d\n", "Words"),
 ])
 def test_a_message_is_recalled_by_its_first_words(text, words):
     from core.first_prompt import first_words
 
     assert first_words(text) == words
+
+
+@pytest.mark.parametrize("hidden", ["\u200d", "\u200c", "\u0301"])
+def test_what_has_no_width_does_not_pass_without_end(hidden):
+    from core.first_prompt import FIRST_WORDS_WIDTH, first_words
+
+    assert len(first_words("a" + hidden * 50_000 + "b")) <= 4 * FIRST_WORDS_WIDTH + 1
+
+
+def test_only_the_beginning_of_a_long_message_is_looked_at(monkeypatch):
+    from core import first_prompt
+
+    looked = []
+    monkeypatch.setattr(first_prompt, "category", lambda c, of=first_prompt.category: looked.append(c) or of(c))
+    assert first_prompt.first_words("A log\n" + "one more line of it\n" * 20_000) == "A log…"
+    assert first_prompt.first_words("x" * 500_000) == "x" * 30 + "…"
+    assert len(looked) < 5_000

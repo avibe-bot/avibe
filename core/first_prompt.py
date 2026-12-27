@@ -42,22 +42,26 @@ def _whole(text: str, end: int) -> int:
 def first_words(text) -> str:
     """The first line that has words, short, for a line of the system: ``"``, brackets and backslashes are replaced, what
     cannot be seen is left out. No word, letter or emoji is cut in half, and ``…`` says that there is more. '' if none."""
-    lines = ("".join(c for c in line if c in "\u200c\u200d" or category(c) not in ("Cc", "Cf", "Zl", "Zp")).strip()
-             for line in str(text or "").splitlines())
-    words = [line for line in lines if line]
-    if not words:
-        return ""
-    line, end, width = words[0], 0, 0
-    while end < len(line) and (width := width + _width(line[end])) <= FIRST_WORDS_WIDTH:
+    lines = filter(None, map(_seen, str(text or "").splitlines()))
+    line = next(lines, "")
+    end, width = 0, 0
+    # What has no width of its own, an accent or a joiner, is counted too: there may be any number of them.
+    while end < min(len(line), 4 * FIRST_WORDS_WIDTH) and (width := width + _width(line[end])) <= FIRST_WORDS_WIDTH:
         end += 1
     if end < len(line):
         start = end
         while start and _in_a_word(line[start - 1]) and _in_a_word(line[start]):
             start -= 1
-        end = start if start >= end // 2 else end  # A long word has to be cut, or little would be left.
-    short = line[:_whole(line, end) if end < len(line) else end].rstrip()
-    more = "…" if len(short) < len(line) or len(words) > 1 else ""
+        end = _whole(line, start if start >= end // 2 else end)  # A long word has to be cut, or little would be left.
+    short = line[:end].rstrip()
+    more = "…" if short and (len(short) < len(line) or next(lines, "")) else ""
     return short.translate(str.maketrans({'"': "'", "[": "(", "]": ")", "\\": "/"})) + more
+
+
+def _seen(line: str) -> str:
+    """What can be seen of a line, a little more than is ever shown of it. '' when that is nothing."""
+    line = "".join(c for c in line.lstrip()[:20 * FIRST_WORDS_WIDTH] if c in "\u200c\u200d" or category(c) not in ("Cc", "Cf", "Zl", "Zp"))
+    return line.strip().strip("\u200c\u200d") if any(_width(c) and not c.isspace() for c in line) else ""
 
 
 def _width(letter: str) -> int:
