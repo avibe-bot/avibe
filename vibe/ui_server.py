@@ -17031,7 +17031,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     return False
 
 
-def _workbench_event_payload_for_context(context, event_type: str, payload: str, *, include_sentence=False) -> str | None:
+def _workbench_event_payload_for_context(context, event_type: str, payload: str, *, list_conn=None) -> str | None:
     """Project-filter aggregate payloads whose values depend on the recipient.
 
     Returns ``None`` when the event cannot be projected safely for this
@@ -17133,21 +17133,26 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
-        if not isinstance(data, dict):
-            return payload
+        if not isinstance(data, dict) or not isinstance(data.get('session_id'), str) or not data['session_id'].strip():
+            logger.warning('Dropping Inbox event without a Session')
+            return None
         if 'revision' in data or 'preview_message_id' in data:
             # Broker cards contain no sender identity. Rehydrate the visible
             # winner for this recipient, independently of the preview revision.
             from storage import revision_display, messages_service
-            with _projects_engine().connect() as conn:
-                data = messages_service.get_inbox_session(
-                    conn, data['session_id'], authorization_context=context, include_sentence=include_sentence,
-                )
-                if not data:
-                    return None
-                if not manages(context):
-                    for key in (*revision_display.FIELDS, 'message_id'):
-                        data.pop(key, None)
+            try:
+                with (nullcontext(list_conn) if list_conn is not None else _projects_engine().connect()) as conn:
+                    data = messages_service.get_inbox_session(
+                        conn, data['session_id'], authorization_context=context, include_sentence=list_conn is not None,
+                    )
+            except Exception:
+                logger.warning('Dropping unprojectable Inbox card', exc_info=True)
+                return None
+            if not data:
+                return None
+            if not manages(context):
+                for key in (*revision_display.FIELDS, 'message_id'):
+                    data.pop(key, None)
             envelope['data'] = data
             return json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
         # Compatibility with preview-only frames.
@@ -17311,25 +17316,21 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                  and topic_list_setting.events_enabled(_projects_engine()))
     if not live_rows:
         return _workbench_event_payload_for_context(context, event_type, payload)
-    projected = _workbench_event_payload_for_context(context, event_type, payload, include_sentence=True)
-    if not projected:
-        return projected
-    data = _workbench_event_data(projected)
-    if not data:
-        return projected
-    # Inbox already selected this reader's message. Reuse its sentence only
-    # after the list's distinct placement and visibility checks succeed.
-    card = data if event_type == 'inbox.session.updated' and 'sentence' in data else None
     try:
         with _projects_engine().connect() as conn:
+            projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
+            data = _workbench_event_data(projected) if projected else None
+            if not data:
+                return projected
+            card = data if event_type == 'inbox.session.updated' and 'sentence' in data else None
             fields = topic_list.activity_fields(
                 conn, context, data.get('session_id'), card=card,
                 answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
                 archived=data.get('event') == 'archived',
             )
     except Exception:
-        logger.debug('Topic projection unavailable', exc_info=True)
-        fields = {}
+        logger.warning('Dropping unprojectable list event', exc_info=True)
+        return None
     if card is not None:
         data.pop('sentence')
     elif not fields:

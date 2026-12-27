@@ -22,6 +22,8 @@ that follows: both go through ``storage.messages_service``.
 from __future__ import annotations
 
 import logging
+import json
+import time
 from typing import Any, Iterable
 
 from sqlalchemy import select
@@ -82,6 +84,7 @@ def resolve_sender_labels(
     subjects: Iterable[str],
     *,
     instance_id: str,
+    owner_subjects: set[str] | None = None,
 ) -> dict[str, str]:
     """Map OIDC subjects to display labels in one query.
 
@@ -99,10 +102,15 @@ def resolve_sender_labels(
     wanted = {subject for subject in subjects if subject}
     if not wanted:
         return {}
+    auth = remote_access_authorizations.c
+    provenance = () if owner_subjects is None else (
+        auth.scope_kind, auth.authorization_state, auth.expires_at, auth.claims_json,
+    )
     try:
         rows = list(
             conn.execute(
                 select(
+                    *provenance,
                     remote_access_authorizations.c.id,
                     remote_access_authorizations.c.subject,
                     remote_access_authorizations.c.email,
@@ -119,6 +127,17 @@ def resolve_sender_labels(
 
     freshest: dict[str, Any] = {}
     for row in rows:
+        # Older messages had a subject but no authority snapshot. For list
+        # display only, a current instance grant can identify the local Owner.
+        if (owner_subjects is not None and row['scope_kind'] == 'instance'
+                and row['authorization_state'] == 'current'
+                and (row['expires_at'] is None or row['expires_at'] > time.time())):
+            try:
+                claims = json.loads(row['claims_json'])
+            except (TypeError, ValueError):
+                claims = None
+            if isinstance(claims, dict) and claims.get('vibe_instance_access_source', claims.get('instance_access_source')) == 'owner':
+                owner_subjects.add(row['subject'])
         # Only a row that yields a label competes: a scope grant written
         # without an email says nothing about who the person is, so it must
         # not shadow an older row of the same subject that does.
@@ -142,7 +161,7 @@ def row_speakers(conn, writers, reader) -> dict:
         return {}
     if not isinstance(reader, AuthorizationContext):
         reader = context_from_session_payload(reader)
-    speakers, others = {}, {}
+    speakers, others, legacy = {}, {}, set()
     paired = None
     if any(key != 'local' for key, _ in writers.values()):
         paired = paired_instance_id()
@@ -159,6 +178,7 @@ def row_speakers(conn, writers, reader) -> dict:
                 if not subject or writer.subject and subject != writer.subject:
                     continue
                 if not writer.subject:
+                    legacy.add(sid)
                     writer = AuthorizationContext(is_remote=True, subject=subject)
             elif not writer.subject:
                 continue
@@ -167,8 +187,13 @@ def row_speakers(conn, writers, reader) -> dict:
         elif writer.subject and paired:
             others[sid] = writer.subject
     if others:
-        labels = resolve_sender_labels(conn, others.values(), instance_id=paired)
+        owners = set()
+        labels = resolve_sender_labels(conn, others.values(), instance_id=paired,
+                                       owner_subjects=owners if legacy and reader.owns_instance else None)
         for sid, subject in others.items():
+            if sid in legacy and subject in owners:
+                speakers[sid] = {'kind': 'you'}
+                continue
             name = labels.get(subject)
             if name and '@' not in name:
                 speakers[sid] = {'kind': 'person', 'name': name}

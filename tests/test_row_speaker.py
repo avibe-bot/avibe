@@ -47,6 +47,8 @@ def test_latest_words_do_not_move_the_unread_boundary(management_http, tmp_path)
     ('user', 'user', '', {'attachments': [{'kind': 'image', 'name': 'IMG.png'}]}, {'kind': 'image', 'text': ''}),
     ('user', 'user', '', {'attachments': [{'kind': 'file', 'name': 'minutes.pdf'}]}, {'text': 'minutes.pdf'}),
     ('user', 'user', '？', {}, {'text': '？'}),
+    ('user', 'user', '', {'attachments': [{'kind': 'file', 'name': '**#<sesabc>**.md'}]}, {'text': '**#<sesabc>**.md'}),
+    ('result', 'agent', '!' * 100, {}, {'text': '!' * 30 + '…'}),
     ('result', 'agent', '🙂', {}, {'text': '🙂'}),
     ('notify', 'agent', 'Note', {}, {'text': 'Note'}),
     ('error', 'agent', 'Failure', {}, {'text': 'Failure'}),
@@ -66,6 +68,54 @@ def test_one_line_for_both_lists(isolated_state, kind, author, text, content, ex
         row, = topic_list.snapshot(conn, owner)['root']['rows']
         assert card['summary'] == expected
         assert row['sentence'] == dict(expected, message_id=mid, at=card['last_activity_at'])
+
+
+def test_harness_previews_do_not_speak_or_admit_a_chat(isolated_state):
+    owner = instance_owner_context()
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        sid, empty = _chat(conn), _chat(conn)
+        mid = _answer(conn, sid, 'Visible')
+        at = conn.scalar(select(messages.c.created_at).where(messages.c.id == mid))
+        vault = _answer(conn, sid, 'Internal', kind='vault')
+        _answer(conn, empty, 'Only internal', kind='vault')
+        card, = service.list_inbox_sessions(conn, authorization_context=owner)['sessions']
+        assert card['last_activity_at'] == at and card['summary'] == {'text': 'Visible'}
+        assert card['preview_message_id'] == vault and card['preview_text'] == 'Internal'
+        assert topic_list.read_row(conn, owner, sid)['row']['sentence'] == {'message_id': mid, 'at': at, 'text': 'Visible'}
+        assert topic_list.read_row(conn, owner, empty)['row']['sentence'] is None
+        _answer(conn, sid, '', content={'withdrawn': True, 'revision': 2})
+        card = service.get_inbox_session(conn, sid)
+        assert card['preview_message_id'] == vault and card['summary'] == {'text': 'Visible'}
+        assert card['last_activity_at'] != at
+
+
+def test_local_show_note_comes_from_the_owner(isolated_state):
+    from contextlib import closing
+    from core.show_session_events import ShowSessionEventStore
+
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        sid = _chat(conn)
+        _answer(conn, sid, 'Before')
+    with closing(ShowSessionEventStore()) as store:
+        store.append(sid, {'type': 'human.annotation.created', 'annotation': {'comment': 'Here',
+                         'anchor': {'kind': 'text-range', 'textQuote': 'Section'}}})
+    with db.connect() as conn:
+        card = service.get_inbox_session(conn, sid, authorization_context=instance_owner_context())
+        assert card['summary'] == {'text': 'Here', 'speaker': {'kind': 'you'}}
+
+
+def test_broken_card_is_dropped_not_a_stream_failure(isolated_state, monkeypatch):
+    from vibe.ui_server import _workbench_event_payload_for_context
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('unavailable')
+
+    monkeypatch.setattr(service, 'get_inbox_session', fail)
+    for data in [{'session_id': 'sesabc', 'preview_message_id': 'id'}, {'revision': 1}]:
+        assert _workbench_event_payload_for_context(instance_owner_context(), 'inbox.session.updated',
+                                                   json.dumps({'data': data})) is None
 
 
 def test_user_only_activity_has_a_sentence_not_an_inbox_card(isolated_state):
@@ -111,6 +161,32 @@ def test_one_label_batch_and_two_readers_of_the_same_event(isolated_state, insta
         event = _event('inbox.session.updated', raw, reader)
         assert event['sentence']['speaker'] == event['summary']['speaker'] == who
         assert not any(key in json.dumps(event) for key in ('remote:', 'example.org', 'author_id'))
+
+
+def test_legacy_remote_owner_uses_paired_grant_without_snapshot(isolated_state):
+    from config.v2_settings import SettingsStore
+    from storage.remote_access_authorization_service import upsert_scoped
+    from tests.test_org_sender_identity import INSTANCE_ID
+    from tests.ui_server_test_helpers import _save_config
+
+    _save_config(isolated_state, paired=True, instance_kind='personal')
+    SettingsStore.reset_instance()
+    upsert_scoped(reference=None, instance_id=INSTANCE_ID, subject='account', email='Pat@example.org',
+                  scope_kind='instance', scope_ref=INSTANCE_ID, authorization_state='current',
+                  claims={'vibe_instance_access_source': 'owner'}, last_checked_at=1, updated_at=1)
+    db = get_cached_sqlite_engine()
+    phone = AuthorizationContext(is_remote=True, subject='account', instance_role='owner', instance_access_source='owner')
+    member = AuthorizationContext(is_remote=True, subject='member', instance_role='member')
+    with db.begin() as conn:
+        sid = _chat(conn, _create(conn, isolated_state / 'paired'))
+        _answer(conn, sid, 'Before')
+        _send(conn, sid, 'Legacy', author_id='remote:account')
+        raw = service.get_inbox_session(conn, sid)
+    for reader, speaker in [(instance_owner_context(), {'kind': 'you'}), (phone, {'kind': 'you'}),
+                            (member, {'kind': 'person', 'name': 'Pat'})]:
+        with event_counter(db) as calls:
+            assert _event('inbox.session.updated', raw, reader)['summary'] == {'text': 'Legacy', 'speaker': speaker}
+        assert sum('FROM remote_access_authorizations' in sql for sql, _ in calls) <= 1
 
 
 @pytest.fixture

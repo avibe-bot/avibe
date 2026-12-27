@@ -155,10 +155,11 @@ def test_inbox_preview_types_match_current_query() -> None:
 
     expected_preview = ("output", "result", "notify", "vault", "error")
     assert types_with("inboxPreview") == expected_preview
-    # The broad set still identifies the shipped index. Only preview types
-    # and conversational input may win the author tie at the visible time.
+    # Keep both index predicates and the full preview. Harness details
+    # cannot win admission, time or wording. Only inputs and notices need metadata.
     assert current_query_sets == {
-        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, expected_preview + ('user', 'annotation'),
+        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'),
+        ('output', 'result', 'notify', 'error', 'user', 'annotation'), ('user', 'annotation', 'notify'),
     }
 
 

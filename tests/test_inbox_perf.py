@@ -247,8 +247,9 @@ def test_inbox_summary_uses_one_name_lookup_for_the_page(isolated_state):
                 {'text': f'Room {7 - idx}', 'kind': 'image'} for idx in range(size)]
             assert len(plans) == 2  # One feed, one batch of names (even inside Markdown labels).
             assert 'messages' not in plans[1][0]
-            # Timestamp for ranking, then winner id and bounded withdrawal fallback.
-            assert sum('ix_messages_inbox_agent_reply' in step for step in plans[0][1]) == 3
+            # Rank stamp and preview id, plus two conditional withdrawal windows:
+            # the full preview includes harness details, the visible line does not.
+            assert sum('ix_messages_inbox_agent_reply' in step for step in plans[0][1]) == 4
     finally:
         engine.dispose()
 

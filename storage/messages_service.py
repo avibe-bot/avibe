@@ -2575,6 +2575,7 @@ def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
 
 # inboxActivity is also the predicate of a shipped index that includes
 # machine work. Keep that index for resolving the message at an exact stamp.
+_VISIBLE_REPLY_TYPES = tuple(t for t in _INBOX_PREVIEW_TYPES if spec_for(t)['render'] != 'harness')
 _VISIBLE_INPUT_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)['render'] in ('user', 'annotation'))
 
 
@@ -2594,9 +2595,13 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None):
         _inbox_message(msg, session_id, platform),
         msg.c.type.in_(bindparam('type', types, expanding=True, literal_execute=True, unique=True)),
     ).order_by(stamp.desc(), msg.c.id.desc()).limit(1).correlate(session_id.table)
+    if column_name is None:
+        # Admission and sort clock: retain the partial-index predicate but
+        # skip harness details. The full preview id seek stays unfiltered.
+        query = query.where(msg.c.type.not_in(DETAIL_TYPES))
     if at is not None:
         # Stamp is fixed. Ordering by it again makes SQLite sort ties in a temp tree.
-        query = query.where(stamp == at, msg.c.type.in_(_INBOX_PREVIEW_TYPES + _VISIBLE_INPUT_TYPES))
+        query = query.where(stamp == at, msg.c.type.in_(_VISIBLE_REPLY_TYPES + _VISIBLE_INPUT_TYPES))
         query = query.order_by(None).order_by(msg.c.id.desc())
     return query.scalar_subquery()
 
@@ -2631,7 +2636,7 @@ def visible_message_at(session_id, platform='avibe', *, preview_at=None):
     return func.nullif(func.max(*(func.coalesce(value, '') for value in clocks)), '')
 
 
-def _previous_preview(session_id, preview_msg, platform):
+def _previous_preview(session_id, preview_msg, platform, *, visible=False):
     # Only a withdrawn winner needs a second index seek. LIMIT before the JSON
     # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
     older = messages.alias()
@@ -2644,6 +2649,8 @@ def _previous_preview(session_id, preview_msg, platform):
     ).correlate(session_id.table)
     if platform is not None:
         candidates = candidates.where(older.c.platform == platform)
+    if visible:
+        candidates = candidates.where(older.c.type.not_in(DETAIL_TYPES))
     prior = candidates.order_by(stamp.desc(), older.c.id.desc()).offset(1).limit(20).subquery()
 
     def withdrawn(body):
@@ -2657,14 +2664,13 @@ def _previous_preview(session_id, preview_msg, platform):
                                                              func.coalesce(predecessor, '[]')))))
 
 
-def with_last_message(query, session_id, at, *, platform='avibe', inbox=False):
+def with_last_message(query, session_id, at, *, platform='avibe'):
     """Break ties once at the visible clock, only for page winners."""
     last = messages.alias('last_word')
     mid = _latest_message_value(session_id, platform, 'id', at=at)
     c = last.c
-    if not inbox:
-        query = query.add_columns(_previous_preview(session_id, last, platform).label('previous_preview'))
     return query.outerjoin_from(session_id.table, last, c.id == mid).add_columns(
+        _previous_preview(session_id, last, platform, visible=True).label('previous_word'),
         c.id.label('last_id'), c.type.label('last_type'), c.author.label('last_author'),
         c.author_id.label('last_writer'), c.content_text.label('last_text'), c.content_json.label('last_json'),
         case((c.type.in_((*_VISIBLE_INPUT_TYPES, NOTIFY_TYPE)), c.metadata_json)).label('last_meta'),
@@ -2694,15 +2700,16 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True):
         mid, kind, text, raw, at, meta = (row['last_' + field] for field in ('id', 'type', 'text', 'json', 'at', 'meta'))
         if not mid:
             continue
-        # An Inbox card can have a withdrawn preview *behind* the reader's newer words.
-        if row['previous_preview'] is not None and kind in _INBOX_PREVIEW_TYPES:
-            previous = json.loads(row['previous_preview'])
+        if row['previous_word'] is not None:
+            previous = json.loads(row['previous_word'])
             if not previous:
                 continue
             mid, kind, text, raw, at, meta = previous
         body = _parse_json_dict(raw)
         if kind == NOTIFY_TYPE:
-            text = previews[sid]['preview_text'] if sid in previews else _notice_text(conn, sid, mid, meta, text)
+            card = previews.get(sid)
+            text = (card['preview_text'] if card and card['preview_message_id'] == mid
+                    else _notice_text(conn, sid, mid, meta, text))
         text = text or body.get('text') or ''
         words = _strip_find_result_footer(text, body) if isinstance(text, str) else ''
         lines[sid] = topic_summary.message_lines(words, kind, body)
@@ -2710,7 +2717,17 @@ def row_sentences(conn, rows, context, *, cards=None, resolve_mentions=True):
         person = (isinstance(annotation, dict) and annotation.get('direction') == 'user'
                   if kind == ANNOTATION_TYPE else kind == 'user' and row['last_author'] == 'user')
         if context and person and mid == row['last_id']:
-            writers[sid] = row['last_writer'], _parse_json_dict(meta)
+            metadata = _parse_json_dict(meta)
+            key = row['last_writer']
+            if kind == ANNOTATION_TYPE:
+                from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+
+                # Show stamps every remote writer, including public editors.
+                # Its harness author id is the event, not a person's subject.
+                if (RESOURCE_USER_CONTEXT_METADATA_KEY not in metadata and metadata.get('show_event_id')
+                        and metadata.get('author') == {'kind': 'local'}):
+                    key = 'local'
+            writers[sid] = key, metadata
         coordinates[sid] = {'message_id': mid, 'at': at}
         revision = body.get('revision')
         if manages(context) and type(revision) is int and revision > 0:
@@ -2925,7 +2942,7 @@ def list_inbox_sessions(
         .order_by(page.last_activity_at.desc(), page.session_id.desc())
     )
 
-    query = with_last_message(query, page.session_id, page.last_activity_at, platform=platform, inbox=True)
+    query = with_last_message(query, page.session_id, page.last_activity_at, platform=platform)
     rows = conn.execute(query).mappings().all()
     has_more = len(rows) > effective_limit
     sessions: list[dict[str, Any]] = []

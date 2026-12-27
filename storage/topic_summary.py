@@ -250,8 +250,8 @@ def message_lines(words: str, kind: str, body: dict) -> list[tuple[str, str]]:
         if first.get('kind') == 'image':
             return [('image', '')]
         name = first.get('name')
-        if isinstance(name, str):
-            return first_lines(name)
+        if isinstance(name, str) and name:
+            return [('file', name)]
     return []
 
 
@@ -261,12 +261,16 @@ def resolve_names(conn, lines, context, *, previews=(), language=None):
 
     if conn is None:
         return ResolvedMentions()  # Broadcast: no reader yet.
-    texts = [text for candidates in lines for _, text in candidates]
+    texts = [text for candidates in lines for kind, text in candidates if kind != 'file']
     texts.extend(previews)
     found = [extract_mention_candidates(text, include_bare_sessions=True) for text in texts]
     sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
     return resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names,
                                     authorization_context=context, language=language)
+
+
+def _literal_line(text: str) -> str:
+    return _cut_single(text, SUMMARY_CAP) if summary_width(text) > SUMMARY_CAP else text
 
 
 def for_reader(lines: list[tuple[str, str]], known) -> dict[str, str] | None:
@@ -275,6 +279,8 @@ def for_reader(lines: list[tuple[str, str]], known) -> dict[str, str] | None:
 
     signs = None
     for kind, raw in lines:
+        if kind == 'file':
+            return {'text': _literal_line(raw)}
         if kind == 'annotation':
             return {'text': '', 'kind': kind}
         resolved = omit_mention_markers(render_mentions_as_text(raw, known))
@@ -283,7 +289,7 @@ def for_reader(lines: list[tuple[str, str]], known) -> dict[str, str] | None:
         if has_word_char(resolved):
             return {"text": summarize_plain_line(resolved).text}
         if resolved.strip() and signs is None:
-            signs = {'text': resolved.strip()}
+            signs = {'text': _literal_line(resolved.strip())}
     return signs
 
 
