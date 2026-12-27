@@ -122,7 +122,8 @@ def call(path, payload=None, method=None, *, binary=False):
             error = json.loads(exc.read()).get('error')
         except (ValueError, AttributeError):
             error = None
-        log('http', req.get_method(), path.split('/')[2], exc.code, enum(error))
+        if path != '/ready':
+            log('http', req.get_method(), path.partition('/api/')[2].partition('/')[0], exc.code, enum(error))
         raise
 
 
@@ -477,6 +478,8 @@ try:
             lab.shutdown()
 except Exception as exc:
     log('failed', type(exc).__name__, [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__])
+    if isinstance(exc, AssertionError) and exc.args:
+        log('check', enum(str(exc.args[0]).replace('-', '_')))
     if db.exists():
         log('turns', rows('SELECT state,terminal_outcome,count(*) FROM session_turns GROUP BY 1,2'))
     for path in [*root.glob('*.log'), *(home/'logs').glob('*.log')]:
