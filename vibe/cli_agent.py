@@ -934,7 +934,7 @@ def old_form(args, caller_env) -> str | None:
         if path and path not in ("-", "/dev/stdin"):
             return f"Not sent: this is now `{shlex.join([*words, '--text-file', path])}`."
         return f"Not sent: this is now `{shlex.join(words)}`, with the text on standard input."
-    gone = [flag for key, flag in _GONE if given(key) not in (None, False)]
+    gone = [flag for key, flag in _GONE if given(key) is not None and given(key) is not False]
     if not gone:
         return None
     words = ["vibe", "agent", "run"]

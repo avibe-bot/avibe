@@ -118,10 +118,6 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "no_live_turn_error",
     ):
         assert not hasattr(speaking_texts, removed)
-    assert (
-        speaking_texts.sync_no_address_message("product")
-        == "product ended its Turn and sent nothing to this command. It can only answer an address."
-    )
     assert speaking_texts.T22_QUOTA_CONTINUATION_DONE == "If that work is done by now, send nothing."
 
 

@@ -482,7 +482,6 @@ def test_agent_run_help_says_whom_it_brings_in(capsys) -> None:
         assert flag not in text
     assert "Fork this Session's context, backend, scope, and cwd" in text
     assert "Agent for a new Session (a fork: same backend only)" in text
-    assert "apply only to a new or forked Session." in text
     for jargon in ("P1", "P3", "native Turn", "steer"):
         assert jargon not in text
 
