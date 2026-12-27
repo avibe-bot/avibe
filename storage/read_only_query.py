@@ -17,7 +17,7 @@ from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
 from storage.message_search_words import READY_SQL
-from storage.models import MESSAGE_TURN_ID_SQL
+from storage.models import MESSAGE_TURN_ID_SQL, messages
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
 from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
@@ -132,6 +132,15 @@ def _asked_ids(statement: str) -> list[str]:
             for sid in re.findall(r"'([A-Za-z0-9_-]+)'", right or left)]
 
 
+def _each_session(step: str) -> str:
+    """The Sessions that have a message, out of the index, one step each; ``step`` names it. The first is none, since a
+    message can stand in no Session: join with ``IS``."""
+    return f"""WITH RECURSIVE {step}(id) AS (
+            SELECT NULL UNION ALL SELECT min(session_id) FROM main.messages
+            UNION ALL SELECT (SELECT min(session_id) FROM main.messages WHERE session_id > i.id) FROM {step} i WHERE i.id IS NOT NULL
+        ) SELECT DISTINCT id FROM {step}"""
+
+
 def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Iterable[str] = (), by_words: bool = False,
                     by_time: str | None = None) -> str:
     """Everything said, each word once. The one place that knows how a partner's words are kept.
@@ -174,11 +183,7 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
-    # The ids come from the index, one step each. ``IS``: a message can stand in no Session, which is the first of them.
-    everywhere = f"""(WITH RECURSIVE {by_time}(id) AS (
-            SELECT NULL UNION ALL SELECT min(session_id) FROM main.messages
-            UNION ALL SELECT (SELECT min(session_id) FROM main.messages WHERE session_id > i.id) FROM {by_time} i WHERE i.id IS NOT NULL
-        ) SELECT DISTINCT id FROM {by_time}) s CROSS JOIN messages m ON m.session_id IS s.id""" if by_time and not by_words else said
+    everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
@@ -220,22 +225,41 @@ def _says_its_order(bare: str) -> bool:
 _LONG_AGO = timedelta(days=14)
 
 
-def _looks_for_a_time(statement: str) -> bool:
+def _looks_for_a_time(statement: str, since: re.Pattern = _SINCE, addressed: re.Pattern = _ADDRESSED) -> bool:
     """Whether ``transcript`` is asked what was said since some recent time, in all Sessions. A wrong answer costs time, never a row.
 
     The statement must say its order: without that it had the rows as they were written, and a limit cut them there.
     """
     bare = re.sub(r"'[^']*'", "''", statement)
-    if _ADDRESSED.search(bare) or not _says_its_order(bare):
+    if addressed.search(bare) or not _says_its_order(bare):
         return False
-    for right, left in _SINCE.findall(re.sub(r"'(?!\d{4}-\d\d)[^']*'", "''", statement)):  # Of what is quoted only the times.
+    for right, left in since.findall(re.sub(r"'(?!\d{4}-\d\d)[^']*'", "''", statement)):  # Of what is quoted only the times.
         try:
-            since = date.fromisoformat((right or left).strip("'")[:10])
+            begin = date.fromisoformat((right or left).strip("'")[:10])
         except ValueError:
             return True  # Reckoned from now, as a rule.
-        if since >= date.today() - _LONG_AGO:
+        if begin >= date.today() - _LONG_AGO:
             return True
     return False
+
+
+#: The same of ``messages`` itself, which many ask out of habit. Its two times each stand in an index behind the Session.
+_WRITTEN = r"""(?:coalesce\s*\(\s*(?:\w+\s*\.\s*)?delivered_at\s*,\s*(?:\w+\s*\.\s*)?created_at\s*\)|\bcreated_at\b["`\]]?)"""
+_WRITTEN_SINCE = re.compile(rf"""{_WRITTEN}\s*(?:>=?|\bbetween\b)\s*('[^']*'|\S)|('[^']*')\s*<=?\s*(?:\w+\s*\.\s*)?{_WRITTEN}""", re.IGNORECASE)
+#: What finds its rows by an index of its own, and what only a table has.
+_NOT_FOR_A_VIEW = re.compile(
+    r"""\b(?:session_id|id|author|scope_id|native_message_id)["`\]]?\s*(?:==?|\bis\b|\bin\b\s*\()|\b_?(?:rowid|oid)_?\b|\bindexed\b|\b(?:main|temp)\s*\.""", re.IGNORECASE)
+
+
+#: One index holds these four. A statement that needs no other column is answered out of it alone, whatever its time is.
+_IN_ONE_INDEX = {"author", "type", "created_at", "context_seq"}
+_NEEDS_THE_ROW = re.compile(rf"\b(?:{'|'.join(column for column in messages.c.keys() if column not in _IN_ONE_INDEX)})\b|\*", re.IGNORECASE)
+
+
+def _messages_by_time(statement: str) -> bool:
+    """Whether a statement on ``messages`` alone is served better from Session to Session. A wrong answer costs time only."""
+    return (_NEEDS_THE_ROW.search(re.sub(r"'[^']*'|\(\s*\*\s*\)", "''", statement)) is not None and {table.lower() for table, _ in _TABLE_REFERENCE.findall(statement)} == {"messages"}
+            and _looks_for_a_time(statement, _WRITTEN_SINCE, _NOT_FOR_A_VIEW))
 
 
 def _words_are_ready(conn: sqlite3.Connection) -> bool:
@@ -456,6 +480,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         # Pin the presence check, membership lookups and results to one WAL snapshot.
         conn.execute('BEGIN')
         recall = Recall(conn, conversation=conversation)
+        if recall.mask is None and _messages_by_time(statement):
+            conn.execute("CREATE TEMP VIEW messages AS SELECT m.* FROM "
+                         f"({_each_session(recall.private('sessions_there_are'))}) s CROSS JOIN main.messages m ON m.session_id IS s.id")
         for name, select in RECALL_VIEWS.items():
             if name == "transcript":
                 select = transcript_view(
