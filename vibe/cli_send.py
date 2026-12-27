@@ -668,6 +668,7 @@ _UNCHANGED = {
     "superseded": "it can no longer be changed.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
+    "in_chat_app": "what stands in a chat app cannot be changed from here.",
     "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
     "empty": "the new text has no words to show.",
     "too_long": "the new text has {count} characters; the limit is {limit}.",
@@ -676,7 +677,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "unsupported_content"})
+_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "in_chat_app", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:

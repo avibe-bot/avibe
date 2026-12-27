@@ -126,6 +126,21 @@ def test_the_line_says_who_wrote_and_where_and_how_to_answer():
     assert line == f'[Topic {SID}, IM slack room=slack::channel::C1 channel="tea" message=17.2 sender="Alex"<U7> role=member]\nHello'
 
 
+@pytest.mark.asyncio
+async def test_what_stands_there_is_not_changed_and_the_reason_is_true(there, published, invoke):  # noqa: F811
+    from core.control_requests import result
+    from tests.test_room_revisions import _call
+
+    begin(there)
+    word = await ask(there, asks(SID))
+    refused = _call(there.engine, f"{SID}/{word['number']}", 'Three things', session=SID)
+    assert (refused['ok'], refused['code']) == (False, 'in_chat_app') and there.app.sent == ['Two things']
+    run, submit = invoke
+    submit.return_value = result(refused)
+    code, said = run('--edit', f"{SID}/{word['number']}", stdin='Three things')
+    assert code == 1 and said.startswith('Not changed: what stands in a chat app cannot be changed from here.') and 'new message' in said
+
+
 def test_what_the_command_says_when_the_app_is_silent(invoke, monkeypatch):  # noqa: F811
     from core.control_requests import result
 
