@@ -80,7 +80,7 @@
           "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
         ],
         "C": [
-          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]"
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Revision 3 is newer and is shown below the user's reply.]"
         ]
       }
     },
@@ -107,7 +107,7 @@
           "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
         ],
         "C": [
-          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
         ]
       }
     },
@@ -202,8 +202,8 @@
           "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer.]"
         ],
         "C": [
-          "[Reply 1 of 2 sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]",
-          "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer.]"
+          "[Reply 1 of 2 sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Revision 3 is newer and is shown below the user's reply.]",
+          "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Revision 3 is newer.]"
         ]
       }
     },
@@ -305,7 +305,7 @@
           "[Reply: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
         ],
         "C": [
-          "[Reply: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]"
+          "[Reply: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Revision 3 is newer and is shown below the user's reply.]"
         ]
       }
     },
@@ -360,7 +360,7 @@
           "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
         ],
         "C": [
-          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"(1mShip 'v1.4' now?/ (yes) xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\"). Revision 3 is newer and is shown below the user's reply.]"
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"(1mShip 'v1.4' now?/ (yes)…\"). Revision 3 is newer and is shown below the user's reply.]"
         ]
       }
     },
@@ -427,7 +427,7 @@
           "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
         ],
         "C": [
-          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to…\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
         ]
       }
     }

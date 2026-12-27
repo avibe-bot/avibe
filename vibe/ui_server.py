@@ -15672,6 +15672,7 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata.pop(revision_replies.FACTS, None)
     incoming_metadata.pop(message_reactions.TICKED, None)
     held = incoming_metadata.pop('held_revision', None)
+    held_above = incoming_metadata.pop('held_revisions', None)
     payload['metadata'] = incoming_metadata
     try:
         answer = message_answers.parse(payload)
@@ -15877,7 +15878,7 @@ async def sessions_messages_create(session_id: str):
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
             if ended and not where.topic:
                 return None
-            reply = None if retry_for else revision_replies.admission(session_id, authorization, held)
+            reply = None if retry_for else revision_replies.admission(session_id, authorization, held, held_above)
             if continue_agent is None:
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization, bot_conversation=True,
@@ -16027,7 +16028,7 @@ async def sessions_messages_create(session_id: str):
                 if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
-                witnessed = reply is not None and (reply.head is not None or reply.target is not None)
+                witnessed = reply is not None and (reply.head is not None or reply.target is not None or bool(reply.older))
                 ticked, bind = [], None
                 try:
                     with optional_step(conn):  # Nothing about an emoji keeps his words back.
@@ -16038,7 +16039,7 @@ async def sessions_messages_create(session_id: str):
                     envelope = replace(envelope, metadata={**(envelope.metadata or {}), message_reactions.TICKED: ticked})
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
-                    admission_context={revision_replies.FACTS: True} if witnessed else None,
+                    admission_context={revision_replies.FACTS: True, **({revision_replies.OLDER: reply.older} if reply.older else {})} if witnessed else None,
                 ).delivery
                 if ticked and row["id"] == delivery_id:
                     try:

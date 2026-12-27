@@ -453,7 +453,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       const arrives = (id: string, unread: number) => act(async () => {
         const row = { session_id: 'session-new', unread_count: unread, last_activity_at: new Date().toISOString() };
         for (const events of handlers) {
-          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', created_at: new Date().toISOString() });
+          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', delivered_at: null, created_at: new Date().toISOString() });
           events.onInboxSessionUpdated?.(row as InboxSession);
         }
       });
@@ -471,13 +471,19 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
 
       // An older row that a read fills in is no news.
       await act(async () => {
-        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', created_at: '2026-08-14T00:00:00Z' });
+        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', delivered_at: null, created_at: '2026-08-14T00:00:00Z' });
       });
       expect(calls()).toEqual(['read', ['while-away']]);
 
+      // One he had read says something else: unread again, and the same question.
+      await act(async () => {
+        for (const events of handlers) events.onMessageUpdated?.({ ...projectedMessage('while-there', 'other words'), author: 'agent', source: 'agent', type: 'result', delivered_at: null, revision: 2, created_at: new Date().toISOString() });
+      });
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there']]));
+
       // He is back at the mouse.
       act(() => { window.dispatchEvent(new Event('pointerdown')); });
-      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there'], 'read']));
     } finally {
       vi.useRealTimers();
     }

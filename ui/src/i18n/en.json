@@ -7293,7 +7293,7 @@
       "onWords": "{{emoji}} {{words}}",
       "more": "More emojis",
       "failed": "The emoji was not saved. Try again.",
-      "changed": "This message has just changed. Read it first."
+      "changed": "This message just changed. Read it first."
     },
     "quote": {
       "withdrawn": "Taken back",
