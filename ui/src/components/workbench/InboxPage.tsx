@@ -254,6 +254,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const {
     inboxSessions,
     unreadBySession,
+    categoryBySession,
     unreadLoaded,
     totalUnread,
     unreadSessions,
@@ -468,12 +469,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
                 <FlipList ids={flipIds} group={filter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
                   {visible.map((session) => {
                     const bot = botForSession(session.session_id);
+                    const category = session.category ?? inboxCategory(session.session_id, roster.sessionIds, categoryBySession);
                     return (
                       <InboxRow
                         key={session.session_id}
                         session={session}
                         unread={unreadOf(session)}
-                        quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(session.session_id, roster.sessionIds))}
+                        quiet={hasBots && !isCategoryLoud(preferences, category)}
                         bot={bot}
                         botLabel={bot ? botName(bot) : ''}
                         canMark={capabilities.can_chat}

@@ -1959,7 +1959,10 @@ describe('ChatPage live archive and restore transitions', () => {
     const PARTNER_TOPIC = 'topk7m2x9qf4c';
     const row = { id: PARTNER_TOPIC, visibility: 'topic', partner: 'product', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' } as const;
     mocks.api.getSessionBootstrap.mockResolvedValue(
-      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], { session: { ...row, status: 'archived', restorable }, canChat }),
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], {
+        session: { ...row, status: 'archived', restorable, ...(restorable === false ? { project_archived: true } : {}) },
+        canChat,
+      }),
     );
     mount(null, `/chat/${PARTNER_TOPIC}`);
     await screen.findByText('partner topic note');

@@ -88,7 +88,7 @@ describe('push service worker notification launches', () => {
     ]);
   });
 
-  it.each(['/inbox', '/contacts', '/contacts/main', '/balance/bal_1'])('posts to a window open on %s without WindowClient.navigate support', async (open) => {
+  it.each(['/inbox', '/contacts', '/contacts/main', '/balance/bal_1', '/topics/root', '/topics/proj-1', '/topics/new', '/archived'])('posts to a window open on %s without WindowClient.navigate support', async (open) => {
     const source = await readFile(new URL('../../public/push-sw.js', import.meta.url), 'utf8');
     const handlers = new Map<string, (event: unknown) => void>();
     const client = {
