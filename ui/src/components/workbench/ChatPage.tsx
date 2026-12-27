@@ -4244,8 +4244,10 @@ export const ChatPage: React.FC = () => {
     // Clear only ``msg`` (preserve any other query params) so a re-render /
     // visibility gap-recovery can't re-fire the jump. Read the live URL so we
     // don't need the reactive ``searchParams`` in this effect's deps.
+    // Only this message: he may have tapped another one meanwhile.
     const clearParam = () => {
       const next = new URLSearchParams(window.location.search);
+      if (next.get('msg') !== targetMsg) return;
       next.delete('msg');
       setSearchParams(next, { replace: true });
     };
