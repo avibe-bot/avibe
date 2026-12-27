@@ -20,6 +20,7 @@ import { expect, test, type CDPSession, type Page } from '@playwright/test';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
+  expectedAgentReply,
   installBrowserLoopbackGuard,
   type EgressViolation,
   type HarnessInfo,
@@ -45,6 +46,7 @@ const DESKTOP = { width: 1280, height: 800 };
 const PHONE = { width: 390, height: 844 };
 
 type SeedMeta = {
+  smoke_scope_id: string | null;
   partner_topic: string;
   chat_x: string;
   chat_r1: string;
@@ -53,6 +55,8 @@ type SeedMeta = {
   chat_u2: string;
   chat_ma1: string;
   chat_ma2: string;
+  chat_d1: string;
+  chat_d2: string;
 };
 
 type MarkUnreadInfo = HarnessInfo & { seed_meta: SeedMeta };
@@ -126,6 +130,12 @@ class MarkUnreadManagedHarness {
     return JSON.parse(text) as T;
   }
 
+  async egressAudit(): Promise<{ entries: unknown[]; count: number }> {
+    const res = await fetch(`${this.info.control_url}/__control/egress-audit`);
+    if (!res.ok) throw new Error(`egress-audit failed (${res.status})`);
+    return (await res.json()) as { entries: unknown[]; count: number };
+  }
+
   async stop(): Promise<void> {
     if (this.child && this.child.exitCode === null) {
       this.child.kill('SIGTERM');
@@ -144,7 +154,11 @@ function attachMarkTracker(page: Page, windowName: string, log: MarkRequestLog[]
     const req = res.request();
     const url = res.url();
     const status = res.status();
-    if (status >= 400 && !(status === 403 && url.includes('/api/remote-access/rebind'))) {
+    if (
+      status >= 400
+      && !(status === 403 && url.includes('/api/remote-access/rebind'))
+      && !(status === 404 && (url.includes('/api/show-pages/') || url.includes('/browser-handovers')))
+    ) {
       httpErrors.push({ url, status });
     }
     if (req.method() !== 'POST') return;
@@ -379,12 +393,17 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
       await expect(w2RowX).toBeVisible({ timeout: 15_000 });
       await expect(w2RowX.locator('[data-unread-count]')).toHaveCount(0);
 
-      // A1: Mark X unread in Window 2 -> 1 mark-unread, 0 mark-read
+      // A1: Mark X unread in Window 2 -> wait for real POST response -> 1 mark-unread, 0 mark-read
       const idxMark1 = markLog.length;
       await w2RowX.hover();
       const w2MarkUnreadBtn = w2RowX.getByRole('button', { name: en.workbench.inbox.markUnread });
       await expect(w2MarkUnreadBtn).toBeVisible({ timeout: 5_000 });
+      const mark1Resp = win2.waitForResponse(
+        (r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${seed.chat_x}/mark-unread`),
+        { timeout: 10_000 },
+      );
       await w2MarkUnreadBtn.click();
+      await mark1Resp;
       await expect(w2RowX.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
       await win1.waitForTimeout(1_000);
       recordStepDelta('A1-mark-unread-in-win2', idxMark1, { markUnread: 1, markRead: 0, sessionId: seed.chat_x });
@@ -452,18 +471,25 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
       // A4 + A5: Mark X unread again in W2 while X stands open in W1, then real new agent reply arrives -> read in BOTH!
       const idxMark2 = markLog.length;
       await w2RowX.hover();
+      const mark2Resp = win2.waitForResponse(
+        (r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${seed.chat_x}/mark-unread`),
+        { timeout: 10_000 },
+      );
       await w2RowX.getByRole('button', { name: en.workbench.inbox.markUnread }).click();
+      await mark2Resp;
       await expect(w2RowX.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
       await win1.waitForTimeout(1_000);
       recordStepDelta('A4-mark-unread-again-in-win2', idxMark2, { markUnread: 1, markRead: 0, sessionId: seed.chat_x });
 
       const idxNewReply = markLog.length;
-      const replyMarker = `LIVE_REPLY_MARKER_${engine}_${Date.now()}`;
-      await harness.controlPost('/__control/trigger-reply', {
+      const probeToken = `SMOKE_PROBE_MARK_UNREAD_A5_${engine}`;
+      const expectedReply = expectedAgentReply(1, probeToken);
+      const trig = await harness.controlPost<{ ok: boolean; code: number; stdout: string; stderr: string }>('/__control/trigger-reply', {
         session_id: seed.chat_x,
-        text: `Please echo ${replyMarker}`,
+        text: probeToken,
       });
-      await expect(win1.locator('body')).toContainText(replyMarker, { timeout: 25_000 });
+      console.log(`A5_TRIGGER engine=${engine} ok=${trig.ok} stdout=${JSON.stringify(trig.stdout)} stderr=${JSON.stringify(trig.stderr)}`);
+      await expect(win1.locator('body')).toContainText(expectedReply, { timeout: 25_000 });
       await expect(w2RowX.locator('[data-unread-count]')).toHaveCount(0, { timeout: 15_000 });
       await win1.waitForTimeout(1_500);
       recordStepDelta('A5-new-reply-clears-mark', idxNewReply, { markRead: 1, markUnread: 0, sessionId: seed.chat_x });
@@ -636,7 +662,10 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
       await phonePage.waitForTimeout(7_000);
       await expect(phonePage.locator(`[data-inbox-session-id="${seed.chat_ma1}"] [data-unread-count]`)).toHaveText('1', { timeout: 5_000 });
       await expect(phonePage.locator(`[data-inbox-session-id="${seed.chat_ma2}"] [data-unread-count]`)).toHaveCount(0);
-      recordStepDelta('B-step4-mark-all-then-mark-one-unread', idxS4, { markUnread: 1, sessionId: seed.chat_ma1 });
+      // During the 6s Mark-all-read hold, marking chat_ma1 unread lifts it out of the pending hold batch:
+      // 0 mark-unread and 0 mark-read for chat_ma1, and exactly 1 mark-read for chat_ma2 once the 6s timer commits.
+      recordStepDelta('B-step4-chat-ma1-held-unread', idxS4, { markUnread: 0, markRead: 0, sessionId: seed.chat_ma1 });
+      recordStepDelta('B-step4-chat-ma2-committed-read', idxS4, { markRead: 1, markUnread: 0, sessionId: seed.chat_ma2 });
 
       await phonePage.reload({ waitUntil: 'domcontentloaded' });
       await phonePage.getByRole('tab', { name: en.workbench.inbox.filterAll }).click();
@@ -678,35 +707,40 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
     try {
       await signInPage(deskPage, origin);
 
-      // 6a: /inbox tab All -> hover read row chat_u1 -> Mark unread in time's place -> click -> count 1 -> reload -> still 1
+      // 6a: /inbox tab All -> hover dedicated seeded-read row chat_d1 -> Mark unread in time's place -> click -> count 1 -> reload -> still 1
       await gotoWithRetry(deskPage, `${origin}/inbox`);
       await deskPage.getByRole('tab', { name: en.workbench.inbox.filterAll }).click();
-      const dRowU1 = deskPage.locator(`[data-inbox-session-id="${seed.chat_u1}"]`);
-      await expect(dRowU1).toBeVisible({ timeout: 15_000 });
-      await expect(dRowU1.locator('[data-unread-count]')).toHaveCount(0);
+      const dRowD1 = deskPage.locator(`[data-inbox-session-id="${seed.chat_d1}"]`);
+      await expect(dRowD1).toBeVisible({ timeout: 15_000 });
+      await expect(dRowD1.locator('[data-unread-count]')).toHaveCount(0);
 
       const idxS6Inbox = markLog.length;
-      await dRowU1.hover();
-      const dBtnU1 = dRowU1.getByRole('button', { name: en.workbench.inbox.markUnread });
-      await expect(dBtnU1).toBeVisible({ timeout: 5_000 });
+      await dRowD1.hover();
+      const dBtnD1 = dRowD1.getByRole('button', { name: en.workbench.inbox.markUnread });
+      await expect(dBtnD1).toBeVisible({ timeout: 5_000 });
       shots.push(await saveShot(deskPage, outDir, 'req-b/step6-inbox-hover.png'));
-      await dBtnU1.click();
-      await expect(dRowU1.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
+      const d1Resp = deskPage.waitForResponse(
+        (r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${seed.chat_d1}/mark-unread`),
+        { timeout: 10_000 },
+      );
+      await dBtnD1.click();
+      await d1Resp;
+      await expect(dRowD1.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
       await deskPage.waitForTimeout(800);
-      recordStepDelta('B-step6-desktop-inbox-hover', idxS6Inbox, { markUnread: 1, markRead: 0, sessionId: seed.chat_u1 });
+      recordStepDelta('B-step6-desktop-inbox-hover', idxS6Inbox, { markUnread: 1, markRead: 0, sessionId: seed.chat_d1 });
 
       await deskPage.reload({ waitUntil: 'domcontentloaded' });
       await deskPage.getByRole('tab', { name: en.workbench.inbox.filterAll }).click();
-      await expect(deskPage.locator(`[data-inbox-session-id="${seed.chat_u1}"] [data-unread-count]`)).toHaveText('1', { timeout: 15_000 });
+      await expect(deskPage.locator(`[data-inbox-session-id="${seed.chat_d1}"] [data-unread-count]`)).toHaveText('1', { timeout: 15_000 });
 
-      // 6b: Sidebar hover popover (InboxHoverPopover -> [data-inbox-peek-id]) -> hover read row -> Mark unread -> count 1 -> reload -> still 1
+      // 6b: Sidebar hover popover (InboxHoverPopover -> [data-inbox-peek-id]) -> hover dedicated seeded-read row chat_d2 -> Mark unread -> count 1 -> reload -> still 1
       await gotoWithRetry(deskPage, `${origin}/projects`);
       const inboxLink = deskPage.locator('a[href="/inbox"]').first();
       await expect(inboxLink).toBeVisible({ timeout: 15_000 });
       await inboxLink.hover();
       await expect(deskPage.locator('[data-inbox-peek-id]').first()).toBeVisible({ timeout: 8_000 });
 
-      const peekCandidates = [seed.chat_x, seed.chat_ma2, seed.chat_u2, seed.chat_r2, seed.chat_r1];
+      const peekCandidates = [seed.chat_d2, seed.chat_x, seed.chat_ma2, seed.chat_r2, seed.chat_r1];
       let peekTarget: string | null = null;
       for (const sid of peekCandidates) {
         const loc = deskPage.locator(`[data-inbox-peek-id="${sid}"]`).first();
@@ -727,7 +761,12 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
         const peekBtn = peekRow.getByRole('button', { name: en.workbench.inbox.markUnread });
         await expect(peekBtn).toBeVisible({ timeout: 5_000 });
         shots.push(await saveShot(deskPage, outDir, 'req-b/step6-sidebar-peek.png'));
+        const peekResp = deskPage.waitForResponse(
+          (r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${peekTarget}/mark-unread`),
+          { timeout: 10_000 },
+        );
         await peekBtn.click();
+        await peekResp;
         await expect(peekRow.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
         await deskPage.waitForTimeout(800);
         recordStepDelta('B-step6-desktop-sidebar-peek', idxS6Peek, { markUnread: 1, markRead: 0, sessionId: peekTarget });

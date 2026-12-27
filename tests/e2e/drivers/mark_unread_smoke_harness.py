@@ -73,7 +73,7 @@ def _seed_mark_unread(inst: IsolatedAvibeInstance) -> dict[str, Any]:
     seed_code = """
 import json
 from core.bots import BotService
-from storage import messages_service as svc, topic_list_setting, workbench_sessions_service as sessions
+from storage import messages_service as svc, projects_service, topic_list_setting, workbench_sessions_service as sessions
 from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 
@@ -82,18 +82,18 @@ topic_list_setting.apply(engine, {"enabled": True})
 with BotService() as bots:
     bots.ensure_main_bot()
 
-def make_chat(conn, title: str, reply_text: str, *, mark_read: bool) -> str:
+def make_chat(conn, title: str, reply_text: str, *, mark_read: bool, scope_id: str | None = None) -> str:
     row = sessions.create_session(
         conn,
-        scope_id=None,
+        scope_id=scope_id,
         agent_backend="claude",
         agent_name="claude",
         title=title,
         visibility="foreground",
     )
     sid = row["id"]
-    svc.append(conn, scope_id=None, session_id=sid, platform="avibe", author="user", message_type="user", text=f"Prompt for {title}")
-    svc.append(conn, scope_id=None, session_id=sid, platform="avibe", author="agent", message_type="result", text=reply_text)
+    svc.append(conn, scope_id=scope_id, session_id=sid, platform="avibe", author="user", message_type="user", text=f"Prompt for {title}")
+    svc.append(conn, scope_id=scope_id, session_id=sid, platform="avibe", author="agent", message_type="result", text=reply_text)
     if mark_read:
         svc.mark_session_read(conn, sid)
     return sid
@@ -102,6 +102,8 @@ with engine.begin() as conn:
     main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
     if not main_agent_id:
         raise RuntimeError("main bot agent_id not found")
+    projects = projects_service.list_projects(conn)
+    smoke_scope_id = projects[0]["id"] if projects else None
 
     # Seed partner topic with 1 user + 1 agent message, marked read so vibe topic starts clean.
     partner_topic = sessions.create_partner_topic(
@@ -116,16 +118,19 @@ with engine.begin() as conn:
     svc.append(conn, scope_id=None, session_id=partner_topic, platform="avibe", author="agent", message_type="result", text="Partner topic answer")
     svc.mark_session_read(conn, partner_topic)
 
-    # Seed ordinary chats for Requirements B (Steps 1, 2, 4, 6) and A (chat_x seeded last so it sits at top of sidebar peek)
+    # Seed ordinary chats for Requirements B (Steps 1, 2, 4, 6) and A (chat_x seeded last inside Smoke Workspace so fake_claude runs & it sits at top of peek)
     chat_r1 = make_chat(conn, "Swipe Left Read Chat", "Read reply for swipe left", mark_read=True)
     chat_r2 = make_chat(conn, "Swipe Right Read Chat", "Read reply for swipe right", mark_read=True)
     chat_u1 = make_chat(conn, "Swipe Left Unread Chat", "Unread reply for swipe left", mark_read=False)
     chat_u2 = make_chat(conn, "Swipe Right Unread Chat", "Unread reply for swipe right", mark_read=False)
     chat_ma1 = make_chat(conn, "Mark All Hold Alpha", "Unread reply for mark all alpha", mark_read=False)
     chat_ma2 = make_chat(conn, "Mark All Hold Beta", "Unread reply for mark all beta", mark_read=False)
-    chat_x = make_chat(conn, "Deputy Two-Window Chat X", "Initial read reply in Chat X", mark_read=True)
+    chat_d1 = make_chat(conn, "Desktop Hover Inbox Chat", "Read reply for desktop inbox hover", mark_read=True)
+    chat_d2 = make_chat(conn, "Desktop Hover Peek Chat", "Read reply for desktop sidebar peek", mark_read=True)
+    chat_x = make_chat(conn, "Deputy Two-Window Chat X", "Initial read reply in Chat X", mark_read=True, scope_id=smoke_scope_id)
 
 print(json.dumps({
+    "smoke_scope_id": smoke_scope_id,
     "partner_topic": partner_topic,
     "chat_x": chat_x,
     "chat_r1": chat_r1,
@@ -134,6 +139,8 @@ print(json.dumps({
     "chat_u2": chat_u2,
     "chat_ma1": chat_ma1,
     "chat_ma2": chat_ma2,
+    "chat_d1": chat_d1,
+    "chat_d2": chat_d2,
 }))
 """
     code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="mark_unread_seed")
