@@ -25,8 +25,9 @@ export interface SentRequestCardViewProps {
   loading?: boolean;
   /** True when the friends list has never loaded and failed to read (never claim "not found"). */
   unreadError?: boolean;
-  /** Letters come in from Avibes that are no friends too. Then the other side's yes decides what wakes a partner. */
-  strangersWrite?: boolean;
+  /** Letters come in from Avibes that are no friends too. Then the other side's yes decides what wakes a partner.
+   *  Null while that is not known: then nothing is said about it. */
+  strangersWrite?: boolean | null;
   now: number;
   resolveBotName: (handle: string) => string;
   onWithdraw?: (id: string) => Promise<FriendsActionResult<void>>;
@@ -215,7 +216,7 @@ export function SentRequestCardView({
         </div>
       </ContactsGroup>
 
-      {sent.state === 'waiting' ? (
+      {sent.state === 'waiting' && strangersWrite !== null ? (
         <p className="px-1 text-sm leading-relaxed text-foreground">
           {t(strangersWrite ? 'contacts.mailFriends.sent.waitingNoteWakes' : 'contacts.mailFriends.sent.waitingNote')}
         </p>

@@ -785,7 +785,8 @@ export function ContactsPage({
   });
   const quietRow = showQuietRow ? boxRow('quiet', quietState) : null;
   // Where this Avibe takes no strangers' letters, its server says so and the row is not there.
-  const strangersWrite = lettersEnabled && strangersState.loaded && strangersState.available;
+  // Null until it has: nothing is claimed about who may write before that.
+  const strangersWrite = strangersState.loaded ? lettersEnabled && strangersState.available : null;
   const strangersRow =
     strangersWrite &&
     (strangersState.count > 0 ||

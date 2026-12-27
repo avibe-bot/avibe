@@ -11038,8 +11038,8 @@
         "metaJoin": "{{first}} · {{second}}",
         "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
         "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
-        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。同意后，它的来信会叫醒伙伴。",
-        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。同意后，它的来信会叫醒伙伴。",
+        "subtitleIncomingWakes_one": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
+        "subtitleIncomingWakes_other": "{{count}} 位想加你为好友。同意后，来信会叫醒伙伴。",
         "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "staleChanged": "这条申请已经不在了。"
