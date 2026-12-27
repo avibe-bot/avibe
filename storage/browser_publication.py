@@ -240,6 +240,22 @@ def _replace_pairing(db, scope, decision):
             and lifecycle.is_retired(db, scope))
 
 
+def _legacy_matches_prior(journal: Legacy, prior) -> bool:
+    return prior is not None and (journal.number, journal.incarnation) == (prior["number"], prior["incarnation"])
+
+
+def has_legacy_retirement_anchor(prior) -> bool:
+    """A matched legacy checkpoint can prove later retirement, never a publication."""
+    if prior is None:
+        return False
+    try:
+        journal = _read()
+        return (isinstance(journal, Legacy) and _legacy_matches_prior(journal, prior)
+                and journal.restore == _restore_stamp())
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _recover_local(db, prior, decision, *, existing_key):
     restore = _restore_stamp()
     journal = _read()
@@ -252,8 +268,7 @@ def _recover_local(db, prior, decision, *, existing_key):
     if isinstance(journal, Legacy):
         # A released boolean marker/receipt has no fingerprint. Only a proven
         # retirement to a new epoch can start over with legacy state.
-        if (prior is None or (journal.number, journal.incarnation) != (prior["number"], prior["incarnation"])
-                or not _replace_pairing(db, journal.scope, decision)):
+        if not _legacy_matches_prior(journal, prior) or not _replace_pairing(db, journal.scope, decision):
             return None
         stamp = Incarnation(lifecycle.Transition(prior["decision"], "on", journal.scope),
                             prior["number"], prior["incarnation"])

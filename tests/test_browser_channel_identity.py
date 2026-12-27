@@ -54,7 +54,7 @@ from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
 from tests.browser_noise_peer import NoiseInitiator, respond_in_fixture
-from tests.browser_publication_account import Account, BINDING
+from tests.browser_publication_account import Account, BINDING, REPLACEMENT
 from tests.device_channel_fixture import accept_instance_account
 from tests.test_system_secrets import custody as system_custody  # noqa: F401 -- offline system envelopes
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
@@ -580,6 +580,73 @@ def test_unproved_or_damaged_local_evidence_never_reaches_account(paired_config,
     with pytest.raises(MobileError, match="pairing_required"):
         _publish(successor, 19112)
     assert not account.calls
+
+
+@pytest.mark.parametrize("history", [
+    "direct_repair", "refusal_before_repair", "damaged_checkpoint", "restored_database",
+    "no_retirement", "unmatched_checkpoint",
+])
+def test_legacy_checkpoint_only_allows_a_proven_replacement(paired_config, monkeypatch, history):
+    from config.atomic_io import write_atomic
+    from config.paths import get_sqlite_state_path
+    from storage import browser_publication
+    from vibe import browser_channel_setting as setting
+
+    owner, old, account = _ordered_publication(monkeypatch)
+    _publish(old)
+    checkpoint = browser_publication._path()
+    legacy = {
+        "scope": old.scope, "number": old.number, "incarnation": old.incarnation,
+        "restore": None, "phase": "ready", "account_binding": BINDING,
+    }
+    if history == "unmatched_checkpoint":
+        legacy["incarnation"] = "b" * 32 if old.incarnation == "a" * 32 else "a" * 32
+    write_atomic(checkpoint, b"invalid\n" if history == "damaged_checkpoint" else json.dumps(legacy))
+    write_atomic(browser_publication._attempt_path(old.scope), b"pending\n")
+    if history == "restored_database":
+        browser_publication.note_restore(get_sqlite_state_path())
+    saved = checkpoint.read_bytes()
+    account.calls.clear()
+
+    if history != "direct_repair":
+        refused = device_channel_release.start_browser_controller()
+        assert setting.read_settings().blocked == "publication_pairing_required"
+        assert not device_channel_release.browser_account_channel_available(generation=old)
+        if refused is not None:
+            with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+                _publish(refused)
+        assert not account.calls and checkpoint.read_bytes() == saved
+
+    if history == "no_retirement":
+        # A new owner choice alone cannot prove the old binding was retired.
+        assert setting.save_choice(False, owner, expected_decision=old.id).closed
+    else:
+        device_registry.retire_binding(old.scope[1], epoch=old.scope[2], now=1)
+    cloud = paired_config.remote_access.vibe_cloud
+    cloud.instance_secret, cloud.session_secret = "replacement-fixture-pairing", "replacement-fixture-session"
+    paired_config.save()
+    replacement_choice = setting.save_choice(True, owner).transition
+    assert replacement_choice.scope[1] != old.scope[1] and replacement_choice.scope[2] != old.scope[2]
+    device_channel_release.configure_browser_channel_at_startup()
+    replacement = Account(REPLACEMENT)
+    monkeypatch.setattr(publication_recovery, "request", replacement.request)
+    successor = device_channel_release.start_browser_controller()
+
+    if history in ("direct_repair", "refusal_before_repair"):
+        assert successor is not None
+        assert successor.number > old.number
+        assert _publish(successor).binding_id == REPLACEMENT
+        assert [method for method, _ in replacement.calls] == ["GET", "PUT", "PUT"]
+        assert "loopback_port" not in replacement.calls[1][1]
+        assert replacement.calls[2][1]["loopback_port"] == 19111
+        if history == "refusal_before_repair":
+            assert refused is None
+    else:
+        assert setting.read_settings().blocked == "publication_pairing_required"
+        if successor is not None:
+            with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+                _publish(successor)
+        assert not replacement.calls and checkpoint.read_bytes() == saved
 
 
 @pytest.mark.parametrize("kind", ["absent", "malformed", "valid_foreign"])

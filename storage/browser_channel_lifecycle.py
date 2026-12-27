@@ -154,6 +154,12 @@ def start_controller(db, decision: Transition):
         db, prior, decision, existing_key=(get_state_dir() / "browser-channel-key.json").exists(),
     )
     if reservation is None:
+        if prior is not None and browser_publication.has_legacy_retirement_anchor(prior):
+            # Refuse admission without overwriting the exact witness needed by
+            # a later, independently verified replacement pairing.
+            if prior["active"]:
+                _write_meta(db, _CONTROLLER_KEY, {**prior, "active": False})
+            return None, None
         # Admission still needs its own fresh fence. With no finalized witness
         # this lifetime can never send a publication request.
         number = (prior["number"] if prior else 0) + 1
