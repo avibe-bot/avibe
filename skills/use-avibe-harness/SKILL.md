@@ -43,7 +43,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, and not while it works or waits for something (`vibe who`).
+A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
 
 `vibe send --no-reply`: nobody owes you an answer.
 
