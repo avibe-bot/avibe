@@ -51,8 +51,10 @@ import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ProjectsPage } from './ProjectsPage';
 import { WorkbenchSidebar } from './WorkbenchSidebar';
 import { ChatPage } from './ChatPage';
+import { DeferredMentionEditor } from './deferredMentionEditor';
 import { RedirectNewTopic } from './topics/RedirectNewTopic';
 import { resetPendingTopicsForTests } from '../../lib/pendingTopicCreate';
+import { ComposerBridgeContext, type ComposeTarget } from '../../context/ComposerBridgeContext';
 import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 
 const makeProject = (id: string, displayName: string): WorkbenchProject => ({
@@ -1179,6 +1181,18 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
         disconnect() {}
       });
     }
+    if (!('isContentEditable' in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.closest('[contenteditable="true"]') !== null;
+        },
+      });
+    }
+    Range.prototype.getBoundingClientRect = () => new DOMRect();
+    Range.prototype.getClientRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
+    // Match routePages.ts: preload MentionEditor so navigating /topics/new -> /chat/__new_* does not suspend inside startTransition.
+    await DeferredMentionEditor.preload();
     tellTopicListSwitch(true);
     setLocalSnapshotPrincipal('local');
     resetPendingTopicsForTests();
@@ -1212,10 +1226,12 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
   ])(
     'keeps words and staged file and displays exact server sentence for $code ($status)',
     async ({ code, status, message, fileName, words }) => {
+      let createPosts = 0;
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const method = (init?.method ?? 'GET').toUpperCase();
         if (url.includes('/api/sessions') && method === 'POST') {
+          createPosts += 1;
           return new Response(
             JSON.stringify({ ok: false, code, message, error: { code, message } }),
             { status, headers: { 'Content-Type': 'application/json' } },
@@ -1281,6 +1297,15 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
       );
 
       const emptyInbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [], markSessionReadLocal: vi.fn(), seedSessionUnread: vi.fn() } as unknown as InboxState;
+      let latestCompose: ComposeTarget | null = null;
+      const bridge = {
+        target: null,
+        setTarget: vi.fn(),
+        compose: null,
+        setCompose: (next: ComposeTarget | null) => {
+          latestCompose = next;
+        },
+      };
       render(
         <ToastProvider>
           <ApiProvider>
@@ -1288,7 +1313,9 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
               <WorkbenchProjectsProvider>
                 <WorkbenchInboxContext.Provider value={emptyInbox}>
                   <BotsContext.Provider value={EMPTY_BOTS}>
-                    <RouterProvider router={router} />
+                    <ComposerBridgeContext.Provider value={bridge}>
+                      <RouterProvider router={router} />
+                    </ComposerBridgeContext.Provider>
                   </BotsContext.Provider>
                 </WorkbenchInboxContext.Provider>
               </WorkbenchProjectsProvider>
@@ -1299,13 +1326,14 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
 
       const box = await screen.findByRole('textbox');
       await waitFor(() => expect(box.getAttribute('aria-disabled')).not.toBe('true'));
+      await waitFor(() => expect(latestCompose).not.toBeNull());
+      await waitFor(() => expect(createPosts).toBe(1));
 
-      if (box instanceof HTMLTextAreaElement || box instanceof HTMLInputElement) {
-        fireEvent.change(box, { target: { value: words } });
-      } else {
-        box.textContent = words;
-        fireEvent.input(box);
-      }
+      act(() => {
+        expect(latestCompose!.appendLine(words)).toBe(true);
+      });
+      await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain(words));
+
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
       expect(fileInput).not.toBeNull();
       fireEvent.change(fileInput, {
@@ -1314,18 +1342,21 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
       await screen.findByText(fileName);
 
       fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(createPosts).toBe(2));
 
       // Server's exact sentence is shown in the page alert (not generic createFailedText).
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toContain(message);
       // Still on the pending route (no real session created), and both the user's words AND staged file remain.
       expect(router.state.location.pathname).toMatch(/^\/chat\/__new_/);
-      const currentBox = screen.getByRole('textbox');
-      const currentText =
-        currentBox instanceof HTMLTextAreaElement || currentBox instanceof HTMLInputElement
-          ? currentBox.value
-          : currentBox.textContent ?? '';
-      expect(currentText).toContain(words);
+      await waitFor(() => {
+        const currentBox = screen.getByRole('textbox');
+        const currentText =
+          currentBox instanceof HTMLTextAreaElement || currentBox instanceof HTMLInputElement
+            ? currentBox.value
+            : currentBox.textContent ?? '';
+        expect(currentText).toContain(words);
+      });
       expect(screen.getByText(fileName)).toBeTruthy();
     },
   );

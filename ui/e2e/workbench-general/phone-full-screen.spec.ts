@@ -26,6 +26,14 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
       }
       return route.fulfill({ json: { sessions: [], next_before_id: null } });
     });
+    // Register the broader ses_fixture stub BEFORE /bootstrap and /empty:
+    // Playwright matches routes in reverse registration order (last wins).
+    await page.route('**/api/sessions/ses_fixture**', (route) => route.fulfill({
+      json: { id: 'ses_fixture', title: 'Fixture', status: 'active', project_id: null, metadata: {} },
+    }));
+    await page.route('**/api/sessions/ses_fixture/empty**', (route) => route.fulfill({
+      json: { ok: true, deleted: true },
+    }));
     await page.route('**/api/sessions/ses_fixture/bootstrap**', (route) => route.fulfill({
       json: {
         session: { id: 'ses_fixture', title: '', status: 'active', project_id: null, visibility: 'foreground', metadata: { opened_empty_by: 'local' } },
@@ -40,9 +48,6 @@ for (const path of [...APP_ROUTES, '/apps/show/ses_fixture', '/topics/new', '/se
         queued: [],
         draft: { text: '', updated_at: null },
       },
-    }));
-    await page.route('**/api/sessions/ses_fixture**', (route) => route.fulfill({
-      json: { id: 'ses_fixture', title: 'Fixture', status: 'active', project_id: null, metadata: {} },
     }));
     // The Model Hub before its first provider.
     await page.route('**/api/models/sources', (route) => route.fulfill({ json: { sources: [] } }));

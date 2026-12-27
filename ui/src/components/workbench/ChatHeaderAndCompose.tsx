@@ -45,7 +45,7 @@ export interface ComposeProps {
   readHeldRevision?: ComposerProps['readHeldRevision'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
   busy: boolean;
-  sessionId: string;
+  sessionId?: string;
   initialDraft: string | null;
   onDraftChange: (text: string) => void;
   onSearchAgents: ComposerProps['onSearchAgents'];

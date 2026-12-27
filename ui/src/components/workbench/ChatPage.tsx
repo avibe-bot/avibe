@@ -3056,7 +3056,7 @@ export const ChatPage: React.FC = () => {
         ...(routePatch.agent_id !== undefined ? { agent_id: routePatch.agent_id } : {}),
         ...(routePatch.agent_name !== undefined ? { agent_name: routePatch.agent_name } : {}),
         ...(routePatch.agent_backend !== undefined ? { agent_backend: routePatch.agent_backend ?? undefined } : {}),
-        ...(routePatch.agent_variant !== undefined ? { agent_variant: routePatch.agent_variant } : {}),
+        ...(routePatch.agent_variant !== undefined ? { agent_variant: routePatch.agent_variant ?? undefined } : {}),
         ...(routePatch.model !== undefined ? { model: routePatch.model } : {}),
         ...(routePatch.reasoning_effort !== undefined ? { reasoning_effort: routePatch.reasoning_effort } : {}),
         ...(routePatch.speed !== undefined ? { speed: routePatch.speed } : {}),
@@ -5172,6 +5172,40 @@ export const ChatPage: React.FC = () => {
       },
     });
   }, [api, sessionId, showToast, t]);
+  const uploadStagedAttachments = useCallback(
+    async (
+      targetSessionId: string,
+      attachments: Parameters<typeof sendMessage>[1],
+    ): Promise<ComposerAttachment[] | null> => {
+      if (!attachments?.length) return [];
+      const uploadedAttachments: ComposerAttachment[] = [];
+      for (const item of attachments) {
+        if (item.status === 'ready' && item.token) {
+          uploadedAttachments.push(item);
+        } else if (item.file) {
+          try {
+            const res = await uploadWorkbenchAttachment(targetSessionId, item.file, item.localId);
+            uploadedAttachments.push({
+              ...item,
+              status: 'ready',
+              token: res.token,
+              url: res.url,
+              kind: res.kind,
+              mime: res.mime,
+              size: res.size,
+              width: res.width ?? undefined,
+              height: res.height ?? undefined,
+            });
+          } catch {
+            return null;
+          }
+        }
+      }
+      return uploadedAttachments;
+    },
+    [],
+  );
+
   const handleComposerSend = useCallback(
     async (
       text: string,
@@ -5182,29 +5216,8 @@ export const ChatPage: React.FC = () => {
       if (isPendingTopicId(sessionId)) {
         const created = await retryPendingTopicCreate(sessionId, api, t('newSession.createFailed'));
         if (!created) return false;
-        const uploadedAttachments: ComposerAttachment[] = [];
-        for (const item of attachments ?? []) {
-          if (item.status === 'ready' && item.token) {
-            uploadedAttachments.push(item);
-          } else if (item.file) {
-            try {
-              const res = await uploadWorkbenchAttachment(created.id, item.file, item.localId);
-              uploadedAttachments.push({
-                ...item,
-                status: 'ready',
-                token: res.token,
-                url: res.url,
-                kind: res.kind,
-                mime: res.mime,
-                size: res.size,
-                width: res.width ?? undefined,
-                height: res.height ?? undefined,
-              });
-            } catch {
-              return false;
-            }
-          }
-        }
+        const uploadedAttachments = await uploadStagedAttachments(created.id, attachments);
+        if (uploadedAttachments === null) return false;
         editedSessionIdRef.current = created.id;
         pendingImmediateSendRef.current = {
           sessionId: created.id,
@@ -5217,9 +5230,15 @@ export const ChatPage: React.FC = () => {
         navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
         return true;
       }
+      let sendAttachments = attachments;
+      if (sessionId && attachments?.some((item) => item.status === 'staged' && item.file)) {
+        const uploaded = await uploadStagedAttachments(sessionId, attachments);
+        if (uploaded === null) return false;
+        sendAttachments = uploaded;
+      }
       const reader = sessionDraftQuotes.reader();
       const quote = sessionId ? sessionDraftQuotes.get(sessionId) : null;
-      const sent = sendMessage(text, attachments, metadata, references, { fromComposer: true, quote });
+      const sent = sendMessage(text, sendAttachments, metadata, references, { fromComposer: true, quote });
       if (!quote || !sessionId) return sent;
       // It leaves with the message, and the draft has it no more.
       const keep = (next: MessageQuote | null) => {
@@ -5243,7 +5262,7 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [api, navigate, sendMessage, sessionId, setDraftQuote, t],
+    [api, navigate, sendMessage, sessionId, setDraftQuote, t, uploadStagedAttachments],
   );
 
   // Flush a message submitted while the new topic was still being created once its real route mounts.
@@ -5863,7 +5882,7 @@ export const ChatPage: React.FC = () => {
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
           busy={shownWorking}
-          sessionId={isPendingCreate ? '' : (sessionId ?? '')}
+          sessionId={isPendingCreate ? undefined : (sessionId ?? undefined)}
           stageMedia={isPendingCreate}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
