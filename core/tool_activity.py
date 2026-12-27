@@ -68,6 +68,12 @@ class Says(NamedTuple):
     how: str
     to: str = ""
 
+    @property
+    def in_topic(self) -> bool:
+        from storage.agent_session_rows import is_partner_topic
+
+        return is_partner_topic(self.to)
+
 
 def says(name: str, arguments: Mapping[str, Any]) -> Says | None:
     """Whether a command does nothing but say something to somebody; None for a tool that cannot speak."""

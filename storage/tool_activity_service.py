@@ -15,7 +15,7 @@ from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.bots import bot_handle_for_session_id
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic
+from storage.agent_session_rows import is_bot_session_id
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
@@ -210,7 +210,7 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
             continue
         if said.how == "more":
             unclear.add(step["response_id"])
-        elif said.to == here or topics and is_partner_topic(said.to):
+        elif said.to == here or topics and said.in_topic:
             by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
     if not by_response:
         return set()
