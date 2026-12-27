@@ -183,7 +183,6 @@ describe('createApiTransport', () => {
     expect(showToast).toHaveBeenCalledTimes(1);
   });
 
-<<<<<<< HEAD
   it('rejects quiet reads of pending requests, inbox, message versions, and chat find on 400 without a toast', async () => {
     const tRef = { current: ((key: string) => key) as TFunction };
     const transport = createApiTransport({ showToast, tRef });
@@ -219,10 +218,7 @@ describe('createApiTransport', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
-  it('rejects quiet reads of MCP servers and skills registry search on 400 without a toast', async () => {
-=======
   it('rejects quiet reads of pages, MCP servers, Show Pages, and skills registry search on 400 without a toast', async () => {
->>>>>>> 9801c69a66 (fix(ui): quiet page reads, fix SkillsPage loadFailed reference, waits.open.loadError, and sidebar alert wrapper)
     const tRef = { current: ((key: string) => key) as TFunction };
     const transport = createApiTransport({ showToast, tRef });
     const botsAgents = createBotsAgentsApi(transport);

@@ -130,7 +130,7 @@ describe('HarnessPage load errors and refusal handling', () => {
     fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
     expect((await screen.findAllByText('Nightly report')).length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getAllByText('Nightly report')[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Nightly report' }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(en.waits.open.loadError));
     expect(showToast).not.toHaveBeenCalled();
   });
