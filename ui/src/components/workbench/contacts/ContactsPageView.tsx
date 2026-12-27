@@ -145,25 +145,26 @@ export function ContactsPageView({
   const hasFriendsRows = partners.length > 0 || outsideFriends.length > 0;
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2 md:max-w-5xl md:gap-6">
       {topStrip && !detailOpen ? topStrip : null}
 
-      <div className="flex flex-col gap-5 md:flex-row md:items-start md:gap-8 lg:gap-10">
-        <div
-          className={clsx(
-            'flex min-w-0 flex-col gap-5 md:w-[360px] md:shrink-0 lg:w-[420px]',
-            detailOpen && 'max-md:hidden',
-          )}
-        >
-          <div data-contacts-title="" tabIndex={-1} className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">
-            <WorkbenchPageHeader
-              icon={<BookUser className="size-5" />}
-              title={t('contacts.title')}
-              subtitle={headerState}
-              accent="mint"
-              actions={headerActions}
-            />
-          </div>
+      {/* The title spans the page; the list and what is open beside it begin level under it (as on 智能). */}
+      <div
+        data-contacts-title=""
+        tabIndex={-1}
+        className={clsx('rounded outline-none focus-visible:ring-2 focus-visible:ring-ring', detailOpen && 'max-md:hidden')}
+      >
+        <WorkbenchPageHeader
+          icon={<BookUser className="size-5" />}
+          title={t('contacts.title')}
+          subtitle={headerState}
+          accent="mint"
+          actions={headerActions}
+        />
+      </div>
+
+      <div className="flex flex-col gap-5 md:grid md:grid-cols-2 md:items-start md:gap-10">
+        <div className={clsx('flex min-w-0 flex-col gap-5', detailOpen && 'max-md:hidden')}>
 
           {requestsRow && requestsRow.count > 0 ? (
             <ContactsGroup>
@@ -337,12 +338,7 @@ export function ContactsPageView({
         </div>
 
         {detail ? (
-          <aside
-            className={clsx(
-              'min-w-0 flex-1 md:self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
-              !detailOpen && 'max-md:hidden',
-            )}
-          >
+          <aside className={clsx('min-w-0', !detailOpen && 'max-md:hidden')}>
             {detail}
           </aside>
         ) : null}

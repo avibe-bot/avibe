@@ -37,9 +37,10 @@ export const hasFace = (message: WorkbenchMessage) => isTranscriptMessage(messag
 export const seenChats = {
   /** The whole map of a read whose request went out at `asked`. */
   read(map: Record<string, string> | undefined, asked: number, epoch = getLocalSnapshotEpoch()) {
-    if (!map || taken.has(map) || asked < newest || epoch !== getLocalSnapshotEpoch()) return;
+    if (!map || taken.has(map)) return;
+    taken.add(map); // Also one that comes too late: handed out again, it would look new.
+    if (asked < newest || epoch !== getLocalSnapshotEpoch()) return;
     newest = asked;
-    taken.add(map);
     for (const chat of new Set([...standing.keys(), ...Object.keys(map)])) {
       if ((heard.get(chat) ?? 0) >= asked) continue;
       const at = map[chat];

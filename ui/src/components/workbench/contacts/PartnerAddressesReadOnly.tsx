@@ -11,6 +11,7 @@ import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartne
 import type { BotCardAddress } from '@/lib/apiClient/types';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { cn } from '@/lib/utils';
+import { CARD_BUTTON } from './contactsPrimitives';
 
 export interface PartnerAddressesReadOnlyProps {
   addresses: readonly BotCardAddress[];
@@ -54,7 +55,7 @@ export function PartnerAddressesReadOnly({ addresses }: PartnerAddressesReadOnly
         <PageSectionTitle title={t('letters.mailbox.sectionTitle')} />
       </div>
 
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+      <div className="card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
         {addresses.map((item) => {
           const isCopied = copyFeedback.copiedKey === item.address;
           return (
@@ -106,6 +107,7 @@ export function PartnerAddressesReadOnly({ addresses }: PartnerAddressesReadOnly
             type="button"
             variant="secondary"
             size="sm"
+            className={CARD_BUTTON}
             onClick={() => void handleSharePrimary(primary.address)}
           >
             {copyFeedback.copiedKey === '__share__' ? (

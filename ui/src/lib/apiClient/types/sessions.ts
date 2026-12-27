@@ -582,6 +582,8 @@ export type InboxFeedResult = {
   unread_by_session: Record<string, number>;
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
+  /** The emojis in this person's menu (`lib/atHand`). */
+  at_hand?: string[];
   unread_total: number;
   unread_sessions: number;
   /** ``unread_total`` split by category. The page splits its own live map the

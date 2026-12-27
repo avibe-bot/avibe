@@ -301,20 +301,31 @@ export function WaitsListFrame({
   counts,
   selectedId = null,
   withDetail = false,
+  from = null,
 }: {
   group: HarnessWaitGroup;
   mode: 'waiting' | 'problem' | 'empty';
   counts: HarnessWaitCounts;
   selectedId?: string | null;
   withDetail?: boolean;
+  /** Opened from a partner's card: only that partner's waits, and the way back names the partner. */
+  from?: string | null;
 }) {
   const { t } = useTranslation();
   const bots = castBots();
   const botsByHandle = new Map(bots.map((b) => [b.handle, b]));
   const botsBySession = new Map(bots.map((b) => [b.session_id, b]));
   const mainDefaultName = t('bots.mainDefaultName', { defaultValue: 'Vibey' });
-  const rawRows =
+  const allRows =
     mode === 'waiting' ? demoWaitingRows(bots) : mode === 'problem' ? demoProblemRows(bots) : [];
+  // Opened from a partner's card, the list holds that partner's waits only: six of them, none failing.
+  const [mainBot] = bots;
+  const rawRows = from
+    ? allRows
+        .filter((row) => !row.problem)
+        .slice(0, 6)
+        .map((row) => ({ ...row, owner: { session_id: mainBot.session_id, title: from, handle: mainBot.handle, deleted: false } }))
+    : allRows;
   const rows = rawRows.map((row) =>
     formatWaitRow(row, {
       group,
@@ -343,6 +354,9 @@ export function WaitsListFrame({
       search=""
       onSearchChange={noop}
       backTo="/contacts"
+      backLabel={from}
+      ownerFilterLabel={from}
+      onClearOwnerFilter={noop}
       hasMore={false}
       onLoadMore={noop}
       selectedKey={selectedId ? waitSelectionKey('task', selectedId) : null}

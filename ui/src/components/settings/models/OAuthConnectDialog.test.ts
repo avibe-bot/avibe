@@ -487,3 +487,48 @@ describe('AUTH-SETUP-165 the sign-in link and the callback step', () => {
     expect(screen.queryByText(i18n.t('settings.models.oauth.callback.auto'))).toBeNull();
   });
 });
+
+describe('unreadable stored credential copy', () => {
+  const sentence = "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.";
+  const unreadable = () => new ApiCallError(
+    'credential_storage_unavailable',
+    'modelHub.errors.credential_storage_unreadable',
+    true, [], [], [], 503,
+  );
+
+  it('shows the same sentence when starting a subscription sign-in fails on an unreadable stored key', async () => {
+    vi.spyOn(modelsApi, 'startOAuth').mockRejectedValue(unreadable());
+    renderDialog({ vendor: 'anthropic', hubOnly: true });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+  });
+
+  it('shows the same sentence when a re-sign-in cannot start', async () => {
+    vi.spyOn(modelsApi, 'reauthSource').mockRejectedValue(unreadable());
+    renderDialog({ reauth: subscription() });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(screen.queryByText(/couldn.t start/i)).toBeNull();
+  });
+
+  it('shows the same sentence when the finished sign-in cannot read the stored credential', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(modelsApi, 'reauthSource').mockResolvedValue({
+      flow_id: 'oaf_unreadable',
+      intent: 'reauth',
+      vendor: 'anthropic',
+      channel: 'native_cli',
+      state: 'awaiting_action',
+      presentation: { expects: 'paste_code' },
+      expires_at: '2099-01-01T00:00:00Z',
+    });
+    vi.spyOn(modelsApi, 'getOAuthStatus').mockRejectedValue(unreadable());
+    vi.spyOn(modelsApi, 'submitOAuth').mockRejectedValue(unreadable());
+    renderDialog({ reauth: subscription() });
+    await act(async () => Promise.resolve());
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'auth-code' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Submit$|^提交$/i }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText(sentence)).toBeTruthy();
+  });
+});

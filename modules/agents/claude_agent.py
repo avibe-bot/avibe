@@ -154,6 +154,9 @@ class _SteeringLock(asyncio.Lock):
             retire()
 
 
+CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS = 3.0
+
+
 class ClaudeAgent(BaseAgent):
     """Existing Claude Code integration extracted into an agent backend."""
 
@@ -496,11 +499,16 @@ class ClaudeAgent(BaseAgent):
                 )).scalar_one_or_none() == native
 
         try:
-            async with asyncio.timeout(0.25):
+            async with asyncio.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
                 await self.controller.flush_session_bind(sid)  # Shields the bind itself.
                 if await asyncio.to_thread(matches):
                     client._vibe_claude_resumable = True
                     return {"native": native, "code": code}
+        except TimeoutError:
+            logger.info(
+                "Claude resume binding verification timed out after %.2fs",
+                CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS,
+            )
         except Exception:
             logger.debug("Could not verify Claude resume binding", exc_info=True)
         return None

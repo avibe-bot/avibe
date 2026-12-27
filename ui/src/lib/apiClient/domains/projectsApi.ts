@@ -19,10 +19,11 @@ export function createProjectsApi(transport: ApiTransport) {
   return {
     listProjects: (
       includeArchived?: boolean,
-      options?: { cache?: boolean },
+      options?: { cache?: boolean; quiet?: boolean },
     ): Promise<{ projects: WorkbenchProject[] }> => {
       const path = `/api/projects${includeArchived ? '?include_archived=1' : ''}`;
-      return options?.cache === false ? getJson(path) : getCachedJson(path);
+      const reqOpts = options?.quiet ? { quiet: true } : undefined;
+      return options?.cache === false ? getJson(path, reqOpts) : getCachedJson(path, undefined, reqOpts);
     },
     getWorkbenchProjectsBootstrap: (params?: {
       includeArchived?: boolean;

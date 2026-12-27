@@ -518,7 +518,37 @@ describe('ShowPagesInventoryStore', () => {
     await store.reload();
 
     expect(getShowPages).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().loaded).toBe(false);
+    expect(store.getSnapshot().error).toBe(true);
+    release();
+  });
+
+  it('keeps loaded pages on transient refresh failure and drops them on 401/403 refusal', async () => {
+    const getShowPages = vi
+      .fn()
+      .mockResolvedValueOnce({ pages: [page({ title: 'Kept App' })] })
+      .mockRejectedValueOnce(Object.assign(new Error('server error'), { status: 500 }))
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    const store = new ShowPagesInventoryStore({
+      getShowPages,
+      connectWorkbenchEvents: vi.fn(() => vi.fn()),
+    });
+
+    const release = store.activate();
+    await store.reload();
     expect(store.getSnapshot().loaded).toBe(true);
+    expect(store.getSnapshot().error).toBe(false);
+    expect(store.getSnapshot().pages).toHaveLength(1);
+
+    await store.reload();
+    expect(store.getSnapshot().loaded).toBe(true);
+    expect(store.getSnapshot().error).toBe(true);
+    expect(store.getSnapshot().pages.map((p) => p.title)).toEqual(['Kept App']);
+
+    await store.reload();
+    expect(store.getSnapshot().loaded).toBe(false);
+    expect(store.getSnapshot().error).toBe(true);
+    expect(store.getSnapshot().pages).toEqual([]);
     release();
   });
 

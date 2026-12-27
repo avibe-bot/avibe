@@ -21,6 +21,7 @@ import {
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import type {
   SessionSpeed,
   VibeAgentBrief,
@@ -44,6 +45,7 @@ import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
+import { contactCardPath } from './contacts/contactsModel';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
 import { NewAgentDialog } from './NewAgentDialog';
@@ -285,6 +287,8 @@ export const AgentsPage: React.FC = () => {
     canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
+    botForHandle,
+    displayName,
   } = useBots();
   const {
     capabilities,
@@ -296,6 +300,8 @@ export const AgentsPage: React.FC = () => {
   // "Agent needs attention" list), so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
   const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
+  // ``?from=`` is the partner from whose card 运行中 was opened: the way back leads to that card.
+  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam?.trim()) : undefined;
   const selectAgentsTab = useCallback(
     (next: AgentsTabKey) => {
       setSearchParams(
@@ -327,7 +333,9 @@ export const AgentsPage: React.FC = () => {
   const [withoutModel, setWithoutModel] = useState<ReadonlySet<string>>(() => new Set());
   const [defaultName, setDefaultName] = useState<string | null>(null);
   const [selected, setSelected] = useState<VibeAgentFull | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [definitionsFailed, setDefinitionsFailed] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showGlobalPrompts, setShowGlobalPrompts] = useState(false);
   const [resourceErrors, setResourceErrors] = useState<ResourceErrors>({
@@ -561,12 +569,17 @@ export const AgentsPage: React.FC = () => {
     };
     void (async (): Promise<void> => {
       setLoading(true);
+      setDefinitionsFailed(false);
       clearResourceError('definitions');
       try {
         const result = await api.listVibeAgents({
           includeDisabled: true,
           cache: false,
+          quiet: true,
         });
+        if (!Array.isArray(result?.agents)) {
+          throw new Error('Invalid agents list response');
+        }
         // A read issued before a stream gap may finish after the catch-up read.
         // Only the latest request may publish its snapshot, so an older response
         // cannot roll the Definitions list back to pre-gap state.
@@ -584,6 +597,8 @@ export const AgentsPage: React.FC = () => {
         });
         setAgents(visibleAgents);
         setDefaultName(result.default_agent_name);
+        setLoaded(true);
+        setDefinitionsFailed(false);
         // List omission is authoritative retirement evidence. The coordinator
         // owns all desired/accepted transitions; stale list responses cannot
         // re-select an identity after retirement because the retired set is
@@ -614,7 +629,16 @@ export const AgentsPage: React.FC = () => {
         settleBarrier(true);
       } catch (err) {
         if (definitionsVersionRef.current.isCurrent(token)) {
-          setResourceError('definitions', errorMessage(err) ?? String(err));
+          if (isAuthorizationRefusal(err)) {
+            setAgents([]);
+            setLoaded(false);
+            setDefaultName(null);
+            selectedCoordinatorRef.current.desiredName = null;
+            selectedCoordinatorRef.current.desiredOpenDetail = false;
+            commitSelected(null);
+            clearResourceError('selection');
+          }
+          setDefinitionsFailed(true);
           settleBarrier(false);
         }
       } finally {
@@ -622,7 +646,7 @@ export const AgentsPage: React.FC = () => {
       }
     })();
     return barrier;
-  }, [api, clearResourceError, setResourceError]);
+  }, [api, clearResourceError, commitSelected]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -1217,18 +1241,18 @@ export const AgentsPage: React.FC = () => {
       return;
     }
     try {
-      const result = await api.getRunningAgents();
+      const result = await api.getRunningAgents({ handleError: false });
       if (result.ok && result.counts) {
         // Badge = the true live-session count (active + idle + orphan) from the
         // running-agents snapshot. Deliberately sourced here (not from the graph
         // tab's counts) so it stays independent of the graph's project/time/
         // visibility filters — a narrowed graph must not shrink the badge.
         setRunningActiveCount(result.counts.total ?? 0);
-      } else {
+      }
+    } catch (err) {
+      if (isAuthorizationRefusal(err)) {
         setRunningActiveCount(null);
       }
-    } catch {
-      setRunningActiveCount(null);
     }
   }, [api, capabilities.can_use_agents]);
 
@@ -1259,7 +1283,9 @@ export const AgentsPage: React.FC = () => {
       onTurnEnd: () => fetchRunningActiveCount(),
       onSessionStatus: () => fetchRunningActiveCount(),
       onAuthorizationChanged: () => {
+        setRunningActiveCount(null);
         void reconcileGap();
+        void fetchRunningActiveCount();
       },
       // A Bot is Agent metadata (docs/plans/bots.md D1): its badge and locks ride
       // on the Agent rows, so a Bot change is a definitions change here.
@@ -1534,6 +1560,7 @@ export const AgentsPage: React.FC = () => {
         activeTab={activeTab}
         runningCount={runningActiveCount}
         onSelectTab={selectAgentsTab}
+        back={openedFrom ? { to: contactCardPath(openedFrom.handle), label: displayName(openedFrom) } : null}
         running={
           capabilities.can_use_agents && activeTab === 'running' ? (
             <AgentGraphTab fromHandle={fromParam} onClearFrom={fromParam ? clearFromFilter : undefined} />
@@ -1551,6 +1578,8 @@ export const AgentsPage: React.FC = () => {
           ) : null
         }
         loading={loading}
+        loaded={loaded}
+        loadFailed={definitionsFailed}
         onRefresh={() => {
           void refresh();
           void refreshOnboarding();
@@ -1561,7 +1590,7 @@ export const AgentsPage: React.FC = () => {
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        agentCount={listedAgents.length}
+        agentCount={loaded ? listedAgents.length : null}
         agents={filteredAgents}
         defaultAgentName={defaultName}
         withoutModel={withoutModel}

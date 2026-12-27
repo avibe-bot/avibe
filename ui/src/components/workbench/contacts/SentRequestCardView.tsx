@@ -9,7 +9,7 @@ import type { FriendsActionResult } from '@/components/workbench/letters/useFrie
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import { cn } from '@/lib/utils';
 
-import { ContactsGroup, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, ContactsGroup, PartnerCardBodySkeleton } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   formatShortLocalDate,
@@ -152,25 +152,25 @@ export function SentRequestCardView({
     <div className="flex w-full flex-col gap-5">
       {onBack ? <BackButton onBack={onBack} /> : null}
 
-      <div className="flex items-center gap-3.5">
+      <div className="flex items-center gap-3.5 md:gap-3">
         <span
           aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted"
+          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted md:size-10 md:text-base"
         >
           {monogramInitial(displayName)}
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
-              'truncate font-bold leading-tight text-foreground',
-              monoTitle ? 'font-mono text-lg' : 'text-xl',
+              'truncate font-bold leading-tight text-foreground md:font-semibold',
+              monoTitle ? 'font-mono text-lg md:text-sm' : 'text-xl md:text-base',
             )}
           >
             {displayName}
           </h2>
           <span
             className={cn(
-              'text-sm',
+              'text-sm md:text-xs',
               sent.state === 'held_back' ? 'text-destructive-ink' : 'text-muted',
             )}
           >
@@ -260,6 +260,7 @@ export function SentRequestCardView({
             type="button"
             variant="brand"
             size="sm"
+            className={CARD_BUTTON}
             disabled={busy}
             onClick={() => void handleSendAgain(false)}
           >
@@ -271,6 +272,7 @@ export function SentRequestCardView({
             type="button"
             variant="secondary"
             size="sm"
+            className={CARD_BUTTON}
             disabled={busy}
             onClick={() => void handleWithdraw()}
           >

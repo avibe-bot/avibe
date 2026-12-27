@@ -40,24 +40,27 @@ const mount = (feedStatus: InboxFeedStatus, onRetry = vi.fn()) => {
 afterEach(cleanup);
 
 describe('the Inbox peek before it has rows', () => {
-  it('draws skeleton rows while the first answer is owed, not "no conversations"', () => {
+  it('draws skeleton rows while the first answer is owed, not "no conversations" or a 0 count', () => {
     mount('pending');
     expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true');
     expect(screen.queryByText('workbench.inbox.empty')).toBeNull();
+    expect(screen.queryByText('workbench.inbox.headerCount')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('says a failed read failed and offers a retry, not a skeleton that never ends', () => {
+  it('says a failed read failed and offers a retry, without printing a 0 header count', () => {
     const onRetry = mount('failed');
     expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByText('workbench.inbox.headerCount')).toBeNull();
     expect(screen.getByRole('alert').textContent).toContain('workbench.inbox.loadError');
     fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it('says it is empty once the feed answered with nothing', () => {
+  it('says it is empty once the feed answered with nothing, and prints the header count', () => {
     mount('loaded');
     expect(screen.getByText('workbench.inbox.empty')).toBeTruthy();
+    expect(screen.getByText('workbench.inbox.headerCount')).toBeTruthy();
     expect(screen.queryByRole('status')).toBeNull();
   });
 });
