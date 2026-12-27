@@ -161,9 +161,44 @@ async def test_after_a_return_a_partner_does_not_recall_what_it_forgot(talk, ask
     context_return.switch(engine, PERSON, point, save_present=False)
     words = "SELECT text FROM transcript WHERE text LIKE 'Quagga%' AND {} ORDER BY at"
     kept = [{'text': f'Quagga kept {side}'} for side in ('question', 'promise')]
-    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1'):
+    for one in (f"session_id='{PERSON}'", f"topic='{here}'", '1', f"session_id='{here}'",
+                f"topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')"):
         assert ask(words.format(one)) == kept, one
-    assert len(ask(words.format(f"session_id='{here}'"))) == 4
+    # What the page shows is still there.
+    assert len(ask(f"SELECT id FROM messages WHERE session_id='{here}' AND content_text LIKE 'Quagga%'")) == 4
+
+
+@pytest.mark.asyncio
+async def test_no_statement_meets_a_word_twice(ask, spoken):
+    """A topic's own id is understood where ``transcript`` is asked for it. Its words move there; they are not added, so
+    whatever else the statement does, it never counts or shows a word twice."""
+    here, *_ = spoken
+    whole = [row['message_id'] for row in ask('SELECT message_id FROM transcript')]
+    topic = {row['message_id'] for row in ask(f"SELECT message_id FROM transcript WHERE topic='{here}'")}
+    main = {row['message_id'] for row in ask("SELECT message_id FROM transcript WHERE topic='main'")}
+    assert len(whole) == len(set(whole)) and len(topic) == 2
+    get = 'SELECT t.message_id FROM transcript t '
+    for statement, found in (
+        (get + f"WHERE t.session_id='{here}'", topic),
+        (get + f"WHERE '{here}'=t.session_id", topic),
+        (get + f"WHERE t.session_id='{here}' AND t.topic='{here}' AND (t.kind='user' OR t.kind='result')", topic),
+        (get + f"WHERE t.session_id='{here}' OR t.topic='main'", topic | main),
+        (get + f"WHERE t.session_id IN ('{PERSON}', '{here}')", set(whole)),
+        (get + f"WHERE t.session_id IN (SELECT session_id FROM transcript WHERE topic='{here}') AND t.topic='main'", main),
+        (get + f"WHERE t.at >= (SELECT min(at) FROM transcript WHERE session_id='{here}')", None),
+        (get + f"WHERE t.topic='{here}' AND t.message_id IN (SELECT id FROM messages WHERE session_id='{here}')", topic),
+        (get + f"WHERE t.topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')", topic),
+        (get + f"JOIN sessions s ON t.topic=s.session_id WHERE s.session_id='{here}'", topic),
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE t.session_id='{here}'", topic),
+        # The id is asked of another table: here nothing moves.
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE t.message_id IN (SELECT id FROM messages WHERE session_id='{here}')", topic),
+        (get + f"JOIN sessions s ON t.session_id=s.session_id WHERE s.session_id='{here}'", set()),
+        (f"SELECT message_id, session_id='{here}' AS there FROM transcript", set(whole)),
+    ):
+        ids = [row['message_id'] for row in ask(statement)]
+        assert len(ids) == len(set(ids)) and (found is None or set(ids) == found), statement
+    (row,) = ask(f"SELECT count(*) AS n, sum(session_id='{here}') AS there FROM transcript")
+    assert (row['n'], row['there']) == (len(whole), 2)
 
 
 @pytest.mark.asyncio
@@ -193,26 +228,16 @@ async def test_a_query_that_can_find_only_a_part_says_so(talk, spoken, monkeypat
         assert 'join a topic on transcript.topic' in said_beside(joined.format(listing, 'session_id', here[:12] + '*'))
         answer = json.loads(said_beside(joined.format(listing, 'topic', here[:12] + '*')))
         assert {row['text'] for row in answer['rows']} == {'Quagga question', 'Quagga promise: Friday'} and 'note' not in answer
-    # That join with the id written out, and the two ways that name none of ``transcript``'s own columns.
-    for once in (f"SELECT t.text FROM transcript t JOIN sessions s ON t.topic=s.session_id WHERE s.session_id='{here}'",
-                 f"SELECT text FROM transcript WHERE topic IN (SELECT session_id FROM sessions WHERE session_id='{here}')",
-                 f"SELECT t.text, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.session_id='{here}'"):
-        answer = json.loads(said_beside(once))
-        assert len(answer['rows']) == 2 and 'note' not in answer, once
-    # In a compound statement the id would give its words twice. It finds none there, and says so.
-    for compound in (f"SELECT text FROM transcript WHERE at >= (SELECT min(at) FROM transcript WHERE session_id='{here}')",
-                     f"SELECT text FROM transcript WHERE session_id='{here}' OR text LIKE 'Quagga%'"):
-        answer = json.loads(said_beside(compound))
-        texts = [row['text'] for row in answer['rows']]
-        assert len(texts) == len(set(texts)) and 'join a topic on transcript.topic' in answer['note'], compound
-    assert len(json.loads(said_beside(f"SELECT text FROM transcript WHERE transcript.session_id='{here}'"))['rows']) == 2
-    # An id asked of another table in the same statement is not asked of ``transcript``.
-    asked_there = f"SELECT text FROM transcript WHERE topic='{here}' AND message_id IN (SELECT id FROM messages WHERE session_id='{here}')"
-    assert len(json.loads(said_beside(asked_there))['rows']) == 2
-    for none in (f"SELECT topic, text FROM transcript WHERE '{here}'=session_id",
-                 f"SELECT text FROM transcript WHERE session_id='{here}' AND turn_id IN (SELECT turn_id FROM turns)"):
-        answer = json.loads(said_beside(none))
-        assert not answer['rows'] and 'join a topic on transcript.topic' in answer['note'], none
+    # Its id among ``turns``, which are its partner's, finds no Turn.
+    assert "Turns are the partner's too" in said_beside(f"SELECT text FROM transcript WHERE session_id='{here}' AND turn_id IN (SELECT turn_id FROM turns)")
+    # Without rows it comes even where the statement compares ``topic``; with rows, or where nothing was asked that way, not.
+    asked = f"SELECT text FROM transcript WHERE session_id='{here}' AND topic='{here}' AND turn_id IN (SELECT turn_id FROM turns)"
+    assert 'join a topic on transcript.topic' in json.loads(said_beside(asked))['note']
+    for silent in (f"SELECT text FROM transcript WHERE topic='{here}' AND text LIKE '%never said%'",
+                   f"SELECT text FROM transcript WHERE session_id='{here}' AND text LIKE '%never said%'"):
+        assert not json.loads(said_beside(silent)).get('note'), silent
+    # The word ``topic`` read, not compared, does not keep the line back.
+    assert 'join a topic on transcript.topic' in said_beside("SELECT t.topic, t.text FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE s.title='x'")
     # A title for each word, the usual join, keeps every word once.
     titled = "SELECT t.message_id, s.title FROM transcript t JOIN sessions s ON s.session_id=t.session_id WHERE t.text LIKE 'Quagga%'"
     ids = [row['message_id'] for row in json.loads(said_beside(titled))['rows']]
