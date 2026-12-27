@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.13
+version: 0.3.14
 ---
 
 # Use Avibe Harness
@@ -19,7 +19,7 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Watch | Managed waiter that fires when an external condition becomes true |
 | Run | One execution record: status, result, or error |
 
-Tasks and Watches create future triggers, and every trigger creates a Run.
+Tasks and Watches create future triggers, and every trigger creates a Run. In the app people find them under **Timers & waits** (定时和等待), Runs behind it in **Run history** (运行记录).
 
 ### Choosing the shape
 | Need | Use |

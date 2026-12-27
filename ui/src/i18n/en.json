@@ -7393,7 +7393,7 @@
     },
     "collapse": "Collapse",
     "harnessGroup": {
-      "count": "{{count}} Harness messages",
+      "count": "{{count}} background messages",
       "latest": "Latest",
       "expand": "Expand",
       "collapseCount": "Collapse these {{count}}"
