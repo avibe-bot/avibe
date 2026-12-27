@@ -88,7 +88,7 @@ export function usePartnerRoute(sessionId: string | null): PartnerRoute {
     queueMicrotask(() => void read());
     return api.connectWorkbenchEvents?.({
       onConnected: scheduleRead,
-      onBotsChanged: ({ handle }) => { if (`ses_${handle}` === sessionId) scheduleRead(); },
+      onBotsChanged: ({ handle, order_only }) => { if (!order_only && `ses_${handle}` === sessionId) scheduleRead(); },
       onSessionActivity: (data) => { if (data.session_id === sessionId && data.event === 'updated') scheduleRead(); },
     });
   }, [api, readable, read, scheduleRead, sessionId]);

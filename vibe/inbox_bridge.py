@@ -153,7 +153,14 @@ async def run_inbox_bridge() -> None:
                 if event_type == 'folders.changed':
                     silent_folders[:] = data['silent_folders']
                 if event_type == "bots.changed":
-                    await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
+                    if isinstance(data, dict) and data.get("order_only") is True:
+                        from core.bots import is_valid_handle
+
+                        handle = data.get("handle")
+                        if is_valid_handle(handle):
+                            broker.publish("bots.changed", {"handle": handle, "order_only": True})
+                    else:
+                        await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
                     continue
                 broker.publish(event_type, data)
         except asyncio.CancelledError:

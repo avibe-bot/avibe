@@ -101,3 +101,40 @@ def test_hfr_173_local_event_dedupe_is_bounded():
     assert len(inbox_bridge._local_event_ids) == inbox_bridge._LOCAL_EVENT_IDS_MAX
     assert "event-0" not in inbox_bridge._local_event_ids
     assert f"event-{inbox_bridge._LOCAL_EVENT_IDS_MAX + 2}" in inbox_bridge._local_event_ids
+
+
+def test_order_only_bots_changed_skips_session_activity_invalidation(monkeypatch):
+    """Recency-only ``bots.changed`` relays the reorder signal without emitting a route-less session update."""
+    from vibe import inbox_bridge
+
+    published = []
+    route_updates = []
+    inbox_bridge._bridge_connected = False
+    inbox_bridge._local_event_ids.clear()
+    inbox_bridge._local_event_order.clear()
+
+    async def stream_events():
+        yield "bots.changed", {"handle": "observer", "order_only": True}
+        yield "bots.changed", {"handle": "observer"}
+
+    async def stop_after_disconnect(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(inbox_bridge.internal_client, "stream_events", stream_events)
+    monkeypatch.setattr(
+        inbox_bridge.broker,
+        "publish",
+        lambda event_type, data: published.append((event_type, data)),
+    )
+    monkeypatch.setattr(
+        inbox_bridge,
+        "publish_bot_update",
+        lambda handle: route_updates.append(handle),
+    )
+    monkeypatch.setattr(inbox_bridge.asyncio, "sleep", stop_after_disconnect)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(inbox_bridge.run_inbox_bridge())
+
+    assert published == [("bots.changed", {"handle": "observer", "order_only": True})]
+    assert route_updates == ["observer"]

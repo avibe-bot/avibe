@@ -3237,7 +3237,8 @@ export const ChatPage: React.FC = () => {
       // prove it survived, so the recovery arrives here (Codex P2). A stream
       // that did prove it fires nothing — it already delivered them.
       onConnected: catchUpAfterGap,
-      onBotsChanged: ({ handle }) => {
+      onBotsChanged: ({ handle, order_only }) => {
+        if (order_only) return;
         const currentSessionId = sessionIdRef.current;
         if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;

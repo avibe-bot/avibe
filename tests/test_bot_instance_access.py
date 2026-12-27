@@ -514,6 +514,8 @@ def test_mentions_live_frames_and_push_use_one_roster(installed_state):
             assert ui_server._workbench_event_visible_to_context(viewer, "message.new", frame) == (session_id == "ses_visible")
     payload = json.dumps({"type": "bots.changed", "data": {"handle": "removed"}})
     assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", payload))["data"] == {}
+    order_payload = json.dumps({"type": "bots.changed", "data": {"handle": "visible", "order_only": True}})
+    assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", order_payload))["data"] == {"order_only": True}
 
 
 def test_reading_a_bot_does_not_grant_generic_session_or_turn_authority(installed_state):
