@@ -149,7 +149,6 @@ from core.agent_core.harness.context import (
     example_query,
     memo_budget,
     memo_item,
-    memo_problems,
     with_placeholders,
     mind_revert,
     message_tokens,
@@ -2870,8 +2869,8 @@ class Agent:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
         first v5 checkpoint) and this cut's memo list in its scratch root (section 6). Its check accepts a final reply
-        holding one checkpoint block above the floor of the route it was planned on, and asks one repair for a mind or
-        memo the validators reject (section 10); its fold commits the checkpoint row."""
+        holding one checkpoint block above the floor of the route it was planned on. Only the block and the mind
+        can ask for repair; the fold settles the memo locally and commits the checkpoint row."""
         previous = view.compaction.payload if view.compaction is not None else {}
         # Every empty section of the stored mind holds its placeholder (section 7): one stored before the placeholders,
         # or one whose turn left a section blank, so the section can be filled without a heading in oldText.
@@ -2906,7 +2905,6 @@ class Agent:
                 # With no repair left, only a reply without a checkpoint fails the turn; the files fall back (fold).
                 return found[0] if found else None
             found += review_mind(_mind_text(files), start, window).problems()
-            found += memo_problems(memo, files.get(MEMO_FILE), window)
             return "; ".join(found) or None
 
         async def fold(reply: SideReply) -> Folded:
