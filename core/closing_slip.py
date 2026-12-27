@@ -164,7 +164,8 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
 def only_letters(conn: Connection, turn_id: str) -> bool:
     """Whether nothing but letters and read receipts came in: each names the Session behind it, and nobody waits here.
 
-    A Task, a Watch or a plan is another matter: what it finds may have to be told, and there nobody has asked either.
+    A Task, a Watch or a plan is another matter: what it finds may have to be told, and there nobody has asked either. In the
+    trial of 2026-12-27 small models did such a Task and told nobody but their final message, in 3 of 10 and 6 of 8 runs.
     """
     from storage.session_delegations import IDLE_NOTICE_ACTOR_PREFIX
 
