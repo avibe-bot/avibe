@@ -1556,8 +1556,12 @@ class SessionArchivedError(Exception):
 def update_from_agent(conn: Connection, before: dict, *, if_untitled: bool, **changes: Any) -> tuple[dict, bool]:
     """Both CLI doors read ``before`` under the write lock. First words are not a deliberate name."""
     source = (before.get("metadata") or {}).get("title_source")
-    if if_untitled and source in DELIBERATE_TITLE_SOURCES:
-        return before, False
+    if source in DELIBERATE_TITLE_SOURCES and "title" in changes:
+        if if_untitled or changes["title"] == before["title"]:
+            # Repeating a user-given name must not transfer its authorship.
+            del changes["title"]
+            if not changes.keys() - {"authorization_context"}:
+                return before, False
     return update_session(conn, before["id"], title_source="agent", **changes), True
 
 

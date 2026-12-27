@@ -301,18 +301,22 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
     return None, None
 
 
+# Keep sessions flattenable on the right of a LEFT JOIN. Joining agents in the
+# view materializes every Session even for a lookup of a single Turn.
+_PARTNER = "json_extract(CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json END, '$.partner_agent_id')"
 RECALL_VIEWS = {
     "transcript": transcript_view(),
     "sessions": (
         "SELECT s.id AS session_id, s.title, "
-        "CASE WHEN s.visibility='topic' THEN partner.name ELSE s.agent_name END AS agent_name, "
-        "CASE WHEN s.visibility='topic' THEN partner.backend ELSE s.agent_backend END AS backend, s.model, "
+        f"CASE WHEN s.visibility='topic' THEN (SELECT name FROM agents WHERE id={_PARTNER}) "
+        "ELSE s.agent_name END AS agent_name, "
+        f"CASE WHEN s.visibility='topic' THEN (SELECT backend FROM agents WHERE id={_PARTNER}) "
+        "ELSE s.agent_backend END AS backend, s.model, "
         "s.status, s.workdir, s.created_at, s.last_active_at, "
         "(SELECT r.source_actor FROM main.agent_runs r WHERE r.session_id = s.id AND r.source_kind = 'agent' "
         "AND r.session_policy IN ('none', 'create', 'fork') ORDER BY r.created_at, r.id LIMIT 1) "
         "AS parent_session_id "
-        "FROM agent_sessions s LEFT JOIN agents partner ON s.visibility='topic' AND partner.id = "
-        "json_extract(CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json END, '$.partner_agent_id')"
+        "FROM agent_sessions s"
     ),
     "turns": (
         "SELECT t.session_id, t.id AS turn_id, t.started_at, t.terminal_at AS ended_at, "

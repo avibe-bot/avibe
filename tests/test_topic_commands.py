@@ -138,6 +138,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert (await vibe('topic')).splitlines()[1].startswith(f'{speaking} "Voice cards": user, ')
     assert owner('PATCH', f'/api/sessions/{speaking}', payload={'title': 'Mine'}).status_code == 200
     assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
+    await vibe('topic', 'title', speaking, 'Mine')
     assert 'Mine' in await vibe('topic', 'title', speaking, 'Other', '--if-untitled')
     assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
     assert await vibe('topic', 'title', speaking, 'Other') == f'{speaking} is now "Other". The user had named it "Mine".'
