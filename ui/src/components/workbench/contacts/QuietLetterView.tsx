@@ -482,13 +482,13 @@ export function QuietLetterView({
               )}
         </Button>
         {onHandOverAll && isJudgedJunk(letter.reason) ? (
-          // The same for everything this sender wrote: the quiet one beside it.
+          // The same for everything this sender wrote, the quiet one beside it. Others of his letters may be for a partner who is still here.
           <Button
             type="button"
             variant="ghost"
             size="sm"
             className={cn('ml-auto text-muted', CARD_BUTTON)}
-            disabled={isHandingOver || partnerRemoved || isLetterGone || blocking}
+            disabled={isHandingOver || isLetterGone || blocking}
             onClick={() => void handOverAll()}
           >
             <MailCheck aria-hidden="true" />
