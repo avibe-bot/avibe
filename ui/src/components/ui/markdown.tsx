@@ -1177,11 +1177,12 @@ export const Markdown = React.memo(function Markdown({
       binding = remapCitations(binding, pass.edits);
       passes.push(pass.edits);
     }
-    if (agentMentions || (references && references.length)) {
+    const useAgentMentions = agentMentions || (!(references && references.length) && text.includes('#<top'));
+    if (useAgentMentions || (references && references.length)) {
       const pass = linkifyMentions(
         text,
         references,
-        agentMentions ? { agentReply: true } : undefined,
+        useAgentMentions ? { agentReply: true } : undefined,
       );
       text = pass.text;
       binding = remapCitations(binding, pass.edits);

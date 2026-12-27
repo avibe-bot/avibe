@@ -16,6 +16,7 @@ from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
+from storage.db import escape_sql_like
 from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
@@ -233,6 +234,39 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         project.update(total=len(keys[pid]), unread=totals[pid])
     root = dict(pages.pop("root"), total=len(keys["root"]), unread=totals["root"])
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
+
+
+def search(
+    conn: Connection,
+    context: AuthorizationContext,
+    *,
+    q: str = "",
+    limit: str = "12",
+    exclude: str | None = None,
+) -> dict:
+    """Active chats and topics from this reader's topic list, ordered like the list."""
+    require_enabled(conn)
+    size = _limit(limit)
+    projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
+    available = {p["id"] for p in projects}
+    c = agent_sessions.c
+    filters = [_places(context, available), *_eligible(conn, context)]
+    excluded = str(exclude or "").strip()
+    if excluded:
+        filters.append(c.id != excluded)
+    query_text = str(q or "").strip()
+    if query_text:
+        like = escape_sql_like(query_text)
+        if like:
+            filters.append(c.title.ilike(f"%{like}%", escape="\\"))
+    rows = conn.execute(select(c.id, c.title, c.pinned, _sorted_at()).where(*filters)).all()
+    ranked = sorted(rows, key=lambda row: (int(row.pinned or 0), row.sorted_at or "", row.id), reverse=True)[:size]
+    return {
+        "rows": [
+            {"id": row.id, "title": row.title, "pinned": bool(row.pinned), "sorted_at": row.sorted_at}
+            for row in ranked
+        ]
+    }
 
 
 def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:

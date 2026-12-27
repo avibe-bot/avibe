@@ -560,7 +560,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
         r"^/api/archived-chats$",
-        r"^/api/topic-list(?:/page|/row/[^/]+)?$",
+        r"^/api/topic-list(?:/page|/search|/row/[^/]+)?$",
         r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",

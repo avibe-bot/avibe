@@ -12729,6 +12729,7 @@ def _project_to_scope_id(project_id: str) -> str:
 
 @app.get("/api/topic-list", include_in_schema=False)
 @app.get("/api/topic-list/page", include_in_schema=False)
+@app.get("/api/topic-list/search", include_in_schema=False)
 @app.get("/api/topic-list/row/{session_id}", include_in_schema=False)
 async def topic_list_read(starlette_request: FastAPIRequest):
     from storage import topic_list
@@ -12749,6 +12750,9 @@ async def topic_list_read(starlette_request: FastAPIRequest):
             if starlette_request.url.path.endswith("/page"):
                 return topic_list.snapshot(conn, context, place=args.get("place", ""),
                                            limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            if starlette_request.url.path.endswith("/search"):
+                return topic_list.search(conn, context, q=args.get("q", ""),
+                                         limit=args.get("limit", "12"), exclude=args.get("exclude") or None)
             return topic_list.snapshot(conn, context, opened=args.getlist("open"))
 
         try:

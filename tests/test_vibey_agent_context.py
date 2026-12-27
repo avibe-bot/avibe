@@ -620,16 +620,26 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     now = "2026-10-18T00:00:00Z"
     rows = {
-        "msg_person": ("user", "keep the public API stable"),
+        "msg_person": ("user", "keep the public API stable  "),
+        "msg_image": ("user", ""),
+        "msg_im": ("user", ""),
+        "msg_file": ("user", ""),
+        "msg_blank": ("user", ""),
         "msg_watch": ("harness", "User requested merge of the PR"),
         "msg_agent": ("agent_initiated", "the user wants it merged"),
+    }
+    attachments = {
+        "msg_image": [{"kind": "image", "name": "not memo text"}],
+        "msg_im": [{"mimetype": "image/png"}],
+        "msg_file": [{"kind": "file", "name": "not memo text"}],
     }
     with engine.begin() as conn:
         for message_id, (message_type, body) in rows.items():
             conn.execute(
                 messages.insert().values(
                     id=message_id, scope_id=_SCOPES["avibe"], session_id=SESSION, platform="avibe", author="user",
-                    content_text=body, content_json="{}", metadata_json="{}", created_at=now, updated_at=now,
+                    content_text=body, content_json=json.dumps({"attachments": attachments.get(message_id, [])}),
+                    metadata_json="{}", created_at=now, updated_at=now,
                     type=message_type,
                 )
             )
@@ -642,7 +652,10 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        assert host.user_messages([*rows, "msg_missing"]) == {"msg_person": "keep the public API stable"}
+        assert host.user_messages([*rows, "msg_missing"]) == {
+            "msg_person": "keep the public API stable  ", "msg_blank": "", "msg_file": "(a file)",
+            "msg_image": "(a picture)", "msg_im": "(a picture)",
+        }
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert host.user_messages([]) == {}
