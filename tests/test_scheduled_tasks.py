@@ -7141,18 +7141,52 @@ def test_recovery_preserves_delivery_owned_agent_run_batch(
     assert retained[0]["turn_id"] == claimed["turn"]["id"]
 
 
+@pytest.mark.parametrize('cut', ['old', 'cancel', 'archived', 'read', 'withdrawn', 'answered', 'retargeted'])
+def test_sent_run_requires_an_intact_unanswered_letter_at_restart(tmp_path, monkeypatch, cut):
+    target = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller')
+    store = TaskExecutionStore()
+    request = store.enqueue_agent_run(session_id=target, message='work', source_kind='agent',
+                                      source_actor=sender, callback_session_id=sender)
+    claimed = store.claim(request.id)
+    if cut == 'old':
+        assert store.mark_execution_started(request.id)
+    else:
+        service = _callback_service(tmp_path=tmp_path, request_store=store)
+        assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    if cut == 'cancel':
+        assert store.cancel_run(request.id)
+    elif cut == 'answered':
+        store.enqueue_agent_run(session_id=sender, source_kind='agent', source_actor=target,
+                                message='done', metadata={'answers': request.metadata['message_number']})
+    else:
+        with store.sqlite_backend.engine.begin() as conn:
+            if cut == 'archived':
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == target).values(status='archived'))
+            elif cut == 'retargeted':
+                conn.execute(agent_runs.update().where(agent_runs.c.id == request.id).values(session_id=sender))
+            elif cut in ('read', 'withdrawn'):
+                conn.exec_driver_sql('UPDATE agent_messages SET held_state=? WHERE run_id=?', (cut, request.id))
+    store.recover_processing()
+    assert store.get_run(request.id)['status'] == ('canceled' if cut == 'cancel' else 'failed')
+
+
+@pytest.mark.parametrize('source', ['agent', 'cli'])
 def test_recovered_agent_run_resubmits_through_real_session_gate(
     tmp_path: Path,
     monkeypatch,
+    source,
 ) -> None:
     from core import internal_server, session_turns
 
     session_id = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller') if source == 'agent' else None
     request_store = TaskExecutionStore()
     request = request_store.enqueue_agent_run(
         session_id=session_id,
         message="recover through the durable gate",
         agent_name="codex",
+        source_kind=source, source_actor=sender, callback_session_id=sender,
     )
     engine = create_sqlite_engine()
 
@@ -7238,6 +7272,12 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
         if turn is not None:
             await asyncio.wait_for(asyncio.shield(turn.task), timeout=3)
 
+    # Cut after the PID commit, before Session admission. The original numbered input must survive.
+    claimed = request_store.claim(request.id)
+    assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    request_store.recover_processing()
+    assert [r.id for r in request_store.list_pending()] == [request.id]
+    assert request_store.sqlite_backend.owed_failure_notice(request.id) is None
     asyncio.run(_exercise())
 
     assert dispatched == ["recover through the durable gate"]
@@ -7252,6 +7292,13 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
     assert owner is not None
     assert owner["state"] == "accepted"
     assert owner["id"] == accepted_message["id"] == stored_run["delivery_id"]
+    assert request_store.get_run(request.id)['metadata']['message_number'] == request.metadata['message_number']
+    if sender:
+        request_store.complete(claimed, ok=False, error='provider unavailable')
+        for _ in range(2):
+            asyncio.run(service._drain_callbacks())
+        notice, = [r for r in request_store.list_runs() if r['parent_run_id'] == request.id]
+        assert notice['session_id'] == sender and notice['source_actor'] == f'{request.id}:notice:failed'
 
 
 def test_agent_run_early_failure_settles_only_the_exact_run(tmp_path: Path, monkeypatch) -> None:
