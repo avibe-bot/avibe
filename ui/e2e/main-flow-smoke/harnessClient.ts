@@ -74,7 +74,7 @@ export class ManagedHarness {
     browser: async ({ playwright, browserName, launchOptions }, provide) => {
       const args = [...(launchOptions.args ?? [])];
       if (browserName === 'chromium') {
-        args.push(`--ignore-certificate-errors-spki-list=${this.info.tls_spki_sha256}`);
+        // CONTROL, NOT FOR MERGE: the certificate exception of #6811 is withheld here.
       }
       const browser = await playwright[browserName].launch({ args });
       try {
