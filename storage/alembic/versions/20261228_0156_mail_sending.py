@@ -35,7 +35,7 @@ def upgrade() -> None:
         sa.Column("approved_at", sa.String()),
         if_not_exists=True,
     )
-    op.create_index("ix_mail_letters_wire", "mail_letters", ["peer_message_id"], sqlite_where=sa.text("peer_message_id IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_mail_letters_wire", "mail_letters", ["peer_message_id"], if_not_exists=True)
     op.create_index("ix_mail_sending_until", "mail_sending", ["until"], if_not_exists=True)
 
 
