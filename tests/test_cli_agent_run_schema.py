@@ -1346,3 +1346,45 @@ def test_an_old_form_that_still_does_its_work_says_what_to_use(monkeypatch, caps
     said = capsys.readouterr()
     assert json.loads(said.out)["run"] == {"id": "r1", "number": 7} and said.err == (note and note + "\n")
     assert [each["operation"] for each in asked] == ["agent.run"]
+
+
+@pytest.mark.parametrize(("argv", "quiet"), [(["--agent", "worker"], False), (["--agent", "worker", "--no-reply"], False), (["--bot", "reviewer", "--no-reply"], True)])
+def test_whoever_is_brought_in_is_asked_for_a_letter_also_with_no_reply(monkeypatch, argv, quiet):
+    """The note says that this option does nothing for a new Session. It did: the new one was told not to write back."""
+    import asyncio
+
+    from core.control_requests import new_request, result
+    from core.handlers import cli_requests
+
+    taken = []
+
+    async def run(_controller, _request, args, _run_sync):
+        taken.append(args)
+        return result({"ok": True})
+
+    monkeypatch.setattr(cli_requests, "_agent_run", run)
+    arguments = {key: value for key, value in vars(_parse_agent_run([*argv, "--message", "x"])).items() if value is not None}
+    asyncio.run(cli_requests.handle_control_request(object(), new_request("agent.run", arguments).to_payload()))
+    assert [bool(args.no_reply) for args in taken] == [quiet]
+
+
+@pytest.mark.parametrize("call", [None, "in-its-turn"])
+@pytest.mark.parametrize(("to", "wakes"), [("sesown1234567", True), ("sesother12345", False)])
+def test_an_old_command_to_itself_wakes_the_session_and_says_nothing_to_the_user(monkeypatch, to, wakes, call):
+    """Once every Session speaks by ``vibe send``, its own id is also its chat. This command has always waked it."""
+    import asyncio
+
+    from core import speech_route
+    from core.control_requests import new_request
+    from core.handlers.cli_requests import handle_control_request
+
+    monkeypatch.setenv("AVIBE_SESSION_ID", "sesown1234567")
+    asked, taken = [], []
+    monkeypatch.setattr(speech_route, "send_room", lambda _controller, request: asked.append(request.arguments["address"]))
+    monkeypatch.setattr(cli, "_enqueue_agent_run", lambda args, **_: taken.append((args.send_address, args.message, args.old_command)) or {"ok": True})
+    arguments = {key: value for key, value in vars(_parse_agent_run(["--session-id", to, "--message", "Go on"])).items() if value is not None}
+    controller = SimpleNamespace(vibe_agent_store=None, scheduled_task_service=SimpleNamespace(request_store=None))
+    answer = asyncio.run(handle_control_request(controller, new_request("agent.run", {**arguments, **({"speech_call": call} if call else {})}).to_payload()))
+    assert answer["payload"].get("ok"), answer["payload"].get("error")
+    assert asked == ([] if wakes else [to])  # Asked where words are spoken only for somebody else.
+    assert taken == [(to, "Go on", f"vibe send {to}")]
