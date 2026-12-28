@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
 import hmac
+import re
 from typing import NamedTuple
 
 from cryptography.exceptions import InvalidSignature
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 WAIT = 86_400
 FIRST, NEW, NAME, GIVEN_UP, OVER, BACK = 1, 2, 3, 4, 5, 6
 _PAIRS, _ENDS = (FIRST, NEW, BACK), (GIVEN_UP, OVER)
+_NUMBER = re.compile("[A-Za-z0-9_-]+")
 _ZERO = bytes(32)
 START = _ZERO  # The value of a list without a line.
 
@@ -51,9 +53,7 @@ def parse(raw: bytes) -> Line | None:
     size = int.from_bytes(raw[1:5], "big")
     if not raw or not 0 < size <= 128 or len(raw) != 5 + size + 96:
         return None
-    try:
-        number = raw[5:5 + size].decode("ascii")
-    except UnicodeDecodeError:
+    if not _NUMBER.fullmatch(number := raw[5:5 + size].decode("latin-1")):
         return None
     seal, sign, mark = (raw[at:at + 32] for at in range(5 + size, len(raw), 32))
     kind, keys = raw[0], (seal != _ZERO, sign != _ZERO)
@@ -111,75 +111,85 @@ class Heads:
 
 @dataclass(frozen=True)
 class Standing:
-    """What the list says of one number. `coming`: the pair shown last, where it does not count yet, and from when it does for certain.
-    Whoever has another pair pinned than these stops at once; nobody is written to under `coming`."""
+    """What the list says of one number, for whoever has ``pinned`` or nothing. `pair`: letters may be sealed to it. `coming`: another one was
+    shown last and has its day still to wait, with the moment from which it counts. Then there is NO `pair`: not the one before either."""
 
     pair: Pair | None = None
     coming: tuple[Pair, int] | None = None
-    ended: int | None = None  # GIVEN_UP or OVER, if nothing counts since.
+    ended: int | None = None  # GIVEN_UP or OVER, if no pair was shown since.
+
+
+class _Shown:
+    """The pairs of one number, line by line. What the last one says holds, and what was overtaken never comes to count."""
+
+    def __init__(self):
+        self.last: tuple[Pair, int, int] | None = None  # The pair, on which line it was shown, and of what kind that is.
+        self.ended: int | None = None
+        self.others = False  # Whether the number had another pair before that one.
+        self._ever: set[Pair] = set()
+        self._stood: set[Pair] = set()  # On a line 01 or 02 since the last end. Only these can be brought back.
+
+    def take(self, n: int, line: Line, accepts: Callable[[Pair], bool]) -> bool:
+        """False: the line has no meaning."""
+        good = line.pair is not None and accepts(line.pair)
+        if line.kind in _ENDS:
+            self.last, self.ended, self._stood = None, line.kind, set()
+        elif line.kind in _PAIRS:
+            if not good:
+                return False
+            if line.kind == BACK and line.pair not in self._stood:
+                self._ever.add(line.pair)  # It brings nothing back. That it was shown is reason enough to wait with another one.
+                return False
+            if line.kind != BACK:
+                self._stood.add(line.pair)
+            if not self.last or self.last[0] != line.pair:  # The same one again changes nothing, and begins no new day.
+                self.last, self.ended, self.others = (line.pair, n, line.kind), None, bool(self._ever - {line.pair})
+        if good:
+            self._ever.add(line.pair)
+        return True
 
 
 def standing(lines: Iterable[tuple[int, Line]], heads: Heads, *, elsewhere: Callable[[int, Line], bool], pinned: Pair | None = None,
              accepts: Callable[[Pair], bool] = lambda pair: True) -> Standing:
     """``lines``: those of this one number, with their places, in order. ``elsewhere``: whether the name in this line ever belonged to
-    another number before it; who does not know the name says yes. ``accepts``: avault's word on a pair."""
-    pair = coming = ended = None
-    ever: set[Pair] = set()
-    since_end: dict[Pair, bool] = {}  # What stood on a line 01 or 02 since the last end, and whether a later 02 pushed it out.
+    another number before it; who does not know the name says yes. ``accepts``: avault's word on a pair.
+
+    Somebody new gets a pair only if the one that was shown LAST counts. So a false one that its owner answers within the day reaches
+    nobody, in whatever order avibe.bot writes its lines."""
+    shown, named = _Shown(), {}
     for n, line in lines:
         if heads.since(n) is None:
             break  # Nobody has signed yet that it stands there.
-        if line.pair and not accepts(line.pair):
-            if line.kind not in _ENDS:
-                continue  # It has no meaning. An end has one, whatever it says of the pair.
-        elif line.kind in _ENDS:
-            ever |= {line.pair} - {None}
-        if line.kind in _ENDS:
-            pair, coming, ended, since_end = None, None, line.kind, {}
-            continue
-        if line.kind not in _PAIRS:
-            continue
-        if line.kind == BACK:
-            if not since_end.get(line.pair):
-                ever.add(line.pair)  # It brings nothing back. That it was shown is reason enough to wait with another one.
-                continue
-            waits, since_end[line.pair] = line.pair != pinned, False
-        else:
-            waits = bool(ever - {line.pair}) or elsewhere(n, line)
-            if line.kind == NEW:
-                since_end = {was: pushed or was != line.pair for was, pushed in since_end.items()}
-            since_end[line.pair] = False
-        ever.add(line.pair)
-        if heads.stood(n, waits=waits):
-            pair, coming, ended = line.pair, None, None
-        else:
-            if line.kind == BACK:
-                # Its owner says that the pair of a later line is not his. Nobody new gets that one, nor his own before its day.
-                pair = None
-            coming = line.pair, heads.since(n) + WAIT + 1
-    return Standing(pair, coming, ended)
+        shown.take(n, line, accepts)
+        named[n] = line
+    if not shown.last:
+        return Standing(ended=shown.ended)
+    pair, n, kind = shown.last
+    waits = pair != pinned if kind == BACK else shown.others or elsewhere(n, named[n])
+    if heads.stood(n, waits=waits):
+        return Standing(pair)
+    return Standing(coming=(pair, heads.since(n) + WAIT + 1))
 
 
-def holder(lines: Iterable[tuple[int, Line]], heads: Heads, called: Callable[[Line], bool]) -> str | None:
-    """Whose number a name leads to. ``lines``: all of the list. ``called``: whether this line gives its number that name.
+def holder(lines: Iterable[tuple[int, Line]], heads: Heads, called: Callable[[Line], bool],
+           accepts: Callable[[Pair], bool] = lambda pair: True) -> str | None:
+    """Whose number a name leads to: whoever was given it LAST, once that counts. ``lines``: all of the list. ``called``: whether this line
+    gives its number that name.
 
     A name that belonged to somebody else before waits a day. Whoever takes another name, or is over, has left it at once: then it
     leads to nobody, and never back to somebody of before."""
-    found, had, pairs = None, set(), {}
+    last: tuple[str, int, bool] | None = None  # The number, on which line, and whether it was another one's before.
+    had: set[str] = set()
+    shown: dict[str, _Shown] = {}
     for n, line in lines:
         if heads.since(n) is None:
             break
-        if line.kind == OVER:
-            found = None if found == line.number else found
-        elif line.mark and called(line):
-            changed = line.kind != NAME and bool(pairs.get(line.number, set()) - {line.pair})
-            if heads.stood(n, waits=changed or line.kind == BACK or bool(had - {line.number})):
-                found = line.number
-            elif found != line.number:
-                found = None  # Two claim it, and the day in which the first one can speak is not over.
+        if not shown.setdefault(line.number, _Shown()).take(n, line, accepts):
+            continue
+        if line.mark and called(line):
+            if not last or last[0] != line.number:
+                last = line.number, n, bool(had - {line.number})
             had.add(line.number)
-        elif line.mark and found == line.number:
-            found = None
-        if line.pair:
-            pairs.setdefault(line.number, set()).add(line.pair)
-    return found
+        elif last and last[0] == line.number and (line.mark or line.kind == OVER):
+            last = None
+    return last[0] if last and heads.stood(last[1], waits=last[2]) else None

@@ -1,5 +1,8 @@
 """The rules of the public key list, against a second reading of the contract and against avibe.bot's own arithmetic."""
+import base64
 import hashlib
+import json
+from pathlib import Path
 import random
 
 import pytest
@@ -7,12 +10,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core import mail_key_list as rules
 from core.mail_key_list import BACK, FIRST, GIVEN_UP, NAME, NEW, OVER, WAIT, Head, Heads, Line, Pair
+from vibe.mail_custody import decode_field, encode_field
 
 KEY = bytes(range(32))
-FINGERPRINT = "f366611adbf83d6a8360431afd894f81196634fa2e1db8315d26a2d08b8521c3"
-MARK = "cf2046bf1fc2aa32eb9fb25dc51ae366a1cef754557ddc2dfd10b861ee5687e7"
-ONE = "33d43368e07a1fc380d67997cfb4a7c85298fa58228d74146ca3871fc5ff6422"
-TWO = "192531aa2ca0f265502166f60df89bc32c0a89982af7e06a8eeb5a0d63ef8f5e"
+#: docs/mail-key-list-vectors.json of avibe-backend, as it is: made there by its own codec, its database and its signing job.
+THEIRS = json.loads((Path(__file__).parent / "fixtures/mail_key_list.json").read_text(encoding="utf-8"))
 
 
 def _raw(line, kind=None):
@@ -26,12 +28,19 @@ def _pair(n):
 
 
 def test_the_arithmetic_is_that_of_avibe_bot():
-    """Made with its own lib/mail/list-codec.mjs, and in PostgreSQL with the expression of its migration 0110."""
-    assert rules.fingerprint(KEY).hex() == FINGERPRINT
-    assert rules.mark(KEY, "inst_One", "harbor").hex() == MARK
-    line = Line(FIRST, "inst_One", _pair(1), rules.mark(KEY, "inst_One", "harbor"))
-    value = rules.link(rules.START, _raw(line))
-    assert value.hex() == ONE and rules.link(value, _raw(Line(OVER, "inst_One", None, None))).hex() == TWO
+    key, number = decode_field(THEIRS["list_key"], 32), THEIRS["instance_id"]
+    assert encode_field(rules.fingerprint(key)) == THEIRS["fingerprint"]
+    value, chain = rules.START, [encode_field(rules.START)]
+    for encoded, label in zip(THEIRS["page"]["lines"], THEIRS["labels"], strict=True):
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        line, value = rules.parse(raw), rules.link(value, raw)
+        chain.append(encode_field(value))
+        assert line.number == number and _raw(line) == raw and line.mark == (rules.mark(key, number, label) if label else None)
+    assert chain == THEIRS["chain"]
+    for each in THEIRS["heads"]:
+        head, signature = Head(each["n"], decode_field(each["head"], 32), each["time"]), decode_field(each["sig"], 64)
+        job, other = (decode_field(THEIRS["witnesses"][n], 32) for n in (each["key"] - 1, 2 - each["key"]))
+        assert rules.signed(head, signature, job, rules.fingerprint(key)) and not rules.signed(head, signature, other, rules.fingerprint(key))
 
 
 def test_a_line_is_read_only_as_it_is_written():
@@ -42,7 +51,7 @@ def test_a_line_is_read_only_as_it_is_written():
         assert rules.parse(raw) == line
         assert all(rules.parse(wrong) is None for wrong in (raw[:-1], raw + b"\0", b"\x07" + raw[1:], b"\0" + raw[1:], raw[:1] + b"\xff" * 4 + raw[5:], b""))
     for wrong in (Line(FIRST, "i", None, mark), Line(FIRST, "i", _pair(1), None), Line(NAME, "i", _pair(1), mark), Line(NAME, "i", None, None),
-                  Line(GIVEN_UP, "i", None, None), Line(OVER, "i", None, mark), Line(NEW, "i", Pair(bytes(32), b"s" * 32), mark), Line(FIRST, "\u00e9", _pair(1), mark)):
+                  Line(GIVEN_UP, "i", None, None), Line(OVER, "i", None, mark), Line(NEW, "i", Pair(bytes(32), b"s" * 32), mark), Line(FIRST, "\u00e9", _pair(1), mark), Line(FIRST, "a/b", _pair(1), mark), Line(FIRST, "a\n", _pair(1), mark)):
         assert rules.parse(_raw(wrong)) is None
 
 
@@ -60,47 +69,40 @@ def test_a_head_is_signed_for_this_length_value_time_and_list_key():
 
 # A second reading of the text, slow and without a look at the first.
 
-def _counts(lines, heads, at, name_of, pinned, accepted):
-    """Does the line at this place count? "WHEN A LINE COUNTS", sentence by sentence. None: a pair is brought back, and its day is not over."""
-    place, line = lines[at]
-    covering = [head.time for head in heads if head.n >= place]
-    if not covering:
-        return False
-    old = min(covering) < max(head.time for head in heads) - WAIT
-    before = [other for _, other in lines[:at]]
-    if line.kind in (GIVEN_UP, OVER):
-        return True
-    if line.pair and line.pair not in accepted:
-        return False
-    mine = [other for other in before if other.number == line.number]
-    if line.kind == BACK:
-        ends = [k for k, other in enumerate(mine) if other.kind in (GIVEN_UP, OVER)]
-        after = mine[ends[-1] + 1:] if ends else mine
-        stood = [k for k, other in enumerate(after) if other.kind in (FIRST, NEW) and other.pair == line.pair]
-        back = [k for k, other in enumerate(after) if other.kind in (FIRST, NEW, BACK) and other.pair == line.pair]
-        pushed = [k for k, other in enumerate(after) if other.kind == NEW and other.pair != line.pair and other.pair in accepted]
-        if not stood or not pushed or pushed[-1] < back[-1]:
-            return False
-        return line.pair == pinned or old or None
-    another_pair = any(other.pair and other.pair != line.pair and other.pair in accepted for other in mine if other.kind != NAME)
-    another_number = any(other.mark and other.number != line.number and name_of[id(other)] == name_of[id(line)] for other in before)
-    return old if (line.kind in (FIRST, NEW) and another_pair) or another_number else True
+def _valid(lines, at, accepted):
+    """Has this line a meaning? "A 06 brings back only a pair that stood on a 01 or 02 of the number since its last END." """
+    line = lines[at][1]
+    if line.kind in (NAME, GIVEN_UP, OVER) or line.pair not in accepted:
+        return line.kind in (NAME, GIVEN_UP, OVER)
+    mine = [other for _, other in lines[:at] if other.number == line.number]
+    ends = [k for k, other in enumerate(mine) if other.kind in (GIVEN_UP, OVER)]
+    return line.kind != BACK or any(other.kind in (FIRST, NEW) and other.pair == line.pair for other in mine[ends[-1] + 1 if ends else 0:])
 
 
 def _key_of(number, lines, heads, name_of, pinned, accepted):
-    """"THE KEY OF A NUMBER is its last counting line 01, 02 or 06 after its last 04 or 05." And while a 06 waits there is none."""
-    key = None
-    for at, (_, line) in enumerate(lines):
-        counts = _counts(lines, heads, at, name_of, pinned, accepted) if line.number == number else False
-        if counts is None or counts and line.kind in (GIVEN_UP, OVER):
-            key = None
-        elif counts and line.kind != NAME:
-            key = line.pair
-    return key
+    """"THE PAIR OF A NUMBER is the one shown last since its last END, if that line counts; else it has none." """
+    covered = [at for at, (n, _) in enumerate(lines) if any(head.n >= n for head in heads)]
+    mine = [at for at in covered if lines[at][1].number == number]
+    ends = [at for at in mine if lines[at][1].kind in (GIVEN_UP, OVER)]
+    pairs = [at for at in mine if at > max(ends, default=-1) and lines[at][1].kind in (FIRST, NEW, BACK) and _valid(lines, at, accepted)]
+    if not pairs:
+        return None
+    pair = lines[pairs[-1]][1].pair
+    first = pairs[-1]  # "The same pair again changes nothing": the line that showed it is the first of the last run of them.
+    for at in reversed(pairs):
+        if lines[at][1].pair != pair:
+            break
+        first = at
+    n, line = lines[first]
+    another_pair = any(other.pair and other.pair != pair and other.pair in accepted for _, other in lines[:first] if other.number == number)
+    another_number = any(other.mark and other.number != number and name_of[id(other)] == name_of[id(line)] for _, other in lines[:first])
+    waits = pair != pinned if line.kind == BACK else another_pair or another_number
+    old = min(head.time for head in heads if head.n >= n) < max(head.time for head in heads) - WAIT
+    return pair if old or not waits else None
 
 
 @pytest.mark.parametrize("seed", range(40))
-def test_the_key_of_a_number_is_what_a_second_reading_of_the_contract_says(seed):
+def test_the_pair_of_a_number_is_what_a_second_reading_of_the_contract_says(seed):
     draw = random.Random(seed)
     numbers, names, pairs = ["inst_A", "inst_B"], ["harbor", "studio", "attic"], [_pair(n) for n in range(3)]
     seen = {"counted": 0, "coming": 0, "back": 0}
@@ -118,7 +120,6 @@ def test_the_key_of_a_number_is_what_a_second_reading_of_the_contract_says(seed)
             time += draw.choice([600, 600, WAIT, WAIT + 1])
             heads.append(Head(n, b"", time))
         pinned, have = draw.choice([None, *pairs]), Heads(draw.sample(heads, len(heads)))
-        assert rules.parse(_raw(lines[0][1])) == lines[0][1]
         for number in numbers:
             def elsewhere(n, line):
                 return any(other.mark and other.number != line.number and name_of[id(other)] == name_of[id(line)] for place, other in lines if place < n)
@@ -126,30 +127,84 @@ def test_the_key_of_a_number_is_what_a_second_reading_of_the_contract_says(seed)
             said = rules.standing([each for each in lines if each[1].number == number], have, elsewhere=elsewhere, pinned=pinned, accepts=accepted.__contains__)
             assert said.pair == _key_of(number, lines, heads, name_of, pinned, accepted), (number, lines, heads)
             seen["counted"] += said.pair is not None
-            if said.coming:  # From the moment that is named it counts, if nothing new is shown until then.
+            if said.coming:  # From the moment that is named it counts, if nothing new is shown until then. And not a second before.
                 seen["coming"] += 1
                 pair, at = said.coming
-                assert at > have.newest
-                later = [*heads, Head(max(head.n for head in heads), b"", at)]
-                assert _key_of(number, lines, later, name_of, pinned, accepted) == pair, (number, lines, heads)
+                assert said.pair is None and at > have.newest
+                for moment, there in ((at - 1, False), (at, True)):
+                    if moment > have.newest:
+                        later = [*heads, Head(max(head.n for head in heads), b"", moment)]
+                        assert (_key_of(number, lines, later, name_of, pinned, accepted) == pair) is there
             seen["back"] += any(line.kind == BACK and line.number == number and line.pair == said.pair for _, line in lines)
     assert all(count > 2 for count in seen.values()), seen
 
 
-def test_a_false_key_that_its_owner_has_answered_reaches_nobody_new():
-    """avibe.bot writes a false pair, and within the day he brings his own one back. By the text of 12-24 the false one counted from hour
-    24 until his own line had waited its day, at hour 34: for whoever became a friend in between."""
-    hour, own, false = 3600, _pair(1), _pair(2)
+# What it is all for.
+
+@pytest.mark.parametrize("seed", range(60))
+def test_no_pair_but_his_own_reaches_anybody_new_if_he_answers_within_the_day(seed):
+    """avibe.bot writes whatever it likes, whenever it likes, and leaves out what it should write. The owner reads the list within the
+    day and answers what is not his. At no moment does somebody new get a pair that he has not made; and when all is quiet for a day, they get his."""
+    draw = random.Random(seed)
+    mark, false = rules.mark(KEY, "One", "harbor"), [_pair(100 + n) for n in range(4)]
+    for _ in range(25):
+        mine, made = [_pair(0)], 1
+        lines, times, now = [Line(FIRST, "One", mine[0], mark)], [0], 10 * WAIT
+
+        def write(line):
+            lines.append(line)
+            times.append(now)
+
+        def check(at):
+            """At every head that was signed up to then, and one more."""
+            numbered = list(enumerate(lines, 1))
+            heads = [Head(n, b"", time) for n, time in enumerate(times, 1) if time <= at]
+            heads.append(Head(heads[-1].n, b"", at))
+            said = rules.standing(numbered, Heads(heads), elsewhere=lambda n, line: True)
+            assert said.pair is None or said.pair in mine, (lines, times, at)
+            assert rules.standing(numbered, Heads(heads), elsewhere=lambda n, line: True, pinned=mine[-1]).pair in (None, *mine)
+            return said.pair
+
+        for _ in range(draw.randint(1, 5)):
+            for _ in range(draw.randint(1, 3)):  # Its lines, some hours apart.
+                pair = draw.choice([*false, *mine])
+                kind = draw.choice([FIRST, NEW, NEW, BACK, GIVEN_UP, OVER, NAME])
+                if pair in mine and kind in (FIRST, NEW, BACK) and pair != mine[-1]:
+                    pair = draw.choice(false)  # An older pair of his own is his as well. It proves nothing here.
+                write(Line(kind, "One", None if kind == NAME else pair, None if kind in (GIVEN_UP, OVER) else mark))
+                now += draw.randint(1, 7) * 3600
+                check(now - 1)
+            now += draw.randint(0, 2) * 3600  # He has seen it: never more than a day after the first of them.
+            ended = max((k for k, line in enumerate(lines) if line.kind in (GIVEN_UP, OVER)), default=-1)
+            if any(line.pair == mine[-1] and line.kind in (FIRST, NEW) for line in lines[ended + 1:]) and draw.random() < 0.7:
+                write(Line(BACK, "One", mine[-1], mark))
+            else:  # A new pair of his own. The end of the one before may well be left out.
+                mine.append(_pair(made))
+                made += 1
+                write(Line(NEW, "One", mine[-1], mark))
+            for hours in sorted(draw.sample(range(1, 24), 4)):
+                check(now + hours * 3600)
+            if draw.random() < 0.5:
+                now += WAIT + 1
+                assert check(now) == mine[-1]
+            now += draw.randint(1, 10) * 3600
+
+
+@pytest.mark.parametrize("said", [
+    [(NEW, 9, 0), (BACK, 1, 10)], [(FIRST, 9, 0), (BACK, 1, 10)], [(NEW, 9, 0), (NEW, 2, 10)], [(NEW, 9, 0), (NEW, 1, 10)], [(FIRST, 9, 0), (NEW, 8, 5), (BACK, 1, 20)]])
+def test_a_false_pair_that_was_answered_in_time_never_counts(said):
+    """The orders of lines that got through before: a 01 in place of a 02, and one that is overtaken while it waits."""
     mark = rules.mark(KEY, "One", "harbor")
-    lines = [(1, Line(FIRST, "One", own, mark)), (2, Line(NEW, "One", false, mark)), (3, Line(BACK, "One", own, mark))]
+    lines = [(n, Line(kind, "One", _pair(pair), mark)) for n, (kind, pair, _) in enumerate([(FIRST, 1, -900), *said], 1)]
 
-    def pair(now, pinned=None):
-        signed = [(n, at * hour) for n, at in ((1, 0), (2, 100), (3, 110)) if at <= now]
-        heads = Heads(Head(n, b"", time) for n, time in [*signed, (signed[-1][0], now * hour + 1)])
-        return rules.standing(lines, heads, elsewhere=lambda n, line: False, pinned=pinned).pair
+    def pair(hour, pinned=None):
+        signed = [Head(n, b"", (at + 1000) * 3600) for n, (_, _, at) in enumerate([(FIRST, 1, -900), *said], 1) if at <= hour]
+        return rules.standing(lines, Heads([*signed, Head(signed[-1].n, b"", (hour + 1000) * 3600 + 1)]), elsewhere=lambda n, line: False, pinned=pinned).pair
 
-    assert [pair(now) for now in (101, 109)] == [own] * 2 and [pair(now) for now in (110, 124, 125, 133)] == [None] * 4 and pair(135) == own
-    assert all(pair(now, own) == own for now in range(100, 140))  # Who had his pair goes on as if nothing had been.
+    his, answered = _pair(said[-1][1]), said[-1][2]
+    assert {pair(hour) for hour in range(answered + 24)} == {None} and pair(answered + 24) == his
+    if said[-1][0] == BACK:
+        assert all(pair(hour, his) == his for hour in range(answered, answered + 48))  # Who has it pinned goes on at once.
 
 
 def test_a_name_leads_to_whoever_has_it_now_and_never_back():
@@ -170,3 +225,7 @@ def test_a_name_leads_to_whoever_has_it_now_and_never_back():
     fight = lines(one, (FIRST, "Two", "harbor", 2))
     assert leads(fight, (1, 5), (2, 6)) is None and leads(fight, (1, 5), (2, 6), (2, 7 + WAIT)) == "Two"
     assert leads(lines(one, (NEW, "One", "harbor", 3)), (2, 5)) == "One"
+    # A 06 that brings nothing back moves no name, neither away nor to its own number.
+    assert leads(lines(one, (BACK, "One", "studio", 9)), (2, 5)) == "One"
+    assert leads(lines(one, (BACK, "Two", "harbor", 9)), (2, 5), (2, 6 + WAIT)) == "One"
+    assert leads(lines(one, (NEW, "One", "harbor", 3), (BACK, "One", "studio", 1)), (3, 5)) is None
