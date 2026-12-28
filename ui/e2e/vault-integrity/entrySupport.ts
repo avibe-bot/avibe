@@ -187,6 +187,8 @@ export async function harness(context: BrowserContext, page: Page, origin: strin
         '/api/vault/secrets': { ok: true, secrets: [secret] },
         '/api/vault/requests': { ok: true, requests: [request] },
         '/api/devices/requests/pending': { requests: [] },
+        '/api/todos': { todos: [], struck_today: [], server_time: new Date().toISOString() },
+        '/api/keeps': { keeps: [] },
         [`/api/vault/requests/${request.id}`]: { ok: true, request },
         '/api/vault/grants': { ok: true, grants: [] },
         '/api/vault/settings': { ok: true, settings: {} },

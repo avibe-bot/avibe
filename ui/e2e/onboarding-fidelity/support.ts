@@ -127,6 +127,12 @@ export async function serveProduct(page: Page) {
   await page.route('**/api/opencode/permission-status', (route) =>
     route.fulfill({ json: { ok: true, permission_allowed: true } }),
   );
+  await page.route('**/api/todos', (route) =>
+    route.fulfill({ json: { todos: [], struck_today: [], server_time: new Date().toISOString() } }),
+  );
+  await page.route('**/api/keeps', (route) =>
+    route.fulfill({ json: { keeps: [] } }),
+  );
   await guardRetiredMemory(page, denied);
   return denied;
 }

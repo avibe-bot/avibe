@@ -16,9 +16,9 @@ import logging
 
 from sqlalchemy import select
 
-from core import mail, mail_friends as grants, mail_key_notices, mail_own
+from core import mail, mail_friends as grants, mail_key_notices, mail_names, mail_own
 from core.mail_relay import Failure, RelayError
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox, mail_sending, state_meta
 from vibe import mail_identity as identity
 
 logger = logging.getLogger(__name__)
@@ -174,6 +174,9 @@ def taken(round_, old, new) -> None:
         with round_.store.store._connection(write=True) as conn:
             mail.outbox_end(conn, c.state.in_(("waiting", "held")) & (c.backend_origin == scope["backend_origin"])
                             & (c.local_instance_id == scope["local_instance_id"]), "pairing_reset")
+            mail.outbox_end(conn, (c.state == "waiting") & c.row_id.in_(select(mail_sending.c.row_id).where(
+                mail_sending.c.pairing_epoch != round_.scope.pairing_epoch)), "pairing_reset")  # Ordinary mail has its pairing beside it.
+            conn.execute(state_meta.delete().filter_by(key=mail_names.SENDING_WORD))  # avibe.bot counts for each owner anew.
             unsent = select(work.c.slot).filter_by(**scope).where(work.c.kind.in_(("request", "yes")))
             for row in conn.execute(select(friends).filter_by(**scope).where(
                     friends.c.state.in_(("asked", "no_answer")) | friends.c.instance_id.in_(unsent))).all():
