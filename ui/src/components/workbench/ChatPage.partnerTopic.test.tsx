@@ -66,7 +66,7 @@ const mocks = vi.hoisted(() => ({
   routePicker: null as null | { onChange: (changes: Record<string, unknown>) => void },
   events: null as null | {
     onConnected: () => void;
-    onBotsChanged: (data: { handle?: string }) => void;
+    onBotsChanged: (data: { handle?: string; order_only?: boolean }) => void;
     onProjectsChanged?: () => void;
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
@@ -919,6 +919,7 @@ describe('a topic with a partner', () => {
     mocks.api.listSessionMessages.mockClear();
 
     act(() => mocks.events!.onBotsChanged({ handle: 'other' }));
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso', order_only: true }));
     expect(mocks.api.getSession).not.toHaveBeenCalled();
     expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
 

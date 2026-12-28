@@ -832,6 +832,12 @@ class _PendingNativeStart:
     turn_id: str
     runtime_turn_id: str
     task: asyncio.Task[None]
+    #: Somebody waits for it: a Stop, his next words, the end of the Turn. It is written once more at once, and not again.
+    awaited: asyncio.Event
+
+    def join(self) -> "asyncio.Future[None]":
+        self.awaited.set()
+        return asyncio.shield(self.task)
 
 
 @dataclass
@@ -984,6 +990,9 @@ class SessionTurnManager:
     # period.
     RESTART_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
     RESTART_RECOVERY_RETRY_PERIOD: float = 600.0
+    #: The start of a Turn is written again so long after a busy database refused it. Each attempt has waited for itself before.
+    #: Nobody waits for these pauses (``_PendingNativeStart.awaited``).
+    NATIVE_START_RECORD_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0, 5.0)
     # Match one SQLite busy attempt, without making the controller loop wait.
     # A failed attempt retains its evidence for the runner / recovery's retry.
     TERMINAL_WRITE_RETRY_SECONDS: float = 5.0
@@ -1148,7 +1157,7 @@ class SessionTurnManager:
         if entry is None or entry.task.done():
             return
         try:
-            await asyncio.shield(entry.task)
+            await entry.join()
         except Exception:
             pass
 
@@ -1168,7 +1177,7 @@ class SessionTurnManager:
             if entry is None:
                 return
             try:
-                await asyncio.shield(entry.task)
+                await entry.join()
             except Exception:
                 pass
 
@@ -1181,7 +1190,7 @@ class SessionTurnManager:
             if not entries:
                 return
             await asyncio.gather(
-                *(asyncio.shield(item.task) for item in entries),
+                *(item.join() for item in entries),
                 return_exceptions=True,
             )
 
@@ -11196,7 +11205,8 @@ class SessionTurnManager:
                 handle = bot_handle_for_session_id(person)
                 if handle:
                     # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
-                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle})
+                    # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.
+                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         except Exception:
             logger.exception("accepted Delivery publish failed for %s", delivery_id)
 
@@ -11345,22 +11355,37 @@ class SessionTurnManager:
             from core.runtime_work import land_step
 
             result: tuple[list[dict[str, Any]], bool, bool] | None = None
+            last = False
             try:
-                step, _cancelled = await land_step(
-                    self._run_off_loop(
-                        partial(
-                            self._commit_native_start_db,
-                            session_id=session_id,
-                            logical_turn_id=logical_turn_id,
-                            runtime_key=runtime_key,
-                            runtime_turn_id=runtime_turn_id,
-                            native_turn_id=native_turn_id,
-                            execution=execution,
-                            handoff_id=handoff_id,
+                for wait in (*self.NATIVE_START_RECORD_RETRY_DELAYS, None):
+                    step, _cancelled = await land_step(
+                        self._run_off_loop(
+                            partial(
+                                self._commit_native_start_db,
+                                session_id=session_id,
+                                logical_turn_id=logical_turn_id,
+                                runtime_key=runtime_key,
+                                runtime_turn_id=runtime_turn_id,
+                                native_turn_id=native_turn_id,
+                                execution=execution,
+                                handoff_id=handoff_id,
+                            )
                         )
                     )
-                )
-                result = step.result()
+                    try:
+                        result = step.result()
+                        break
+                    except OperationalError as exc:
+                        # A busy database must not cost the Turn its voice: until its start is on record, no other program
+                        # than Vibey may speak in it (``turn_speech.of_a_shell``).
+                        if wait is None or last or not _is_sqlite_busy(exc):
+                            raise
+                        logger.warning("the start of Turn=%s is recorded again in %ss", logical_turn_id, wait, exc_info=True)
+                    try:
+                        await asyncio.wait_for(awaited.wait(), wait)
+                        last = True
+                    except asyncio.TimeoutError:
+                        pass
             except Exception:
                 logger.exception(
                     "durable native start binding deferred to reconciliation for Turn=%s",
@@ -11398,12 +11423,14 @@ class SessionTurnManager:
                     delivery_ids=tuple(str(row["id"]) for row in materialized),
                 )
 
+        awaited = asyncio.Event()
         task = loop.create_task(_commit_off_loop(), name=f"durable-native-start:{logical_turn_id}")
         entry = _PendingNativeStart(
             session_id=session_id,
             turn_id=logical_turn_id,
             runtime_turn_id=runtime_turn_id,
             task=task,
+            awaited=awaited,
         )
         pending_map[logical_turn_id] = entry
 

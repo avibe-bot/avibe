@@ -10,6 +10,7 @@ from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
 from core.backend_failure import backend_failure_notification_output, emit_backend_failure, harness_failure_origin_run_id
+from core.closing_slip import said_at_last
 from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
@@ -2535,6 +2536,7 @@ class ClaudeAgent(BaseAgent):
                     buffer_assistant = (
                         message_type == "assistant"
                         and self._should_buffer_assistant_message(composite_key)
+                        and not self._goes_on_by_itself(context, composite_key)
                     )
                     # A proven human turn takes the path its human Result would
                     # replay it on, only earlier: attributed to the pending
@@ -4300,6 +4302,7 @@ class ClaudeAgent(BaseAgent):
         *,
         owner: AgentRequest | None,
         is_error: bool = False,
+        last_words: dict[str, Any] | None = None,
     ) -> bool:
         """Release this output's captured owner, never the current runtime owner.
 
@@ -4307,6 +4310,8 @@ class ClaudeAgent(BaseAgent):
         owner's terminal boundary: it ends the agent-initiated Turn through the
         canonical silent result before the gate opens for the next Turn. The
         Run, if any, stays with the detached output that already settled it.
+        ``last_words``: what that output was, for a Session whose words are not
+        shown (``core.closing_slip.ask_again``).
         """
 
         synthetic = owner
@@ -4345,7 +4350,7 @@ class ClaudeAgent(BaseAgent):
                 owner_context,
                 TurnEnd(
                     outcome=TurnOutcome.FAILED if is_error else TurnOutcome.DONE,
-                    output=MessageOutput(completes_turn=True, completes_run=False),
+                    output=MessageOutput(completes_turn=True, completes_run=False, metadata=last_words or {}),
                 ),
             )
         except BaseException as exc:
@@ -4797,6 +4802,7 @@ class ClaudeAgent(BaseAgent):
                 delivery_key_external=delivery_key,
                 phase_id=phase_id,
                 detached=detached,
+                began_in=turn_id if detached and getattr(pending_request, "_claude_synthetic_owner", False) else None,
             )
         except Exception as error:
             # Terminal Result provenance is authoritative even when the
@@ -4961,6 +4967,18 @@ class ClaudeAgent(BaseAgent):
         ):
             self._activity_provenance_barriers.add(composite_key)
             self._activity_provenance_barrier_owners[composite_key] = owner
+
+    def _goes_on_by_itself(self, context: MessageContext, composite_key: str) -> bool:
+        """Whether these are frames nobody asked for, in a Session that speaks with ``vibe send``.
+
+        Its texts are steps then, whosever they are, so none has to wait for its Result. Its Turn has to be open before
+        its first command: a word is said in a Turn, or not at all.
+        """
+        return (
+            (context.platform_specific or {}).get("speaks_by_send") is True
+            and not self._buffered_assistant_messages.get(composite_key)
+            and all(getattr(request, "_claude_synthetic_owner", False) for request in self._pending_requests.get(composite_key) or [])
+        )
 
     def _should_buffer_assistant_message(self, composite_key: str) -> bool:
         """Hold an origin-less Assistant frame while Activity ownership is open."""
@@ -5959,6 +5977,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
+                last_words=said_at_last(record.text, record.activities),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)

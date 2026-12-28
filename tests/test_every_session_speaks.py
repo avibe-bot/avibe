@@ -4,6 +4,7 @@ Owner, 2026-12-24: every Session has one main topic and one way of speaking. Unt
 key holds these Sessions back; with it off nothing about them is different.
 """
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -195,6 +196,9 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
         with engine.connect() as conn:
             assert wake['session_id'] == sid and turn_speech.marked(conn, tid)
         header = (await asyncio.to_thread(_read, engine, [wake], tid))[0]
+        with monkeypatch.context() as patched:  # Where people are named, its line says that it is a comment and no word typed in the chat.
+            patched.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=False, include_user_info=True))
+            assert ', from <show_evt_' in (await asyncio.to_thread(_read, engine, [wake], tid))[0]
         assert header.startswith('[Input: in Project "Work" (') and sid not in header, header
         [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
         monkeypatch.setenv('AVIBE_SESSION_ID', sid)

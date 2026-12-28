@@ -14,6 +14,7 @@ import time
 import uuid
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -590,6 +591,10 @@ class SessionActivityRegistry:
                 )
             )
             self._terminal_snapshots[connection_key][recovered.id] = recovered
+            if phase != TERMINAL_SNAPSHOT_PHASE:
+                # Its program is gone. Until its Run is settled the record stays, and says so to whoever asks what still runs.
+                with suppress(Exception):  # Logged there; the next start writes it again.
+                    self._persist_activity(recovered, phase=TERMINAL_SNAPSHOT_PHASE)
             # Process-local generation numbers can repeat after a restart.
             # Recovered terminals have no live classifier, not the identity of
             # a freshly attached client whose counter happens to match.
@@ -1190,6 +1195,7 @@ class SessionActivityRegistry:
         delivery_key_external: str | None = None,
         phase_id: str | None = None,
         detached: bool,
+        began_in: str | None = None,
     ) -> list[SessionActivity]:
         """Classify only the provisional Activity phase named by its producer.
 
@@ -1238,6 +1244,8 @@ class SessionActivityRegistry:
                 metadata["provenance_detached"] = True
                 metadata.pop("delivery_key_external", None)
                 metadata.pop("run_ids", None)
+                if began_in:  # The Turn its program had begun by itself: whose answer it is can be followed back from there.
+                    metadata["began_in"] = began_in
                 return replace(
                     activity,
                     foreground=False,

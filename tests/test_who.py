@@ -371,7 +371,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert "missing_caller_session" in refused and "Agent shell of the Session whose line it is" in refused
     assert "explicit Session ID" not in refused
     events = []
-    monkeypatch.setattr("core.inbox_events.publish_bots_changed", events.append)
+    monkeypatch.setattr("core.inbox_events.publish_bots_changed", lambda handle, **kw: events.append((handle, kw)))
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     assert "Write the line" in invoke("set", "")[1]
     newline_code, newline_err = invoke("set", "one\ntwo")
@@ -425,7 +425,7 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
     for line in ("Reading", " Reading ", "--clear", "--clear"):
         assert invoke("set", line)[0] == 0
-    assert events == ["product", "product"]
+    assert events == [("product", {"order_only": True}), ("product", {"order_only": True})]
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     # Removing the Bot role retains its active Session for reconnection, but
     # it must not reappear as an ordinary Session (including direct lookups).
@@ -1389,7 +1389,7 @@ def test_who_set_when_card_and_detail_render(tmp_path, monkeypatch, capsys):
 
         monkeypatch.setattr(who_service, "set_when", fake_set_when, raising=False)
         monkeypatch.setattr(who_service, "set_line", lambda *a: set_line_calls.append(a))
-        monkeypatch.setattr("core.inbox_events.publish_bots_changed", bot_events.append)
+        monkeypatch.setattr("core.inbox_events.publish_bots_changed", lambda handle, **kw: bot_events.append((handle, kw)))
         monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
 
         # Stdin `-` reads the line and calls set_when without touching set_line or bots_changed.

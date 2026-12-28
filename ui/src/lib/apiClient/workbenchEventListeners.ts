@@ -60,11 +60,17 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   });
 
   source.addEventListener('bots.changed', (e: MessageEvent) => {
-    const envelope = parseEnvelope<{ handle?: string }>(e.data);
+    const envelope = parseEnvelope<{ handle?: string; order_only?: boolean }>(e.data);
     if (!envelope) return;
+    const orderOnly = envelope.data?.order_only === true;
     // A Bot is Agent metadata (D1), so the Agents reads carry it too.
-    transport.clearReadCacheMatching((path) => path.startsWith('/api/bots') || path.startsWith('/api/agents') || path.startsWith('/api/sessions'));
-    applyLocalStoreBotsChanged(envelope.data?.handle);
+    // Recency-only reorders (`order_only: true`, from user messages) do not change
+    // routes, so keep cached session routes warm instead of flashing a skeleton.
+    transport.clearReadCacheMatching((path) =>
+      path.startsWith('/api/bots')
+      || (!orderOnly && (path.startsWith('/api/agents') || path.startsWith('/api/sessions'))),
+    );
+    if (!orderOnly) applyLocalStoreBotsChanged(envelope.data?.handle);
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onBotsChanged?.(envelope.data ?? {});

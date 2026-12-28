@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 from typing import Any, Iterable, Mapping
@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
 
+from core.reply_enhancer import strip_silent_blocks
 from storage.models import MESSAGE_TURN_ID_SQL
 
 KEYS = ("doing", "did", "next")
@@ -189,12 +190,12 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
-    kept as a Harness input that names its room."""
+    kept as a Harness input that names its room. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
         "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
-        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
 
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
@@ -231,6 +232,72 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+#: In the evidence of an end: another program than Vibey has left words in its final message.
+LAST_WORDS = "last_words"
+
+
+def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
+    """For the empty end of a Turn that a program began by itself: in which Turn it had started what this one is about, and,
+    where it wrote something about that, whose Runs it was."""
+    about = list(activities or ())
+    runs = sorted({run for activity in about for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})
+    began = next((turn for activity in reversed(about) if (turn := activity.turn_id or activity.metadata.get("began_in"))), None)
+    return {**({"origin_turn": began} if began else {}), **({LAST_WORDS: runs} if strip_silent_blocks(text or "").strip() else {})}
+
+
+def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """The Turn in which a person asked for what this one is about, and what he said last there: this one, or that in which the
+    work was started, over as many as went on from it. A Watch, a letter or an emoji asks for no word."""
+    from storage import message_deliveries as store
+    from storage.session_delegations import turn_took_person_input
+
+    ending, seen = turn["id"], set()
+    while turn and turn["session_id"] and turn["id"] not in seen and len(seen) < 500:
+        seen.add(turn["id"])
+        heard = _heard_last(conn, turn["id"])
+        if heard or turn_took_person_input(conn, turn["id"]):
+            return turn, heard
+        line = str((store.get_delivery(conn, turn["initial_delivery_id"]) or {}).get("dedupe_key") or "")
+        if line.startswith(f"{NET}:"):
+            if turn["id"] == ending:  # Once: what this line alone began is not asked again.
+                break
+            origin = line.partition(":")[2]
+        else:
+            facts = json.loads(turn["terminal_evidence_json"] or "{}").get("output_provenance") or {}
+            origin = facts.get("origin_turn") or facts.get("turn_id")
+        session, turn = turn["session_id"], store.get_turn(conn, origin) if origin else None
+        if turn and turn["session_id"] != session:
+            break
+    return None, None
+
+
+def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
+    """The same for a program whose Turn ends with its last message: the line is the next input of its Session, read and not
+    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it."""
+    from storage import message_deliveries as store
+
+    session_id = turn["session_id"]
+    asked, heard = _asked(conn, turn)
+    if asked is None or not reached_nobody(conn, turn["id"], person=True):
+        return
+    his = conn.execute(sql(
+        "SELECT m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
+        "JOIN agent_sessions s ON s.id = d.session_id AND s.status = 'active' WHERE d.id = :id"),
+        {"id": heard["id"] if heard else asked["initial_delivery_id"]}).mappings().first()
+    if not his:
+        return
+    known = json.loads(his["metadata_json"] or "{}")
+    # Before everything that waits: behind another Turn it would seem to speak of that one's last message.
+    first = min(filter(None, (turn["started_at"], conn.execute(sql(
+        "SELECT min(submitted_at) FROM message_deliveries WHERE session_id = :sid AND state = 'queued'"), {"sid": session_id}).scalar())))
+    store.insert_delivery(
+        conn, delivery_id=store.new_delivery_id(), session_id=session_id, priority="p1", state="queued", dedupe_key=f"{NET}:{turn['id']}",
+        now=(datetime.fromisoformat(first.replace("Z", "+00:00")) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        dispatch_text=_line(conn, session_id, heard), snapshot=store.message_snapshot(
+            scope_id=his["scope_id"], session_id=session_id, platform=his["platform"], author="harness", author_name=NET, source="harness",
+            message_type="agent_initiated", metadata={key: known[key] for key in ("resource_user_context", "delegated_memory_owner") if key in known}))
 
 
 #: What a slip said, in the metadata of the answer it stood in: ``did``, and that the slip was taken.

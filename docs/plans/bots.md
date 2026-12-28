@@ -553,9 +553,10 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   time-sortable message id, as the transcript's order does. `vibe bot list`
   prints the same order.
 - When a `user` message is accepted into a Bot's Session, the controller
-  publishes `bots.changed` for that Bot, so every open client reads the order
-  again. An IM binding (D6) inherits this, since its messages are accepted the
-  same way.
+  publishes `bots.changed` with `order_only: true` for that Bot, so every open
+  client reads the order again while keeping cached routes warm (`vibe who set`
+  uses the same flag when updating a Bot's status line). An IM binding (D6)
+  inherits this, since its messages are accepted the same way.
 - One order everywhere Bots are listed on the Web: the desktop strip, the
   phone's Workbench strip, the switch sheet, the `@` list, the Agents page, and
   the home's count of working Bots.
