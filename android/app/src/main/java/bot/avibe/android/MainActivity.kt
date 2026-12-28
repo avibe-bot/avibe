@@ -56,7 +56,7 @@ open class MainActivity : Activity() {
     private var permissionResult: ((Boolean) -> Unit)? = null
     private var accountPageResult: (() -> Unit)? = null
     private val documents = DocumentActions(this)
-    private val unreadNotifications = UnreadNotifications(this)
+    private val unreadNotifications = UnreadNotifications(this, ::notificationLaunchIntent)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
     private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
     private val webViewSupportNoticeKey by lazy {
@@ -368,6 +368,13 @@ open class MainActivity : Activity() {
     }
 
     private fun forceCompatibility() = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra(FORCE_COMPATIBILITY, false)
+
+    private fun notificationLaunchIntent() = Intent(this, javaClass).apply {
+        if (isolatedProcess) {
+            intent.getStringExtra(COMPATIBILITY_SCOPE)?.let { putExtra(COMPATIBILITY_SCOPE, it) }
+            if (forceCompatibility()) putExtra(FORCE_COMPATIBILITY, true)
+        }
+    }
 
     private fun prepareLauncherStorage(): Boolean {
         val state = getSharedPreferences("account_launcher", MODE_PRIVATE)

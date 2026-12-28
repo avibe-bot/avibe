@@ -12,7 +12,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import java.util.UUID
 
-internal class UnreadNotifications(private val activity: Activity) {
+internal class UnreadNotifications(
+    private val activity: Activity,
+    private val openActivity: () -> Intent,
+) {
     private val manager by lazy { activity.getSystemService(NotificationManager::class.java) }
     private val state = UnreadNotificationState()
     private val conversations = UnreadConversationState()
@@ -110,7 +113,7 @@ internal class UnreadNotifications(private val activity: Activity) {
         }
         if (manager.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return false
         val chat = sessionId?.let { OpenChat(UUID.randomUUID().toString(), it) }
-        val intent = Intent(activity, activity.javaClass)
+        val intent = openActivity()
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (chat != null) {
             intent.action = OPEN_REPLY
