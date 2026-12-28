@@ -38,7 +38,7 @@ def two(homes, monkeypatch):  # noqa: F811
 
 def _fact(homes):
     with homes.use("Two").engine.connect() as conn:
-        raw = conn.scalar(select(W.c.payload_json).filter_by(kind=mail_handover.KIND))
+        raw = conn.scalar(select(W.c.payload_json).filter_by(kind=mail_handover.KIND, slot=""))
     return json.loads(raw) if raw else {}
 
 
@@ -247,12 +247,85 @@ def test_a_state_that_changes_with_every_question_makes_no_circle(two, monkeypat
     monkeypatch.setattr(two.relay, "apply", apply)
     two.relay.advance(1000)
     state = two.tick("Two")
-    assert asked == ["get", "put"] * 2 and two.made() == made + 1
+    # The last question is whether avibe.bot has the new pair, before the owner is written down with it.
+    assert asked == ["get", "put"] * 2 + ([] if new_one_too else ["get"]) and two.made() == made + 1
     assert state == (State.OWNER if new_one_too else State.READY)
     asked.clear()
     two.relay.advance(1000)
     two.tick("Two", restart=True)
     assert asked == ["get", "put"] and two.made() == made + 1
+
+
+def _stop_before_the_new_pair_goes_out(two, monkeypatch):
+    """As when the process dies just after the candidate was saved."""
+    real = identity.create_candidate
+
+    def cut(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("cut")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(identity, "create_candidate", cut)
+        two.relay.advance(1000)
+        two.tick("Two")
+    two.use("Two")
+    assert identity.read_snapshot().candidate
+
+
+def test_a_pair_made_for_somebody_else_is_not_taken_for_this_handover(two, monkeypatch):
+    made = two.made()
+    _hand_over(two)
+    _stop_before_the_new_pair_goes_out(two, monkeypatch)
+    # Back to the first owner before it went out: his letters wait on, and nothing is replaced.
+    two.owner = "first"
+    _pair_again(two)
+    waiting = two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner")
+    _until(two, State.OWNER)
+    assert two.made() == made + 1 and "Two" not in two.relay.registered
+    two.use("Two")
+    assert identity.read_snapshot().current.key_id == two.first.key_id
+    with two.use("Two").engine.connect() as conn:
+        assert conn.scalar(select(O.c.reason).filter_by(letter_id=waiting.letter_id)) != "pairing_reset"
+    # And on to a third: the pair that nobody has had yet serves him, no other is made.
+    two.owner = "third"
+    _pair_again(two)
+    _until(two)
+    assert two.made() == made + 1 and two.relay.live("Two") and _fact(two)["key_id"] == two.relay.keys["Two"].key_id
+
+
+def test_a_candidate_that_no_handover_made_is_left_alone(two):
+    made = two.made()
+    two.use("Two")
+    identity.create_candidate()
+    _until(two)
+    assert two.relay.keys["Two"] == two.first and two.made() == made + 1  # Registered as ever, with the pair it has.
+    _hand_over(two)
+    _until(two, State.OWNER)
+    two.use("Two")
+    assert identity.read_snapshot().current.key_id == two.first.key_id and "Two" not in two.relay.registered
+
+
+def test_the_owner_is_written_down_only_while_avibe_bot_has_this_very_pair(two):
+    """A computer that was paired before a transfer still hears the name of the new owner."""
+    with two.use("Two").engine.begin() as conn:
+        conn.execute(W.delete().filter_by(kind=mail_handover.KIND))
+    made = two.made()
+    _hand_over(two, paired=False)
+    two.elapsed += 5
+    two.relay.advance(5)
+    two.tick("Two")
+    assert _fact(two).get("owner") is None
+    _pair_again(two)
+    _until(two, State.OWNER)  # Without the fact it stands still. With a false one it would too, and for good.
+    assert _fact(two) == {} and two.made() == made
+
+
+def test_a_clock_that_was_set_back_does_not_put_the_question_off(two):
+    with two.use("Two").engine.begin() as conn:
+        conn.execute(W.delete().filter_by(kind=mail_handover.KIND))
+    two.services["Two"].owner_at = two.relay.now.timestamp() + 9 * 3600
+    _until(two)
+    assert _fact(two)["key_id"] == two.first.key_id
 
 
 def test_a_held_letter_is_not_thrown_away_and_after_its_days_the_new_pair_comes(two, monkeypatch):

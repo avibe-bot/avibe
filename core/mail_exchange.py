@@ -393,14 +393,22 @@ class _Round:
         # either side changes, including across a service update.
         fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
         refused = refused or self.marker.rejected == fingerprint
-        if refused and (not current or candidate or record.key_id or not mail_handover.owed(self, current)):
-            raise _Pause(State.OWNER)
-        if self.marker.rejected and not refused:
-            self.marker.rejected = ""
-            self.commit(self.marker.save, self.engine)
-        if current and candidate and record.key_id in (None, candidate.key_id):
-            target, slot = "candidate", candidate  # Made below. Its answer was lost, or we stopped before it went out.
-        elif current and record.key_id in (None, current.key_id) and not refused:
+        # Beside a current pair a candidate stands only where a handover made it, and that is written down with it.
+        ours, now = mail_handover.under_way(self, current) if current and candidate else (False, False)
+        if ours and record.key_id == candidate.key_id:
+            target, slot = "candidate", candidate  # avibe.bot has it. The answer was lost.
+        elif now and not (refused or record.key_id or self.commit(self.store.has_held, current.key_id)):
+            target, slot = "candidate", candidate  # We stopped before it went out.
+        elif refused:
+            if not current or record.key_id or now or candidate and not ours or not mail_handover.owed(self, current):
+                raise _Pause(State.OWNER)
+            self.commit(mail_handover.begin, self, current)
+            if not candidate:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
+        elif current and record.key_id in (None, current.key_id):
             target, slot = "current", current
         elif record.key_id is None:
             if candidate is None:
@@ -412,6 +420,9 @@ class _Round:
             target, slot = "candidate", candidate
         else:
             raise _Pause(State.OWNER)
+        if self.marker.rejected and not refused:
+            self.marker.rejected = ""
+            self.commit(self.marker.save, self.engine)
         self.check()
         proof = identity.attest_snapshot(self.snapshot, target=target, config=self.config)
         self._remember(withdraw=True)  # A crash after dispatch still owes withdrawal on Off.
