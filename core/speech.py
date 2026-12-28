@@ -291,33 +291,22 @@ def publish(engine, row) -> None:
 
     if row.get(TO_CARRY):
         return  # The dispatcher shows it, once it is there.
-    if 'reopened' in row:
-        message_mirror._publish_event('session.activity', row['reopened'])
-        return
     if row.get('removed') is True:
         message_mirror._publish_event('message.updated', {
             'id': row['id'], 'session_id': row['session_id'], 'removed': True,
         })
         return
+    if 'reopened' in row:
+        message_mirror._publish_event('session.activity', row['reopened'])
+        return
     sid = row['session_id']
-    event = (row.get('metadata') or {}).get('event')
-    if event == messages_service.TOPIC_OPENED_EVENT:
-        announce_created = bool(row.pop('_announce_created', False))
-        message_mirror._publish_session_message(row)
-        if announce_created:
-            # The line about a new topic. The topic's row in the list comes before its words.
-            topic = next(
-                (r['session_id'] for r in (row.get('content') or {}).get('references', ())
-                 if isinstance(r, dict) and r.get('kind') == 'session' and r.get('session_id')),
-                None,
-            )
-            if topic:
-                message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
-        return
-    if event == messages_service.TOPIC_ENDED_EVENT:
-        message_mirror._publish_session_message(row)
-        return
     message_mirror._publish_session_message(row)
+    if (row.get('metadata') or {}).get('event') in messages_service.TOPIC_LIFECYCLE_EVENTS:
+        if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT and row.pop('_announce_created', False):
+            # The line about a new topic. The topic's row in the list comes before its words.
+            topic = row['content']['references'][0]['session_id']
+            message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
+        return
     message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
     try:
         with engine.connect() as conn:

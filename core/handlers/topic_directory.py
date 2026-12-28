@@ -272,9 +272,7 @@ def _active(conn, session) -> None:
 
 
 def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
-    from storage.background import run_update_event_transaction
-
-    with run_update_event_transaction(engine) as conn:
+    with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
         facts = _facts(conn, session)
