@@ -214,10 +214,10 @@ receipt and recover text with a later explicit status read. A retryable
 `request.error` is a failed frame, not evidence that the input did not commit.
 Back off boundedly (for example 0.25, 0.5, 1, 2, 4, then 5 seconds) and keep the
 same ID and payload. Permanent errors require caller action. Authorization
-failure closes the socket; obtain a valid Owner-issued credential instead of
-retrying it indefinitely.
+failure closes the socket; check the reason and correct the credential or
+connection setup instead of retrying it indefinitely.
 
-This PR supplies the protocol and server, with no bundled playback client.
+Avibe exposes this text protocol without a bundled playback client.
 Client implementations own polling, receipt correlation, heartbeat scheduling,
 reconnect, provider deadlines and TTS. Recovering text does not authorize or
 acknowledge replay. `output_id`, `revision`, sentence index and Unicode offsets
@@ -226,6 +226,38 @@ Choose an explicit playback/replay policy; do not infer it from `duplicate` or
 `completed`. Clients must manage TTS cancellation and any partial playback,
 including exceptions during provider cleanup, without leaving shutdown waiting
 for a retry decision. STT and TTS providers are outside this wire contract.
+
+## Refusals, disconnects and frame errors
+
+Distinguish an HTTP refusal before upgrade, a close after upgrade, and a
+correlated `request.error` on an open socket. Where the server and client support
+WebSocket denial responses, an HTTP refusal includes JSON `{"code":"..."}`.
+Some transports expose only an upgrade failure; some client libraries omit the
+body or close reason. An abnormal disconnect can also have no close frame.
+Do not assume these details are always available, or treat a missing reason as
+proof that a request was not committed.
+
+| Boundary | Status or code and reason | Client action |
+| --- | --- | --- |
+| Before upgrade | HTTP 401, `surface_unauthorized` | Check the bearer and credential compatibility policy. An old, revoked or reset credential needs current Owner enrollment; do not loop on the same invalid credential. |
+| Before upgrade | HTTP 403, `surface_unauthorized` | Correct the endpoint, direct-loopback transport and native headers first. Changing keys does not remove ingress restrictions. For Owner management, the calling process must also be admitted. |
+| Before upgrade | HTTP 409, `surface_already_connected` | Let the previous connection close or expire, then retry with bounded backoff. A second socket cannot take over the existing slot. |
+| Before upgrade | HTTP 429, `connection_limit` or `surface_busy`; HTTP 503, `surface_registry_unavailable` or `surface_transport_unavailable` | Retry with bounded backoff and an application deadline or attempt limit. Preserve the original request IDs. |
+| After upgrade | WS 1008, `surface_unauthorized` | Check current credential authority before reconnecting; rotation, revoke, reset or binding changes can invalidate an open connection. |
+| After upgrade | WS 1008, `open_timeout`, `heartbeat_timeout`, `heartbeat_rate_limit` or `connection_timeout` | Correct open/heartbeat timing or transport stalls before reconnecting. Send open within 5 seconds; heartbeats must be at least 250 ms apart. Recover uncertain work by the same ID. |
+| After upgrade | WS 1008, `invalid_frame`, `invalid_payload`, `target_mismatch` or `unsupported_protocol` | Correct the frame, JSON, registered Bot target or protocol before reconnecting. Malformed JSON and duplicate keys close the socket. |
+| After upgrade | WS 1009, `frame_too_large` | Reduce the UTF-8 frame to the 4,096-byte budget before sending. If text changes, use a new ID only after reconciling whether the original request exists. |
+| After upgrade | WS 1013, `surface_registry_unavailable` | Retry connection with bounded backoff, reopen and query the same request ID. |
+| After upgrade | WS 1011, `surface_transport_unavailable`, or an abnormal disconnect without a usable reason | Treat the transport as interrupted, not the work as failed. Reconnect with bounded backoff, reopen and query status using the same ID. |
+| Open socket | `request.error` with `request_id`, `code` and `retryable:true` | Retry the same explicit frame with bounded backoff. An input reservation may already exist; never allocate another ID merely because its receipt failed. |
+| Open socket | `request.error` with `retryable:false` | Correct the indicated request problem. For `request_conflict`, query the original ID instead of overwriting its text; for `request_not_found`, submit only if work is intended. |
+
+The close reasons above cover common recovery decisions; WS 1008 alone is not
+enough to classify the failure. Incomplete projection is different again:
+`input.accepted` or `request.status` can retain lifecycle while carrying
+`outputs_error` and `outputs_complete:false`. Inspect that receipt instead of
+discarding it as a failed connection. For `invalid_output_cursor`, restart the
+status read without the cursor; a new connection cannot use an old cursor.
 
 ## Connection and management authority
 
@@ -238,7 +270,8 @@ access to that Surface's bound Bot; keep the credential private.
 The Surface route accepts only direct numeric-loopback peers with local Host
 and native headers. This fence runs after uvicorn has parsed headers. The shared
 UI listener may bind LAN/wildcard for other features, and its inherited header
-read has no explicit deadline; this PR does not bound that pre-ASGI exposure. Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
+read has no explicit deadline; Avibe does not bound that pre-ASGI exposure.
+Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
 account-tunnel ingress are refused before relay. The adapter sends only its
 Surface bearer. UI-to-Controller relay additionally uses the current private
 control IPC bearer; Controller middleware records that verified authority in
@@ -300,6 +333,6 @@ does not join its running executor work. Index-bounded statements and atomic
 idempotent reservation reduce the risk, but SQLite busy timeout only bounds lock
 waiting, not total wall-clock time. A backend wake has no deadline and can hold
 one of the 128 handoff slots. Real backend latency, Controller restart/reservation
-recovery, live providers and devices remain unverified. The shared slow Session
-lookup ordering gap is tracked separately; the shared Delivery/Turn core is
-unchanged here.
+recovery, live providers and devices remain unverified. Before shared admission
+finishes, a slow Session lookup can allow later input to reach the Bot first;
+clients must not assume strict send order at that boundary.
