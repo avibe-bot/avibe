@@ -3285,7 +3285,7 @@ def test_start_restarts_when_runtime_signature_changes(monkeypatch, tmp_path) ->
         return True
 
     monkeypatch.setattr(runtime, "stop_pid", stop_pid)
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid_path.write_text(str(new_pid), encoding="utf-8")
         return new_pid
 
@@ -3332,7 +3332,7 @@ def test_start_restarts_matching_legacy_connector_without_metrics(monkeypatch, t
         alive.discard(pid)
         return True
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid_path.write_text(str(new_pid), encoding="utf-8")
         return new_pid
 
@@ -3399,7 +3399,7 @@ def test_start_clears_previous_cloudflared_logs_before_spawn(monkeypatch, tmp_pa
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"{binary} tunnel run")
     spawn_args = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         assert not remote_access._cloudflared_stdout_path().exists()
         assert not remote_access._cloudflared_stderr_path().exists()
         spawn_args.append(args)
@@ -3435,7 +3435,7 @@ def test_start_falls_back_to_auto_when_preferred_protocol_is_not_ready(monkeypat
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"{binary} tunnel run")
     monkeypatch.setattr(remote_access, "_wait_connector_ready", lambda *args, **kwargs: False)
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid = next(spawned_pids)
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid_path.write_text(str(pid), encoding="utf-8")
@@ -4082,14 +4082,26 @@ def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, 
     monkeypatch.setenv("AVIBE_HOME", str(home))
     pid_path = remote_access._pid_path()
     pid_path.parent.mkdir(parents=True, exist_ok=True)
-    with subprocess.Popen(
-        ["cloudflared", "-c", "import time; time.sleep(60)"], executable=sys.executable,
-        env=remote_access._connector_environment(config, "http2"), start_new_session=True,
-    ) as process:
+    monkeypatch.setattr(runtime, "get_working_dir", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "_spawn_runtime_log_sinks", lambda *_: tuple(
+        SimpleNamespace(stdin=open(os.devnull, "wb")) for _ in range(2)
+    ))
+    children = []
+    popen = subprocess.Popen
+
+    def sleeper(args, **kwargs):
+        child = popen(args, executable=sys.executable, **kwargs)
+        children.append(child)
+        return child
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "Popen", sleeper)
+        remote_access._spawn_connector(config, "http2", ["cloudflared", "-c", "import time; time.sleep(60)"])
+    with children[0] as process:
         waiter = threading.Thread(target=process.wait)
         waiter.start()
         try:
-            pid_path.write_text(str(process.pid))
+            assert remote_access._read_pid() == process.pid
             assert remote_access._is_cloudflared_pid(process.pid)
             with monkeypatch.context() as m:
                 m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "copy")))

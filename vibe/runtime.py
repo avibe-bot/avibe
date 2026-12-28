@@ -36,7 +36,14 @@ from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, wri
 from config.v2_config import V2Config
 from core import device_channel_release
 from core.daemon_pool import DaemonPool
-from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
+from core.process_isolation import (
+    PROCESS_HOME_ENV,
+    PROCESS_IDENTITY_ENV,
+    fingerprint_process_marker,
+    isolated_subprocess_kwargs,
+    processes_carrying_marker,
+    stamp_process_home,
+)
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
 from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
@@ -2077,7 +2084,8 @@ def independent_process_env(
 
     child_env = dict(os.environ if env is None else env)
     _reset_resident_temp(child_env)
-    for name in WATCH_CYCLE_ENV_NAMES:
+    # A service launched from an Agent shell is not a descendant for worker cleanup.
+    for name in (*WATCH_CYCLE_ENV_NAMES, PROCESS_IDENTITY_ENV, PROCESS_HOME_ENV):
         child_env.pop(name, None)
     return environment_without_caller_context(child_env)
 
@@ -2119,6 +2127,7 @@ def _spawn_owned_process(
     hand_over: Callable[[subprocess.Popen], None] | None = None,
     withdraw: Callable[[int], None] | None = None,
     pass_fds: tuple[int, ...] = (),
+    bind_process_home: bool = False,
 ) -> subprocess.Popen:
     """Start a process the caller owns, or leave no process at all.
 
@@ -2153,6 +2162,9 @@ def _spawn_owned_process(
     try:
         stdin = open(os.devnull, "rb")
         parent_handles.append(stdin)
+        child_env = independent_process_env(env)
+        if bind_process_home:
+            stamp_process_home(child_env)
         process = subprocess.Popen(
             args,
             stdin=stdin,
@@ -2161,7 +2173,7 @@ def _spawn_owned_process(
             cwd=str(get_working_dir()),
             close_fds=True,
             **({"pass_fds": pass_fds} if pass_fds else {}),
-            **_owned_python_options(args, independent_process_env(env)),
+            **_owned_python_options(args, child_env),
             **isolated_subprocess_kwargs(console=False),
         )
         # Closing can fail too, so it happens inside this region and before the
@@ -2216,6 +2228,7 @@ def spawn_background(
     env: dict[str, str] | None = None,
     *,
     start_info: ProcessStartInfo | None = None,
+    bind_process_home: bool = False,
 ):
     """Start a process recorded in ``pid_path``; the record exists iff the child does.
 
@@ -2244,6 +2257,7 @@ def spawn_background(
             stderr_name,
             env,
             hand_over=hand_over,
+            bind_process_home=bind_process_home,
             withdraw=lambda pid: _forget_pid_record(pid_path, pid),
         ).pid
 
