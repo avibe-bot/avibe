@@ -255,21 +255,26 @@ async def test_today_answer_to_old_question_goes_pale_for_three_days(live, queue
         if kind == 'im':
             conn.exec_driver_sql("UPDATE messages SET created_at='2023-01-01T00:00:00.000000Z' WHERE id=?", (mid,))
         todos.put(conn, SID, mid, 0, by=AGENT)
-        if kind == 'im':
+    path = f'/api/sessions/{SID}/messages/{mid}/todo'
+    assert owner('PUT', path, payload={'waits': True}).get_json()['todo']['n'] == 1
+    if kind == 'im':
+        with engine.begin() as conn:
             assert set_quick_reply_chosen(conn, SID, mid, 'old')
-    if kind == 'text':
+    elif kind == 'text':
         response = owner('POST', f'/api/sessions/{SID}/messages', payload={'in_reply_to': mid, 'text': 'In words',
                          'operation_id': 'written', 'revision': revision(['old'])})
         assert response.status_code == 202, response.text
-    elif kind != 'im':
+    else:
         assert _post(mid, tap='legacy' if kind == 'legacy' else True, held=1, text='old').status_code == 202
-    row, = owner('GET', '/api/todos').get_json()['todos']
-    assert row['answered_at'] and row['answered_by'] == {'kind': 'me'}
+    # Answering the card is not a quote of the reader's independent whole-message mark.
+    own, row = owner('GET', '/api/todos').get_json()['todos']
+    assert own['n'] == 1 and not own['answered_at']
+    assert row['n'] == 0 and row['answered_at'] and row['answered_by'] == {'kind': 'me'}
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(todos, '_now', lambda: now + timedelta(days=4))
-    assert not owner('GET', '/api/todos').get_json()['todos']
+    assert owner('GET', '/api/todos').get_json()['todos'] == [own]
     with engine.connect() as conn:
-        assert todos.open_in(conn, [SID])[0]['state'] == 'answered'
+        assert todos.of(conn, mid, 0)['state'] == 'answered'
 
 
 async def test_a_press_and_a_swipe_cannot_undo_each_other(live, queue):  # noqa: F811
