@@ -1519,32 +1519,39 @@ def _invoke_back_from_agent_shell(
 
 
 def _setup_ephemeral_runner_keychain(home: Path) -> Path:
-    """Create and unlock an ephemeral login keychain inside the GitHub-hosted macOS runner's isolated HOME.
+    """Create and unlock an ephemeral keychain on the GitHub-hosted macOS runner.
 
-    `avault` on macOS uses `SecKeychain::default()`, and `scripts/back.sh` runs with `env -i`
-    (stripping `AVAULT_STORE`), so an unlocked ephemeral keychain inside the disposable runner VM
-    lets all 4 stations (rc33 -> self-update -> back.sh -> back.sh) share real Keychain custody
-    just like the owner's Mac. Guarded so it can never run outside GitHub Actions.
+    Uses a distinct filename (`avibe-row6.keychain-db`, never `login.keychain-db`,
+    which macOS securityd aliases to the runner user's login keychain) and sets it as
+    default/search keychain for both the runner session and isolated `HOME`, so
+    `avault`'s `SecKeychain::default()` works across all 4 stations (including after
+    `scripts/back.sh`'s `env -i`). Guarded so it can never run outside GitHub Actions.
     """
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise Row6Error("refusing_keychain_setup_outside_github_actions")
-    kc = home / "Library" / "Keychains" / "login.keychain-db"
-    kc.parent.mkdir(parents=True, exist_ok=True)
-    pw = "row6-ephemeral-kc"
-    env = {**os.environ, "HOME": str(home)}
+    kc = home / "Library" / "Keychains" / "avibe-row6.keychain-db"
+    kc.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pw = f"row6-{uuid.uuid4().hex}"
     for args in (
         ["/usr/bin/security", "create-keychain", "-p", pw, str(kc)],
-        ["/usr/bin/security", "set-keychain-settings", str(kc)],
+        ["/usr/bin/security", "set-keychain-settings", "-lut", "21600", str(kc)],
         ["/usr/bin/security", "unlock-keychain", "-p", pw, str(kc)],
         ["/usr/bin/security", "list-keychains", "-d", "user", "-s", str(kc)],
         ["/usr/bin/security", "default-keychain", "-d", "user", "-s", str(kc)],
     ):
-        cp = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30, check=False)
+        cp = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
         if cp.returncode != 0:
             raise Row6Error(f"keychain_cmd_failed({args[1]}): rc={cp.returncode} err={cp.stderr.strip()[:200]}")
+    # Also mirror user keychain search/default preference under isolated HOME.
+    iso_env = {**os.environ, "HOME": str(home)}
+    for args in (
+        ["/usr/bin/security", "list-keychains", "-d", "user", "-s", str(kc)],
+        ["/usr/bin/security", "default-keychain", "-d", "user", "-s", str(kc)],
+    ):
+        subprocess.run(args, env=iso_env, capture_output=True, text=True, timeout=30, check=False)
     chk = subprocess.run(
         ["/usr/bin/security", "default-keychain", "-d", "user"],
-        env=env,
+        env=iso_env,
         capture_output=True,
         text=True,
         timeout=15,
