@@ -236,6 +236,9 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
 LAST_WORDS = "last_words"
+#: A last message of so many characters says no more than the emoji the Session has put on his. Tried with three programs and
+#: their real models: behind an emoji it had 71 at most, and the line, 27 times, brought no word; the lost answers had 350 and more.
+EMOJI_SAYS_IT = 200
 
 
 def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
@@ -273,15 +276,19 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
     return None, None
 
 
-def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
+def ask_again(conn: Connection, turn: Mapping[str, Any], length: int) -> None:
     """The same for a program whose Turn ends with its last message: the line is the next input of its Session, read and not
-    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it."""
-    from storage import message_deliveries as store
+    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it. ``length``: how long
+    that was."""
+    from storage import message_deliveries as store, message_reactions
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn)
     if asked is None or not reached_nobody(conn, turn["id"], person=True):
         return
+    if (heard and asked["id"] == turn["id"] and length <= EMOJI_SAYS_IT
+            and message_reactions.held(conn, heard["message_id"], message_reactions.AGENT).get("emoji")):
+        return  # It has answered his last message with that.
     his = conn.execute(sql(
         "SELECT m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
         "JOIN agent_sessions s ON s.id = d.session_id AND s.status = 'active' WHERE d.id = :id"),

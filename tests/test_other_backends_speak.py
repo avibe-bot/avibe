@@ -147,7 +147,7 @@ async def test_its_final_message_and_what_stands_beside_its_work_are_steps_howev
         beside, final = (f'{what} {tid}. ' + 'It goes on and on. ' * 40 for what in ('Beside', 'Done with'))
         await h.controller.emit_agent_message(context, 'assistant', beside)
         await h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
-        assert ends[-1].get('last_words') is (True if speaks else None)
+        assert bool(ends[-1].get('last_words')) is speaks
         kept = [(kind, row['content_text'].strip()) for kind in ('assistant', 'interim', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
         shown = [('interim', beside.strip()), ('result', final.strip())]
         assert kept == [('assistant', beside.strip()), *([('assistant', final.strip())] if speaks else shown)]
@@ -205,13 +205,13 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
         speech_call.reset(token)
 
 
-def ends_with_words(chat, tid, outcome='completed', **about):
+def ends_with_words(chat, tid, outcome='completed', words=300, **about):
     """Its program ends the Turn with a last message. What waits for the Session after that, first one first."""
     from core.closing_slip import LAST_WORDS
 
     with run_update_event_transaction(chat.engine) as conn:
         assert store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result', evidence={
-            'result_text': '', LAST_WORDS: True, 'output_provenance': {'turn_id': tid, **about}})['changed']
+            'result_text': '', LAST_WORDS: words, 'output_provenance': {'turn_id': tid, **about}})['changed']
         return [store.get_delivery(conn, row['id']) for row in store.list_queued(conn, chat.sid)]
 
 
@@ -366,7 +366,7 @@ async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, abo
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
     await h.controller.emit_agent_message(context, 'result', text, output=MessageOutput(
         completes_turn=True, completes_run=False, metadata={} if about is None else {LAST_WORDS: about}))
-    assert h.controller.terminal_evidence[-1].get('last_words') is (True if asked else None)
+    assert h.controller.terminal_evidence[-1].get('last_words') == (len(text) or True if asked else None)
 
 
 def by_itself(chat, tid, author='harness'):
@@ -378,6 +378,26 @@ def by_itself(chat, tid, author='harness'):
         store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='')
         assert accept(conn, tid)
     return tid
+
+
+@pytest.mark.parametrize('case, comes', [('as much as an emoji says', False), ('a report', True), ('on another message', True), ('put there before it went on by itself', True)])
+def test_an_emoji_of_its_own_on_what_he_said_last_is_its_answer(chat, case, comes):
+    """After "thank you", or where a thumbs-up was asked for. A report that was only written is lost, whatever emoji stands there."""
+    from tests.test_every_session_speaks import _react
+
+    first = begin(chat, 'Thank you', 'turn_first')
+    number = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'][-1]['number']
+    assert _react(chat.engine, chat.sid, f'{chat.sid}/{number}')['ok']
+    ending = dict(tid=first, words=71)
+    if case == 'a report':
+        ending['words'] = 201
+    elif case == 'on another message':
+        assert end(chat.engine, first)
+        ending['tid'] = begin(chat, 'And then?', 'turn_next')
+    elif case == 'put there before it went on by itself':
+        assert end(chat.engine, first)
+        ending |= dict(tid=by_itself(chat, 'turn_own'), origin_turn=first)
+    assert bool(ends_with_words(chat, **ending)) is comes
 
 
 def test_what_its_program_found_by_itself_is_his_where_he_had_asked_for_it(chat):
