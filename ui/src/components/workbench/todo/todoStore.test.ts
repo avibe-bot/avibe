@@ -312,4 +312,108 @@ describe('TodoStore', () => {
     secondPut.resolve({ kept: true });
     await vi.waitFor(() => expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']));
   });
+
+  it('re-adding a struck row creates a fresh optimistic row (now, no hurry, unanswered) keeping only id/n', () => {
+    const store = new TodoStore(createMockApi(), { now: () => '2026-12-28T13:00:00.000Z' });
+    store.seed({
+      struckToday: [
+        makeStruck({
+          id: 'm1:1',
+          message_id: 'm1',
+          n: 1,
+          hurry: 'urgent',
+          at: '2026-12-28T09:00:00.000Z',
+          answered_at: '2026-12-28T10:00:00.000Z',
+          answered_by: { kind: 'me' },
+          line: 'Old line',
+        }),
+      ],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+
+    store.addTodo({
+      sessionId: 'top_1',
+      messageId: 'm1',
+      partner: 'planner',
+      topic: 'Topic A',
+      line: 'Fresh line',
+    });
+
+    const [row] = store.getSnapshot().todos;
+    expect(row.id).toBe('m1:1');
+    expect(row.n).toBe(1);
+    expect(row.at).toBe('2026-12-28T13:00:00.000Z');
+    expect(row.hurry).toBeNull();
+    expect(row.answered_at).toBeNull();
+    expect(row.answered_by).toBeNull();
+    expect(row.line).toBe('Fresh line');
+  });
+
+  it('resolves server-assigned n on putBack after an optimistic add -> strike -> putBack sequence', async () => {
+    const addPut = deferred<PutTodoResult>();
+    const strikePut = deferred<PutTodoResult>();
+    const putBackPut = deferred<PutTodoResult>();
+    const putMessageTodo = vi
+      .fn<(s: string, m: string, b: PutTodoRequest) => Promise<PutTodoResult>>()
+      .mockReturnValueOnce(addPut.promise)
+      .mockReturnValueOnce(strikePut.promise)
+      .mockReturnValueOnce(putBackPut.promise);
+    const store = new TodoStore(createMockApi({ putMessageTodo }));
+    store.seed({ todosStatus: 'loaded', todosLoadedOnce: true });
+
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'Check' });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
+
+    store.strikeTodo(store.getSnapshot().todos[0]);
+    const struck = store.getSnapshot().struckToday[0];
+    expect(struck.n).toBe(-1);
+    store.putBackTodo(struck);
+
+    // Resolve add -> assigns n=4 -> putBack must send n=4 (never -1!).
+    addPut.resolve({ todo: makeTodo({ id: 'm1:4', n: 4 }), changed: true });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(2));
+    expect(putMessageTodo).toHaveBeenNthCalledWith(2, 'top_1', 'm1', { n: 4, waits: true });
+    strikePut.resolve({ todo: makeTodo({ id: 'm1:4', n: 4 }), changed: true });
+    putBackPut.resolve({ todo: makeTodo({ id: 'm1:4', n: 4 }), changed: true });
+  });
+
+  it('fences in-flight keep/todo mutations on resetForAuthorizationChange and preserves confirmed delete beneath failed Undo', async () => {
+    // 1. Authorization reset discards late keep responses.
+    const lateKeep = deferred<PutKeepResult>();
+    const putMessageKeep = vi.fn(async () => lateKeep.promise);
+    const authStore = new TodoStore(createMockApi({ putMessageKeep }));
+    authStore.seed({ keepsStatus: 'loaded', keepsLoadedOnce: true });
+    authStore.setKeep({ sessionId: 'top_1', messageId: 'm_priv', kept: true, optimistic: makeKeep({ id: 'm_priv', message_id: 'm_priv' }) });
+    await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(1));
+
+    authStore.resetForAuthorizationChange();
+    lateKeep.resolve({ kept: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(authStore.getSnapshot().keeps).toHaveLength(0);
+
+    // 2. Delete succeeds while queued Undo fails -> rolls back to deleted state (not resurrected!).
+    const deletePut = deferred<PutKeepResult>();
+    const undoPut = deferred<PutKeepResult>();
+    const keepApi = vi
+      .fn<(s: string, m: string, b: PutKeepRequest) => Promise<PutKeepResult>>()
+      .mockReturnValueOnce(deletePut.promise)
+      .mockReturnValueOnce(undoPut.promise);
+    const onKeepError = vi.fn();
+    const keepStore = new TodoStore(createMockApi({ putMessageKeep: keepApi }), { onKeepError });
+    const k1 = makeKeep({ id: 'm1', message_id: 'm1' });
+    keepStore.seed({ keeps: [k1], keepsStatus: 'loaded', keepsLoadedOnce: true });
+
+    keepStore.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: false, optimistic: k1 });
+    await vi.waitFor(() => expect(keepApi).toHaveBeenCalledTimes(1));
+    keepStore.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: true, optimistic: k1, restoreAtIndex: 0 });
+    expect(keepStore.getSnapshot().keeps).toHaveLength(1);
+
+    deletePut.resolve({ kept: false });
+    await vi.waitFor(() => expect(keepApi).toHaveBeenCalledTimes(2));
+    undoPut.reject(new Error('network_down'));
+    await vi.waitFor(() => expect(onKeepError).toHaveBeenCalledTimes(1));
+    expect(keepStore.getSnapshot().keeps).toHaveLength(0);
+  });
 });

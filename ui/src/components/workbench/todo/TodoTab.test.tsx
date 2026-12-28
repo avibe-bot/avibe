@@ -522,6 +522,24 @@ describe('TodosProvider live SSE and Undo toast', () => {
     });
     expect(getTodos.mock.calls.length).toBe(beforeReconnectTodos + 1);
     expect(getKeeps.mock.calls.length).toBe(beforeReconnectKeeps + 1);
+
+    // Non-order-only bots.changed refreshes both lists; order_only does not.
+    const beforeBotsTodos = getTodos.mock.calls.length;
+    const beforeBotsKeeps = getKeeps.mock.calls.length;
+    act(() => {
+      handlers?.onBotsChanged?.({ handle: 'planner', order_only: true });
+      vi.advanceTimersByTime(400);
+    });
+    expect(getTodos.mock.calls.length).toBe(beforeBotsTodos);
+    expect(getKeeps.mock.calls.length).toBe(beforeBotsKeeps);
+
+    await act(async () => {
+      handlers?.onBotsChanged?.({ handle: 'planner', order_only: false });
+      vi.advanceTimersByTime(310);
+      await Promise.resolve();
+    });
+    expect(getTodos.mock.calls.length).toBe(beforeBotsTodos + 1);
+    expect(getKeeps.mock.calls.length).toBe(beforeBotsKeeps + 1);
   });
 
   it('shows Removed from Saved toast with Undo that restores the kept item', async () => {
