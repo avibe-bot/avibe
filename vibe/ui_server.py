@@ -16273,8 +16273,11 @@ async def sessions_messages_create(session_id: str):
 
                 if (pressed := press(conn, authorization, session_id, answer.request_id, answer.choice, speaker)) is not None:
                     done = pressed["outcome"] == "accepted"  # No input for the partner, and no Turn.
+                    # What "Undo" on the page has to hand over, so that an old one takes no later end back.
+                    token = (((pressed.get("session") or {}).get("metadata") or {}).get("archived") or {}).get("token")
                     return {"_response": {"status": 200 if done else 409, "settled": pressed.get("settled"), "ended": pressed.get("session"),
-                                          "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice")}}}}
+                                          "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice"),
+                                                              **({"undo_token": token} if token else {})}}}}
             if answer is not None:
                 refused = message_answers.prepare(
                     conn, session_id, web_push_user_key, answer, context=authorization, reply=reply, person=where.person,

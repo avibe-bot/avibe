@@ -7,7 +7,7 @@ import pytest
 from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.message_answers import revision
-from storage import message_todos, todo_telling
+from storage import message_todos, messages_service, todo_telling
 from storage.workbench_sessions_service import set_partner_topic_archived
 from tests.test_inbox_perf import _capture_plans
 from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
@@ -15,11 +15,13 @@ from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _say
 from tests.test_reactions import clock, teller  # noqa: F401
 from tests.test_rooms import PERSON
+from tests.test_topic_lifecycle_lines import broker_events  # noqa: F401
 from tests.test_todos_partner import change, lines, said, todo, turn  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin
 from vibe import internal_client
+from vibe.authorization import instance_owner_context
 
 WHY = "Both drafts are merged."
 
@@ -339,3 +341,49 @@ async def test_an_end_that_was_taken_back_leaves_alone_what_stands_beside_it(tal
         assert await lines(engine, soon) == [line for line in both if "👍" in line] != []
     _say(owner, PERSON, "Well then", "then")
     assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
+
+
+def ended_lines(engine):
+    with engine.connect() as conn:
+        rows = messages_service.list_session_messages(conn, session_id=PERSON, authorization_context=instance_owner_context())["messages"]
+    return [row for row in rows if (row.get("metadata") or {}).get("event") == messages_service.TOPIC_ENDED_EVENT]
+
+
+async def test_ended_on_the_card_and_undone_at_once(talk, topic, turn, clock, teller, broker_events):  # noqa: F811
+    """One quiet line in the main chat, seen at once and gone with "Undo"; its partner reads one word, or none."""
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    since = len(wakes)
+    broker_events.clear()
+    answer = press(owner, topic, row, 0).get_json()["answer"]
+    [line] = ended_lines(engine)
+    assert [data["id"] for name, data in broker_events if name == "message.new"] == [line["id"]] and len(wakes) == since
+    assert owner("POST", f"/api/sessions/{topic}/restore", payload={"undo": True, "undo_token": answer["undo_token"]}).status_code == 200
+    assert topic in listed(owner) and not ended_lines(engine)
+    assert any(name == "message.updated" and data["id"] == line["id"] and data.get("removed") for name, data in broker_events)
+    for room in (PERSON, topic):
+        _say(owner, room, "Well then", f"then{room}")
+        assert await lines(engine, wakes[-1]) == []
+
+
+async def test_an_old_undo_takes_no_later_end_back(talk, topic, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    first = press(owner, topic, row, 0).get_json()["answer"]["undo_token"]
+    assert owner("POST", f"/api/sessions/{topic}/restore").status_code == 200
+    _, row = await ask(talk, topic, turn, "Now the third one too.")
+    second = press(owner, topic, row, 0).get_json()["answer"]["undo_token"]
+    before = [line["id"] for line in ended_lines(engine)]
+    assert first != second and len(before) == 2  # The first end stays told: it was so.
+    owner("POST", f"/api/sessions/{topic}/restore", payload={"undo": True, "undo_token": first})
+    assert topic not in listed(owner) and [line["id"] for line in ended_lines(engine)] == before
+    _say(owner, PERSON, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
+
+
+async def test_only_an_accepted_end_hands_out_an_undo(talk, topic, turn):  # noqa: F811
+    _, owner, _ = talk
+    _, row = await ask(talk, topic, turn)
+    goes_on = press(owner, topic, row, 1).get_json()["answer"]
+    assert goes_on["outcome"] == "accepted" and "undo_token" not in goes_on
+    assert "undo_token" not in press(owner, topic, row, 0).get_json()["answer"]
