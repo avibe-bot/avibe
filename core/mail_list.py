@@ -108,8 +108,9 @@ def _like(conn, scope, box, uid, strangers):
 
 
 def _saying(c, scope, names, words):
-    """Every word somewhere in it: in its title or text, in an address, or in a name as the row shows it."""
-    person = work.alias("said")
+    """Every word somewhere in it: in its title or text, in an address, in the name of a file, or in a name as the row shows it."""
+    person, files = work.alias("said"), func.json_each(c.outside, "$.files").table_valued("value", name="files")
+    later = func.json_each(c.outside, "$.later.files").table_valued("value", name="later")
     for word in words:
         has = lambda column: column.contains(word, autoescape=True)  # noqa: E731
         called = [bot for bot, name in names.items() if word.lower() in (name or bot).lower()]
@@ -119,6 +120,7 @@ def _saying(c, scope, names, words):
                   select(person.c.id).where(*_of(person, scope), person.c.kind == mail_people.KIND, person.c.slot == func.lower(c.from_addr),
                                             has(func.json_extract(person.c.payload_json, "$.nickname"))
                                             | has(func.json_extract(person.c.payload_json, "$.name"))).correlate_except(person).exists(),
+                  *(select(1).select_from(each).where(has(func.json_extract(each.c.value, "$.name"))).correlate(c.id.table).exists() for each in (files, later)),
                   has(c.body))
 
 
