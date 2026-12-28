@@ -17,6 +17,15 @@ import {
   createSessionDraftsController,
   sessionDraftServerState,
 } from '../sessionDrafts';
+import { joinDraft, splitDraft } from '../../draftWithQuote';
+import { getLocalSnapshotEpoch } from '../../localSnapshots';
+import { seenChats } from '../../seenChats';
+import { atHand } from '../../atHand';
+import { inFlightGetSince } from '../../inFlightGets';
+import { passages } from '../../passages';
+import { sessionDraftQuotes } from '../../sessionDraftQuotes';
+import type { Passage } from '../../letters';
+import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
@@ -174,6 +183,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const reader = sessionDraftQuotes.reader();
       const stored = beginLocalStoreRead(sessionId);
       try {
         const payload = await getJson<WorkbenchSessionBootstrap>(
@@ -194,14 +204,18 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           return payload;
         }
         const server = sessionDraftServerState(payload?.draft);
-        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        const draft = drafts.persistence.reconcileRead(sessionId, read, server);
+        if (reader === sessionDraftQuotes.reader()) {
+          sessionDraftQuotes.read(sessionId, draft, payload?.draft?.quote);
+          passages.read(sessionId, payload?.draft?.passages, draft === server.text);
+        }
         void drafts.persistence.retry(
           sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
+          (next) => drafts.writeSessionDraft(sessionId, next),
         );
-        return text === server.text
+        return draft === server.text
           ? payload
-          : { ...payload, draft: { ...(payload.draft ?? {}), text } };
+          : { ...payload, draft: { ...(payload.draft ?? {}), text: splitDraft(draft).text } };
       } catch (error) {
         drafts.persistence.releaseRead(sessionId, read);
         throw error;
@@ -374,7 +388,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     getMessageVersions: (sessionId: string, messageId: string): Promise<MessageVersions> =>
       getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/versions`,
-        { handleError: false },
+        { quiet: true },
       ),
     findSessionMessages: (
       sessionId: string,
@@ -386,7 +400,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (opts?.includeHarness === false) search.set('include_harness', '0');
       return getJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
-        { handleError: false, signal: opts?.signal },
+        { quiet: true, signal: opts?.signal },
       );
     },
     sendSessionMessage: (
@@ -415,6 +429,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       updated: number;
       unread_counts: Record<string, number>;
       unread_by_session?: Record<string, number>;
+      category_by_session?: Record<string, 'bot' | 'session'>;
+      marked_unread?: string[];
     }> => {
       const seenRevisions = opts?.seenRevisions?.slice(0, MAX_SEEN_REVISIONS_PER_REQUEST);
       const body: Record<string, unknown> =
@@ -434,6 +450,21 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         opts?.handleError !== undefined ? { handleError: opts.handleError } : undefined,
       );
     },
+    markSessionUnread: (
+      sessionId: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{
+      updated?: number;
+      unread_counts?: Record<string, number>;
+      unread_by_session?: Record<string, number>;
+      category_by_session?: Record<string, 'bot' | 'session'>;
+      marked_unread?: string[];
+    }> =>
+      postJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/mark-unread`,
+        {},
+        opts?.handleError !== undefined ? { handleError: opts.handleError } : undefined,
+      ),
     cancelSession: async (sessionId: string): Promise<{
       ok: boolean;
       status?: string;
@@ -506,23 +537,47 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       }
       return res.json();
     },
-    getCachedSessionDraft: (sessionId: string): string | null =>
-      drafts.persistence.peek(sessionId),
+    /** `null` takes his own back. Answers what stands on the message then. `revision`: the words he saw; when the message
+     *  says something else by now, nothing is put there and this fails with `message_changed`. `words`: on these alone. */
+    reactToMessage: async (sessionId: string, messageId: string, emoji: string | null, revision: number | null = null, words: Passage | null = null): Promise<Stands> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reaction`;
+      const [asked, epoch] = [Date.now(), getLocalSnapshotEpoch()];
+      const { payloadJson } = await requestJson<Stands & { code?: string; at_hand?: string[] }>(
+        path,
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ emoji, ...(revision === null ? {} : { revision }), ...(words ? { words } : {}) }) },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      atHand.take(payloadJson?.at_hand, asked, epoch);
+      if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
+      return payloadJson;
+    },
+    getCachedSessionDraft: (sessionId: string): string | null => {
+      const draft = drafts.persistence.peek(sessionId);
+      if (draft === null) return null;
+      sessionDraftQuotes.read(sessionId, draft, null); // A page that opens without the instance finds both.
+      return splitDraft(draft).text;
+    },
     cacheSessionDraft: (sessionId: string, text: string): void => {
       drafts.recheckSealedReader();
-      drafts.persistence.cache(sessionId, text);
+      drafts.persistence.cache(sessionId, joinDraft(text, sessionDraftQuotes.target(sessionId)));
     },
     getSessionDraft: async (sessionId: string): Promise<{ text: string }> => {
       const read = drafts.persistence.beginRead(sessionId);
+      const reader = sessionDraftQuotes.reader();
       try {
         const payload = await getJson(`/api/sessions/${encodeURIComponent(sessionId)}/draft`);
         const server = sessionDraftServerState(payload);
-        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        const draft = drafts.persistence.reconcileRead(sessionId, read, server);
+        if (reader === sessionDraftQuotes.reader()) {
+          sessionDraftQuotes.read(sessionId, draft, payload?.quote);
+          passages.read(sessionId, payload?.passages, draft === server.text);
+        }
         void drafts.persistence.retry(
           sessionId,
-          (draft) => drafts.writeSessionDraft(sessionId, draft),
+          (next) => drafts.writeSessionDraft(sessionId, next),
         );
-        return { text };
+        return { text: splitDraft(draft).text };
       } catch (error) {
         drafts.persistence.releaseRead(sessionId, read);
         throw error;
@@ -531,7 +586,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     setSessionDraft: (sessionId: string, text: string): Promise<{ ok: boolean }> =>
       drafts.persistence.save(
         sessionId,
-        text,
+        joinDraft(text, sessionDraftQuotes.target(sessionId)),
         (draft) => drafts.writeSessionDraft(sessionId, draft),
       ),
     reconcileSessionDraftAfterSend: (
@@ -552,6 +607,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       onlySession?: string;
       cache?: boolean;
       handleError?: boolean;
+      quiet?: boolean;
       backgroundPush?: boolean;
     }): Promise<InboxFeedResult> => {
       const search = new URLSearchParams();
@@ -564,14 +620,21 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
       if (params?.backgroundPush) {
         return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
-          if (!response.ok) throw new Error(`Background Inbox refresh failed (${response.status})`);
+          if (!response.ok) throw new ApiError(`Background Inbox refresh failed (${response.status})`, response.status, null);
           return response.json();
         });
       }
-      const options = { handleError: params?.handleError };
-      return params?.cache === false
+      const options = { handleError: params?.handleError, quiet: params?.quiet };
+      const epoch = getLocalSnapshotEpoch();
+      const asked = inFlightGetSince(path) ?? Date.now();
+      const answer = params?.cache === false
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
+      return answer.then((result) => {
+        seenChats.read(result?.seen_by_session, asked, epoch);
+        atHand.take(result?.at_hand, asked, epoch);
+        return result;
+      });
     },
     setSessionVisibility: async (
       sessionId: string,

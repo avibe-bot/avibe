@@ -45,6 +45,7 @@ from core.handlers.model_hub.adapter import (
     RuntimePlatformUnsupportedError,
     RenewalProviderCode,
     SignInRequired,
+    SubscriptionRecovery,
     SearchCredentialCheck,
     SearchResponse,
     MODEL_PROTOCOLS,
@@ -1715,6 +1716,16 @@ class _OAuthFlow:
         )
 
 
+def _renewal_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return instant if instant.tzinfo is not None else None
+
+
 class CLIProxyEngineAdapter:
     """Managed CLIProxyAPI implementation of the frozen EngineAdapter contract."""
 
@@ -2551,6 +2562,11 @@ class CLIProxyEngineAdapter:
             self.supervisor.reload_config_if_running(previous)
         except EngineConfigLostError:
             # Nothing the engine runs is Avibe's to restore.
+            self.state_store.replace_sources(previous)
+            raise
+        except EngineCredentialHelperUnavailableError:
+            # The render failed before any config reached the engine; restoring
+            # the projection must not re-render the unreadable credential.
             self.state_store.replace_sources(previous)
             raise
         except Exception:
@@ -3521,7 +3537,7 @@ class CLIProxyEngineAdapter:
         """
 
         metadata = await run_owned_in_thread(
-            self.state_store.credential_metadata,
+            self.state_store.read_credential_metadata,
             credential_ref,
         )
         normalized_vendor = vendor.strip().lower()
@@ -3920,7 +3936,7 @@ class CLIProxyEngineAdapter:
 
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
-    ) -> dict[str, SignInRequired]:
+    ) -> dict[str, SignInRequired | SubscriptionRecovery]:
         # Don't let a passive status read enter lifecycle recovery. Only a running,
         # already-admitted generation can have a current renewal report.
         if self.lifecycle is not None and not self.lifecycle.recovered:
@@ -3928,10 +3944,10 @@ class CLIProxyEngineAdapter:
         return await self._running_subscription_failures(bindings)
 
     @engine_operation
-    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | SubscriptionRecovery]:
         return await run_owned_in_thread(self._read_renewal_failures, bindings)
 
-    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | SubscriptionRecovery]:
         client = self.supervisor.client_if_running()
         if client is None:
             return {}
@@ -3960,7 +3976,7 @@ class CLIProxyEngineAdapter:
                 matched.setdefault((provider, name), []).append(row)
         failures = {}
         for key, rows in matched.items():
-            if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
+            if len(rows) != 1 or len(names[key]) != 1 or type(rows[0].get("requires_sign_in")) is not bool:
                 continue
             source_id = names[key][0]
             vendor, ref = bindings[source_id]
@@ -3971,15 +3987,19 @@ class CLIProxyEngineAdapter:
             row = rows[0]
             error, event = row.get("refresh_error"), row.get("renewal_event")
             code = error.get("code") if isinstance(error, dict) else None
-            timestamp = event.get("occurred_at") if isinstance(event, dict) else None
-            try:
-                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if isinstance(timestamp, str) else None
-            except ValueError:
-                at = None
-            failures[source_id] = SignInRequired(
-                provider_code=code if code in get_args(RenewalProviderCode) else None,
-                occurred_at=at if at is not None and at.tzinfo is not None else None,
-            )
+            expires = _renewal_time(row.get("access_token_expires_at"))
+            inferred = _renewal_time(row.get("last_inference_verified_at")) if row.get("inference_verified") is True else None
+            if row["requires_sign_in"]:
+                failures[source_id] = SignInRequired(
+                    provider_code=code if code in get_args(RenewalProviderCode) else None,
+                    occurred_at=_renewal_time(event.get("occurred_at")) if isinstance(event, dict) else None,
+                    access_token_expires_at=expires, inference_at=inferred,
+                    access_ended=row.get("renewal_state") == "expired_sign_in_required",
+                )
+            else:
+                renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
+                if expires or renewed or inferred:
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
         return failures
 
     @engine_operation

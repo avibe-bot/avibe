@@ -983,6 +983,8 @@ class AnthropicAdapter(ProviderAdapter):
                         ordinary=plain_replay,
                         create_only=replacement,
                     )
+                    if attempt.mode == "continue" and parent is None:
+                        parent_state = "bound"  # the initial checkpoint claimed the chat's verified parent
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire
@@ -1074,6 +1076,7 @@ class AnthropicAdapter(ProviderAdapter):
                     translate=translate,
                     successful_wires=request.successful_wires,
                     stream_requests=request.stream_requests,
+                    on_upload=request.on_upload,
                     on_encoded=remember_body,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative or silence_replay,
@@ -1122,6 +1125,11 @@ class AnthropicAdapter(ProviderAdapter):
                             rejected = True
                             break
                         if isinstance(event, ProviderError):
+                            if event.oversized_bytes or (event.status == 413 and not silence_replay):
+                                # Neither a speculative plain replay of the same body nor a create can make it fit.
+                                # Leave a definitive pre-output size refusal to the Agent's overflow ladder.
+                                yield event
+                                return
                             binding("provider_error")
                             if (not portable_replay and not checkpoint_replay
                                     and event.refusal is not None and event.refusal.kind == "image"):

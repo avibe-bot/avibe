@@ -87,7 +87,7 @@ async def test_a_partner_opens_a_topic_with_its_first_words(talk, vibe, speaking
     assert (first['id'], first['unread'], first['sentence']['text']) == (topic, 1, '先画一只猫？')
     # Its own latest word there, so it can still change it.
     assert await vibe('send', '--edit', f'{topic}/{number}', words='先画一只狗？\n') == (
-        f'Changed {topic}/{number}. The number stays; nobody was notified.')
+        f'Changed {topic}/{number}. The user has not read it yet.')
 
 
 @pytest.mark.asyncio
@@ -108,6 +108,12 @@ async def test_the_directory_and_a_topic_read_back(talk, vibe, speaking):  # noq
     assert 'An answer' not in await vibe('topic', 'read', f'{speaking}/{asked}')
     assert await vibe('topic', 'read', f'{speaking}/999999') == f'There is no message 999999 in {speaking}.'
     assert (await vibe('topic')).splitlines() == listing  # Reading marks nothing as seen.
+    path = f'/api/sessions/{speaking}'
+    assert owner('POST', path + '/mark-read').get_json()['updated']
+    seen = await vibe('topic')
+    assert 'not seen yet' not in seen
+    assert owner('POST', path + '/mark-unread').get_json()['marked_unread'] == [speaking]
+    assert await vibe('topic') == seen
 
 
 @pytest.mark.asyncio
@@ -134,9 +140,12 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
         (tmp_path / 'avibe').mkdir()
         project = projects_service.create_project(conn, str(tmp_path / 'avibe'))
     name, ref = project['display_name'], f'{speaking}/11'
-    assert await vibe('topic', 'title', ref, 'Voice', 'cards') == f'{speaking} is now "Voice cards".'
+    assert await vibe('topic', 'title', ref, 'Voice', 'cards', '--if-untitled') == f'{speaking} is now "Voice cards".'
     assert (await vibe('topic')).splitlines()[1].startswith(f'{speaking} "Voice cards": user, ')
     assert owner('PATCH', f'/api/sessions/{speaking}', payload={'title': 'Mine'}).status_code == 200
+    assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
+    await vibe('topic', 'title', speaking, 'Mine')
+    assert 'Mine' in await vibe('topic', 'title', speaking, 'Other', '--if-untitled')
     assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
     assert await vibe('topic', 'title', speaking, 'Other') == f'{speaking} is now "Other". The user had named it "Mine".'
     await vibe('topic', 'title', speaking, 'Voice cards')
@@ -432,7 +441,7 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
     ):
         assert await vibe(*argv, words='x') == answer
     for argv, answer in (
-        (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards'"),
+        (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards' --if-untitled"),
         (['--visible'], f'This is now: vibe topic restore {speaking}'),
         (['--hidden'], f'This is now: vibe topic archive {speaking}'),
         (['--scope-id', 'none'], f'This is now: vibe topic move {speaking} --no-project'),

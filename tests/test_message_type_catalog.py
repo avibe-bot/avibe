@@ -155,9 +155,11 @@ def test_inbox_preview_types_match_current_query() -> None:
 
     expected_preview = ("output", "result", "notify", "vault", "error")
     assert types_with("inboxPreview") == expected_preview
+    # Keep both index predicates and the full preview. Harness details
+    # cannot win admission, time or wording. Probe only preview details.
     assert current_query_sets == {
-        messages_service.INBOX_ACTIVITY_TYPES,
-        expected_preview,
+        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'), ('vault',),
+        ('output', 'result', 'notify', 'error', 'user', 'annotation'),
     }
 
 
@@ -313,10 +315,10 @@ def test_web_push_candidate_exact_and_unread_sets_match_current_service() -> Non
 
     for message_type in _catalog_types():
         spec = spec_for(message_type)
-        for event in (None, "backend_failure", "other"):
+        for event in (None, "backend_failure", "model_auth_expired", "other"):
             metadata = {"event": event} if event is not None else {}
             legacy_expected = message_type in {"result", "error"} or (
-                message_type == "notify" and event == "backend_failure"
+                message_type == "notify" and event in {"backend_failure", "model_auth_expired"}
             )
             assert (
                 spec["webPush"] or event in spec["webPushWhenEvents"]

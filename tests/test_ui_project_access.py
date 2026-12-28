@@ -233,11 +233,12 @@ def test_on_screen_only_holds_the_readers_own_unread_reply(monkeypatch, tmp_path
         assert report(a, [replies[a], replies[b]]).get_json()['updated'] == 0
     owner = 'remote:user-viewer-alice@example.com'
     with engine.connect() as conn:
-        assert conn.execute(records).one()
+        assert len(conn.execute(records).all()) == 2  # His, and one that somebody has it before him.
         assert conn.scalar(select(messages.c.read_at).where(messages.c.id == replies[a])) is None
         assert push._on_screen(conn, a, replies[a], [owner, 'local'], '9999') == {owner}
         assert not push._on_screen(conn, a, replies[a], [owner], '1970')  # reported after the cutoff
         assert not push._on_screen(conn, b, replies[b], [owner], '9999')
+    assert push._left_on_screen(engine, a, replies[a]) > 0 and not push._left_on_screen(engine, b, replies[b])
     engine.dispose()
 
 
@@ -277,6 +278,16 @@ def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
     assert calls[0][0] == "remote:user-viewer-alice@example.com"
     assert calls[0][1] is not None
     assert calls[0][1].subject == "user-viewer-alice@example.com"
+
+    def mark(sid):
+        return client.post(f'/api/sessions/{sid}/mark-unread', base_url=REMOTE_ORIGIN, environ_base=REMOTE_PEER,
+                           headers=csrf_headers(client, REMOTE_ORIGIN))
+
+    assert mark(ids['session_b']).status_code == 404
+    marked = mark(ids['session_a']).get_json()
+    assert marked['marked_unread'] == [ids['session_a']]
+    assert marked['unread_counts'] == {f"avibe::project::{ids['project_a']}": 1}
+    assert _get(client, '/api/inbox').get_json()['marked_unread'] == [ids['session_a']]
 
 
 @pytest.mark.asyncio

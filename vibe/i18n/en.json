@@ -238,6 +238,9 @@
   "session": {
     "untitled": "Untitled session"
   },
+  "mention": {
+    "topic": "Topic"
+  },
   "show": {
     "systemEntry": {
       "defaultTitle": "Show Page"
@@ -326,6 +329,8 @@
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
     "agentInitiatedContinuation": "Agent-initiated continuation",
+    "idleOwesAnswer": "It is idle now and has not answered the message from here.",
+    "idleOwesWork": "It is idle now and has not answered the work given to it here.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
@@ -702,7 +707,7 @@
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
     "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
-    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one on the Agents page.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one under Intelligence, Agent templates.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -1508,6 +1513,10 @@
     "routingCanceled": "Routing update canceled."
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "The sign-in for {name} has expired. Sign in again to use it.",
+      "authExpiredMany": "The sign-ins for {names} have expired. Sign in again to use them."
+    },
     "errors": {
       "source_not_found": "Model provider not found.",
       "flow_not_found": "Authorization flow not found.",
@@ -1540,6 +1549,12 @@
       "hosted_content_unpinned": "This request carries hosted-tool content that is not pinned to the provider it was rendered for, so no provider may receive it.",
       "request_too_large": "This request exceeds Avibe's local {limit_mib} MiB request limit. Reduce the images or conversation context and retry.",
       "engine_down": "Model Hub is unavailable on this machine.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
+      "credential_storage_unreadable": "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
+      "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
+      "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+      "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
       "engine_withdrawn": "The engine serving this operation was withdrawn. The operation was stopped and was not replayed.",
       "engine_down_streamed": "Model Hub is unavailable on this machine. This turn's output may be incomplete.",
       "migration_item_conflict": "This migration item conflicts with the current Model Hub state.",

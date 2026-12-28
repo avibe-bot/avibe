@@ -25,6 +25,7 @@ import {
 } from '../../context/ApiContext';
 import { createBotsAgentsApi } from './domains/botsAgentsApi';
 import { createHarnessApi } from './domains/harnessApi';
+import { createInitialBotsAgentsApi, createInitialVaultApi } from './domains/initialCoreApi';
 import { createModelsApi } from './domains/modelsApi';
 import { createProjectsApi } from './domains/projectsApi';
 import { createSessionsApi } from './domains/sessionsApi';
@@ -164,6 +165,97 @@ describe('createApiTransport', () => {
     apiFetch.mockResolvedValueOnce(jsonResponse({ items: [1, 2] }));
     await expect(transport.getCachedJson('/api/items', 5_000)).resolves.toEqual({ items: [1, 2] });
     expect(apiFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects a quiet read of the server\'s error, without a toast, so no list takes an error body for "none"', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const vault = createVaultApi(transport);
+    const refused = { ok: false, error: "'utf-8' codec can't encode characters" };
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets({ quiet: true })).rejects.toBeInstanceOf(ApiError);
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.getVaultAudit({ limit: 50 }, { quiet: true })).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).not.toHaveBeenCalled();
+    // A caller that wants the toast asks for itself and is told.
+    apiFetch.mockResolvedValue(jsonResponse(refused, 400));
+    await expect(vault.listVaultSecrets()).rejects.toBeInstanceOf(ApiError);
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects quiet reads of pending requests, inbox, message versions, and chat find on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const initialVault = createInitialVaultApi(transport);
+    const sessions = createSessionsApi({ transport, emitLocalSessionActivity: () => {} }).api;
+    const refused = { ok: false, error: 'bad request' };
+
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getVaultRequests({ status: 'pending' }, { quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(initialVault.getPendingDeviceRequests({ quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.listInbox({ platform: 'avibe', limit: 1, cache: false, quiet: true })).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.getMessageVersions('ses_1', 'm1')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+    await expect(sessions.findSessionMessages('ses_1', 'hello')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('rejects quiet reads of pages, MCP servers, Show Pages, and skills registry search on 400 without a toast', async () => {
+    const tRef = { current: ((key: string) => key) as TFunction };
+    const transport = createApiTransport({ showToast, tRef });
+    const botsAgents = createBotsAgentsApi(transport);
+    const initialBotsAgents = createInitialBotsAgentsApi(transport);
+    const harness = createHarnessApi(transport);
+    const models = createModelsApi(transport);
+    const projects = createProjectsApi(transport);
+    const settings = createSettingsApi(transport);
+    const showPages = createShowPagesApi(transport);
+    const system = createSystemApi({ transport, readAuthSession: async () => null });
+    const refused = { ok: false, error: 'bad request' };
+
+    const calls = [
+      () => botsAgents.listMcpServers(null),
+      () => botsAgents.listMcpServers('proj_a'),
+      () => botsAgents.findSkills('git'),
+      () => botsAgents.listSkills({ scope: 'global', quiet: true }),
+      () => initialBotsAgents.listVibeAgents({ includeDisabled: true, cache: false, quiet: true }),
+      () => harness.getHarnessBootstrap({ tab: 'runs', quiet: true }),
+      () => harness.getHarnessRun('run_1', { quiet: true }),
+      () => models.getOpencodeProviders({ quiet: true }),
+      () => projects.listProjects(false, { quiet: true }),
+      () => settings.getUsers('slack'),
+      () => settings.getBindCodes(),
+      () => settings.slackChannels('tok'),
+      () => settings.discordChannels('tok', 'g1'),
+      () => settings.telegramChats(),
+      () => settings.larkChats('app', 'sec', undefined, false, false, { quiet: true }),
+      () => showPages.getShowPages(),
+      () => system.getLogs(100, 'all'),
+      () => system.doctor({ deep: false, quiet: true }),
+    ];
+    for (const call of calls) {
+      apiFetch.mockResolvedValueOnce(jsonResponse(refused, 400));
+      await expect(call()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    }
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {
@@ -387,6 +479,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'listVaultSecrets',
   'listVibeAgents',
   'markSessionRead',
+  'markSessionUnread',
   'moveSession',
   'mutateConfig',
   'onConfigChanged',
@@ -401,6 +494,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'prepareVaultBitcoinAddressTypes',
   'previewSkillSource',
   'probeShowPageAccess',
+  'reactToMessage',
   'readModelHubAgentCatalogForModelPicker',
   'readOpencodeOptionsForModelPicker',
   'readTopicList',
@@ -442,6 +536,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'saveUsers',
   'saveVaultSettings',
   'searchMessages',
+  'searchTopicList',
   'sendQueuedNow',
   'sendSessionMessage',
   'sendWebPushTest',

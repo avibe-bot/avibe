@@ -7,6 +7,7 @@ embedded in ``Controller.emit_agent_message``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import hashlib
 import logging
@@ -125,6 +126,7 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                 if (
                     payload["author"] == "user"
                     and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
+                    and (payload.get("metadata") or {}).get("reaction") is not True  # An emoji of his owes no answer.
                     and payload["text"].strip()
                 ):
                     if is_bot_session(conn, delivery["session_id"]):
@@ -3214,8 +3216,25 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        topic_private = not speech_end and self._topic_private(context, output_semantics)
-        if speech_end:
+        # No reply of the program is a word of its Session then: not its last one, and none it gave before more came in.
+        # What belongs to no Turn (``detached``) stays as it was.
+        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and current_runtime_turn
+                                 and not is_error and not output_semantics.detached)
+        kept = None
+        topic_private = not unheard and self._topic_private(context, output_semantics)
+        if marked and canonical_type == 'assistant':
+            level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
+        if unheard:
+            from core.caller_context import caller_context_from_platform_payload
+
+            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+            if text and text.strip() and not is_error and caller and caller.backend not in (None, 'vibey'):
+                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
+                unseen = copy.copy(context)
+                unseen.platform_specific = {**context.platform_specific, 'suppress_delivery': True}
+                key = output_semantics.idempotency_key
+                kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                    completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
@@ -3489,7 +3508,7 @@ class ConsolidatedMessageDispatcher:
                     await self._clear_consolidated_state(context)
                 else:
                     settle_invisible_output()
-                return None
+                return kept  # As good as delivered: a program that hears otherwise would say it again.
 
         decision = validate_decision(presentation, self.presentation_policy.decide(presentation))
         # Not outward: local history only, for any context, as a background Session's.

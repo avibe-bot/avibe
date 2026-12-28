@@ -78,6 +78,7 @@ from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
 from modules.im import MessageContext
+from storage import topic_list_setting
 from storage import message_deliveries, messages_service
 from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
@@ -1851,7 +1852,7 @@ async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, s
 
     [recovered] = [entry for entry in await harness.context_rows() if entry.row_id == "dlv_agent_steer"]
     assert recovered.message.content[-1].text.startswith(
-        "[Harness: agent run run_1 from #<sessource01>; agent run run_2 from #<sessource01>]\n"
+        "[Harness: agent run run_1 from #<sessource01>, write back when done; agent run run_2 from #<sessource01>, write back when done]\n"
     )
 
 
@@ -1861,7 +1862,7 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     from types import MethodType
     from unittest.mock import AsyncMock
 
-    from core.agent_input import VOICE_INPUT_LINE, AgentInputMetadata
+    from core.agent_input import VOICE_HOW, AgentInputMetadata
     from core.handlers.message_handler import MessageHandler
 
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))], [Done(assistant("ok"))]])
@@ -1878,7 +1879,7 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     first.input_metadata = AgentInputMetadata(user_id="U1", user_name="Alex", voice=True, source="iphone_app; surface=main")
     await harness.agent.handle_message(first)
     [live] = [entry for entry in await harness.context_rows() if entry.row_id == first.context.platform_specific["delivery_id"]]
-    assert f"{VOICE_INPUT_LINE}\n[Source: iphone_app; surface=main]\ncheck the release" in live.message.content[-1].text
+    assert live.message.content[-1].text.endswith(f"iphone_app, voice]\n{VOICE_HOW}\ncheck the release")
 
     second = harness.request("watch the deploy")
     turn_id = _turn(second.context)
@@ -1914,7 +1915,8 @@ async def test_a_dictated_input_reaches_vibey_with_its_line_live_and_recovered(e
     await harness.agent.handle_message(harness.request("anything new?"))
 
     [recovered] = [entry for entry in await harness.context_rows() if entry.row_id == "dlv_dictated_steer"]
-    assert recovered.message.content[-1].text.endswith(f"{VOICE_INPUT_LINE}\n[Source: mac_app; surface=mini; evidence=hint]\nalso the smoke test")
+    # What "voice" means stands above the first one, which it still sees.
+    assert recovered.message.content[-1].text.endswith("mac_app, surface=mini, evidence=hint, voice]\nalso the smoke test")
 
 
 async def _blocked_second_turn(engine, tmp_path, *, finished_step: bool):
@@ -2364,7 +2366,7 @@ async def test_silent_only_result_completes_without_forced_retry_or_notice(
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = (
-        "[Harness: read receipt]\nRead." if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
+        "[Harness: product is idle, your 1 has no answer]\n" if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
     )
     human_input = "Please answer"
     human_kind = "original" if input_kind == "dictated" else input_kind
@@ -3801,7 +3803,7 @@ def speech_partner(engine, session):
 
     with engine.begin() as conn:
         _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+        conn.execute(state_meta.insert().values(key='experimental.topic-list',
                                                 value_json='{"enabled":true}', updated_at=NOW))
 
 
@@ -3824,7 +3826,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     from storage.models import state_meta
 
     continuation_policy(initial_delay_s=0)
-    key = state_meta.c.key == 'experimental.speaks_by_send.ses_main'
+    key = state_meta.c.key == 'experimental.topic-list'
     with engine.begin() as conn:
         if mark is None:
             conn.execute(state_meta.delete().where(key))
@@ -3837,7 +3839,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     with engine.begin() as conn:
         conn.execute(state_meta.delete().where(key))
         if not mark:
-            conn.execute(state_meta.insert().values(key='experimental.speaks_by_send.ses_main',
+            conn.execute(state_meta.insert().values(key='experimental.topic-list',
                                                    value_json='{"enabled":true}', updated_at=NOW))
         assert turn_speech.marked(conn, tid) is bool(mark)
     await harness.agent.handle_message(request)
@@ -3865,7 +3867,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
         assert turn_speech.marked(conn, tid) is bool(mark)
         facts = json.loads(turn['terminal_evidence_json'])
         assert 'speech' not in facts and 'at_rest' not in facts
-        assert facts['delegation_receipt_eligible'] is not bool(mark)
+        assert facts['delegation_receipt_eligible'] is True
 
 
 @pytest.mark.parametrize('watch_steer', [False, True])
@@ -3881,7 +3883,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
         _insert_session(conn, sid, _SCOPES['avibe'])
         messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
                                 author='agent', message_type='result', text='earlier visible answer')
-        turn_speech.set_enabled(conn, sid, True)
+        topic_list_setting.update_settings(conn, {'enabled': True})
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
     _wire_recovery_metadata(h, engine)
     trigger = 'watch' if watch_steer else 'scheduled'
@@ -3920,7 +3922,8 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
               for b in m.content if isinstance(b, TextBlock)]
     label = 'Watch' if watch_steer else 'Task'
     [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
-    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    place = '' if watch_steer else ', in Project "proj_1"'  # With the first input of a chat, here the starter's.
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly{place}]')
     assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
     assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
     with engine.connect() as conn:
@@ -3952,16 +3955,16 @@ def test_speech_switch_needs_all_writers(engine, speech_partner, monkeypatch, mi
         assert json.loads(turn_speech.snapshot(conn, 'ses_main', 'vibey'))['speaks_by_send']
         monkeypatch.delattr(missing)
         assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
-        turn_speech.set_enabled(conn, 'ses_main', False)
         with pytest.raises(ValueError, match='invalid speech setting'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
+            turn_speech.set_every_session(conn, True)
 
 
 def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     engine, speech_partner, tmp_path,
 ):
     """Two calls may share a response sequence; use ledger order, never the last reply fallback."""
-    from storage import session_delegations, turn_speech
+    from core.speech import spoken
+    from storage import session_delegations
 
     harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
     request = harness.request('answer', author='harness')
@@ -3981,6 +3984,8 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
     ], 41):
         from storage.models import agent_messages
         with engine.begin() as conn:
+            if mid:  # Numbered when it was said.
+                conn.execute(agent_messages.delete().where(agent_messages.c.room_message_id == mid))
             conn.execute(agent_messages.insert().values(number=number, sender_session_id='ses_main', receiver_session_id=dest,
                 room_message_id=mid, sender_turn_id=tid, call_seq=8, wished=kind, reply_wanted=0, created_at=NOW))
     assert _settle_speech(engine, tid, 'completed', {'result_text': 'forbidden'})['changed']
@@ -3998,8 +4003,9 @@ def test_room_words_get_no_footer_and_the_sender_gets_only_its_numbers(
                 id=source, run_type='agent_run', status='completed', agent_name='vibey', session_id='ses_main',
                 source_kind=source, source_actor=actor, delivery_id=delivery,
                 created_at=NOW, updated_at=NOW, metadata_json='{}'))
-            assert turn_speech.run_outcome(conn, source) == dict(handle='main', numbers=expected, addressed=bool(actor))
-            assert session_delegations.dispatched_turn_reply(conn, source) == ''
+            turn = conn.execute(session_delegations.dispatched_turn_query(source)).mappings().one()
+            wrote = [s.number for s in spoken(conn, turn['id']) if actor and s.kind == 'session' and s.destination == actor]
+            assert wrote == expected
 
 
 def _recorded_pushes(monkeypatch) -> list[dict]:

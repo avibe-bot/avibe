@@ -1,40 +1,128 @@
-"""Publication continuity lives outside the SQLite image it protects.
-
-The Controller's ordinary singleton and the existing config writer serialize
-changes to this witness. It is written before the accompanying SQLite commit;
-a crash between the two leaves a mismatch, never evidence to reuse a sequence.
-"""
+"""The publication witness lives outside the SQLite image it protects."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
-import time
+import stat
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
 
-from config.atomic_io import read_snapshot, write_atomic
+from config.atomic_io import open_snapshot, read_snapshot, write_atomic
 from config.paths import get_sqlite_state_path, get_state_dir
+from core.browser_publication_contract import MAX_SEQUENCE, Attempt, Claim, Registration, binding_id, sequence
 from core.mobile_health_contract import MobileError
-from storage.lock import MigrationFileLock, MigrationLockTimeout
+from storage import browser_channel_lifecycle as lifecycle
+from storage.lock import MigrationFileLock
 from storage.models import state_meta
 
 PAIRING_REQUIRED = "browser_publication_pairing_required"
+VERIFICATION_PENDING = "browser_publication_verification_pending"
 _FAILED_CHECKPOINT_PREFIX = "browser_account_channel.publication_checkpoint_failed:"
+_MAX_JOURNAL_BYTES = 16 * 1024
 
 
 @dataclass(frozen=True)
-class Checkpoint:
+class Incarnation:
+    decision: lifecycle.Transition
+    number: int
+    incarnation: str
+
+    @classmethod
+    def read(cls, value):
+        if (not isinstance(value, dict) or value.keys() != cls.__dataclass_fields__.keys()
+                or not lifecycle.valid_id(value["incarnation"])):
+            raise ValueError("Invalid publication incarnation")
+        decision = lifecycle.parse_transition(value["decision"])
+        if decision.phase != "on":
+            raise ValueError("Invalid publication incarnation decision")
+        return cls(decision, sequence(value["number"]), value["incarnation"])
+
+    def matches(self, record):
+        # The active bit belongs to the admission fence, not the immutable
+        # incarnation record. A clean stop cannot rewrite the witness of a PUT.
+        return (record is not None and (record["decision"], record["number"], record["incarnation"])
+                == (self.decision.id, self.number, self.incarnation))
+
+
+@dataclass(frozen=True)
+class Legacy:
     scope: tuple[str, str, str]
     number: int
     incarnation: str
     restore: str | None
     phase: str
     account_binding: str | None
+
+
+@dataclass(frozen=True)
+class Journal:
+    stamp: Incarnation | None
+    restore: str | None
+    high: int
+    replaced_binding: str | None = None
+    custody_digest: str | None = None
+    ack: Registration | None = None
+    put: Attempt | None = None
+    claim: Claim | None = None
+    proposed: Incarnation | None = None
+    conflict: bool = False
+
+    @classmethod
+    def read(cls, value):
+        if (value.keys() != cls.__dataclass_fields__.keys()
+                or (value["restore"] is not None and not lifecycle.valid_id(value["restore"]))
+                or type(value["conflict"]) is not bool
+                or (value["custody_digest"] is not None and
+                    (not isinstance(value["custody_digest"], str)
+                     or not re.fullmatch(r"[0-9a-f]{64}", value["custody_digest"])))):
+            raise ValueError("Invalid browser publication journal")
+        value["high"] = sequence(value["high"])
+        for name, parse in (("stamp", Incarnation.read), ("proposed", Incarnation.read),
+                            ("replaced_binding", binding_id), ("ack", Registration.read), ("put", Attempt.read),
+                            ("claim", Claim.read)):
+            if value[name] is not None:
+                value[name] = parse(value[name])
+        result = cls(**value)
+        if result.custody_digest is None and any((result.ack, result.put, result.claim)):
+            raise ValueError("Publication evidence lacks a pinned custody slot")
+        if result.stamp is None:
+            if result.proposed is None or any((result.ack, result.put, result.claim, result.conflict)):
+                raise ValueError("Publication evidence has no incarnation")
+        elif result.stamp.number > result.high:
+            raise ValueError("Publication incarnation exceeds the reservation")
+        if result.proposed and (result.proposed.number != result.high
+                                or (result.stamp and result.stamp.number >= result.high)):
+            raise ValueError("Invalid publication reservation")
+        max_number = (result.high - 1 if result.proposed else result.high) if result.stamp else 0
+        ack, put, claim = result.ack, result.put, result.claim
+        if any(item and (item.publication is None or item.publication.controller_generation > max_number)
+               for item in (ack, put)):
+            raise ValueError("Publication evidence exceeds the reservation")
+        if put and put.binding_id is None:
+            put.first_payload()
+            if claim or (ack and not put.matches(ack)):
+                raise ValueError("Mismatched initial publication")
+        elif put:
+            if not ack or (put.binding_id, put.public_key, put.key_version) != (ack.binding_id, ack.public_key, ack.key_version):
+                raise ValueError("Publication attempt changed its key or binding")
+            if not claim and not put.matches(ack) and put.publication.pair <= ack.publication.pair:
+                raise ValueError("Publication attempt did not advance its predecessor")
+        if claim:
+            expected = claim.expected
+            if (not ack or claim.controller_generation > max_number
+                    or (expected.binding_id, expected.public_key, expected.key_version)
+                    != (ack.binding_id, ack.public_key, ack.key_version)):
+                raise ValueError("Invalid journaled publication claim")
+            if put and not (expected.publication.pair < put.publication.pair < (claim.controller_generation, 1)):
+                raise ValueError("Publication attempt did not precede the claim")
+            if ack not in (expected, claim.result()) and not (put and put.matches(ack)):
+                raise ValueError("Publication acknowledgment did not follow the claim predecessor")
+        return result
 
 
 def _path(database: Path | None = None) -> Path:
@@ -52,34 +140,12 @@ def _attempt_path(scope) -> Path:
     return _path().with_name(f"browser-publication-{epoch}.pending")
 
 
-def _attempt_pending(path: Path) -> bool:
+def _exists(path: Path) -> bool:
     try:
-        path.stat()
+        path.lstat()
     except FileNotFoundError:
         return False
     return True
-
-
-def begin_attempt(scope) -> Path:
-    """Reserve a PUT under the registration lock, before it can reach the account."""
-    path = _attempt_path(scope)
-    if _attempt_pending(path):
-        raise MobileError(PAIRING_REQUIRED, 503)
-    # Kept on an ordering refusal, including when neither the checkpoint nor
-    # the SQLite latch can be updated. A process crash also leaves it in place.
-    write_atomic(path, b"pending\n")
-    return path
-
-
-def _attempt_abandoned(scope) -> bool:
-    path = _attempt_path(scope)
-    if not _attempt_pending(path):
-        return False
-    try:
-        with registration_lock(timeout_seconds=0):
-            return _attempt_pending(path)
-    except MigrationLockTimeout:
-        return False  # A sender still holds the reservation.
 
 
 def _restore_path(database):
@@ -88,50 +154,63 @@ def _restore_path(database):
 
 def note_restore(database: Path) -> None:
     """Invalidate existing publication continuity before replacing its SQLite image."""
-    for evidence in (_path(database), database.with_name("browser-channel-key.json")):
-        try:
-            evidence.lstat()
-        except FileNotFoundError:
-            continue
-        write_atomic(_restore_path(database), secrets.token_hex(16))
-        return
+    if any(_exists(path) for path in (_path(database), database.with_name("browser-channel-key.json"))):
+        write_atomic(_restore_path(database), secrets.token_hex(16), require_directory_sync=True)
 
 
 def _restore_stamp():
-    from storage.browser_channel_lifecycle import valid_id
-
     try:
         stamp = read_snapshot(_restore_path(get_sqlite_state_path()), encoding="ascii")
     except FileNotFoundError:
         return None
-    if not valid_id(stamp):
+    if not lifecycle.valid_id(stamp):
         raise ValueError("Invalid browser publication restore marker")
     return stamp
 
 
-def _read():
-    from storage.browser_channel_lifecycle import valid_id
-
+def _read() -> Journal | Legacy | None:
     try:
-        value = json.loads(read_snapshot(_path()))
+        path = _path()
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("Invalid browser publication journal file")
+        with open_snapshot(path) as handle:
+            if not os.path.samestat(info, os.fstat(handle.fileno())):
+                raise ValueError("Browser publication journal changed while opening")
+            encoded = handle.read(_MAX_JOURNAL_BYTES + 1)
     except FileNotFoundError:
         return None
-    if (not isinstance(value, dict) or value.keys() != Checkpoint.__dataclass_fields__.keys()
-            or not isinstance(value["scope"], list) or len(value["scope"]) != 3
-            or not all(isinstance(part, str) and part for part in value["scope"])
-            or type(value["number"]) is not int or not 1 <= value["number"] < 1 << 53
-            or not valid_id(value["incarnation"])
-            or (value["restore"] is not None and not valid_id(value["restore"]))
-            or value["phase"] not in ("ready", "blocked", "repaired")
-            or (value["account_binding"] is not None and
-                (not isinstance(value["account_binding"], str) or not 1 <= len(value["account_binding"]) <= 256))):
-        raise ValueError("Invalid browser publication checkpoint")
+    if len(encoded) > _MAX_JOURNAL_BYTES:
+        raise ValueError("Browser publication journal exceeds its size limit")
+    value = json.loads(encoded, object_pairs_hook=_unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid browser publication journal")
+    if value.get("version") == 2 and type(value.pop("version")) is int:
+        return Journal.read(value)
+    if (value.keys() != Legacy.__dataclass_fields__.keys() or not isinstance(value["scope"], list)
+            or len(value["scope"]) != 3 or not all(isinstance(part, str) and part for part in value["scope"])
+            or not lifecycle.valid_id(value["incarnation"])
+            or (value["restore"] is not None and not lifecycle.valid_id(value["restore"]))
+            or value["phase"] not in ("ready", "blocked", "repaired")):
+        raise ValueError("Invalid legacy browser publication checkpoint")
+    _ = sequence(value["number"])
+    if value["account_binding"] is not None:
+        binding_id(value["account_binding"])
     value["scope"] = tuple(value["scope"])
-    return Checkpoint(**value)
+    return Legacy(**value)
 
 
-def _write(checkpoint):
-    write_atomic(_path(), json.dumps(asdict(checkpoint), separators=(",", ":")))
+def _unique_fields(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate publication fields")
+    return result
+
+
+def store(journal: Journal) -> Journal:
+    write_atomic(_path(), json.dumps({"version": 2, **asdict(journal)}, separators=(",", ":")),
+                 require_directory_sync=True)
+    return journal
 
 
 def _checkpoint_failed(db, scope):
@@ -140,124 +219,148 @@ def _checkpoint_failed(db, scope):
     )) is not None
 
 
-def _record_checkpoint_failure(db, scope):
-    # The primary witness lives outside every SQLite backup. If its write
-    # fails, retain the refusal in this live SQLite image as well; the restore
-    # path independently invalidates that witness before an offline swap.
-    db.execute(insert(state_meta).values(
-        key=_FAILED_CHECKPOINT_PREFIX + scope[2], value_json="true", updated_at=str(int(time.time())),
-    ).on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+def _same_pairing_allowed(db, stamp, decision):
+    if stamp.decision == decision:
+        return not lifecycle.is_retired(db, decision.scope)
+    return lifecycle.publication_predecessor(db, decision, decision.scope) == stamp.decision
 
 
-def record_checkpoint_failure(scope):
-    """Commit the refusal for the captured scope without acquiring config locks."""
-    from storage.device_channel_registry import settings_writer
+def _confirmed_stage(journal):
+    proposed = journal.proposed
+    if journal.stamp and journal.stamp.decision.scope[2] != proposed.decision.scope[2]:
+        old_binding = journal.ack.binding_id if journal.ack else journal.replaced_binding
+        return Journal(proposed, journal.restore, journal.high, replaced_binding=old_binding)
+    return replace(journal, stamp=proposed, proposed=None)
 
-    with settings_writer() as writer:
-        _record_checkpoint_failure(writer, scope)
+
+def _replace_pairing(db, scope, target):
+    return (scope[1] != target[1] and scope[2] != target[2]
+            and lifecycle.is_retired(db, scope))
 
 
-def start(db, prior, lifetime, *, existing_key: bool):
-    """Reserve this lifetime's sequence without inferring a watermark from the account."""
-    from storage.browser_channel_lifecycle import is_retired
+def _legacy_matches_prior(journal: Legacy, prior) -> bool:
+    return prior is not None and (journal.number, journal.incarnation) == (prior["number"], prior["incarnation"])
 
-    restore = _restore_stamp()
+
+def _aligned_journal(journal: Journal, prior) -> Journal | None:
+    """Interpret both crash boundaries without changing the durable reservation."""
+    if journal.proposed is not None:
+        if journal.proposed.matches(prior):
+            journal = _confirmed_stage(journal)
+        elif (journal.stamp is None and prior is None) or (journal.stamp and journal.stamp.matches(prior)):
+            journal = replace(journal, proposed=None)  # Skip its already reserved number.
+        else:
+            return None
+    elif journal.stamp is None or not journal.stamp.matches(prior):
+        return None
+    return journal
+
+
+def has_retirement_anchor(prior) -> bool:
+    """Preserve only an exact witness, never authority to open a listener."""
+    if prior is None:
+        return False
     try:
-        previous = _read()
-    except ValueError:
-        # Preserve an anchor for explicit re-pairing even if the witness is damaged.
-        previous = None
-        existing_key = True
-    if previous is not None and previous.scope != lifetime.scope:
-        if (previous.scope[1] == lifetime.scope[1] or previous.scope[2] == lifetime.scope[2]
-                or not is_retired(db, previous.scope)):
-            return  # Do not overwrite the anchor with an unproved scope.
-        # The new device secret may now be used for one binding. Keep the
-        # previous account binding until the paired account endpoint confirms.
-        phase, account_binding = "repaired", previous.account_binding
-    elif previous is not None:
-        matches = (prior is not None and prior["number"] == previous.number
-                   and prior["incarnation"] == previous.incarnation and restore == previous.restore)
-        phase = previous.phase if matches else "blocked"
-        account_binding = previous.account_binding
-    else:
-        phase = "blocked" if prior is not None or existing_key or restore is not None else "ready"
-        account_binding = None
-    if _checkpoint_failed(db, lifetime.scope):
-        phase = "blocked"
-    _write(Checkpoint(lifetime.scope, lifetime.number, lifetime.incarnation, restore, phase, account_binding))
+        journal = _read()
+        if journal is None or journal.restore != _restore_stamp():
+            return False
+        if isinstance(journal, Legacy):
+            return _legacy_matches_prior(journal, prior)
+        aligned = _aligned_journal(journal, prior)
+        return aligned is not None and aligned.stamp is not None
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
-def require(lifetime, *, db=None):
+def _recover_local(db, prior, decision, *, existing_key, scope):
+    restore = _restore_stamp()
+    journal = _read()
+    if _checkpoint_failed(db, scope) or _exists(_attempt_path(scope)):
+        return None
+    if journal is None:
+        return Journal(None, restore, 0) if prior is None and not existing_key and restore is None else None
+    if restore != journal.restore:
+        return None
+    if isinstance(journal, Legacy):
+        # A released boolean marker/receipt has no fingerprint. Only a proven
+        # retirement to a new epoch can start over with legacy state.
+        if not _legacy_matches_prior(journal, prior) or not _replace_pairing(db, journal.scope, scope):
+            return None
+        stamp = Incarnation(lifecycle.Transition(prior["decision"], "on", journal.scope),
+                            prior["number"], prior["incarnation"])
+        return Journal(stamp, restore, max(prior["number"], journal.number), replaced_binding=journal.account_binding)
+    journal = _aligned_journal(journal, prior)
+    if journal is None:
+        return None
+    stamp = journal.stamp
+    if stamp is None:
+        return journal if not existing_key else None
+    if _replace_pairing(db, stamp.decision.scope, scope):
+        return journal  # Explicitly replaced binding: reset only after SQLite commits.
+    if decision is None or decision.scope[::2] != scope[::2]:
+        return None
+    return journal if _same_pairing_allowed(db, stamp, decision) else None
+
+
+def reserve(db, prior, decision, *, existing_key: bool) -> Journal | None:
+    """Stage, but do not admit any network activity until the SQLite commit."""
+    try:
+        current = _recover_local(db, prior, decision, existing_key=existing_key, scope=decision.scope)
+    except (ValueError, RecursionError):
+        return None  # Never overwrite damaged evidence or treat it as a new installation.
+    if current is None:
+        return None
+    number = max(current.high, prior["number"] if prior else 0) + 1
+    if number > MAX_SEQUENCE:
+        raise ValueError("Browser Controller sequence exhausted")
+    proposed = Incarnation(decision, number, secrets.token_hex(16))
+    return store(replace(current, proposed=proposed, high=number))
+
+
+def finalize(reservation: Journal) -> None:
+    store(_confirmed_stage(reservation))
+
+
+def require(lifetime, *, db=None) -> Journal:
     try:
         current = _read()
-        if (current is not None and current.phase != "blocked"
-                and (db is None or not _checkpoint_failed(db, lifetime.scope))
-                and (current.scope, current.number, current.incarnation, current.restore) ==
-                (lifetime.scope, lifetime.number, lifetime.incarnation, _restore_stamp())):
+        if (isinstance(current, Journal) and current.proposed is None and not current.conflict
+                and current.stamp == Incarnation(lifetime.decision, lifetime.number, lifetime.incarnation)
+                and current.restore == _restore_stamp()
+                and not _exists(_attempt_path(lifetime.scope))
+                and (db is None or not _checkpoint_failed(db, lifetime.scope))):
             return current
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     raise MobileError(PAIRING_REQUIRED, 503)
 
 
-def block_scope(scope, *, db=None):
-    """A definitive refusal is binding-wide, while the PUT lock is still held.
-
-    A successor can reserve its lifetime while this sender waits on the HTTP
-    reply, but cannot publish until the lock is released. Mark that successor
-    too on the same binding. An old response cannot mark a different pairing.
-    """
-    try:
-        current = _read()
-        if current is not None:
-            if current.scope == scope and current.phase != "blocked":
-                _write(replace(current, phase="blocked"))
-            return
-    except (OSError, ValueError):
-        pass
-    if db is not None:
-        _record_checkpoint_failure(db, scope)
-    else:
-        record_checkpoint_failure(scope)
-
-
-def confirm(db, lifetime, binding):
-    current = require(lifetime, db=db)
-    if current.phase == "repaired" and current.account_binding == binding:
-        # The caller commits the fallback latch before returning the refusal.
-        block_scope(lifetime.scope, db=db)
-        return False
-    updated = replace(current, phase="ready", account_binding=binding)
-    if updated != current:
-        _write(updated)
-    return True
-
-
 def requires_pairing(db, scope):
-    """Owner readback only; an unattempted first activation has no checkpoint."""
-    from storage.browser_channel_lifecycle import controller_record, is_retired
+    """Assess the requested scope before an owner can persist On, without settling evidence."""
+    from vibe.browser_channel_identity import custody_intact
 
     try:
-        if _checkpoint_failed(db, scope) or _attempt_abandoned(scope):
+        decision = lifecycle.read(db)
+        if decision is not None and decision.phase == "off":
+            decision = lifecycle.publication_predecessor(db, decision, scope)
+        prior = lifecycle.controller_record(db)
+        recovered = _recover_local(db, prior, decision, scope=scope,
+                                   existing_key=_exists(get_state_dir() / "browser-channel-key.json"))
+        if recovered is None:
             return True
-        current, restore = _read(), _restore_stamp()
-        prior = controller_record(db)
-        if current is None:
-            return prior is not None or restore is not None
-        if current.scope != scope:
-            return (current.scope[1] == scope[1] or current.scope[2] == scope[2]
-                    or not is_retired(db, current.scope))
-        return (current.phase == "blocked" or current.restore != restore or prior is None
-                or (current.number, current.incarnation) != (prior["number"], prior["incarnation"]))
-    except (OSError, ValueError):
+        if recovered.stamp is not None and _replace_pairing(db, recovered.stamp.decision.scope, scope):
+            recovered = Journal(None, recovered.restore, recovered.high)  # Preview the new epoch, never inherit custody.
+        return recovered.conflict or not custody_intact(db, recovered, scope[2])
+    except (OSError, ValueError, RecursionError, MobileError):
         return True
 
 
 def verifying_pairing(scope):
-    """A replacement pairing is not ready until the account service confirms it."""
+    """The current Controller is still proving ownership of its generation."""
     try:
         current = _read()
-        return current is not None and current.scope == scope and current.phase == "repaired"
-    except (OSError, ValueError):
+        return (isinstance(current, Journal) and current.stamp is not None and current.stamp.decision.scope == scope
+                and (current.proposed is not None or current.ack is None or current.put is not None or current.claim is not None
+                     or current.ack.publication.controller_generation != current.high))
+    except (OSError, ValueError, RecursionError):
         return False

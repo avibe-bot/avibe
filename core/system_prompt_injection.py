@@ -321,6 +321,19 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
         return []
 
 
+def topics_have_names() -> bool:
+    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
+    try:
+        from storage import topic_list_setting
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return topic_list_setting.enabled(conn)
+    except Exception as exc:
+        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
+        return False
+
+
 def _project_row_text(project: Any) -> str:
     if isinstance(project, dict):
         name = project.get("name") or project.get("display_name") or ""
@@ -369,14 +382,23 @@ _TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` n
 
 
 def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    """A Bot with topics can name one so that it is a link. Nobody else reads another byte."""
+    """Where there are topics, anybody can name one so that it is a link."""
     return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
 
 
-def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str, topics: bool) -> RenderedPromptBlock:
+_OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
+
+
+def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
+    if _OWN_STATUS not in block.text:
+        raise ValueError("harness-agents missing the words about the own status")
+    return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
+
+
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool) -> RenderedPromptBlock:
     from core.speaking_texts import speaking_section
 
-    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics), block.text, count=1)
+    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip), block.text, count=1)
     if count != 1:
         raise ValueError("base-capabilities-body missing expected '## Silent replies' section")
     return RenderedPromptBlock(block.module_id, updated)
@@ -401,16 +423,25 @@ def build_system_prompt_blocks(
     model: str = "",
     speaks_by_send: bool = False,
     topics: bool = False,
+    names_topics: bool = False,
+    slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
 
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
-    ``topics``: this Avibe has topics. A Bot that speaks by send where they are off reads nothing of them.
+    ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
+    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
+    ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
+    if backend != "vibey" and context is not None and (context.platform_specific or {}).get("speaks_by_send") is True:
+        speaks_by_send, topics = True, names_topics  # The other backends give the Turn's own context, and nothing else.
+    # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
+    here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
+    speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
     skills = None
     if skill_candidates is not None:
         from core.managed_skills import select_skills
@@ -447,8 +478,8 @@ def build_system_prompt_blocks(
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     capabilities_block = render_prompt_block("base-capabilities-body")
-    if speaks_by_send and bot is not None:
-        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle, topics)
+    if speaks_by_send:
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, speaks_as, topics, slip)
     blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
@@ -467,7 +498,9 @@ def build_system_prompt_blocks(
                 enabled_agents_rows=agent_rows,
                 own_work="" if bot is not None else _OWN_WORK,
             )
-            blocks.append(_with_topic_mentions(block) if topics else block)
+            if slip:
+                block = _without_own_status(block)
+            blocks.append(_with_topic_mentions(block) if names_topics else block)
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

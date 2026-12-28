@@ -8,6 +8,7 @@ import { sortProjectsByRecent } from '../../lib/projectOrder';
 import { sortFileEntries } from '../../lib/sortFileEntries';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import {
   fileBrowserErrorMessage,
   isPlainEntryName,
@@ -207,6 +208,11 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
         }
       } catch (cause: unknown) {
         if (!current()) return;
+        const refused = isAuthorizationRefusal(cause);
+        if (refused) {
+          loadedDirectory.current = null;
+          setListing(null);
+        }
         if (request.editRevision !== undefined) {
           if (request.editRevision === pathEditRevision.current) {
             setPathError(fileBrowserErrorMessage(cause, t, t('directoryBrowser.pathNotFound')));
@@ -352,7 +358,9 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
         : sortFileEntries(listing?.entries || []).map((entry) => ({ entry, full: joinPath(cwd, entry.name), dir: cwd })),
     [cwd, inSearch, listing, searchRows],
   );
-  const showSpinner = loading && !listing;
+  const showSpinner = inSearch ? searchBusy : loading && !listing;
+  const showSearchFailed = inSearch && !searchBusy && Boolean(currentSearch?.error);
+  const showCount = inSearch ? (currentSearch !== null && !currentSearch.error) : listing !== null;
   const showEmpty =
     !loading &&
     !listingError &&
@@ -551,6 +559,22 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
                   </span>
                 </div>
               )}
+              {showSearchFailed && (
+                <div
+                  role="alert"
+                  className="flex flex-col items-center gap-2 px-3 py-8 text-center text-[12px] text-destructive-ink"
+                >
+                  <span>{t('waits.loadErrorInitial')}</span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setSearchRevision((revision) => revision + 1)}
+                  >
+                    {t('common.retry')}
+                  </Button>
+                </div>
+              )}
               {showEmpty && (
                 <div className="px-3 py-8 text-center text-[12px] text-muted">
                   {inSearch ? t('apps.fileBrowser.noMatches') : t('apps.fileBrowser.empty')}
@@ -608,9 +632,11 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
           statusContent={
             <span className="ml-auto flex min-w-0 items-center gap-2 font-mono">
               <span className="truncate">{cwd || '—'}</span>
-              <span className="shrink-0">
-                {inSearch ? t('apps.fileBrowser.searchCount', { count: rows.length }) : t('apps.fileBrowser.itemCount', { count: rows.length })}
-              </span>
+              {showCount && (
+                <span className="shrink-0">
+                  {inSearch ? t('apps.fileBrowser.searchCount', { count: rows.length }) : t('apps.fileBrowser.itemCount', { count: rows.length })}
+                </span>
+              )}
               {!inSearch && listing?.truncated && <span className="shrink-0">· {t('apps.fileBrowser.listTruncated', { count: listing.limit ?? rows.length })}</span>}
               {inSearch && searchTruncated && <span className="shrink-0">· {t('apps.fileBrowser.searchTruncated')}</span>}
             </span>

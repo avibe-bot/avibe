@@ -35,7 +35,7 @@ import {
 } from './intelligenceState';
 
 const GROUP_CLASS =
-  'divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
+  'card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 
 const ROW_BUTTON_CLASS =
   'relative flex w-full items-center gap-3 text-left transition hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-mint/60';
@@ -132,7 +132,7 @@ function PartnerRow({
       data-partner={partner.handle}
       aria-current={selected ? 'true' : undefined}
       onClick={() => onSelect?.(partner)}
-      className={clsx(ROW_BUTTON_CLASS, 'px-3.5 py-3', selected && 'session-row-selected')}
+      className={clsx(ROW_BUTTON_CLASS, 'px-3.5 py-3', selected && 'card-row-selected')}
     >
       <BotAvatar avatar={partner.avatar} name={partner.name} size={40} inList />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -349,7 +349,9 @@ export function BalanceRow({
                 })}
               </span>
             </span>
-            {balance.staleFetchedAtMs !== null ? (
+            {balance.unreadKey !== null ? (
+              <span className="text-xs text-muted">{t(balance.unreadKey as never) as string}</span>
+            ) : balance.staleFetchedAtMs !== null ? (
               <span className="text-xs text-muted">
                 {t('intelligence.balance.staleFigure', {
                   age: formatAge(t, balance.staleFetchedAtMs, now),

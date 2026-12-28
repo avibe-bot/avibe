@@ -11,7 +11,7 @@ import type { TranslationKey } from '@/i18n/types';
 // mapping. Which supplier serves a model is a Route question, and the Route rows
 // on the Agent card are where it stays answered.
 import * as React from 'react';
-import { Reorder, useDragControls } from 'framer-motion';
+import { arrayMove } from '@dnd-kit/sortable';
 import { GripVertical, Lock, LoaderCircle, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -55,6 +55,7 @@ import { agreementCovers } from './guardedWrite';
 import { modelSearchMatches } from './modelSearch';
 import { apiFailure, modelsApi } from './modelsApi';
 import { movedOrder, sameIds } from './reorder';
+import { PointerSortableList, PointerSortableRow } from './SortableOrderList';
 import { catalogSaveFailureKey, catalogSaveLeftUnloaded } from './serverCopy';
 import type {
   AgentBackend,
@@ -187,6 +188,7 @@ export const BackendModelCatalogDialog: React.FC<{
   const readAttempt = React.useRef(0);
   const grips = React.useRef(new Map<string, HTMLButtonElement>());
   const grabbedFrom = React.useRef<string[] | null>(null);
+  const pointerDraggingRef = React.useRef(false);
   /**
    * The picks this draft holds an agreement for (C1), each still paired with the
    * suppliers its row displayed.
@@ -299,6 +301,7 @@ export const BackendModelCatalogDialog: React.FC<{
   const displayLabel = (model: BackendModel): string => model.display_name ?? model.id;
   const visible = draft.filter((model) => matchesQuery(model, query.trim(), displayLabel(model)));
   const movableIds = draft.filter((model) => !model.locked).map((model) => model.id);
+  const canReorderCatalog = !filtering && !busy && movableIds.length > 1;
   // An ID a row was renamed away from is still that row's on the server until
   // the list is saved: nothing else may take it in the same draft, or the save
   // could no longer be said as a rename.
@@ -900,7 +903,7 @@ export const BackendModelCatalogDialog: React.FC<{
           mobileSheetHeight="tall"
           closeLabel={t('common.close') as string}
           className="model-hub-catalog-dialog flex h-[min(642px,calc(100dvh-32px))] w-[min(680px,calc(100vw-32px))] max-w-[680px] flex-col gap-0 overflow-hidden rounded-[14px] p-0 max-md:w-full max-md:max-w-none max-md:rounded-t-2xl max-md:p-0 max-md:pt-2"
-          onEscapeKeyDown={(event) => { if (busy || grabbedId) event.preventDefault(); }}
+          onEscapeKeyDown={(event) => { if (busy || grabbedId || pointerDraggingRef.current) event.preventDefault(); }}
           keepOnOutsideClick
         >
           <DialogHeader className="model-hub-catalog-head shrink-0 justify-center border-b border-border">
@@ -990,43 +993,74 @@ export const BackendModelCatalogDialog: React.FC<{
                   )}
                 </div>
               ) : (
-                <Reorder.Group
-                  axis="y"
-                  as="ul"
-                  values={movableIds}
-                  onReorder={reorderMovable}
-                  className="flex list-none flex-col gap-[var(--model-hub-catalog-row-gap)] p-0"
-                >
-                  {visible.map((model) => (
-                    model.locked
-                      ? (
-                        <li key={model.id} className="model-hub-catalog-row model-hub-catalog-row--locked flex min-w-0 flex-col justify-center">
-                          <div className="flex min-w-0 items-center gap-3">
-                            <Lock className="model-hub-catalog-grip-icon shrink-0" aria-hidden="true" />
-                            {rowBody(model)}
-                            <span className="model-hub-pill model-hub-fill-0a shrink-0 border border-edge text-muted">
-                              {t('settings.models.gateway.catalog.lockedBadge')}
+                <PointerSortableList
+                  items={movableIds}
+                  draggingRef={pointerDraggingRef}
+                  onDragStart={() => {
+                    if (grabbedId) {
+                      grabbedFrom.current = null;
+                      setGrabbedId(null);
+                    }
+                  }}
+                  onReorder={(from, to) => {
+                    if (!canReorderCatalog) return;
+                    reorderMovable(arrayMove(movableIds, from, to));
+                  }}
+                  renderOverlay={(activeId) => {
+                    const activeModel = draft.find((entry) => entry.id === activeId);
+                    if (!activeModel) return null;
+                    return (
+                      <div aria-hidden="true" className="model-hub-catalog-row model-hub-drag-overlay flex min-w-0 flex-col justify-center">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span className="model-hub-catalog-grip">
+                            <GripVertical className="model-hub-catalog-grip-icon" aria-hidden="true" />
+                          </span>
+                          {rowBody(activeModel)}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="model-hub-catalog-action">
+                              <Pencil className="size-[15px]" aria-hidden="true" />
+                            </span>
+                            <span className="model-hub-catalog-action model-hub-catalog-action--danger">
+                              <Trash2 className="size-[15px]" aria-hidden="true" />
                             </span>
                           </div>
-                        </li>
-                      )
-                      : (
-                        <CatalogRow
-                          key={model.id}
-                          model={model}
-                          grabbed={grabbedId === model.id}
-                          draggable={!filtering && !busy}
-                          registerGrip={(node) => {
-                            if (node) grips.current.set(model.id, node);
-                            else grips.current.delete(model.id);
-                          }}
-                          onGripKeyDown={(event) => handleGripKey(model.id, event)}
-                          body={rowBody(model)}
-                          actions={rowActions(model)}
-                        />
-                      )
-                  ))}
-                </Reorder.Group>
+                        </div>
+                      </div>
+                    );
+                  }}
+                >
+                  <ul className="flex list-none flex-col gap-[var(--model-hub-catalog-row-gap)] p-0">
+                    {visible.map((model) => (
+                      model.locked
+                        ? (
+                          <li key={model.id} className="model-hub-catalog-row model-hub-catalog-row--locked flex min-w-0 flex-col justify-center">
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <Lock className="model-hub-catalog-grip-icon shrink-0" aria-hidden="true" />
+                              {rowBody(model)}
+                              <span className="model-hub-pill model-hub-fill-0a shrink-0 border border-edge text-muted">
+                                {t('settings.models.gateway.catalog.lockedBadge')}
+                              </span>
+                            </div>
+                          </li>
+                        )
+                        : (
+                          <CatalogRow
+                            key={model.id}
+                            model={model}
+                            grabbed={grabbedId === model.id}
+                            draggable={canReorderCatalog}
+                            registerGrip={(node) => {
+                              if (node) grips.current.set(model.id, node);
+                              else grips.current.delete(model.id);
+                            }}
+                            onGripKeyDown={(event) => handleGripKey(model.id, event)}
+                            body={rowBody(model)}
+                            actions={rowActions(model)}
+                          />
+                        )
+                    ))}
+                  </ul>
+                </PointerSortableList>
               )}
             </div>
             <p aria-live="polite" className="sr-only">
@@ -1212,34 +1246,40 @@ const CatalogRow: React.FC<{
   actions: React.ReactNode;
 }> = ({ model, grabbed, draggable, registerGrip, onGripKeyDown, body, actions }) => {
   const { t } = useTranslation();
-  const controls = useDragControls();
   return (
-    <Reorder.Item
-      value={model.id}
-      dragListener={false}
-      dragControls={controls}
+    <PointerSortableRow
+      id={model.id}
+      disabled={!draggable}
       className="model-hub-catalog-row flex min-w-0 list-none flex-col justify-center"
     >
-      <div className="flex min-w-0 items-center gap-3">
-        <button
-          ref={registerGrip}
-          type="button"
-          aria-label={t('settings.models.gateway.catalog.reorder', { model: model.display_name ?? model.id }) as string}
-          aria-grabbed={grabbed}
-          disabled={!draggable}
-          onPointerDown={(event) => { if (draggable) controls.start(event); }}
-          onKeyDown={onGripKeyDown}
-          className={cn(
-            'model-hub-catalog-grip cursor-grab active:cursor-grabbing disabled:cursor-not-allowed',
-            grabbed && 'is-grabbed',
-          )}
-        >
-          <GripVertical className="model-hub-catalog-grip-icon" aria-hidden="true" />
-        </button>
-        {body}
-        {actions}
-      </div>
-    </Reorder.Item>
+      {(handle) => (
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <button
+            ref={(node) => {
+              handle.ref(node);
+              registerGrip(node);
+            }}
+            type="button"
+            aria-label={t('settings.models.gateway.catalog.reorder', { model: model.display_name ?? model.id }) as string}
+            aria-grabbed={grabbed}
+            disabled={!draggable}
+            data-drag-handle={handle['data-drag-handle']}
+            onMouseDown={handle.onMouseDown}
+            onTouchStart={handle.onTouchStart}
+            onPointerDown={handle.onPointerDown}
+            onKeyDown={onGripKeyDown}
+            className={cn(
+              'model-hub-catalog-grip',
+              grabbed && 'is-grabbed',
+            )}
+          >
+            <GripVertical className="model-hub-catalog-grip-icon" aria-hidden="true" />
+          </button>
+          {body}
+          {actions}
+        </div>
+      )}
+    </PointerSortableRow>
   );
 };
 

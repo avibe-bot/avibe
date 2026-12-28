@@ -524,11 +524,12 @@ function visibleTranscriptBlocks(
     text = pass.text;
     binding = remapCitations(binding, pass.edits);
   }
-  if (agentMentions || (references && references.length > 0)) {
+  const useAgentMentions = agentMentions || (!(references && references.length > 0) && text.includes('#<top'));
+  if (useAgentMentions || (references && references.length > 0)) {
     const pass = linkifyMentions(
       text,
       references,
-      agentMentions ? { agentReply: true } : undefined,
+      useAgentMentions ? { agentReply: true } : undefined,
     );
     text = pass.text;
     binding = remapCitations(binding, pass.edits);

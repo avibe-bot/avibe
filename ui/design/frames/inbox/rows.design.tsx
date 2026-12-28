@@ -4,8 +4,7 @@
 //   two              phone, Unread, nothing waiting on the reader
 //   two-all          phone, All, all fourteen conversations
 //   two-approval     phone, a Vault request waiting on top
-//   two-clear        phone, nothing unread (opens on All)
-//   two-clear-unread phone, nothing unread, reader taps Unread
+//   two-clear        phone, nothing unread: Unread stays open and says so
 //   two-loading      phone, first load skeleton
 //   two-muted        phone, Session notifications muted
 //   two-bell         phone, notification bell opened
@@ -226,7 +225,7 @@ const rows = seeds.map((each) => each.row);
 const unread = Object.fromEntries(seeds.filter((each) => each.unread > 0).map((each) => [each.row.session_id, each.unread]));
 const config = { '/api/config': { ...settingsConfig, language: undefined } };
 const shell: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true, inboxSessions: rows, unreadBySession: unread };
-const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt: 0 }) };
+const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all' }) };
 
 const plain = workbenchFixtures(config, shell);
 const everything = workbenchFixtures(config, { ...shell, storage: allTab });
@@ -280,7 +279,6 @@ const designFrames = frames([
   phone('two-all', '收件箱 · 手机 · 全部', everything, { height: 1180 }),
   phone('two-approval', '收件箱 · 手机 · 有一个请求在等', approval),
   phone('two-clear', '收件箱 · 手机 · 没有未读的', clear),
-  phone('two-clear-unread', '收件箱 · 手机 · 没有未读的，点「未读」', clear, { click: ['[data-inbox-filter="unread"]'] }),
   phone('two-loading', '收件箱 · 手机 · 第一次加载', loading, { themes: ['light'] }),
   phone('two-muted', '收件箱 · 手机 · 普通会话的通知关了', plain, { themes: ['light'] }, true),
   phone('two-bell', '收件箱 · 手机 · 点开铃铛', plain, { click: ['[data-inbox-bell]'] }),
@@ -309,6 +307,42 @@ const designFrames = frames([
     hover: '[data-inbox-session-id="ses_in_refunds"]',
     render: desk,
   },
+  {
+    name: 'two-desk-hover-read',
+    title: '收件箱 · 桌面 · 鼠标停在一条已读上',
+    width: 1192,
+    height: 700,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: everything,
+    hover: '[data-inbox-session-id="ses_in_inbox"]',
+    render: desk,
+  },
+  phone('two-swipe-unread', '收件箱 · 手机 · 已读行左滑标为未读 · 未过 30%', everything, {
+    height: 844,
+    render: () => (
+      <>
+        {phoneApp}
+        <style>{`
+          [data-flip-id="ses_in_inbox"] > div:has(> article) { transform: translateX(-84px); }
+          [data-flip-id="ses_in_inbox"] [data-swipe-side="end"] { transform: translateX(calc(100% - 84px)); }
+        `}</style>
+      </>
+    ),
+  }),
+  phone('two-swipe-unread-armed', '收件箱 · 手机 · 已读行左滑标为未读 · 已过 30%', everything, {
+    height: 844,
+    render: () => (
+      <>
+        {phoneApp}
+        <style>{`
+          [data-flip-id="ses_in_inbox"] > div:has(> article) { transform: translateX(-144px); }
+          [data-flip-id="ses_in_inbox"] [data-swipe-side="end"] { transform: translateX(calc(100% - 144px)); }
+          [data-flip-id="ses_in_inbox"] .swipe-action { --swipe-armed: 1; }
+        `}</style>
+      </>
+    ),
+  }),
   {
     name: 'two-peek',
     title: '收件箱 · 桌面 · 侧栏旁的浮层',

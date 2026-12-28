@@ -49,13 +49,14 @@ import {
   buildBlockedRows,
   buildFriendAndSentRows,
   buildPartnerDealings,
-  resolveContactsHeaderStateWithFriends,
+  resolveContactsHeaderState,
   type FriendListRowModel,
 } from './friendsModel';
 import { PartnerAddressesReadOnly } from './PartnerAddressesReadOnly';
 import { PartnerCardView } from './PartnerCardView';
 import { QuietBoxView } from './QuietBoxView';
 import { QuietLetterView } from './QuietLetterView';
+import { CardWaitRow } from '../waits/CardWaitRow';
 import { SentRequestCardView } from './SentRequestCardView';
 
 type FriendsDetailSelection =
@@ -317,7 +318,6 @@ export function ContactsPage({
   // ----- Waits counts (`GET /api/harness/waits/counts`) -----
   const [waitsCounts, setWaitsCounts] = useState<HarnessWaitsCounts | null>(null);
   const [waitsSettled, setWaitsSettled] = useState(false);
-  const [waitsCountsStale, setWaitsCountsStale] = useState(false);
   const waitsReqRef = useRef(0);
 
   const fetchWaitsCounts = useCallback(async () => {
@@ -326,16 +326,9 @@ export function ContactsPage({
     try {
       const result = await api.getHarnessWaitsCounts({ cache: false, handleError: false });
       if (req !== waitsReqRef.current) return;
-      if (result.ok) {
-        setWaitsCounts(result.counts);
-        setWaitsCountsStale(false);
-      } else {
-        setWaitsCountsStale(true);
-      }
+      if (result.ok) setWaitsCounts(result.counts);
     } catch {
-      if (req !== waitsReqRef.current) return;
-      // Keep the last known number in the row; hide the stale header state line.
-      setWaitsCountsStale(true);
+      // Keep the last known number in the row.
     } finally {
       if (req === waitsReqRef.current) setWaitsSettled(true);
     }
@@ -745,20 +738,12 @@ export function ContactsPage({
   ]);
 
   const activeWaitsCounts = canReadWaits ? waitsCounts : null;
-  const activeWaitsStale = canReadWaits && waitsCountsStale;
   const activeWaitsLoading = canReadWaits && !waitsSettled && waitsCounts === null;
 
   const headerState = useMemo(
     () =>
-      resolveContactsHeaderStateWithFriends({
-        waitsCounts: activeWaitsCounts,
-        canReadWaits,
-        waitsStale: activeWaitsStale,
-        lettersEnabled,
-        waitingRequests: waitingRequestsCount,
-        t,
-      }),
-    [activeWaitsCounts, canReadWaits, activeWaitsStale, lettersEnabled, waitingRequestsCount, t],
+      resolveContactsHeaderState(waitingRequestsCount, lettersEnabled, t),
+    [lettersEnabled, waitingRequestsCount, t],
   );
 
   const waitsRow = useMemo(
@@ -962,6 +947,7 @@ export function ContactsPage({
         onBack={!isDesktop && detailOpen ? handleBackToList : undefined}
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
+        renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
         dealings={partnerDealings}
         onSelectDealingFriend={(friendId) =>
           openFriendsDetail({ kind: 'exchanged', id: friendId, bot: effectiveHandle, at: null })

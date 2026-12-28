@@ -254,7 +254,7 @@ async def test_native_promotion_and_retries_do_not_replace_a_newer_head_or_reset
         assert conn.exec_driver_sql('SELECT count(*) FROM message_revisions').scalar_one() == 1
 
 
-async def test_only_the_permanent_bot_can_hold_a_head_and_reenable_never_reopens_pending(bot, tmp_path):
+async def test_a_chat_held_back_has_no_head_and_reenable_never_reopens_pending(bot, tmp_path):
     from tests.test_ui_session_stream import _make_session
 
     engine = get_cached_sqlite_engine()
@@ -271,10 +271,11 @@ async def test_only_the_permanent_bot_can_hold_a_head_and_reenable_never_reopens
     _put(engine, True)
     await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
     assert _head(engine) == old
-    bot.platform_specific['resolved_vibe_agent'] = {'id': 'wrong'}
-    row = await persist_agent_message_async(bot, 'result', 'different author', final_reply=True)
+    # What a Session says is its own to change, whatever Agent it has at the time (Product, 2026-12-27).
+    bot.platform_specific['resolved_vibe_agent'] = {'id': 'another'}
+    row = await persist_agent_message_async(bot, 'result', 'different Agent', final_reply=True)
     head = _head(engine)
-    assert head['message_id'] == row['id'] and head['state'] == 'unsupported'
+    assert head['message_id'] == row['id'] and head['state'] == 'live' and head['author_agent_id'] == 'another'
     assert head['generation'] != old['generation']
 
 
@@ -391,7 +392,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
     def capture(conn, cursor, sql, params, *_):
         if (('message_revision_heads h JOIN' in sql
              or 'experimental.topic-list' in params or 'main.agent_events INDEXED BY' in sql
-             or 'FROM message_deliveries d' in sql or 'AS bot_agent_id' in sql
+             or 'FROM message_deliveries d' in sql or sql.startswith('SELECT agent_sessions.scope_id, agent_sessions.visibility')
              or 'UPDATE messages SET content_json=json_set' in sql)):
             statements.append((sql, params))
 
@@ -418,7 +419,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
             plan = [r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params)]
             assert not any('SCAN ' in step or 'TEMP B-TREE' in step for step in plan), plan
             plans.extend(plan)
-    for key in ('state_meta', 'agent_sessions', 'agents', 'ix_agent_events_session_type_context_seq',
+    for key in ('state_meta', 'agent_sessions', 'ix_agent_events_session_type_context_seq',
                 'messages', 'message_revision_heads', 'message_revisions',
                 'ix_message_deliveries_current_target_turn', 'ix_message_revision_splits_pending', 'ix_message_revision_heads_expiry'):
         assert any('SEARCH ' in step and key in step for step in plans), plans

@@ -33,6 +33,7 @@ UPDATE_CHANNEL_REL = case_d.APP_SUPPORT_REL / "update-channel.json"
 UPDATE_ROLLBACK_REL = case_d.APP_SUPPORT_REL / "update-rollback.json"
 UPDATE_SKIPPED_REL = case_d.APP_SUPPORT_REL / "update-skipped.json"
 BOOTSTRAP_LOG_REL = case_d.APP_SUPPORT_REL / "bootstrap.log"
+ROLLBACK_REFUSED_OCCUPIED_WAIT_SECONDS = 480.0
 RUNTIME_TREES_REL = case_d.APP_SUPPORT_REL / "runtime" / "trees.noindex"
 ROLLBACK_BACKUP_NAME = ".avibe-rollback-previous.app"
 # Keep False for the standing gate so every rollback row runs; only temporary
@@ -344,6 +345,20 @@ def _bootstrap_log_tail(home: Path, case_root: Path, max_lines: int = 40) -> lis
     except OSError:
         return []
     return [_sanitize_case_text(line, case_root, 300) for line in lines[-max_lines:]]
+
+
+def _attach_bootstrap_log_tail(detail: Any, case_root: Path, *, max_lines: int = 40) -> Any:
+    """Attach the sanitized tail of `bootstrap.log` to a failure detail payload when present."""
+    if isinstance(detail, dict) and "bootstrap_log_tail" in detail:
+        return detail
+    tail = _bootstrap_log_tail(case_root / "h", case_root, max_lines=max_lines)
+    if not tail:
+        return detail
+    if isinstance(detail, dict):
+        return {**detail, "bootstrap_log_tail": tail}
+    if detail is None:
+        return {"bootstrap_log_tail": tail}
+    return {"detail": detail, "bootstrap_log_tail": tail}
 
 
 def _bootstrap_log_lines_after_spawn(home: Path, case_root: Path, *, max_lines: int = 40) -> list[str] | None:
@@ -2042,22 +2057,37 @@ def _run_rollback_refused_occupied_row(
         with _DummyNonAvibeServer() as dummy:
             set_config_setup_port(avibe_home, dummy.port)
             click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
-            deadline = time.monotonic() + 300.0
+            decision_wait_started = time.monotonic()
+            deadline = decision_wait_started + ROLLBACK_REFUSED_OCCUPIED_WAIT_SECONDS
+            decision_seconds: float | None = None
             while time.monotonic() < deadline:
                 for row in _ps_case(sub_root):
                     if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
                         owned_pids.add(row["pid"])
                 if bootstrap_log_has_rollback_decision(home, "RefusedOccupied"):
+                    decision_seconds = round(time.monotonic() - decision_wait_started, 2)
                     break
                 time.sleep(1.5)
             else:
-                raise GateError("refused_occupied_decision_not_logged", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest), "processes": _ps_case(sub_root)})
+                raise GateError(
+                    "refused_occupied_decision_not_logged",
+                    "product_failure",
+                    {
+                        "decision_wait_seconds": round(time.monotonic() - decision_wait_started, 2),
+                        "wait_timeout_seconds": ROLLBACK_REFUSED_OCCUPIED_WAIT_SECONDS,
+                        "record": _read_json(home / UPDATE_ROLLBACK_REL),
+                        "bundle_version": _bundle_short_version(app_dest),
+                        "processes": _ps_case(sub_root),
+                        "bootstrap_log_tail": _bootstrap_log_tail(home, sub_root, 40),
+                    },
+                )
             _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="initial")
             time.sleep(10.0)
             rec = _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="after_10s")
             return {
                 "row": "refused_port_occupied",
                 "occupied_port": dummy.port,
+                "decision_seconds": decision_seconds,
                 "rollback_record": rec,
                 "stayed_on_target_version": target_spec.desktop_version,
                 "logged_refused_occupied": True,
@@ -2267,12 +2297,24 @@ def run_rollback(
                 summary["hard_case_summary"] = "hard case: SEEN (open held)" if observed else "hard case: NOT SEEN"
         except GateError as err:
             failed_rows.append(name)
-            rows[name] = {"status": "fail", "elapsed_seconds": round(time.monotonic() - row_started, 2), "classification": err.classification, "error_code": err.code, "error_detail": err.detail}
+            rows[name] = {
+                "status": "fail",
+                "elapsed_seconds": round(time.monotonic() - row_started, 2),
+                "classification": err.classification,
+                "error_code": err.code,
+                "error_detail": _attach_bootstrap_log_tail(err.detail, row_sub_root),
+            }
             if err.code.endswith("_open_cleanup_timeout") or _lingering_row_open_pids(row_sub_root, set()) != []:
                 abort_after_row = True
         except Exception as exc:
             failed_rows.append(name)
-            rows[name] = {"status": "fail", "elapsed_seconds": round(time.monotonic() - row_started, 2), "classification": "unexpected_error", "error_code": type(exc).__name__, "error_detail": {"type": type(exc).__name__, "message": str(exc)[:400]}}
+            rows[name] = {
+                "status": "fail",
+                "elapsed_seconds": round(time.monotonic() - row_started, 2),
+                "classification": "unexpected_error",
+                "error_code": type(exc).__name__,
+                "error_detail": _attach_bootstrap_log_tail({"type": type(exc).__name__, "message": str(exc)[:400]}, row_sub_root),
+            }
             if _lingering_row_open_pids(row_sub_root, set()) != []:
                 abort_after_row = True
         if abort_after_row and idx + 1 < len(row_specs):
@@ -2352,10 +2394,15 @@ def main() -> int:
             )
         verdict["status"], rc = "pass", 0
     except GateError as err:
-        verdict["status"], verdict["classification"], verdict["error_code"], verdict["error_detail"] = "fail", err.classification, err.code, err.detail
+        verdict["status"], verdict["classification"], verdict["error_code"], verdict["error_detail"] = (
+            "fail",
+            err.classification,
+            err.code,
+            _attach_bootstrap_log_tail(err.detail, case_root),
+        )
     except Exception as exc:
         verdict["status"], verdict["classification"], verdict["error_code"] = "fail", "unexpected_error", type(exc).__name__
-        verdict["error_detail"] = {"type": type(exc).__name__, "message": str(exc)[:400]}
+        verdict["error_detail"] = _attach_bootstrap_log_tail({"type": type(exc).__name__, "message": str(exc)[:400]}, case_root)
     finally:
         verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
         print(_write_verdict(evidence_dir, verdict))

@@ -1,0 +1,278 @@
+"""The last text of a Turn is a slip for the system, and prose in it that nobody was told comes back once.
+
+Owner, 2026-12-27: nobody reads the final message of a Session that speaks with ``vibe send``. It is one JSON object:
+what the Session has in hand, what this Turn did, what it means to do next. A model that answers there all the same
+is told so once, and only when its words reached nobody. A silent Turn is left alone.
+"""
+from __future__ import annotations
+
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import re
+from typing import Any, Iterable, Mapping
+
+from sqlalchemy import text as sql
+from sqlalchemy.engine import Connection
+
+from storage.models import MESSAGE_TURN_ID_SQL
+
+KEYS = ("doing", "did", "next")
+DID_LIMIT = 2000
+#: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
+NET = "closing_net"
+#: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
+#: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
+_OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
+_SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
+_FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
+#: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
+_BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
+
+
+@dataclass(frozen=True)
+class Slip:
+    """``prose``: what is left of a text without its slips. Where it is the last one, words meant for somebody.
+
+    ``broken``: a slip stood there that nobody can read, or half of one.
+    """
+
+    facts: Mapping[str, Any] = field(default_factory=dict)
+    prose: str = ""
+    broken: bool = False
+
+
+def _behind(text: str, opening: int, limit: int) -> int | None:
+    """Where what opens there ends, valid or not. None when the text ends first."""
+    depth = 0
+    for token in _BRACKETS.finditer(text, opening, limit):
+        if token.group() in ("{", "["):
+            depth += 1
+        elif token.group() in ("}", "]"):
+            depth -= 1
+            if not depth:
+                return token.end()
+    return None
+
+
+def _unfenced(words: str) -> str:
+    """Without the opening of a fence at its end."""
+    kept, _, last = words.rstrip().rpartition("\n")
+    return kept if re.fullmatch(r"[ \t]*```[A-Za-z]*", last) else words
+
+
+def read(said: str) -> Slip:
+    """Part a text into its slips and its words, with good will: a fence is allowed, words before or behind it too.
+
+    Nobody is shown a slip that was cut off or that is no valid JSON, and none is taken. Every sign is looked at a fixed
+    number of times, whatever the text is.
+    """
+    slips, words, broken = [], [], False
+    at = begin = 0  # Where the words begin that are not parted yet, and where to look on.
+    while opening := _OPENS.search(said, begin):
+        start = opening.start()
+        if not _SLIP.match(said, start):
+            if (end := _behind(said, start, len(said))) is None:
+                broken = broken or _SLIP.search(said, start) is not None  # It may stand inside an answer: it is not taken.
+                break
+            begin = end
+            continue
+        before = said[at:start]
+        fenced = (inside := _unfenced(before)) != before
+        fence = said.find("\n```", start) if fenced else -1  # A fence bounds what stands in it, also without its last bracket.
+        end = _behind(said, start, len(said) if fence < 0 else fence)
+        if end is None:
+            broken = True
+            end = len(said) if fence < 0 else fence + 4
+            words.append(inside)
+        else:
+            try:
+                # Models write line breaks in a string, and halves of an emoji that nothing can store.
+                whole = json.loads(said[start:end], strict=False)
+                slips.append(_known(json.loads(json.dumps(whole, ensure_ascii=False).encode("utf-8", "replace"))))
+            except (ValueError, RecursionError):
+                broken = True
+            if fenced and (closing := _FENCED_END.match(said, end)):
+                before, end = inside, closing.end()
+            words.append(before)
+        at = begin = end
+    rest = said[at:]
+    cut = rest.rfind("{")
+    if cut >= 0 and len(rest) - cut < 40 and any(f'{{"{key}":'.startswith("".join(rest[cut:].split())) for key in KEYS):
+        rest, broken = _unfenced(rest[:cut]), True  # Cut inside its first key.
+    words.append(rest)
+    return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken)
+
+
+def _known(value: dict) -> dict:
+    """What can be used of it. A broken key takes nothing else with it."""
+    facts: dict[str, Any] = {key: " ".join(value[key].split()) for key in ("doing", "did") if isinstance(value.get(key), str)}
+    if "doing" in value and value["doing"] is None:
+        facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
+    plans = value.get("next")
+    if isinstance(plans, dict):
+        facts["next"] = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip() and (plan is None or isinstance(plan, dict))}
+    return facts
+
+
+def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The slips of one Turn in their order: a later key counts over an earlier one, of ``next`` each plan for itself."""
+    facts: dict[str, Any] = {}
+    plans: dict[str, Any] = {}
+    for slip in slips:
+        facts.update(slip)
+        plans.update(slip.get("next", {}))
+    if plans:
+        facts["next"] = plans
+    return facts
+
+
+def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
+    """Everything the slips of this Turn said, also beside a command and from before a restart, and whether one was broken."""
+    from core.agent_core.messages import message_from_dict
+    from storage.agent_transcript import render_text
+
+    raw = conn.execute(sql(
+        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
+        "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
+        " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
+        "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
+    slips = [read(render_text(message_from_dict(json.loads(row)["model"]["message"]))) for row in raw]
+    return joined(slip.facts for slip in slips), any(slip.broken for slip in slips)
+
+
+#: By the page and the time alone: it runs while the writer's lock is held, and what others write on theirs costs nothing.
+PAGE_ANSWER = (
+    "SELECT 1 FROM json_each(:pages) page CROSS JOIN show_session_events e ON e.session_id = page.value AND e.created_at >= :begun "
+    "WHERE +e.event_type = 'assistant.mark.created' AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.replyTo') IS NOT NULL LIMIT 1")
+
+
+def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
+    """Whether the words of this Turn are lost: a person asked and no person was told, or nothing went out at all."""
+    from core.speech import spoken
+
+    if any(word.kind == "room" or not person for word in spoken(conn, turn_id)):
+        return False
+    # ``reply`` keeps its receipt on the response that made the call. A chat app's room is people.
+    for metadata in conn.execute(sql(
+        f"SELECT metadata_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND instr(metadata_json, '\"im_send_') > 0"
+    ), {"turn": turn_id}).scalars().all():
+        for key, value in json.loads(metadata).items():
+            if key.startswith("im_send_") and isinstance(value, str):
+                with suppress(ValueError, AttributeError):
+                    if json.loads(value).get("ok") is True:
+                        return False
+    # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
+    # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
+    from storage import rooms
+
+    session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
+    pages = json.dumps([session_id, *rooms.topic_pages(conn, session_id)])
+    return conn.execute(sql(PAGE_ANSWER), {"pages": pages, "begun": begun}).first() is None
+
+
+def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
+    """The place of the line in the memory of the Session, while it is the last thing that came in during this Turn.
+
+    The work of the Turn was done by then, and its final is the answer before that place, also across a restart.
+    Whatever comes in later is new work.
+    """
+    from storage.agent_transcript import INPUT_TYPES
+
+    types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
+    last = conn.execute(sql(
+        f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
+        f"AND type IN ({types}) AND id NOT LIKE 'stop:%' ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
+    return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
+
+
+def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
+    """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
+    kept as a Harness input that names its room."""
+    return conn.execute(sql(
+        "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
+        "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
+        "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
+        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+
+
+def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
+    """With the command that reaches the person where he spoke last; else the Session's own main chat."""
+    from core.agent_input import resolve_room_input
+    from core.speaking_texts import unheard_line, unheard_line_im
+    from storage import rooms
+
+    if heard and heard["im_room"]:
+        return unheard_line_im(heard["im_room"])
+    room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
+    return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
+
+
+def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, str] | None:
+    """The line for words that are lost, kept as an input of this very Turn: its row and its text. None when they are not.
+
+    It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
+    """
+    from storage import messages_service
+    from storage.session_delegations import turn_took_person_input
+
+    heard = _heard_last(conn, turn_id)
+    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id)):
+        return None
+    # A process that died before the answer to it was written left one behind.
+    left = conn.execute(sql(
+        f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
+        {"turn": turn_id, "net": NET}).first()
+    if left:
+        return left[0], left[1]
+    line = _line(conn, session_id, heard)
+    row = messages_service.append(
+        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
+        message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
+    return row["id"], line
+
+
+#: What a slip said, in the metadata of the answer it stood in: ``did``, and that the slip was taken.
+TAKEN = "closing"
+
+
+def taken(conn: Connection, row_id: str) -> bool:
+    return conn.execute(sql(f"SELECT 1 FROM messages WHERE id = :row AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL"),
+                        {"row": row_id}).first() is not None
+
+
+def take(conn: Connection, session_id: str, row_id: str, facts: Mapping[str, Any], told: list[str], now: datetime) -> None:
+    """What the Session has in hand goes where ``vibe who`` reads it, what the Turn did stays with its answer.
+
+    ``told``: what of the slip was not kept, for the next input of this Session and for no other. The mark is written with
+    them, so a Turn that ends again after a restart finds it. The plans were set before: by name they are the same ones
+    the second time.
+    """
+    from core.services import who
+
+    kept = {"did": facts["did"][:DID_LIMIT]} if facts.get("did") else {}
+    conn.execute(sql(
+        f"UPDATE messages SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.{TAKEN}', json(:kept)) WHERE id = :row AND session_id = :sid"
+    ), {"kept": json.dumps({**kept, **({"told": told} if told else {})}), "row": row_id, "sid": session_id})
+    if "doing" in facts:
+        doing = "".join(c for c in facts["doing"] if c.isprintable()).strip()
+        with suppress(ValueError), conn.begin_nested():  # A line nobody may see takes nothing else with it.
+            who.set_line(conn, session_id, (doing if len(doing) <= who.LINE_LIMIT else doing[:who.LINE_LIMIT - 1] + "…") or None, now)
+
+
+def untold(conn: Connection, session_id: str, message_id: str | None) -> list[str]:
+    """Those lines, for the next input. Once a Turn has accepted one as a message they are its own, also when it is read again."""
+    row = conn.execute(sql(
+        f"SELECT json_extract(metadata_json, '$.{TAKEN}.told'), json_extract(metadata_json, '$.{TAKEN}.told_with') FROM messages "
+        "WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
+    return json.loads(row[0]) if row and row[0] and row[1] == message_id else []
+
+
+def told_with(conn: Connection, session_id: str, message_id: str) -> None:
+    """In the transaction that accepts the input as this message."""
+    conn.execute(sql(
+        f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told_with', :input) WHERE id = ("
+        " SELECT id FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"
+        f") AND json_type(metadata_json, '$.{TAKEN}.told') = 'array' AND json_extract(metadata_json, '$.{TAKEN}.told_with') IS NULL"),
+        {"input": message_id, "sid": session_id})

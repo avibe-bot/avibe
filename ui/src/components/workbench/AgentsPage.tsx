@@ -21,6 +21,7 @@ import {
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import type {
   SessionSpeed,
   VibeAgentBrief,
@@ -30,6 +31,7 @@ import type {
 } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
+import { enqueuePartnerRoutePatch, hostPartnerRouteWrites, readAfterPartnerRouteWrite } from './partnerRouteWrites';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
@@ -43,6 +45,7 @@ import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
+import { contactCardPath } from './contacts/contactsModel';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
 import { NewAgentDialog } from './NewAgentDialog';
@@ -57,13 +60,12 @@ import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
 import { EditorDialog } from '../ui/editor-dialog';
 import { onPageReactivated } from '../../lib/pageActivity';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useFastModelsKnown, useRememberedFastModel } from '../../lib/modelLabelMemory';
-import { patchLocalStoreSessionRoute } from '../../lib/localStore';
-import { overwritesRefusedFields } from '../../lib/useCoalescedWrite';
 import { FastToggle, FastUnconfirmedNote } from './FastToggle';
 import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
@@ -77,14 +79,7 @@ import { modelsApi } from '../settings/models/modelsApi';
 import { agentsWithoutModel } from '../settings/models/supply';
 import type { EffortMenu } from '../settings/models/types';
 import { errorMessage } from '@/lib/errorMessage';
-// Tab set + its cross-visit memory live together so the remembered value can
-// never name a tab this page no longer renders (see agentsViewMemory).
-import {
-  AGENTS_TAB_ORDER,
-  resolveAgentsTab,
-  writeAgentsTab,
-  type AgentsTabKey,
-} from '../../lib/agentsViewMemory';
+import { AGENTS_TAB_ORDER, agentsTabFromParam, type AgentsTabKey } from '../../lib/agentsTabs';
 
 function isSystemAgent(agent: { source: string }): boolean {
   return agent.source === 'builtin' || agent.source === 'system';
@@ -107,37 +102,8 @@ type SelectedMutationBatch = {
   operations: SelectedMutationOperation[];
 };
 
-type PartnerRouteWaiter = {
-  resolve: (agent: VibeAgentFull | undefined) => void;
-  reject: (error: unknown) => void;
-};
-
-type PartnerRoutePending = { patch: VibeAgentUpdatePayload; waiters: PartnerRouteWaiter[] };
-
-type PartnerRouteQueue = {
-  inFlight: boolean;
-  reconcileAfter: boolean;
-  pending?: PartnerRoutePending;
-};
-
-type PartnerQueueHost = {
-  beginMutation: (name: string) => number;
-  onCommitted: (name: string, agent: VibeAgentFull) => void;
-  onError: (error: unknown, seq: number) => void;
-  onBurstDone: (name: string, shouldReconcile: boolean) => void;
-};
-
-// Module-scoped so accepted partner route/speed edits survive navigating away
-// from AgentsPage (e.g. clicking "Open conversation" while a PATCH is in flight),
-// and always reconcile whichever AgentsPage instance is currently mounted.
-const partnerWriteQueues = new Map<string, PartnerRouteQueue>();
-let activePartnerQueueHost: PartnerQueueHost | null = null;
-
-const readPartnerPending = (queue: PartnerRouteQueue): PartnerRoutePending | undefined => queue.pending;
-
-const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
-  (botAgents ? botAgents.has(agent.name) : Boolean(agent.bot))
-  && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
+const isPartnerRoutePatch = (agent: VibeAgentFull, patch: VibeAgentUpdatePayload): boolean =>
+  Boolean(agent.bot) && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
 
 type SelectedMutationResult = { ok: true; agent?: VibeAgentFull | null } | { ok: false; error: unknown };
 
@@ -321,38 +287,45 @@ export const AgentsPage: React.FC = () => {
     canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
-    limit: botLimit,
-    mainBot,
-    displayName: botDisplayName,
-    openProfile: openBotProfile,
+    botForHandle,
+    displayName,
   } = useBots();
   const {
     capabilities,
   } = useInstanceAuthorization();
-  // General navigation (sidebar / nav / capability tabs) resumes the tab the user
-  // left the page on; a fresh browser opens Definitions. A contextual caller that
-  // needs a specific tab passes ``?tab=`` and wins over the memory — the tab it
-  // asked for is a destination, not a choice the user made, so it is deliberately
-  // NOT written back to the memory.
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
+  const fromParam = searchParams.get('from');
   // ``?agent=`` names the Agent a contextual caller wants open (Model Hub's
-  // "Agent needs attention" list). Like ``?tab=`` it is a destination rather
-  // than a remembered choice, so it wins over the default auto-selection.
+  // "Agent needs attention" list), so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
-  const [agentsTab, setAgentsTab] = useState<AgentsTabKey>(() => resolveAgentsTab(tabParam));
-  // One-way URL -> state, keyed on the param so a later user tab click isn't
-  // yanked back: both a contextual link arriving while this page is already
-  // mounted, and that param going away again (the sidebar link from a pinned URL
-  // changes the URL without remounting) are param changes, and the second one is
-  // bare navigation — back to the remembered tab.
-  useEffect(() => {
-    setAgentsTab(resolveAgentsTab(tabParam));
-  }, [tabParam]);
-  const selectAgentsTab = useCallback((next: AgentsTabKey) => {
-    setAgentsTab(next);
-    writeAgentsTab(next);
-  }, []);
+  const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
+  // ``?from=`` is the partner from whose card 运行中 was opened: the way back leads to that card.
+  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam?.trim()) : undefined;
+  const selectAgentsTab = useCallback(
+    (next: AgentsTabKey) => {
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set('tab', next);
+          if (next !== 'running') updated.delete('from');
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+  const clearFromFilter = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const updated = new URLSearchParams(prev);
+        updated.delete('from');
+        return updated;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
   const [runningActiveCount, setRunningActiveCount] = useState<number | null>(null);
   const [eventBridgeConnected, setEventBridgeConnected] = useState(false);
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
@@ -360,7 +333,9 @@ export const AgentsPage: React.FC = () => {
   const [withoutModel, setWithoutModel] = useState<ReadonlySet<string>>(() => new Set());
   const [defaultName, setDefaultName] = useState<string | null>(null);
   const [selected, setSelected] = useState<VibeAgentFull | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [definitionsFailed, setDefinitionsFailed] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showGlobalPrompts, setShowGlobalPrompts] = useState(false);
   const [resourceErrors, setResourceErrors] = useState<ResourceErrors>({
@@ -525,14 +500,6 @@ export const AgentsPage: React.FC = () => {
       }
     }
     setSelected(agent);
-    if (agent?.bot?.handle) {
-      patchLocalStoreSessionRoute(`ses_${agent.bot.handle}`, {
-        agent_name: agent.name,
-        model: agent.model,
-        reasoning_effort: agent.reasoning_effort,
-        speed: agent.speed ?? null,
-      });
-    }
     if (agent && coordinator.desiredName === agent.name && coordinator.desiredOpenDetail) {
       setDetailOpen(true);
     }
@@ -602,12 +569,17 @@ export const AgentsPage: React.FC = () => {
     };
     void (async (): Promise<void> => {
       setLoading(true);
+      setDefinitionsFailed(false);
       clearResourceError('definitions');
       try {
         const result = await api.listVibeAgents({
           includeDisabled: true,
           cache: false,
+          quiet: true,
         });
+        if (!Array.isArray(result?.agents)) {
+          throw new Error('Invalid agents list response');
+        }
         // A read issued before a stream gap may finish after the catch-up read.
         // Only the latest request may publish its snapshot, so an older response
         // cannot roll the Definitions list back to pre-gap state.
@@ -625,6 +597,8 @@ export const AgentsPage: React.FC = () => {
         });
         setAgents(visibleAgents);
         setDefaultName(result.default_agent_name);
+        setLoaded(true);
+        setDefinitionsFailed(false);
         // List omission is authoritative retirement evidence. The coordinator
         // owns all desired/accepted transitions; stale list responses cannot
         // re-select an identity after retirement because the retired set is
@@ -655,7 +629,16 @@ export const AgentsPage: React.FC = () => {
         settleBarrier(true);
       } catch (err) {
         if (definitionsVersionRef.current.isCurrent(token)) {
-          setResourceError('definitions', errorMessage(err) ?? String(err));
+          if (isAuthorizationRefusal(err)) {
+            setAgents([]);
+            setLoaded(false);
+            setDefaultName(null);
+            selectedCoordinatorRef.current.desiredName = null;
+            selectedCoordinatorRef.current.desiredOpenDetail = false;
+            commitSelected(null);
+            clearResourceError('selection');
+          }
+          setDefinitionsFailed(true);
           settleBarrier(false);
         }
       } finally {
@@ -663,7 +646,7 @@ export const AgentsPage: React.FC = () => {
       }
     })();
     return barrier;
-  }, [api, clearResourceError, setResourceError]);
+  }, [api, clearResourceError, commitSelected]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -1136,11 +1119,6 @@ export const AgentsPage: React.FC = () => {
     const coordinator = selectedCoordinatorRef.current;
     const identity = coordinator.desiredName;
     if (!identity || coordinator.mutations.has(identity)) return;
-    const partnerQueue = partnerWriteQueues.get(identity);
-    if (partnerQueue?.inFlight) {
-      partnerQueue.reconcileAfter = true;
-      return;
-    }
     if (edgeEpoch !== undefined && catchUpEpochRef.current !== edgeEpoch) return;
     if (
       edgeEpoch !== undefined &&
@@ -1214,6 +1192,18 @@ export const AgentsPage: React.FC = () => {
     };
   }, [agents, agentsSurfaceActive]);
 
+  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
+  // never listed as an Agent. The live Bot list decides once it has answered, so a
+  // Bot added or removed since the Agent rows were read moves its Agent at once.
+  const botAgents = useMemo(
+    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
+    [liveBots, botsListed, canManageBots],
+  );
+  const listedAgents = useMemo(
+    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
+    [agents, botAgents],
+  );
+
   // Auto-select the default agent on first load so the detail panel has
   // something to show — eliminates the empty "select an agent" state
   // that confused users on first visit.
@@ -1225,9 +1215,9 @@ export const AgentsPage: React.FC = () => {
       selected ||
       coordinator.accepted ||
       coordinator.desiredName ||
-      agents.length === 0
+      listedAgents.length === 0
     ) return;
-    const available = agents.filter((agent) => !coordinator.retired.has(agent.name));
+    const available = listedAgents.filter((agent) => !coordinator.retired.has(agent.name));
     // A contextual caller's ``?agent=`` is an explicit destination; the default
     // is only a fallback for an empty detail panel, so it must not spend a read
     // on an Agent the param is about to supersede.
@@ -1235,7 +1225,7 @@ export const AgentsPage: React.FC = () => {
     const target = (defaultName && available.find((a) => a.name === defaultName)) || available[0];
     if (target) void selectAgent(target.name, false, true);
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, [defaultName, agents, agentParam]);
+  }, [defaultName, listedAgents, agentParam]);
 
 
   // If the selection clears (agent deleted, or a refresh dropped it) drop the
@@ -1251,18 +1241,18 @@ export const AgentsPage: React.FC = () => {
       return;
     }
     try {
-      const result = await api.getRunningAgents();
+      const result = await api.getRunningAgents({ handleError: false });
       if (result.ok && result.counts) {
         // Badge = the true live-session count (active + idle + orphan) from the
         // running-agents snapshot. Deliberately sourced here (not from the graph
         // tab's counts) so it stays independent of the graph's project/time/
         // visibility filters — a narrowed graph must not shrink the badge.
         setRunningActiveCount(result.counts.total ?? 0);
-      } else {
+      }
+    } catch (err) {
+      if (isAuthorizationRefusal(err)) {
         setRunningActiveCount(null);
       }
-    } catch {
-      setRunningActiveCount(null);
     }
   }, [api, capabilities.can_use_agents]);
 
@@ -1293,7 +1283,9 @@ export const AgentsPage: React.FC = () => {
       onTurnEnd: () => fetchRunningActiveCount(),
       onSessionStatus: () => fetchRunningActiveCount(),
       onAuthorizationChanged: () => {
+        setRunningActiveCount(null);
         void reconcileGap();
+        void fetchRunningActiveCount();
       },
       // A Bot is Agent metadata (docs/plans/bots.md D1): its badge and locks ride
       // on the Agent rows, so a Bot change is a definitions change here.
@@ -1354,6 +1346,8 @@ export const AgentsPage: React.FC = () => {
     if (!searchParams.has('agent')) return;
     const next = new URLSearchParams(searchParams);
     next.delete('agent');
+    // The name alone held this page open (`AgentsRoute`): a bare `/agents` is 智能.
+    if (!next.has('tab')) next.set('tab', 'definitions');
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams]);
 
@@ -1384,10 +1378,10 @@ export const AgentsPage: React.FC = () => {
       return;
     }
     if (appliedAgentParamRef.current === agentParam) return;
-    if (!agents.some((agent) => agent.name === agentParam)) return;
+    if (!listedAgents.some((agent) => agent.name === agentParam)) return;
     appliedAgentParamRef.current = agentParam;
     void selectAgent(agentParam, true);
-  }, [agentParam, agents, selectAgent]);
+  }, [agentParam, listedAgents, selectAgent]);
 
   const dismissSelected = useCallback(() => {
     clearAgentParam();
@@ -1399,20 +1393,7 @@ export const AgentsPage: React.FC = () => {
     setDetailOpen(false);
   }, [beginSelectedIntent, clearAgentParam, commitSelected]);
 
-  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
-  // never listed as an Agent. The live Bot list decides once it has answered, so a
-  // Bot added or removed since the Agent rows were read moves its Agent at once.
-  const botAgents = useMemo(
-    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
-    [liveBots, botsListed, canManageBots],
-  );
-  const listedAgents = useMemo(
-    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
-    [agents, botAgents],
-  );
-
-  // Text search and the backend filter apply to both sections. Bots all run on
-  // Vibey, so a filter for another backend leaves none.
+  // Text search and the backend filter apply to the Agent templates list.
   const query = search.trim().toLowerCase();
   const filteredAgents = useMemo(
     () =>
@@ -1428,13 +1409,6 @@ export const AgentsPage: React.FC = () => {
       }),
     [listedAgents, query, backendFilter],
   );
-  const filteredBots = useMemo(() => {
-    if (backendFilter !== 'all' && backendFilter !== 'vibey') return [];
-    if (!query) return liveBots;
-    return liveBots.filter((bot) =>
-      [botDisplayName(bot), bot.role, bot.handle].some((text) => text.toLowerCase().includes(query)),
-    );
-  }, [liveBots, botDisplayName, query, backendFilter]);
 
   const onCreated = (agent: VibeAgentFull) => {
     beginSelectedIntent(agent.name);
@@ -1443,112 +1417,8 @@ export const AgentsPage: React.FC = () => {
     void refreshOnboarding();
   };
 
-
-  useLayoutEffect(() => {
-    const host: PartnerQueueHost = {
-      beginMutation: (name: string) => {
-        const coordinator = selectedCoordinatorRef.current;
-        const seq = ++coordinator.nextMutationVersion;
-        mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
-        beginResourceError('mutation');
-        advanceSelectedRead(coordinator, name);
-        definitionsVersionRef.current.invalidate();
-        return seq;
-      },
-      onCommitted: (name: string, agent: VibeAgentFull) => {
-        const coordinator = selectedCoordinatorRef.current;
-        if (coordinator.desiredName === name && !coordinator.retired.has(name)) {
-          commitSelected(agent);
-        }
-      },
-      onError: (error: unknown, seq: number) => {
-        publishMutationError(error, seq);
-      },
-      onBurstDone: (name: string, shouldReconcile: boolean) => {
-        void refreshRef.current();
-        if (shouldReconcile && selectedCoordinatorRef.current.desiredName === name) {
-          void reconcileSelected();
-        }
-      },
-    };
-    activePartnerQueueHost = host;
-    return () => {
-      if (activePartnerQueueHost === host) activePartnerQueueHost = null;
-    };
-  }, [beginResourceError, commitSelected, publishMutationError, reconcileSelected]);
-
-  const enqueuePartnerRoutePatch = (name: string, patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
-    const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
-    partnerWriteQueues.set(name, queue);
-    const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
-      if (queue.pending) {
-        queue.pending.patch = { ...queue.pending.patch, ...patch };
-        queue.pending.waiters.push({ resolve, reject });
-      } else {
-        queue.pending = { patch: { ...patch }, waiters: [{ resolve, reject }] };
-      }
-    });
-    if (queue.inFlight) return promise;
-    queue.inFlight = true;
-    void (async () => {
-      let hadFailure = false;
-      try {
-        while (queue.pending) {
-          const { patch: currentPatch, waiters } = queue.pending;
-          queue.pending = undefined;
-          const seq = activePartnerQueueHost?.beginMutation(name) ?? 0;
-          try {
-            const result = await api.updateVibeAgent(name, currentPatch);
-            if (!result.ok) throw result;
-            let settledAgent: VibeAgentFull | undefined = result.agent;
-            if (!settledAgent) {
-              try {
-                const fresh = await api.getVibeAgent(name, { cache: false, expectedCodes: SELECTED_DISAPPEARANCE_CODES });
-                if (fresh.ok && fresh.agent?.name === name) settledAgent = fresh.agent;
-              } catch {
-                // The PATCH already succeeded; a transient follow-up read error must not fail it.
-              }
-            }
-            if (settledAgent?.bot?.handle) {
-              patchLocalStoreSessionRoute(`ses_${settledAgent.bot.handle}`, {
-                agent_name: settledAgent.name,
-                model: settledAgent.model,
-                reasoning_effort: settledAgent.reasoning_effort,
-                speed: settledAgent.speed ?? null,
-              });
-            }
-            if (settledAgent) activePartnerQueueHost?.onCommitted(name, settledAgent);
-            for (const waiter of waiters) waiter.resolve(settledAgent);
-          } catch (err) {
-            hadFailure = true;
-            activePartnerQueueHost?.onError(err, seq);
-            for (const waiter of waiters) waiter.reject(err);
-            // A refused model drops any effort/speed chosen against it; a replacement that
-            // overwrites the refused fields still runs so the newer choice wins.
-            const nextPending = readPartnerPending(queue);
-            if (nextPending && !overwritesRefusedFields(nextPending.patch, currentPatch)) {
-              const dropped = nextPending.waiters;
-              queue.pending = undefined;
-              for (const waiter of dropped) waiter.reject(err);
-            }
-          }
-        }
-      } finally {
-        const shouldReconcile = hadFailure || queue.reconcileAfter;
-        queue.inFlight = false;
-        queue.reconcileAfter = false;
-        if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
-        activePartnerQueueHost?.onBurstDone(name, shouldReconcile);
-      }
-    })();
-    return promise;
-  };
-
   const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!selected) return undefined;
-    if (isPartnerRoutePatch(selected, botAgents, patch)) {
-      return enqueuePartnerRoutePatch(selected.name, patch);
-    }
     const name = selected.name;
     const operation = beginSelectedMutation(name);
     let mutationSettled = false;
@@ -1690,7 +1560,12 @@ export const AgentsPage: React.FC = () => {
         activeTab={activeTab}
         runningCount={runningActiveCount}
         onSelectTab={selectAgentsTab}
-        running={capabilities.can_use_agents && activeTab === 'running' ? <AgentGraphTab /> : null}
+        back={openedFrom ? { to: contactCardPath(openedFrom.handle), label: displayName(openedFrom) } : null}
+        running={
+          capabilities.can_use_agents && activeTab === 'running' ? (
+            <AgentGraphTab fromHandle={fromParam} onClearFrom={fromParam ? clearFromFilter : undefined} />
+          ) : null
+        }
         onboarding={
           canOnboardAgents && onboardingInventory ? (
             <OrganizationAgentOnboarding
@@ -1703,6 +1578,8 @@ export const AgentsPage: React.FC = () => {
           ) : null
         }
         loading={loading}
+        loaded={loaded}
+        loadFailed={definitionsFailed}
         onRefresh={() => {
           void refresh();
           void refreshOnboarding();
@@ -1713,12 +1590,7 @@ export const AgentsPage: React.FC = () => {
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        bots={canManageBots ? filteredBots : null}
-        botCount={liveBots.length}
-        botLimit={canManageBots ? botLimit : null}
-        mainBot={mainBot}
-        agentCount={listedAgents.length}
-        onAddBot={() => openBotProfile({ kind: 'create' })}
+        agentCount={loaded ? listedAgents.length : null}
         agents={filteredAgents}
         defaultAgentName={defaultName}
         withoutModel={withoutModel}
@@ -1754,6 +1626,128 @@ export const AgentsPage: React.FC = () => {
       )}
     </>
   );
+};
+
+/** What the panel offers for an Agent and never for a partner: a new name, the default, removal. */
+const notForAPartner = async () => undefined;
+
+/**
+ * One partner's settings beside 智能 (its right column, or the whole page on a phone): today's
+ * `AgentDetailPanel`, with the read and the writes it needs. A partner's model, effort and speed go
+ * through the same queue as on the Agents page, so a choice made just before leaving still arrives.
+ */
+export const PartnerAgentDetail: React.FC<{
+  agentName: string;
+  /** A page of its own, one level down. */
+  phone?: boolean;
+  onClose: () => void;
+}> = ({ agentName, phone = false, onClose }) => {
+  const { t } = useTranslation();
+  const tRef = useLatestRef(t);
+  const api = useApi();
+  const { capabilities } = useInstanceAuthorization();
+  const surfaceActive = useRouteSurfaceActive();
+  const [agent, setAgent] = useState<VibeAgentFull | null>(null);
+  const [error, setError] = useState<{ of: 'read' | 'write'; text: string } | null>(null);
+  // Counts reads and writes: an answer older than the last of them says what was, not what is.
+  const seqRef = useRef(0);
+
+  const fail = useCallback((of: 'read' | 'write', value: unknown) => {
+    setError({ of, text: errorMessage(value) || tRef.current('errorBoundary.title') });
+  }, [tRef]);
+  const read = useCallback(async () => {
+    const seq = ++seqRef.current;
+    try {
+      const result = await api.getVibeAgent(agentName, { cache: false });
+      if (seq !== seqRef.current) return;
+      if (!result.ok || !result.agent) throw result;
+      setAgent(result.agent);
+      setError((current) => (current?.of === 'read' ? null : current));
+    } catch (value) {
+      // What was read before stays: one failed read again takes nothing away.
+      if (seq === seqRef.current) fail('read', value);
+    }
+  }, [agentName, api, fail]);
+
+  // On opening, and when Settings, where the Model Hub is, uncovers the page.
+  useEffect(() => {
+    if (surfaceActive) void read();
+    else invalidateEffortMenus();
+  }, [read, surfaceActive]);
+  // The same partner can be changed from its chat, on another device, or by itself. While a choice made
+  // here is out, the read waits for it.
+  useEffect(() => {
+    const again = () => { if (!readAfterPartnerRouteWrite(agentName)) void read(); };
+    return api.connectWorkbenchEvents({ onConnected: again, onBotsChanged: again });
+  }, [agentName, api, read]);
+
+  const committed = useCallback((next: VibeAgentFull) => {
+    seqRef.current += 1;
+    setAgent(next);
+  }, []);
+  // One page is told about every partner's writes: those of the partner he has just left are not this one's.
+  useEffect(() => hostPartnerRouteWrites({
+    beginMutation: (name) => {
+      if (name !== agentName) return 0;
+      setError(null);
+      return ++seqRef.current;
+    },
+    onCommitted: (name, next) => { if (name === agentName) committed(next); },
+    onError: (name, value) => { if (name === agentName) fail('write', value); },
+    onBurstDone: (name, shouldReconcile) => { if (shouldReconcile && name === agentName) void read(); },
+  }), [agentName, committed, fail, read]);
+
+  const onChange = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+    if (!agent) return undefined;
+    if (isPartnerRoutePatch(agent, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
+    const seq = ++seqRef.current;
+    setError(null);
+    try {
+      const result = await api.updateVibeAgent(agent.name, patch);
+      if (!result.ok) throw result;
+      // Something newer has settled meanwhile: this answer may still hold the model from before it.
+      if (result.agent && seq === seqRef.current) committed(result.agent);
+      else if (!readAfterPartnerRouteWrite(agentName)) await read();
+      return result.agent;
+    } catch (value) {
+      fail('write', value);
+      throw value;
+    }
+  };
+
+  const card = (
+    <aside
+      data-partner-detail={agentName}
+      className="flex w-full flex-col gap-4 rounded-2xl border border-edge bg-surface p-5 shadow-elevation-0"
+    >
+      {!agent && (
+        <div className="flex items-center justify-between gap-2">
+          {error ? <span className="text-sm font-semibold text-foreground">{agentName}</span> : <Loader2 className="size-5 animate-spin text-muted" />}
+          <PanelClose label={t('common.close')} onClose={onClose} />
+        </div>
+      )}
+      {error && (
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink">
+          {error.text}
+        </div>
+      )}
+      {agent && (
+        <AgentDetailPanel
+          key={agent.id}
+          agent={agent}
+          isDefault={false}
+          canEdit={capabilities.can_manage_agents}
+          canRun={capabilities.can_chat && capabilities.can_use_agents}
+          onChange={onChange}
+          onSetDefault={notForAPartner}
+          onRename={notForAPartner}
+          onDelete={notForAPartner}
+          onClose={onClose}
+        />
+      )}
+    </aside>
+  );
+  return phone ? <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-2">{card}</div> : card;
 };
 
 interface OrganizationAgentOnboardingProps {
@@ -2196,7 +2190,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         takeModelCatalog(backend, result);
         settle(accepted ? result : undefined);
       },
-      settle,
+      () => settle(),
     );
   }, [agent.backend, api, surfaceActive, takeModelCatalog]);
   const refreshModelCatalog = useCallback(() => {

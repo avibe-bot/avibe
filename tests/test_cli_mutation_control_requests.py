@@ -90,9 +90,9 @@ def _request(operation: str, argv: list[str], *, env=None, cwd: str | None = Non
 
 def test_every_named_mutation_is_covered():
     # The file-consuming commands have their own client contracts in
-    # test_cli_control_requests and test_cli_send; test_room_revisions and test_topic_commands go
+    # test_cli_control_requests and test_cli_send; test_room_revisions, test_reactions and test_topic_commands go
     # through the real controller, including its closed schema.
-    assert set(_ARGV) | {"agent.run", "message.send", "room.rewrite", "room.withdraw", "inbox.list",
+    assert set(_ARGV) | {"agent.run", "message.send", "room.react", "room.rewrite", "room.withdraw", "inbox.list",
                          "inbox.read", "inbox.wait", "outbox.list", "outbox.withdraw", "letter.send", "letter.retract",
                          "mail.propose", "bot.speaking", *TOPIC_OPERATIONS} == set(OPERATIONS)
 
@@ -110,12 +110,6 @@ def _spoken_setting(args, response, capsys):
         expected_by_code = {
             "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
             "partner_caller": "Refused: a partner cannot change this setting.",
-            "not_found": f'Refused: there is no partner "{handle}".',
-            "wrong_backend": (
-                f"Refused: {handle} runs on {payload.get('backend') or 'another backend'}, "
-                "not Vibey; this setting only works on Vibey."
-            ),
-            "not_ready": "Refused: this Avibe cannot do it yet.",
             "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
             "service_unavailable": "Refused: the Avibe service is not running.",
         }
@@ -130,8 +124,8 @@ def _spoken_setting(args, response, capsys):
     assert rc == 0 and err == ""
     word = "on" if payload["enabled"] else "off"
     state = "" if args.value is None else ("already " if not payload["changed"] else "now ")
-    note = "; takes effect from the next Turn (a Turn is running now)" if payload["running"] else ""
-    assert out == f"{handle}: speaking by vibe send is {state}{word}{note}.\n"
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"
+    assert out == f"{handle}: {what} is {state}{word}.\n"
     return payload
 
 
@@ -144,7 +138,7 @@ async def test_speaking_is_for_who_manages_the_instance_even_for_queries(control
         env = {**_caller_env(role), 'AVIBE_SESSION_ID': 'ses1234567890'}
         assert cli._cli_invocation_authority(env).instance_role == role
         for suffix in ([], ['on']):
-            request = _request('bot.speaking', ['bot', 'speaking', 'main', *suffix], env=env)
+            request = _request('bot.speaking', ['bot', 'speaking', '+every', *suffix], env=env)
             response = await handle_control_request(controller, request.to_payload())
             payload = _spoken_setting(SimpleNamespace(**request.arguments), response, capsys)
             assert (payload.get('code') == 'owner_only') is (role == 'viewer'), payload

@@ -50,7 +50,12 @@ from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from config.paths import get_state_dir
 from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
-from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
+from vibe.model_hub_runtime.state import (
+    EngineCredentialHelperUnavailableError,
+    EngineStateContentError,
+    EngineStateStore,
+    SourceRecord,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -233,7 +238,7 @@ class EngineSupervisor:
         if self.lifecycle is not None and not self.lifecycle.starting:
             try:
                 return self.lifecycle.ensure_running()
-            except EngineUnavailableError:
+            except (EngineUnavailableError, EngineCredentialHelperUnavailableError):
                 raise
             except Exception as exc:
                 raise EngineUnavailableError("models.engine.install_failed", reason=str(exc)) from exc

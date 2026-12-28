@@ -44,6 +44,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
     is_native_cli_backend,
 )
+from vibe import cli_text
 from core.caller_context import (
     caller_context_from_env,
     caller_resource_user_context,
@@ -730,6 +731,9 @@ def _json_text(payload: Mapping[str, Any], *, stream: Any) -> str:
     legacy code page) still gets valid JSON rather than an encoding error.
     """
 
+    if stream is sys.stdout and (pending := cli_text.notes.get()):
+        payload = {**payload, "notes": [*(payload.get("notes") or []), *pending]}
+        pending.clear()
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     encoding = getattr(stream, "encoding", None) or "utf-8"
     try:
@@ -1194,10 +1198,10 @@ def cmd_debug_request_preview(args) -> int:
     from vibe.internal_client import request_preview
 
     try:
-        require_instance_role(None, "owner")
+        require_instance_role(None, "member")
         response = asyncio.run(request_preview(args.session_id, context_seq=args.context_seq))
         if response["status_code"] != 200:
-            print("Request preview failed; check Owner access, the Vibey Session and current model configuration.", file=sys.stderr)
+            print("Request preview failed; check Member access, the Vibey Session and current model configuration.", file=sys.stderr)
             return 1
         payload = response["body"]
         # An allowlist makes future IPC payload growth unable to leak diagnostic contents to stdout.
@@ -1514,9 +1518,6 @@ def _control_command(operation: str, args) -> int:
 _BOT_SPEAKING_REFUSALS = {
     "owner_only": "Refused: only the owner or a Member of this Avibe can see or change this setting.",
     "partner_caller": "Refused: a partner cannot change this setting.",
-    "not_found": 'Refused: there is no partner "{handle}".',
-    "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
-    "not_ready": "Refused: this Avibe cannot do it yet.",
     "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
     "service_unavailable": "Refused: the Avibe service is not running.",
 }
@@ -1527,12 +1528,12 @@ def _print_bot_speaking(args, response: Mapping[str, Any]) -> int:
     uncertain = f"Not certain: no clear answer came from the service. `vibe bot speaking {handle}` shows how it stands."
     if response["execution"] == "execution_unknown" or response["exit_code"] or not payload.get("ok"):
         msg = None if response["execution"] == "execution_unknown" else _BOT_SPEAKING_REFUSALS.get(payload.get("code", ""))
-        print(msg.format(handle=handle, backend=payload.get("backend") or "another backend") if msg else uncertain, file=sys.stderr)
+        print(msg or uncertain, file=sys.stderr)
         return 1
     word = "on" if payload.get("enabled") else "off"
     state = "" if args.value is None else ("already " if not payload.get("changed") else "now ")
-    note = "; takes effect from the next Turn (a Turn is running now)" if payload.get("running") else ""
-    print(f"{handle}: speaking by vibe send is {state}{word}{note}.")
+    what = "the closing slip" if handle == "+slip" else "speaking by vibe send"  # "+every": all Sessions that are no partner.
+    print(f"{handle}: {what} is {state}{word}.")
     return 0
 
 
@@ -2562,15 +2563,12 @@ def _watch_add_examples_text() -> str:
 def _agent_run_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         """\
-        Failed, canceled, or interrupted runs still notify the sender.
-        --no-reply rejects --sync and new/forked Sessions.
-        --model, --reasoning-effort, --speed, --title, --visible, --same-scope,
-          --scope-id, and --close-after apply only to a new or forked Session.
+        You are told at once if it could not start, broke off or was stopped.
 
         Examples:
-          vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
-          vibe agent run --bot reviewer --no-reply --message-file - <<'MSG_END'
-          Record this: `make test` passed on $HOME/repo.
+          vibe agent run --agent vibey --title 'Release notes' --message 'Update docs next.'
+          vibe agent run --fork-self --message-file - <<'MSG_END'
+          Check whether `make test` passes on $HOME/repo, and write to me.
           MSG_END
         """
     ))
@@ -2736,12 +2734,18 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    human = flag in {"--message-file", "--title", "who set", "who set --when"}
     if path != "-":
-        return Path(path).read_text(encoding="utf-8")
+        if not human:
+            return Path(path).read_text(encoding="utf-8")
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.file_text(data, "stdin" if path == "/dev/stdin" else flag)
     if sys.stdin is None:
         return ""
     data = getattr(sys.stdin, "buffer", sys.stdin).read()
     try:
+        if human:
+            return cli_text.file_text(data, "stdin")
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeDecodeError as exc:
         raise OSError(f"{flag} - is not valid UTF-8.") from exc
@@ -3101,7 +3105,7 @@ _CLI_OMITTED_RUN_FIELDS = (
 #: ids, and copies of fields the Run prints at the top level.
 _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
     {
-        "message_number", "message_sender", "failed_message_number", "failed_message_target",
+        "message_number", "message_sender", "answers_words", "failed_message_number", "failed_message_target", "failed_message_words",
         "delivery_intent",
         "delivery_outcome",
         "delivered_reports",
@@ -3117,6 +3121,7 @@ _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
         "job_watch_authorization",
         "caller_context",
         "created_by",
+        "words",
         "turn_id",
         "callback_terminal_turn_id",
         "callback_parent_run_id",
@@ -4654,7 +4659,6 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
 
 def _cli_run_result_payload(
     store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
-    require_settled: bool = False, wait_for_inputs: bool = True,
 ) -> dict:
     """Project a Run for the CLI, which does not authenticate a human at the terminal."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result, private_turn_result_message
@@ -4663,12 +4667,10 @@ def _cli_run_result_payload(
     if brief and not run.get("error"):
         return _run_payload(run, brief=True)
     status = normalize_run_status(run.get("status"))
-    privacy = classify_turn_result(store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs)
+    privacy = classify_turn_result(store, run, require_settled=False)
     if privacy is TurnResultPrivacy.SHAREABLE:
         if not brief:
-            run = _filter_cli_run_output_ledger(
-                store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
-            )
+            run = _filter_cli_run_output_ledger(store, run)
         return _run_payload(run, brief=brief)
     # A reply can appear in the output ledger, provider diagnostics or other
     # free-form fields. Build the private view from status and identity only.
@@ -4687,11 +4689,30 @@ def _cli_run_result_payload(
     payload = _run_payload(safe_run, brief=brief)
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
+    if privacy is TurnResultPrivacy.QUIET and not brief:
+        # Without a word an empty result looks as if nothing had been answered.
+        payload["note"] = "This Session answers with vibe send. Its Runs have no result."
+        if letters := _letters_of_run(store, run):
+            payload["answered_with"] = letters
     return payload
 
 
+def _letters_of_run(store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict) -> list[str]:
+    """The letters the Turn of this Run wrote to the Session that had started it, by their addresses."""
+    from core.send_address import sender_address
+
+    metadata, asker = run.get("metadata"), run.get("source_actor")
+    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not turn_id or not asker or run.get("source_kind") != "agent":
+        return []
+    with (getattr(store, "sqlite_backend", None) or store).engine.connect() as conn:
+        numbers = conn.exec_driver_sql(
+            "SELECT number FROM agent_messages WHERE sender_turn_id = ? AND receiver_session_id = ? ORDER BY number", (turn_id, asker)).scalars().all()
+        return [f"{sender_address(conn, str(run['session_id']))}/{number}" for number in numbers]
+
+
 def _filter_cli_run_output_ledger(
-    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, require_settled: bool, wait_for_inputs: bool,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict,
 ) -> dict:
     """Carried Runs can keep interim outputs from a different Turn."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result
@@ -4713,7 +4734,7 @@ def _filter_cli_run_output_ledger(
                 "completed_at": run.get("completed_at"), "metadata": {"turn_id": turn_id},
             }
             private_by_turn[turn_id] = classify_turn_result(
-                store, output_run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
+                store, output_run, require_settled=False,
             ) is not TurnResultPrivacy.SHAREABLE
         if not private_by_turn.get(turn_id):
             shareable.append(entry)
@@ -4893,7 +4914,7 @@ def cmd_who(args) -> int:
                         changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
             if changed:
-                publish_bots_changed(handle)
+                publish_bots_changed(handle, order_only=True)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -5139,7 +5160,8 @@ def _read_optional_text(path: str | None, *, field_name: str) -> str | None:
     if not path:
         return None
     try:
-        return Path(path).read_text(encoding="utf-8").strip() or None
+        data = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+        return cli_text.file_text(data, "--system-prompt-file").strip() or None
     except OSError as exc:
         raise TaskCliError(
             f"failed to read {field_name} file: {exc}",
@@ -5788,16 +5810,6 @@ def _session_anchor_with_suffix(target, *, suffix: str) -> str:
     return f"{session_anchor_for_target(target)}:{suffix}_{uuid4().hex[:12]}"
 
 
-def _sync_run_detached(run_payload: dict) -> bool:
-    from storage.background import normalize_run_status
-
-    return (
-        run_payload.get("wait_state") == "detached"
-        or run_payload.get("handoff_reason") == "wait_limit_reached"
-        or normalize_run_status(run_payload.get("status")) not in {"succeeded", "failed", "canceled"}
-    )
-
-
 def _reserve_forked_cli_session(
     *,
     source_session_id: str,
@@ -5949,7 +5961,7 @@ def _bot_examples_text() -> str:
         """\
         A Bot is an enabled Vibey Agent with one permanent Session and its own directory,
           ~/.avibe/bots/<handle>/, which is its memory. Its role is the Agent's description.
-        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'MSG_END'`.
+        Message a Bot with `vibe send <handle> <<'MSG_END'`.
 
         Examples:
           vibe bot list
@@ -5961,22 +5973,6 @@ def _bot_examples_text() -> str:
     )
 
 
-_BOT_RUN_CONFLICTS = (
-    ("agent", "--agent"),
-    ("session_id", "--session-id"),
-    ("fork_session", "--fork-session"),
-    ("fork_after_message", "--fork-after-message"),
-    ("fork_self", "--fork-self"),
-    ("model", "--model"),
-    ("reasoning_effort", "--reasoning-effort"),
-    ("speed", "--speed"),
-    ("same_scope", "--same-scope"),
-    ("scope_id", "--scope-id"),
-    ("project", "--project"),
-    ("visibility", "--visible"),
-    ("cwd", "--cwd"),
-    ("close_after", "--close-after"),
-)
 def _projects_cli_engine(*, read_only: bool = False):
     _ensure_cli_sqlite_state()
     from storage.db import create_sqlite_engine
@@ -6034,23 +6030,6 @@ def _enqueue_agent_run(
         request_store=request_store,
         run_id=run_id,
         hub_agent_reader=hub_agent_reader,
-    )
-
-
-async def _wait_for_run_result(
-    store: TaskExecutionStore,
-    run_id: str,
-    *,
-    wait_timeout: Optional[float],
-    on_terminal_read: Callable[[], None] | None = None,
-) -> dict:
-    from vibe.cli_agent import _wait_for_run_result as _impl
-
-    return await _impl(
-        store,
-        run_id,
-        wait_timeout=wait_timeout,
-        on_terminal_read=on_terminal_read,
     )
 
 
@@ -7179,6 +7158,8 @@ def _vault_edit_payload_from_args(args, *, current: dict, help_command: str) -> 
                 code="invalid_metadata",
                 help_command=help_command,
             )
+        if isinstance(payload.get("description"), str):
+            payload["description"] = cli_text.text(payload["description"], "--metadata-json")
         return payload
 
     payload: dict[str, object] = {}
@@ -9320,6 +9301,12 @@ def cmd_vault_request(args):
         if not vault_crypto.is_valid_secret_name(name):
             raise TaskCliError(f"invalid secret name: {name!r} (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name", help_command=help_command)
         spec = _load_vault_request_spec(args, help_command=help_command)
+        description = spec.get("description") if spec else None
+        if isinstance(description, str) and cli_text.SURROGATE.search(description):
+            vault_service.normalize_provision_spec(spec)  # Reject secret material before repairing any text.
+            path = getattr(args, "spec", None)
+            source = "stdin" if path in ("-", "/dev/stdin") else "--spec" if path else "--spec-json"
+            spec["description"] = cli_text.text(description, source)
         engine = _open_vault_engine()
         with engine.begin() as conn:
             req = vault_service.create_provision_request(
@@ -9774,10 +9761,10 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
     elif getattr(args, "spec", None):
         spec_arg = str(args.spec)
         if spec_arg == "-":
-            raw = sys.stdin.read()
+            raw = cli_text.file_text(getattr(sys.stdin, "buffer", sys.stdin).read())
         else:
             try:
-                raw = Path(spec_arg).read_text(encoding="utf-8")
+                raw = cli_text.file_text(Path(spec_arg).read_text(encoding="utf-8", errors="surrogateescape"))
             except OSError as exc:
                 raise TaskCliError(f"cannot read --spec: {exc}", code="spec_unreadable", help_command=help_command) from exc
 
@@ -9789,6 +9776,12 @@ def _load_vault_request_spec(args, *, help_command: str) -> dict | None:
         raise TaskCliError(f"invalid request spec JSON: {exc}", code="invalid_spec", help_command=help_command) from exc
     if not isinstance(parsed, dict):
         raise TaskCliError("request spec must be a JSON object", code="invalid_spec", help_command=help_command)
+    if getattr(args, "spec", None):
+        # A file is still strict UTF-8 outside the one permitted human field.
+        try:
+            json.dumps({k: v for k, v in parsed.items() if k != "description"}, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise TaskCliError("invalid request spec JSON", code="invalid_spec", help_command=help_command) from None
     return parsed
 
 
@@ -17108,7 +17101,10 @@ def build_parser(*, account_browser: bool = False):
     project_list_parser.add_argument("--page", type=int, default=1, help="Catalog page (default: 1)")
     project_list_parser.add_argument("--limit", type=int, default=25, help="Rows per catalog page (default: 25)")
     _add_json_noop(project_list_parser)
-    project_show_parser = project_subparsers.add_parser("show", help="Show a Project and recent Sessions")
+    project_show_parser = project_subparsers.add_parser(
+        "show",
+        help="Show a Project and its recent Sessions and Bot topics",
+    )
     project_show_parser.add_argument("name", help="Project name or id")
     _add_json_noop(project_show_parser)
     project_create_parser = project_subparsers.add_parser("create", help="Create or register a Project")
@@ -17236,21 +17232,14 @@ def build_parser(*, account_browser: bool = False):
         help="Run an Avibe Agent",
         usage="%(prog)s [options] (--message TEXT | --message-file PATH)",
         description=(
-            "New background Session, existing Session, or a fork. Runs are async. "
-            "Needs Avibe running."
+            "Bring in somebody new: a background Session, or a fork of one. It answers with a letter. "
+            "To write to a Bot or a Session that is there: vibe send. Needs Avibe running."
         ),
         epilog=_agent_run_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe agent run --help",
     )
     agent_run_parser.add_argument("--agent", metavar="NAME", help="Agent for a new Session (a fork: same backend only)")
-    agent_run_parser.add_argument(
-        "--bot", metavar="BOT", help="Message a Bot's Session"
-    )
-    agent_run_parser.add_argument(
-        "--session-id", metavar="ID", help="Join this Session's running turn, or start one if idle"
-    )
-    agent_run_parser.add_argument("--queue", action="store_true", help="With --session-id/--bot: wait for the running turn")
     agent_run_parser.add_argument("--fork-session", metavar="ID", help="Fork this Session's context, backend, scope, and cwd")
     agent_run_parser.add_argument(
         "--fork-after-message", metavar="ID",
@@ -17272,21 +17261,18 @@ def build_parser(*, account_browser: bool = False):
     agent_run_parser.add_argument("--reasoning-effort", metavar="EFFORT", help="Its reasoning effort")
     agent_run_parser.add_argument("--speed", choices=SESSION_SPEED_CHOICES, metavar="SPEED", help="fast or standard")
     agent_run_parser.add_argument("--cwd", metavar="DIR", help="Working directory for a new, unforked Session")
-    agent_run_parser.add_argument("--callback", action="store_true", help="Deprecated no-op")
-    agent_run_parser.add_argument("--callback-session-id", metavar="ID", help="Deprecated no-op")
-    agent_run_parser.add_argument("--no-callback", action="store_true", help="Deprecated no-op (the default)")
-    agent_run_parser.add_argument(
-        "--no-reply",
-        action="store_true",
-        help="Existing Session/Bot: no delegation or read receipt",
-    )
     agent_run_parser.add_argument(
         "--close-after",
         action="store_true",
         help="Release the new Session's runtime at the end",
     )
-    agent_run_parser.add_argument("--sync", dest="sync_run", action="store_true", help="Wait and print the finished run")
-    agent_run_parser.add_argument("--wait-timeout", metavar="SEC", type=float, help="With --sync: maximum seconds to wait")
+    # Gone, and still understood: each answers with the command to use now (``vibe.cli_agent.old_form``).
+    for flag in ("--bot", "--session-id", "--callback-session-id"):
+        agent_run_parser.add_argument(flag, help=argparse.SUPPRESS)
+    for flag in ("--queue", "--no-reply", "--callback", "--no-callback"):
+        agent_run_parser.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    agent_run_parser.add_argument("--sync", dest="sync_run", action="store_true", help=argparse.SUPPRESS)
+    agent_run_parser.add_argument("--wait-timeout", type=float, help=argparse.SUPPRESS)
     agent_message_group = agent_run_parser.add_mutually_exclusive_group(required=True)
     _add_message_args(agent_message_group, "Message for the Agent")
     _add_json_noop(agent_run_parser)
@@ -17376,7 +17362,7 @@ def build_parser(*, account_browser: bool = False):
     bot_remove_parser.add_argument("handle", help="Bot handle")
     _add_json_noop(bot_remove_parser)
     bot_speaking_parser = bot_subparsers.add_parser("speaking", add_help=False)
-    bot_speaking_parser.add_argument("handle")
+    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every", "+claude", "+codex", "+opencode", "+antigravity"))
     bot_speaking_parser.add_argument("value", nargs="?", choices=("on", "off"), default=None)
     _hide_subcommands(bot_subparsers, "speaking")
 
@@ -17680,7 +17666,8 @@ def build_parser(*, account_browser: bool = False):
             "'send-now' promotes the exact queued head, steering it when active; "
             "'update' changes title, visibility, or scope. Commands that act on one "
             "Session take --session-id and default to the caller Session. Archived "
-            "sessions are soft-deleted and never surfaced."
+            "sessions are soft-deleted and never surfaced.\n"
+            "Topics (top...) are not Sessions; manage them with `vibe topic`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe session --help",
@@ -17696,7 +17683,8 @@ def build_parser(*, account_browser: bool = False):
         help="List active sessions, most-recently-active first",
         description=(
             f"List active (non-archived) Agent sessions, {DEFAULT_PAGE_LIMIT} per page, "
-            "newest activity first."
+            "newest activity first. With --project or --q (without --mine), also includes "
+            "active Bot topics the caller may read."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe session list --help",
@@ -17704,6 +17692,12 @@ def build_parser(*, account_browser: bool = False):
     session_list_parser.add_argument(
         "--type",
         help="Filter by platform: avibe (Web/Workbench), slack, discord, telegram, lark, wechat.",
+    )
+    session_list_parser.add_argument(
+        "--q",
+        dest="q",
+        metavar="TITLE",
+        help="Filter by title (case-insensitive substring). Without --mine, also includes active readable Bot topics.",
     )
     session_list_scope = session_list_parser.add_mutually_exclusive_group()
     session_list_scope.add_argument(
@@ -17714,7 +17708,7 @@ def build_parser(*, account_browser: bool = False):
     session_list_scope.add_argument(
         "--project",
         metavar="NAME",
-        help="List Sessions in the named Avibe Project (name or id).",
+        help="List Sessions and readable Bot topics in the named Avibe Project (name or id).",
     )
     _add_pagination_args(session_list_parser, help_command="vibe session list --help")
     _add_json_noop(session_list_parser)
@@ -17817,7 +17811,7 @@ def build_parser(*, account_browser: bool = False):
         "update",
         help="Update a session's title, visibility, scope, model, reasoning effort, or speed",
         description=(
-            "Update one active Session. Moving scope never changes its stored working directory. "
+            "Update one active Session (for topics `top...`, use `vibe topic`). Moving scope never changes its stored working directory. "
             "A model, effort, or speed change reaches a running Vibey Turn at its next model request, and a "
             "Claude Code, Codex, or OpenCode Session at its next Turn (the reply's `applies_from`); "
             "`vibe session models` lists the values it accepts."
@@ -18224,6 +18218,7 @@ def build_parser(*, account_browser: bool = False):
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
+    _add_vault_topic_arg(vault_inject_parser)
     _add_vault_grant_id_arg(vault_inject_parser)
     _add_json_noop(vault_inject_parser)
 
@@ -18405,24 +18400,24 @@ def build_parser(*, account_browser: bool = False):
         help="Run one read-only SQL query",
         description="Run one read-only SQL query on local SQLite state.",
         epilog=(
-            "History and diagnostics (raw tables stay queryable):\n"
-            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    Latest Vibey checkpoint (text: mind, memo, now), else first input and latest reply\n"
+            "Views (raw tables stay queryable):\n"
+            "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text, backend)\n"
+            "    Latest checkpoint (text: mind, memo, now), or first input + latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
+            "    Bot topics inherit agent_name and backend from the Bot (sessions, digests)\n"
             "  transcript(session_id, at, topic, role, kind, text, turn_id, message_id, number, context_seq)\n"
-            "    role: user/agent/harness; number: 50431 in product/50431 or top.../50431; Bot session_id covers all topics (topic: top... or handle)\n"
+            "    role: user/agent/harness; number: 50431 in product/50431; Bot session_id covers all topics (topic: top... or handle)\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
-            "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
-            "  tool_calls: Vibey calls + legacy traces (Member); open turn: pending = queued/running, started_at = created_at until end.\n"
+            "  cache_requests: Vibey cache facts + valuation (Member).\n"
+            "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
             "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
-            "excerpt(text, 'term'[, width]): text around match. REGEXP: Python pattern.\n"
+            "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover schema:\n"
+            "Schema:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
-            f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
-            "Tasks and Watches are rows of run_definitions."
+            f"PRAGMAs: {', '.join(sorted(SCHEMA_PRAGMAS))}. Tasks/Watches: run_definitions."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data query --help",
@@ -19365,7 +19360,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # authored files, and have no role contract to repair here.
     ("screenshot",): None,
     ("debug", "prompt", "export"): None,
-    ("debug", "request", "preview"): "owner",
+    ("debug", "request", "preview"): "member",
     # Runtime, configuration and retention are operational management.
     (): "member",
     ("start",): "member",
@@ -19386,11 +19381,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
-    ("remote", "direct", "on"): "owner",
-    ("remote", "direct", "off"): "owner",
+    ("remote", "direct", "on"): "member",
+    ("remote", "direct", "off"): "member",
     ("remote", "direct", "status"): "member",
     ("remote", "direct", "relay", "public-trial"): "owner",
-    ("remote", "direct", "install"): "owner",
+    ("remote", "direct", "install"): "member",
     # Launch at login writes a login item on this machine, outside the instance.
     ("autostart", "on"): "owner",
     ("autostart", "off"): "owner",
@@ -19425,7 +19420,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "remove"): "member",
     ("agent", "import"): "member",
     ("agent", "default"): "member",
-    # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
+    # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
@@ -19520,20 +19515,18 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("data", "query"): "member",
     ("data", "cache"): "member",
     ("data", "skill-usage"): "member",
-    # Kept model requests hold whole prompts, tool definitions and output of every Session, as raw bytes: Owner
-    # only, listing included.
-    ("model-requests", "list"): "owner",
-    ("model-requests", "show"): "owner",
-    ("model-requests", "export"): "owner",
+    ("model-requests", "list"): "member",
+    ("model-requests", "show"): "member",
+    ("model-requests", "export"): "member",
     ("data", "retention"): "member",
     ("data", "slim"): "member",
-    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py): discovery and
-    # calls at Editor like Skills, management Owner-only. This floor is reached
-    # only if argparse ever dispatches it. ``mcp-add`` / ``mcp-discover`` are
-    # listed in ``vibe --help`` with add_help=False and also dispatched from argv.
-    ("mcp",): "owner",
-    ("mcp-add",): "owner",
-    ("mcp-discover",): "owner",
+    # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py) at Member.
+    # This floor is reached only if argparse ever dispatches it. ``mcp-add`` /
+    # ``mcp-discover`` are listed in ``vibe --help`` with add_help=False and also
+    # dispatched from argv.
+    ("mcp",): "member",
+    ("mcp-add",): "member",
+    ("mcp-discover",): "member",
     ("device",): "owner",
 }
 # `vibe device` keeps the floors of the commands it replaces (#4510): Editor, as `vibe schedule` had; none
@@ -19661,15 +19654,17 @@ def _mail_operation(args, invocation: _ServiceInvocation):
 
 
 def _room_operation(args, invocation: _ServiceInvocation):
+    if args.room_command == "react":
+        from core.handlers.room_reactions import room_reaction
+
+        return room_reaction(args, invocation)
     from core.handlers.room_revisions import room_operation
 
     return room_operation(args, invocation)
 
 
 def _bot_speaking_operation(args, invocation: _ServiceInvocation):
-    from core.bots import bot_session_id
-    from storage import agent_session_rows as sessions, message_deliveries, turn_speech
-    from storage.models import agent_sessions, agents
+    from storage import agent_session_rows as sessions, turn_speech
     from storage.project_access_service import manages
     from vibe.authorization import current_invocation_authority, instance_owner_context
 
@@ -19679,37 +19674,21 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
-    sid = bot_session_id(args.handle)
+    # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
+    # partners do. Any other handle is a backend.
+    backend = args.handle[1:]
+    read, write = {
+        '+slip': (turn_speech.slip_enabled, turn_speech.set_slip),
+        '+every': (turn_speech.every_session, turn_speech.set_every_session),
+    }.get(args.handle, (lambda conn: turn_speech.backend_speaks(conn, backend),
+                        lambda conn, on: turn_speech.set_backend(conn, backend, on)))
     with invocation.stores.session_engine.begin() as conn:
+        old = enabled = read(conn)
         if args.value is not None:
             sessions.reserve_write_lock(conn)
-        else:
-            conn.exec_driver_sql('BEGIN')  # Read the setting and the live Turn from one snapshot.
-        if args.value == 'on':
-            target = sessions._visible_bot_sessions(include_other_backends=True).where(agent_sessions.c.id == sid)
-            row = conn.execute(target.add_columns(agents.c.backend, agent_sessions.c.agent_backend)).first()
-            if not row:
-                return dict(ok=False, code='not_found')
-            for backend in (row.backend, row.agent_backend):
-                if backend != 'vibey':
-                    return dict(ok=False, code='wrong_backend', backend=backend)
-        elif not sessions.is_bot_session(conn, sid):
-            return dict(ok=False, code='not_found')
-        elif args.value is None and not turn_speech._ready():
-            return dict(ok=False, code='not_ready')
-        old = enabled = turn_speech.chosen(conn, sid)
-        if args.value is not None:
-            try:
-                turn_speech.set_enabled(conn, sid, args.value == 'on')
-            except ValueError:
-                return dict(ok=False, code='not_ready')
-            enabled = turn_speech.chosen(conn, sid)  # Topics keep it on, whatever this partner's own switch says.
-        turn = message_deliveries.active_turn(conn, sid)
-        deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled
-    if args.value is not None:
-        who = caller.session_id if caller else 'no caller Session'
-        logger.info('bot.speaking partner=%s value=%s who=%r', args.handle, args.value, who)
-    return dict(ok=True, enabled=enabled, changed=enabled != old, running=deferred)
+            write(conn, args.value == 'on')
+            enabled = read(conn)
+    return dict(ok=True, enabled=enabled, changed=enabled != old)
 
 
 #: Each named mutation's existing semantics, run by the warm service for one
@@ -19724,6 +19703,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "mail.purge": _mail_operation,
     "room.rewrite": _room_operation,
     "room.withdraw": _room_operation,
+    "room.react": _room_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),
@@ -19744,6 +19724,10 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
 
 
 def main():
+    return cli_text.run(_main)
+
+
+def _main():
     """Parse static public arguments before loading the executing command's authority.
 
     Raw MCP and internal activations retain admission-before-parsing: their own
@@ -19810,6 +19794,7 @@ def main():
         # Ordinary invocations keep the static parser and its call contract.
         parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
+        cli_text.prepare(args)
         if args.command == "version":
             sys.exit(cmd_version(args))
         if args.command == "show" and args.show_command is None:

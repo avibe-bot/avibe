@@ -379,12 +379,12 @@ scenarios:
     backend: web
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_personal_remote_session_slides_without_interactive_reauthorization
   - id: AUTH-SETUP-403
-    name: Organization remote access enters grace, recovers silently, and enforces confirmed revocation without OAuth
+    name: Organization and Personal guest sessions exhaust grace, recover silently, and enforce revocation without OAuth
     status: covered
     kind: authorization
     layer: scenario
     backend: web
-    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_organization_remote_session_recovers_and_revokes_without_oauth
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_remote_session_recovers_and_revokes_without_oauth
   - id: AUTH-SETUP-144
     name: Personal remote session lasts 30 days idle, renews daily, and re-authorizes at the 90-day cap
     status: covered

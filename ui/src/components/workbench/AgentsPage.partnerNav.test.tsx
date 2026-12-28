@@ -47,7 +47,7 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { AgentDetailPanel, AgentsPage } from './AgentsPage';
+import { AgentDetailPanel } from './AgentsPage';
 
 const csoBot: Bot = {
   handle: 'cso',
@@ -176,7 +176,7 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-describe('AgentDetailPanel & AgentsPage partner navigation (Decisions 5, 6, C)', () => {
+describe('AgentDetailPanel partner navigation (Decisions 5, 6)', () => {
   it('Decision 5 (phone): replaces current URL with ?agent=<name> before navigating to /apps/files?path= so Back returns to the partner', async () => {
     mocks.desktopViewport = false;
     const openApp = vi.fn(() => 'win-1');
@@ -288,63 +288,5 @@ describe('AgentDetailPanel & AgentsPage partner navigation (Decisions 5, 6, C)',
       ),
     );
     expect(screen.getByTestId('loc').textContent).toBe('/agents');
-  });
-
-  it('Decision C (phone): folder of A -> Back -> close -> open B -> 进入对话 -> Back returns to B, NOT stale A', async () => {
-    mocks.desktopViewport = false;
-    const openApp = vi.fn(() => 'win-1');
-    const wmValue = { openApp, announceForeground: vi.fn() } as unknown as WindowManagerValue;
-
-    render(
-      <RouteSurfaceActiveContext.Provider value={true}>
-        <InstanceAuthorizationContext.Provider
-          value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
-        >
-          <WindowManagerContext.Provider value={wmValue}>
-            <BotsContext.Provider value={botsState}>
-              <MemoryRouter initialEntries={['/agents']}>
-                <LocationAndBack />
-                <Routes>
-                  <Route path="/agents" element={<AgentsPage />} />
-                  <Route path="/apps/files" element={<div data-testid="files-page" />} />
-                  <Route path="/chat/*" element={<div data-testid="chat-page" />} />
-                </Routes>
-              </MemoryRouter>
-            </BotsContext.Provider>
-          </WindowManagerContext.Provider>
-        </InstanceAuthorizationContext.Provider>
-      </RouteSurfaceActiveContext.Provider>,
-    );
-
-    // 1. Open partner A (cso) and tap 记忆文件夹
-    const csoRow = await waitFor(() => screen.getAllByText('首席安全官')[0]);
-    fireEvent.click(csoRow);
-    const folderLink = await waitFor(() => {
-      const row = document.querySelector('[data-partner-memory-folder]') as HTMLElement;
-      return within(row).getByRole('link');
-    });
-    fireEvent.click(folderLink);
-    await waitFor(() => expect(screen.getByTestId('files-page')).toBeTruthy());
-
-    // 2. Back -> lands on /agents?agent=cso and re-opens cso
-    fireEvent.click(screen.getByRole('button', { name: 'go-back' }));
-    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents?agent=cso'));
-    const closeBtn = await waitFor(() => screen.getByRole('button', { name: 'common.close' }));
-
-    // 3. Close cso -> strips ?agent=cso from the URL
-    fireEvent.click(closeBtn);
-    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents'));
-
-    // 4. Open partner B (pm) and tap 进入对话
-    const pmRow = await waitFor(() => screen.getAllByText('产品经理')[0]);
-    fireEvent.click(pmRow);
-    const openConvBtn = await waitFor(() => screen.getByRole('button', { name: 'bots.agents.openConversation' }));
-    fireEvent.click(openConvBtn);
-    await waitFor(() => expect(screen.getByTestId('chat-page')).toBeTruthy());
-
-    // 5. Back -> lands on /agents?agent=pm (NOT ?agent=cso!)
-    fireEvent.click(screen.getByRole('button', { name: 'go-back' }));
-    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/agents?agent=pm'));
-    await waitFor(() => expect(document.querySelector('[title="/Users/lin/.avibe/bots/pm"]')).toBeTruthy());
   });
 });

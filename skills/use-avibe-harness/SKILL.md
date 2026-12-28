@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.13
+version: 0.3.14
 ---
 
 # Use Avibe Harness
@@ -15,11 +15,12 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Bot | Standing member with one permanent Session and its own memory |
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
+| Topic | A Bot's room with the user (`top...`); same memory |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
-| Watch | Managed waiter that fires when an external condition becomes true |
-| Run | One execution record: status, result, or error |
+| Watch | Waiter that fires when an external condition becomes true |
+| Run | One execution: status, result, or error |
 
-Tasks and Watches create future triggers, and every trigger creates a Run.
+Each trigger creates a Run. People see all three in the app under Timers & waits (定时和等待).
 
 ### Choosing the shape
 | Need | Use |
@@ -30,6 +31,7 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
 | See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
+| Topics of a Bot | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `archive`, `restore`); `vibe send top...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
@@ -38,15 +40,15 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
 | Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run` (old `--bot` and `--session-id` still work), `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
+Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
+A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
 
-`--no-reply` on `vibe send` tags `[No reply needed. ...]`: opens no receipt, closes a reverse pair, keeps delivery.
+`vibe send main --no-reply`: no answer is owed.
 
 ### Tasks and Watches
-Use `--at` only for real clock constraints (such as a user-chosen time, explicit low-traffic window, or timeout check)—never to guess when upstream work or a shared resource will finish (have the upstream Session hand off on completion, or use a `Watch`).
+Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).
 
 `vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot (not an explicit pause); check `enabled` and `next_run_at`. Tasks/Watches default to this Session; use named cron weekdays (`mon-fri`). Failures route to `--session-id` or the creator. Failed Bot, self-bound Task/Watch, and report Runs notify the Owner (deduped 10 min per Session; recurring commands report on 2nd matching failure, one-shots on 1st; `--on-failure agent` reports all, `none` records only).
 

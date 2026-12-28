@@ -95,7 +95,8 @@ internal class NavigationPolicy(
     companion object {
         private val routeSegment = Regex("[A-Za-z0-9._~-]+")
         private val workbenchRoutes = setOf(
-            "agents", "apps", "chat", "harness", "inbox", "projects", "search", "settings", "skills", "vaults",
+            "agents", "apps", "balance", "chat", "contacts", "harness", "inbox", "projects", "search", "settings",
+            "skills", "vaults",
         )
 
         val productionAuthentication = setOf(

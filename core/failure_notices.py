@@ -486,7 +486,7 @@ def decide(
     if dispatcher_owned and not independent_owner_notice and not is_binding_change(notice):
         if callback_status == "pending":
             return NoticeDecision(ACTION_DEFER, "callback_pending")
-        if callback_status in {"sent", "inline"}:
+        if callback_status == "sent":
             return NoticeDecision(ACTION_SKIP, "dispatcher_owned")
         # The same evidence is required for a proven pre-write failure:
         # knowing who started it does not mean they received the result.

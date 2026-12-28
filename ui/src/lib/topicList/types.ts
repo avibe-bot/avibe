@@ -1,13 +1,11 @@
 import type { WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import type { RowSummary } from '../conversationRowSummary';
 
 // The one list of topics: every open chat of the reader, in its Project or at
 // the root. An existing Session is a topic; its Project is its only place.
 
-/** The short first-sentence summary of a topic's newest answer. */
-export type TopicSentence = {
-  text: string;
-  /** ``image`` when the answer's first line is a standalone picture; ``text`` is its alt name (or empty). */
-  kind?: 'image';
+/** The last message a person can see in a topic, short: the one ``sorted_at`` is the time of. */
+export type TopicSentence = RowSummary & {
   message_id: string;
   /** Rises with every rewrite of the same message, so a late event never brings
    *  back words that were replaced. */
@@ -18,7 +16,7 @@ export type TopicSentence = {
 export type TopicRowData = WorkbenchSession & {
   /** The partner's handle once a partner has topics; null for a chat of today. */
   partner: string | null;
-  /** null: no answer yet. The title stands alone and the row keeps its height. */
+  /** null: no words yet. The title stands alone and the row keeps its height. */
   sentence: TopicSentence | null;
   /** The time a row is sorted by and shows. Never ``last_active_at``. */
   sorted_at: string;
@@ -43,6 +41,19 @@ export type TopicGroup = {
  *  move goes through with ``confirmShared`` once the reader has said yes. */
 export type MoveResult = 'moved' | 'ask-shared' | 'failed';
 
+export type TopicSearchRow = {
+  id: string;
+  title: string | null;
+  pinned: boolean;
+  sorted_at: string;
+};
+
+export type TopicSearchParams = {
+  q?: string;
+  limit?: number;
+  exclude?: string | null;
+};
+
 export interface TopicList {
   projects: WorkbenchProject[] | null;
   /** The list is the server's answer, not the one stored on this device. */
@@ -54,6 +65,7 @@ export interface TopicList {
   loadMore(place: TopicPlace): void;
   reload(place: TopicPlace): void;
   move(sessionId: string, to: TopicPlace, options?: { confirmShared?: boolean }): Promise<MoveResult>;
+  search?(params?: TopicSearchParams): Promise<TopicSearchRow[]>;
 }
 
 /** Unread messages, each counted at one place (see ``unread.ts``). */

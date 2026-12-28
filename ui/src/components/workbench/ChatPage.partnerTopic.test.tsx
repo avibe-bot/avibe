@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
-import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { InboxSession, SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
 import type { Bot } from '../../lib/bots';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
@@ -30,9 +30,11 @@ const mocks = vi.hoisted(() => ({
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
+    listSessions: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
+    restoreSession: vi.fn(),
     recoverSessionDraftAfterRejectedSend: vi.fn(),
     sendQueuedNow: vi.fn(),
     reconcileSessionDraftAfterSend: vi.fn(),
@@ -51,6 +53,8 @@ const mocks = vi.hoisted(() => ({
   vaultRequests: {} as Record<string, unknown[]>,
   refreshRequests: vi.fn(),
   askInNew: null as null | ((text: string) => void),
+  topicListEnabled: true,
+  topicSearch: vi.fn(),
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -62,14 +66,19 @@ const mocks = vi.hoisted(() => ({
   routePicker: null as null | { onChange: (changes: Record<string, unknown>) => void },
   events: null as null | {
     onConnected: () => void;
+    onBotsChanged: (data: { handle?: string; order_only?: boolean }) => void;
+    onProjectsChanged?: () => void;
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
     onQueueUpdated: (data: { session_id: string }) => void;
+    onSessionActivity: (data: { session_id: string; event: string; [key: string]: unknown }) => void;
     onSessionStatus: (data: { session_id: string; agent_status: string }) => void;
+    onTurnStart: (data: { session_id: string }) => void;
+    onTurnEnd: (data: { session_id: string }) => void;
   },
   composer: null as ComposerProps | null,
   bot: null as Bot | null,
-  inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
+  inbox: { unreadBySession: {} as Record<string, number>, inboxSessions: [] as InboxSession[], markRead: vi.fn() },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -155,7 +164,7 @@ vi.mock('./SelectionQuoteToolbar', () => ({
     return onAskInNew ? <span>{newTopic ? 'ask in a new topic' : 'ask in a new session'}</span> : null;
   },
 }));
-vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => true }));
+vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => mocks.topicListEnabled }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
   ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
@@ -221,6 +230,8 @@ vi.mock('./Composer', async () => {
 
 import { ChatPage } from './ChatPage';
 import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
+import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
+import { NO_TOPIC_LIST, TopicListContext, TopicListSearchContext, type TopicListStore } from '../../lib/topicList/useTopicList';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -267,16 +278,28 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     ...page,
   });
   mocks.api.getTurnState.mockResolvedValue(state(foreground, jobs));
+  let topicListValue: TopicListStore = NO_TOPIC_LIST;
   const tree = () => (
-    <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
-      <Routes>
-        <Route path="/chat/:sessionId" element={<ChatPage />} />
-        <Route path="*" element={<Address />} />
-      </Routes>
-    </MemoryRouter>
+    <TopicListSearchContext.Provider value={mocks.topicSearch}>
+      <TopicListContext.Provider value={topicListValue}>
+        <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+            <Route path="*" element={<Address />} />
+          </Routes>
+        </MemoryRouter>
+      </TopicListContext.Provider>
+    </TopicListSearchContext.Provider>
   );
   const view = render(tree());
-  return { ...view, again: () => view.rerender(tree()) };
+  return {
+    ...view,
+    again: () => view.rerender(tree()),
+    publishTopicList: (next: TopicListStore) => {
+      topicListValue = next;
+      view.rerender(tree());
+    },
+  };
 };
 const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
@@ -295,7 +318,7 @@ beforeEach(() => {
   mocks.composer = null;
   mocks.bot = cso;
   setLocalSnapshotPrincipal('local');
-  mocks.inbox = { unreadBySession: {}, markRead: vi.fn(async () => true) };
+  mocks.inbox = { unreadBySession: {}, inboxSessions: [], markRead: vi.fn(async () => true) };
   mocks.api.connectWorkbenchEvents.mockImplementation((events) => {
     mocks.events = events;
     return () => {};
@@ -321,6 +344,7 @@ afterEach(async () => {
   mocks.botsListed = true;
   mocks.partnerStatus = {};
   mocks.vaultRequests = {};
+  mocks.topicListEnabled = true;
   mocks.capabilities.can_use_vault_secrets = false;
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
@@ -725,10 +749,60 @@ describe('a topic with a partner', () => {
   });
 
   it('offers people, partners and chats to mention', async () => {
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    mocks.topicSearch.mockResolvedValue([
+      { id: 'top2222222222', title: 'Other partner topic', pinned: true, sorted_at: '2026-12-27T02:00:00Z' },
+      { id: 'top3333333333', title: '', pinned: false, sorted_at: '2026-12-27T01:00:00Z' },
+      { id: 'sesabc1234567', title: 'Ordinary chat', pinned: false, sorted_at: '2026-12-27T00:00:00Z' },
+    ]);
+    const mounted = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(mocks.composer!.onSearchAgents).toBeTypeOf('function');
     expect(mocks.composer!.onSearchSessions).toBeTypeOf('function');
+
+    // Rebuilding TopicListContext on unrelated list changes leaves onSearchSessions identical.
+    const firstSearch = mocks.composer!.onSearchSessions;
+    mounted.publishTopicList({ ...NO_TOPIC_LIST, projectsLoaded: true });
+    expect(mocks.composer!.onSearchSessions).toBe(firstSearch);
+
+    const listed = await mocks.composer!.onSearchSessions!('');
+    expect(mocks.topicSearch).toHaveBeenCalledWith({ q: '', limit: 12, exclude: TOPIC });
+    expect(mocks.api.listSessions).not.toHaveBeenCalled();
+    expect(listed).toEqual([
+      { session_id: 'top2222222222', title: 'Other partner topic' },
+      { session_id: 'top3333333333', title: '' },
+      { session_id: 'sesabc1234567', title: 'Ordinary chat' },
+    ]);
+
+    // Single-character title query still searches the whole topic list server-side.
+    await mocks.composer!.onSearchSessions!('报');
+    expect(mocks.topicSearch).toHaveBeenLastCalledWith({ q: '报', limit: 12, exclude: TOPIC });
+
+    // If the switch turned off mid-session, fall back to listSessions seamlessly.
+    mocks.topicSearch.mockRejectedValueOnce(Object.assign(new Error('off'), { code: TOPIC_LIST_DISABLED }));
+    mocks.api.listSessions.mockResolvedValueOnce({
+      sessions: [{ id: 'seslegacy1111', title: 'Legacy' }, { id: TOPIC, title: 'Self' }],
+      next_before_id: null,
+    });
+    expect(await mocks.composer!.onSearchSessions!('')).toEqual([{ session_id: 'seslegacy1111', title: 'Legacy' }]);
+  });
+
+  it('uses listSessions unchanged when the topic list switch is off', async () => {
+    mocks.topicListEnabled = false;
+    mocks.api.listSessions.mockResolvedValue({
+      sessions: [
+        { id: 'sesplain00000', title: 'Self' },
+        { id: 'sesother00001', title: 'Other session' },
+      ],
+      next_before_id: null,
+    });
+    mount({ id: 'sesplain00000', visibility: 'foreground', agent_name: 'vibey', agent_backend: 'vibey' }, [
+      message('m1', 'sesplain00000', { text: 'Done.' }),
+    ]);
+    await screen.findByText('Done.');
+    const listed = await mocks.composer!.onSearchSessions!('');
+    expect(mocks.topicSearch).not.toHaveBeenCalled();
+    expect(mocks.api.listSessions).toHaveBeenCalledWith({ status: 'active', limit: 12, cache: true });
+    expect(listed).toEqual([{ session_id: 'sesother00001', title: 'Other session' }]);
   });
 
   it('keeps the answer buttons', async () => {
@@ -745,5 +819,137 @@ describe('a topic with a partner', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
+  });
+
+  it('offers Bring back first in an ended topic menu and restores without sending a message', async () => {
+    const activeTopic = { ...topic, title: 'Audit', status: 'active' as const, restorable: true };
+    mocks.api.restoreSession.mockResolvedValue({ session: activeTopic });
+    mount({ ...topic, status: 'archived', restorable: true }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.getByText('archived.title')).toBeTruthy();
+
+    openMenu();
+    const entries = [...screen.getByText('chat.find.menuAction').closest('[role="group"]')!.querySelectorAll('button')];
+    expect(entries[0].textContent).toContain('chat.archived.restore');
+    expect(screen.queryByText('topics.menu.end')).toBeNull();
+
+    await act(async () => { fireEvent.click(entries[0]); });
+    expect(mocks.api.restoreSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
+    expect(mocks.apiFetch).not.toHaveBeenCalledWith(`/api/sessions/${TOPIC}/messages`, expect.anything());
+    await waitFor(() => expect(screen.queryByText('archived.title')).toBeNull());
+    openMenu();
+    expect(screen.queryByText('chat.archived.restore')).toBeNull();
+  });
+
+  it('clears the archived-Project bar on projects.changed when an open topic becomes restorable again', async () => {
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(screen.getByText('chat.archived.projectArchivedUnnamed')).toBeTruthy();
+    expect(mocks.composer).toBeNull();
+
+    mocks.api.getSession.mockResolvedValue({
+      ...topic,
+      title: 'Audit',
+      status: 'archived',
+      restorable: true,
+      project_id: 'p1',
+    });
+    act(() => mocks.events!.onProjectsChanged?.());
+    await waitFor(() => expect(screen.queryByText('chat.archived.projectArchivedUnnamed')).toBeNull());
+    expect(mocks.composer).not.toBeNull();
+    openMenu();
+    expect(screen.getByText('chat.archived.restore')).toBeTruthy();
+  });
+
+  it('re-reads the topic row when bots.changed arrives while initial bootstrap is still in flight', async () => {
+    let resolveBootstrap!: (value: unknown) => void;
+    mocks.api.getSessionBootstrap.mockReturnValue(new Promise((resolve) => { resolveBootstrap = resolve; }));
+    mocks.api.getSession.mockResolvedValue({ ...topic, title: 'Audit', status: 'active', model: 'new-model' });
+    render(
+      <MemoryRouter initialEntries={[`/chat/${TOPIC}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(mocks.events).not.toBeNull());
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso' }));
+    expect(mocks.api.getSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveBootstrap({
+        session: { ...topic, title: 'Audit', status: 'active', model: 'old-model', metadata: {} },
+        capabilities: { can_chat: true },
+        agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' }],
+        default_agent_name: 'vibey',
+        config: { ui: {} },
+        messages: [message('m1', TOPIC, { text: 'I looked.' })],
+        next_after_id: null,
+        next_before_id: null,
+        turn_state: state('idle'),
+        queued: [],
+        draft: { text: '', updated_at: null },
+      });
+    });
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledWith(TOPIC, expect.objectContaining({ cache: false })));
+  });
+
+  it('does not blame an archived Project on a non-restorable topic unless project_archived is true', async () => {
+    mount({ ...topic, status: 'archived', restorable: false, project_id: 'p1' }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.queryByText('chat.archived.projectArchived')).toBeNull();
+    expect(screen.queryByText('chat.archived.projectArchivedUnnamed')).toBeNull();
+    cleanup();
+
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(screen.getByText('chat.archived.projectArchivedUnnamed')).toBeTruthy();
+  });
+
+  it('refreshes and reconciles an open topic on bots.changed for its partner, ignoring other partners', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    mocks.api.getSession.mockClear();
+    mocks.api.listSessionMessages.mockClear();
+
+    act(() => mocks.events!.onBotsChanged({ handle: 'other' }));
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso', order_only: true }));
+    expect(mocks.api.getSession).not.toHaveBeenCalled();
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
+
+    act(() => mocks.events!.onBotsChanged({ handle: 'cso' }));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalledWith(TOPIC, expect.objectContaining({ cache: false })));
+    await waitFor(() => expect(mocks.api.listSessionMessages).toHaveBeenCalled());
+  });
+
+  it('shows the partner face immediately when opened from an Inbox row before bootstrap answers', async () => {
+    mocks.inbox.inboxSessions = [{
+      session_id: TOPIC,
+      scope_id: null,
+      project_id: null,
+      project_name: null,
+      title: 'Audit',
+      partner: 'cso',
+      agent_backend: 'vibey',
+      last_activity_at: '2026-12-25T01:00:00Z',
+      unread: true,
+      unread_count: 1,
+    } as InboxSession];
+    mocks.api.getSessionBootstrap.mockReturnValue(new Promise(() => {}));
+    render(
+      <MemoryRouter initialEntries={[`/chat/${TOPIC}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const face = await screen.findByRole('link', { name: 'Security', description: 'bots.openConversation' });
+    expect(face.getAttribute('href')).toBe('/chat/ses_cso');
   });
 });

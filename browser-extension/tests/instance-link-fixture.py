@@ -32,6 +32,7 @@ from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
 from storage import projects_service, workbench_sessions_service
 from storage.models import agent_sessions
+from tests.browser_publication_account import Account
 from tests.browser_recovery_process import RestartableBrowserController
 from tests.device_channel_fixture import accept_instance_account
 from tests.test_browser_channel_identity import (
@@ -43,6 +44,7 @@ from tests.test_browser_channel_identity import (
     synthetic_custody as synthetic_custody,
 )
 from vibe import browser_channel_custody, browser_channel_identity, browser_channel_setting, internal_client, ui_browser_account_channel, ui_server
+from vibe import browser_publication_recovery, remote_access
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_local_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -58,21 +60,51 @@ def encode(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
 
+def _stage_account(account_socket, monkeypatch):
+    # Keep the synthetic key, but discard the forced-mode receipt before opt-in.
+    bootstrap = browser_channel_identity.load_registered_browser_identity()
+    browser_channel_identity._key_path().unlink()
+    account = Account()
+    account_socket.claims["binding_id"] = account.binding
+    monkeypatch.setattr(browser_publication_recovery, "request", account.request)
+    monkeypatch.setattr(remote_access, "_normalize_pairing_backend_url", lambda *_: pytest.fail("Unexpected account network"))
+    monkeypatch.setattr(browser_channel_custody, "provision", lambda *_: bootstrap.static_key)
+    # Exercise the persisted opt-in with the product release defaults, not
+    # the synthetic account fixture's switch override.
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", True)
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    browser_channel_setting.save_choice(True, owner)
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    device_channel_release.configure_browser_channel_at_startup()
+    assert device_channel_release.browser_account_channel_enabled()
+    return account
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+def test_staging_registration_offline(account_socket, monkeypatch, tmp_path):
+    assert os.environ.get("AVIBE_HOME") == str(tmp_path)
+    account = _stage_account(account_socket, monkeypatch)
+    for port in (19111, 19112):
+        generation = device_channel_release.start_browser_controller()
+        assert generation is not None
+        registered = browser_channel_identity.register_browser_identity(
+            generation=generation, publish_sequence=1, loopback_port=port, lan_candidates=[],
+        )
+        assert registered.binding_id == account_socket.claims["binding_id"] == account.binding
+        assert registered.public_key == encode(account_socket.key)
+    assert [method for method, _ in account.calls] == ["GET", "PUT", "PUT", "GET", "POST", "PUT"]
+    assert "loopback_port" not in account.calls[1][1] and "lan_candidates" not in account.calls[1][1]
+    assert [payload["loopback_port"] for payload in account.lease_writes] == [19111, 19112]
+
+
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
 @pytest.mark.parametrize("build_mode", ["encrypted-fixture", "staging"])
 def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mode):
     assert os.environ.get("AVIBE_HOME") == str(tmp_path)
     staging = build_mode == "staging"
     if staging:
-        # Exercise the persisted opt-in with the product release defaults, not
-        # the synthetic account fixture's switch override.
-        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", True)
-        owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
-        browser_channel_setting.save_choice(True, owner)
-        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
-        monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
-        device_channel_release.configure_browser_channel_at_startup()
-        assert device_channel_release.browser_account_channel_enabled()
+        account = _stage_account(account_socket, monkeypatch)
         # account_socket mounted the TLS route in forced-on mode. Mount the
         # staging route from the saved decision, as a production UI would.
         router = ui_server.app.router
@@ -164,8 +196,6 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
 
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "read", read_for_disconnect)
-    bootstrap = browser_channel_identity.load_registered_browser_identity()
-    assert bootstrap.public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if run_snapshot:
         from tests.test_browser_channel_identity import _start_snapshot_turn
@@ -236,9 +266,6 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         config.save()
         generation = device_channel_release.browser_account_loaded_generation()
         if staging:
-            # Keep the fixture's synthetic key, but start without the receipt
-            # that account_socket published using the test-only forced-on path.
-            browser_channel_identity._key_path().unlink()
             generation = device_channel_release.start_browser_controller()
             assert generation is not None
             monkeypatch.setattr(state.service, "generation", generation)
@@ -252,11 +279,13 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 }
 
             monkeypatch.setattr(internal_client, "health_identity", health)
-            with monkeypatch.context() as custody:
-                custody.setattr(browser_channel_custody, "provision", lambda *_: bootstrap.static_key)
-                registered = browser_channel_identity.register_browser_identity(
-                    generation=generation, publish_sequence=1, loopback_port=loopback_port, lan_candidates=lan_candidates,
-                )
+            registered = browser_channel_identity.register_browser_identity(
+                generation=generation, publish_sequence=1, loopback_port=loopback_port, lan_candidates=lan_candidates,
+            )
+            assert registered.binding_id == state.claims["binding_id"] == account.binding
+            assert [method for method, _ in account.calls] == ["GET", "PUT", "PUT"]
+            assert account.lease_writes[-1]["lan_candidates"] == lan_candidates
+            assert account.lease_writes[-1]["loopback_port"] == loopback_port
         else:
             registered = browser_channel_identity.register_browser_identity(generation=generation)
         assert registered.public_key == encode(state.key)

@@ -17,7 +17,7 @@ import { setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { forgetSessionUnacknowledgedSends } from '../../lib/unacknowledgedSends';
 
 // Wiring test: mounts ChatPage with the REAL Compose + REAL Composer (mocking
-// useHoldToTalk) to verify the wiring from ChatPage.readHeldRevision -> Composer
+// useHoldToTalk) to verify the wiring from ChatPage.readHeldRevisions -> Composer
 // -> useHoldToTalk -> ChatPage.sendMessage POST body:
 // 1. Hold-to-talk captures v1 at press, v2 lands while talking, send posts v1.
 // 2. Hold-to-talk "Edit" lands words in draft; v3 lands; Send posts v3 (typed, no input:'voice').
@@ -405,14 +405,14 @@ describeInRooms('ChatPage + real Composer revise-latest voice held_revision', ['
     cleanup();
   });
 
-  function mountWith(msg: WorkbenchMessage) {
+  function mountWith(...msgs: WorkbenchMessage[]) {
     mocks.api.getSessionBootstrap.mockResolvedValue({
       session: makeSession(),
       capabilities: { can_chat: true },
       agents: defaultAgents,
       default_agent_name: 'codex',
       config: { ui: { show_agent_activity: false } },
-      messages: [msg],
+      messages: msgs,
       queued: [],
       next_after_id: null,
       next_before_id: null,
@@ -422,7 +422,7 @@ describeInRooms('ChatPage + real Composer revise-latest voice held_revision', ['
       first_unread_message_id: null,
     });
     mocks.api.listSessionMessages.mockResolvedValue({
-      messages: [msg],
+      messages: msgs,
       next_before_id: null,
       next_after_id: null,
     });
@@ -491,6 +491,24 @@ describeInRooms('ChatPage + real Composer revise-latest voice held_revision', ['
       client_message_id: expect.any(String),
     });
     expect('input' in bodies[0].metadata).toBe(false);
+  });
+
+  it('tells of every message as it stood at the press, not as it stands when the words are ready', async () => {
+    const above = (revision: number) => ({ ...makeBotMsg(revision, `Above ${revision}`), id: 'm0', created_at: '2026-12-22T07:30:00Z' });
+    mountWith(above(1), makeBotMsg(1, 'Newest'));
+    await screen.findByText('Above 1');
+    const atPress = mocks.holdOptions!.sendMetadata!();
+    act(() => { mocks.events?.onMessageUpdated?.(above(2)); });
+    await screen.findByText('Above 2');
+    await act(async () => { await mocks.holdOptions!.send('Spoken', { input: 'voice', ...atPress }); });
+    expect(postedMessageBodies()[0].metadata).toMatchObject({
+      held_revision: { message_id: 'm1', revision: 1 },
+      held_revisions: [{ message_id: 'm0', revision: 1 }],
+    });
+    // Nothing was seen at the press: nothing is said of what stands there now.
+    mocks.apiFetch.mockClear();
+    await act(async () => { await mocks.holdOptions!.send('Spoken again', { input: 'voice' }); });
+    expect(postedMessageBodies()[0].metadata).not.toHaveProperty('held_revisions');
   });
 
   it('keeps whole request bodies identical to today when revise_latest is off (hold-to-talk and Edit -> Send)', async () => {

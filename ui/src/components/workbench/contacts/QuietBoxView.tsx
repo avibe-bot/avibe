@@ -192,7 +192,7 @@ export function QuietBoxView({
           <h2
             data-quiet-title=""
             tabIndex={-1}
-            className="rounded text-xl font-bold leading-tight text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="rounded text-xl font-bold leading-tight md:text-base md:font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {t(box === 'quiet' ? 'contacts.mailFriends.quiet.title' : 'contacts.mailFriends.strangers.title')}
           </h2>

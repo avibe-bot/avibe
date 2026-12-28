@@ -89,10 +89,10 @@ describe('voice hardware settings', () => {
     await renderPage('member', 'en', '/settings/experimental');
     await screen.findByText('Information cocoon');
     expect(screen.queryByText('Voice hardware')).toBeNull();
-    expect(screen.queryByText('Restore points')).toBeNull();
+    expect(screen.getByText('Restore points')).toBeTruthy();
     cleanup();
     await renderPage('member');
-    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Experimental.
+    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Voice hardware.
     expect(calls()).not.toContain(`GET ${BASE}`);
     cleanup();
     await renderPage('owner', 'en', '/settings/experimental');

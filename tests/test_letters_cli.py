@@ -376,7 +376,7 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
     assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
-    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
+    assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
 def test_inbox_combines_messages_and_letters_and_escapes_text(box_invoke):
@@ -1032,13 +1032,14 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
+            "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-            "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-            "  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)\n"
-            "  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet\n"
+            "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
+            "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
+            "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
+            "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
-            "  --no-reply        no answer and no read receipt wanted\n"
+            "  --no-reply        no answer wanted\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"

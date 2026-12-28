@@ -72,6 +72,7 @@ export const CitationBadge: React.FC<{ citation: CitationSource; className?: str
           rel="noopener noreferrer nofollow"
           aria-label={accessibleName}
           data-citation-index={citation.index}
+          data-citation-label={citation.label}
           onPointerDown={(event) => { pointerType.current = event.pointerType; }}
           // Only a mouse hovers; a tap reports pointerType 'touch' and is left to
           // the click handler, so a phone gets one reveal instead of open-then-close.

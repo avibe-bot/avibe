@@ -24,17 +24,18 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 from dataclasses import replace
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.engine import Engine
 
 from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query, record_place
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
-from modules.agents.vibey.prompt import EnvironmentValue, instructions_notice_for, render_environment
+from modules.agents.vibey.prompt import ENVIRONMENT_LISTS, EnvironmentValue, instructions_notice_for, render_environment
 from storage.models import media_objects, messages
 
 #: Chunk size for primary-key ``IN (...)`` lookups against ``media_objects`` so SQLite variable limits are never hit.
@@ -42,6 +43,29 @@ _IMAGE_SIZE_BATCH_SIZE = 500
 
 #: The tags of the block ``vibe skill load`` writes for each skill it loads (``render_skill_content``).
 _SKILL_TAG = re.compile(r'<skill_content name="([^"]*)"[^>]*>|</skill_content>')
+
+
+def _memo_message(text: str, content: str | None) -> str:
+    """For attachment-only messages use fixed labels, never a file name, path or model text."""
+    if text.strip() or not content:
+        return text
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        return text
+    attachments = body.get("attachments") if isinstance(body, dict) else None
+    if not isinstance(attachments, list):
+        return text
+    labels = []
+    for item in attachments:
+        if not isinstance(item, dict) or not item:
+            continue
+        mime = item.get("mime") or item.get("mimetype")
+        image = item.get("kind") == "image" or (isinstance(mime, str) and mime.lower().startswith("image/"))
+        label = "(a picture)" if image else "(a file)"
+        if label not in labels:
+            labels.append(label)
+    return " ".join(labels) or text
 
 
 def output_budget(capabilities: Any) -> int:
@@ -127,17 +151,19 @@ class VibeyContextHost:
         return items
 
     def user_messages(self, row_ids: Sequence[str]) -> dict[str, str]:
-        """The text a person typed for each of ``row_ids`` that is a person's message (``messages.type = 'user'``);
+        """A person's text or the kind of what they attached without text (``messages.type = 'user'``);
         every other input type (a Watch's, a Task's, a callback's, another Session's) is absent."""
         if not row_ids:
             return {}
+        # Avoid loading the rich transcript payload for messages with text.
+        blank = func.trim(func.coalesce(messages.c.content_text, ""), " \t\r\n") == ""
         with self._engine.connect() as conn:
             rows = conn.execute(
-                select(messages.c.id, messages.c.content_text).where(
+                select(messages.c.id, messages.c.content_text, case((blank, messages.c.content_json))).where(
                     messages.c.id.in_(list(row_ids)), messages.c.type == "user"
                 )
             ).all()
-        return {row.id: row.content_text or "" for row in rows}
+        return {key: _memo_message(text or "", content) for key, text, content in rows}
 
     def skill_contents(self, session_id: str, names: Sequence[str]) -> dict[str, tuple[str, str]]:
         """Each of ``names`` as ``vibe skill load`` would print it in the Session's working directory now, with its
@@ -180,9 +206,9 @@ class VibeyContextHost:
 
 
 def _environment(fields: Mapping[str, EnvironmentValue]) -> str:
-    """The environment's core fields, bounded by construction (section 7): no Watches, and each field displayed as
+    """The environment's core fields, bounded by construction (section 7): no Watches or plans, and each field displayed as
     every input's block displays it (``render_environment``)."""
-    return render_environment({name: value for name, value in fields.items() if name != "watches"})
+    return render_environment({name: value for name, value in fields.items() if name not in ENVIRONMENT_LISTS})
 
 
 class _SkillLoadMarking:

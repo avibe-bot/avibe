@@ -200,12 +200,15 @@ def test_list_inbox_sessions_defers_display_subqueries_past_limit(
         pre_limit_steps = steps[:ranked_scan_idx]
         post_limit_steps = steps[ranked_scan_idx:]
 
-        # Pre-LIMIT ranking probes ONLY preview (once) and activity (once), never
-        # scopes, user_send, message_deliveries, session_turns, agents, or unread counts.
+        # Stage one admits by preview; ranking seeks user input (including
+        # imported read stamps) and annotations, never a tail of machine work.
         assert sum("ix_messages_inbox_agent_reply" in s for s in pre_limit_steps) == 1, pre_limit_steps
-        assert sum("ix_messages_inbox_activity" in s for s in pre_limit_steps) == 1, pre_limit_steps
+        assert any("ix_messages_mark_read (session_id=? AND author=? AND read_at=? AND <expr>>?)" in s for s in pre_limit_steps)
+        assert any("ix_messages_session_type_created_id (session_id=? AND type=?)" in s for s in pre_limit_steps)
+        assert any("ix_messages_inbox_activity" in s and "<expr>=?" in s for s in post_limit_steps)
         for forbidden in (
             "SEARCH scopes",
+            "ix_messages_inbox_activity",
             "ix_messages_inbox_user_send",
             "ix_message_deliveries_message",
             "SEARCH session_turns",
@@ -221,6 +224,29 @@ def test_list_inbox_sessions_defers_display_subqueries_past_limit(
         if not with_precomputed_unread:
             assert any("COVERING INDEX ix_messages_unread_session (" in s for s in post_limit_steps), post_limit_steps
         assert not any(s.startswith("SCAN messages") for s in steps), steps
+    finally:
+        engine.dispose()
+
+
+def test_admission_reads_message_table_only_in_detail_rooms(isolated_state):
+    # An index SEARCH alone does not show whether SQLite then loads a table
+    # page per chat. Inspect the shared admission seek, not the page hydration.
+    engine = create_sqlite_engine()
+    try:
+        with engine.connect() as conn:
+            stamp = messages_service._latest_message_value(agent_sessions.c.id, 'avibe')
+            stmt = select(stamp).select_from(agent_sessions)
+            sql = str(stmt.compile(engine, compile_kwargs={'literal_binds': True}))
+            plan = [r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql)]
+            assert any('SEARCH detail_rooms USING COVERING INDEX ix_messages_session_type_created_id '
+                       '(session_id=? AND type=?)' in step for step in plan)
+            assert any('ix_messages_inbox_agent_reply' in step for step in plan)
+            # A negative existence probe jumps over all message-table reads.
+            root = conn.exec_driver_sql("SELECT rootpage FROM sqlite_master WHERE name='messages'").scalar_one()
+            ops = conn.exec_driver_sql('EXPLAIN ' + sql).all()
+            table = next(op[2] for op in ops if op[1] == 'OpenRead' and op[3] == root)
+            reads = [op[0] for op in ops if op[1] == 'Column' and op[2] == table]
+            assert reads and any(op[1] == 'IfNot' and op[0] < min(reads) <= max(reads) < op[3] for op in ops)
     finally:
         engine.dispose()
 
@@ -244,7 +270,9 @@ def test_inbox_summary_uses_one_name_lookup_for_the_page(isolated_state):
                 {'text': f'Room {7 - idx}', 'kind': 'image'} for idx in range(size)]
             assert len(plans) == 2  # One feed, one batch of names (even inside Markdown labels).
             assert 'messages' not in plans[1][0]
-            assert sum('ix_messages_inbox_agent_reply' in step for step in plans[0][1]) == 2
+            # Rank stamp and preview id, plus two conditional withdrawal windows:
+            # the full preview includes harness details, the visible line does not.
+            assert sum('ix_messages_inbox_agent_reply' in step for step in plans[0][1]) == 4
     finally:
         engine.dispose()
 

@@ -2,14 +2,14 @@
 
 ## Change contract
 
-Every human input delivered to an Agent carries one execution-only source line
-next to the existing voice line. Canonical text, read/unread and notification
+The line above every human input delivered to an Agent names its terminal. Canonical text, read/unread and notification
 behavior stay unchanged. Harness input keeps its existing provenance.
 
-Wire format: `[Source: iphone_app|mac_app|browser|im:<platform>|unknown]`.
-Known Web terminals append `; surface=main|mini|notification_reply|ask_vibey`.
-A terminal inferred only from a client hint appends `; evidence=hint`.
-All values are enums, never user-provided prose. Existing voice text is unchanged.
+In the line it is a fact of its own: `iphone_app|mac_app|browser|im:<platform>`;
+`unknown` is not said. A Web terminal appends `, surface=mini|notification_reply|ask_vibey`
+where it is not the main window, and `, evidence=hint` where only a client hint names it.
+All values are enums, never user-provided prose. The whole line:
+[dispatch-time metadata](dispatch-time-message-metadata.md).
 
 At Web admission, resolve the authenticated subject, binding and session against
 `remote_device_sessions`; copy only its kind. This takes precedence over the

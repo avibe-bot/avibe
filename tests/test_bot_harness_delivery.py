@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from core import internal_server
+from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
 from core.bots import BotService
 from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.handlers.message_handler import MessageHandler
@@ -16,7 +17,7 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from storage import message_deliveries
 from storage.models import session_delegations
-import vibe.cli as cli
+from tests.send_existing import send_existing
 from tests.test_bot_cli import home  # noqa: F401
 from tests.test_bot_user_delivery import _start_active_turn
 from tests.test_delegation_safety_net import _finish, _notices
@@ -26,7 +27,7 @@ pytestmark = pytest.mark.usefixtures("in_process_cli_control")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", [["--bot", "receiver"], ["--session-id", "ses_receiver"]])
+@pytest.mark.parametrize("target", ["receiver", "ses_receiver"])
 @pytest.mark.parametrize(
     "busy, flags, outcome, expected",
     [
@@ -67,9 +68,8 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
     # Different senders must join one running Turn, not one queued Turn per sender.
     for sender in ("main", "sender"):
         monkeypatch.setenv("AVIBE_SESSION_ID", f"ses_{sender}")
-        args = cli.build_parser().parse_args(["agent", "run", *target, *flags, "--message", f"From {sender}"])
         with patch("vibe.cli._task_request_store", return_value=store):
-            code = cli.cmd_agent_run(args)
+            code = send_existing(target, f"From {sender}", queue="--queue" in flags, no_reply="--no-reply" in flags)
         captured = capsys.readouterr()
         payload = json.loads(captured.out or captured.err)
         assert code == 0, payload
@@ -104,10 +104,10 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 accepted_pairs.extend(pairs)
                 request = manager._steer.await_args.args[1]
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
-                assert f"[Harness: message from {sender}/{payload['run']['number']}]" in rendered
-                assert ("[No reply needed. If you do not do it, tell the sender.]" in rendered) == ("--no-reply" in flags)
-                if "--no-reply" not in flags:
-                    assert f"`vibe send {sender}/{payload['run']['number']} <<'MSG_END'`" in rendered
+                quiet = "--no-reply" in flags
+                assert rendered.splitlines()[:2] == [
+                    f"[Harness: message from {sender}/{payload['run']['number']}{', no reply needed' if quiet else ', write back when done'}]",
+                    NO_REPLY_HOW if quiet else WRITE_BACK_HOW]
         assert run["metadata"]["callback_mode"] == "failure"
         if not busy:
             manager._start_persisted_turn.assert_awaited_once()

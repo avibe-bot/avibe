@@ -7,19 +7,20 @@ import json
 from pathlib import Path
 import re
 
-from sqlalchemy import bindparam, case, func, literal_column, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import messages_service, project_access_service as access, projects_service, topic_list_setting, topic_summary
+from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
-from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
+from storage.db import escape_sql_like
+from storage.models import agent_sessions, remote_access_authorizations, scopes, scope_settings
+from storage.revision_display import Projection
 from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
-from vibe.message_types import types_with
 
 
 class ListError(Exception):
@@ -149,62 +150,23 @@ def _page(keys: list[tuple], counts: dict, place: str, limit: int, cursor: tuple
             "unread_rest": sum(counts.get(key[-1], 0) for key in remaining[limit:])}
 
 
-def _sentence_query():
-    # Inbox's transcript clock and partial index. Restrict to answers *inside*
-    # that seek, before the same bounded withdrawal window (winner + 20).
-    stamp = messages_service.transcript_order_value(messages)
-    candidates = select(messages.c.id, messages.c.content_json).where(
-        messages.c.platform == "avibe", messages.c.session_id == agent_sessions.c.id,
-        messages.c.type.in_(bindparam("preview", types_with("inboxPreview"), expanding=True, literal_execute=True)),
-        literal_column("+messages.type") == "result",
-    ).order_by(stamp.desc(), messages.c.id.desc()).limit(21).correlate(agent_sessions).subquery()
-    body = candidates.c.content_json
-    withdrawn = case((func.json_valid(body), func.json_extract(body, "$.withdrawn")))
-    return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
+def _sorted_at():
+    c = agent_sessions.c
+    return func.coalesce(messages_service.visible_message_at(c.id), c.created_at).label('sorted_at')
 
 
-def _sentences(conn: Connection, rows, context: AuthorizationContext) -> dict[str, dict]:
-    answers = {}
-    for row in rows:
-        if row["answer_id"] is None:
-            continue
-        body = messages_service._parse_json_dict(row["content_json"])
-        text = row["content_text"] or body.get("text")
-        if isinstance(text, str):
-            answers[row["id"]] = topic_summary.first_lines(messages_service._strip_find_result_footer(text, body))
-    known = topic_summary.resolve_names(conn, answers.values(), context)
-    sentences = {}
-    for row in rows:
-        value = topic_summary.for_reader(answers.get(row["id"], []), known)
-        if value is None:
-            continue
-        value.update(message_id=row["answer_id"], at=row["answer_at"])
-        sentences[row["id"]] = value
-        revision = messages_service._parse_json_dict(row["content_json"]).get("revision")
-        if access.manages(context) and type(revision) is int and revision > 0:
-            value["revision"] = revision
-    return sentences
-
-
-def _answer_columns():
-    return (messages.c.id.label("answer_id"), messages.c.content_text, messages.c.content_json,
-            messages_service.transcript_order_value(messages).label("answer_at"))
-
-
-def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext) -> dict:
+def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext, stamps: dict) -> dict:
     """Hydrate only winners, including the ordinary Workbench assistant and quota projections."""
     if not ids:
         return {}
-    rows = conn.execute(select(
-        agent_sessions, *_answer_columns(),
-    ).select_from(agent_sessions.outerjoin(messages, messages.c.id == _sentence_query())).where(
-        agent_sessions.c.id.in_(ids)
-    )).mappings().all()
+    page = func.json_each(json.dumps({sid: stamps[sid] for sid in ids})).table_valued('key', 'value')
+    query = select(agent_sessions).select_from(page.join(agent_sessions, agent_sessions.c.id == page.c.key))
+    rows = conn.execute(messages_service.with_last_message(query, page.c.key, page.c.value)).mappings().all()
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
-    sentences = _sentences(conn, rows, context)
+    sentences = messages_service.row_sentences(conn, rows, context)
     for payload, row in zip(payloads, rows):
         editable = context.has_role("member")
-        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=payload.get("partner"), sentence=sentences.get(row["id"]), sorted_at=stamps[row['id']],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
                                      "can_move": editable, "can_edit": editable})
@@ -223,6 +185,14 @@ def _places(context, project_ids):
     if context.can_manage_instance:
         test = or_(test, agent_sessions.c.scope_id.is_(None))
     return test
+
+
+def listed_topics(conn: Connection, context: AuthorizationContext):
+    """Partner rooms in the same places as the topic list, before a CLI page is cut."""
+    if not topic_list_setting.enabled(conn):
+        return False
+    projects = projects_service.list_projects(conn, authorization_context=context)
+    return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
 
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
@@ -248,20 +218,22 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.manages(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, topics=access.manages(context))
     unread_projects = {}
     totals = defaultdict(int)
-    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
+    stamps = {}
+    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, _sorted_at()).where(
         eligible, *_eligible(conn, context),
     )):
         pid = access.project_id_from_scope_id(scope)
         group = pid or "root"
+        stamps[sid] = at
         keys[group].append((int(pin), at, sid))
         if sid in counts:
             unread_projects[sid] = pid
             totals[group] += counts[sid]
     pages = {pid: _page(keys[pid], counts, pid, size, _cursor(pid, cursor)) for pid, size in wanted.items()}
-    rows = _rows(conn, [sid for p in pages.values() for sid in p["rows"]], counts, context)
+    rows = _rows(conn, [sid for p in pages.values() for sid in p["rows"]], counts, context, stamps)
     for page in pages.values():
         page["rows"] = [rows[sid] for sid in page["rows"]]
     if place is not None:
@@ -271,6 +243,39 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         project.update(total=len(keys[pid]), unread=totals[pid])
     root = dict(pages.pop("root"), total=len(keys["root"]), unread=totals["root"])
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
+
+
+def search(
+    conn: Connection,
+    context: AuthorizationContext,
+    *,
+    q: str = "",
+    limit: str = "12",
+    exclude: str | None = None,
+) -> dict:
+    """Active chats and topics from this reader's topic list, ordered like the list."""
+    require_enabled(conn)
+    size = _limit(limit)
+    projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
+    available = {p["id"] for p in projects}
+    c = agent_sessions.c
+    filters = [_places(context, available), *_eligible(conn, context)]
+    excluded = str(exclude or "").strip()
+    if excluded:
+        filters.append(c.id != excluded)
+    query_text = str(q or "").strip()
+    if query_text:
+        like = escape_sql_like(query_text)
+        if like:
+            filters.append(c.title.ilike(f"%{like}%", escape="\\"))
+    rows = conn.execute(select(c.id, c.title, c.pinned, _sorted_at()).where(*filters)).all()
+    ranked = sorted(rows, key=lambda row: (int(row.pinned or 0), row.sorted_at or "", row.id), reverse=True)[:size]
+    return {
+        "rows": [
+            {"id": row.id, "title": row.title, "pinned": bool(row.pinned), "sorted_at": row.sorted_at}
+            for row in ranked
+        ]
+    }
 
 
 def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30", cursor=None) -> dict:
@@ -321,8 +326,7 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
 
 def _live_placement(context=None, *, include_archived=False):
     c = agent_sessions.c
-    query = select(c.id, c.scope_id, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at).label("sorted_at"),
-                   scopes.c.native_id).select_from(
+    query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
     ).where(access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
@@ -331,14 +335,16 @@ def _live_placement(context=None, *, include_archived=False):
     return query if include_archived else query.where(c.status == "active")
 
 
-def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False):
+def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False, at=None):
     if not isinstance(sid, str) or not sid:
         return None
     if is_bot_session_id(sid) and sessions.is_bot_session(conn, sid):
         return None
-    query = _live_placement(context, include_archived=archived).where(agent_sessions.c.id == sid)
+    clock = _sorted_at() if at is None else literal(at).label('sorted_at')
+    query = _live_placement(context, include_archived=archived).add_columns(clock).where(agent_sessions.c.id == sid)
     if answer:
-        query = query.add_columns(*_answer_columns()).outerjoin(messages, messages.c.id == _sentence_query())
+        place = messages_service._staged_cte(query, 'placed', materialized=messages_service._supports_materialized_cte(conn))
+        query = messages_service.with_last_message(select(place), place.c.id, place.c.sorted_at)
     row = conn.execute(query).first()
     if row is None:
         return None
@@ -357,24 +363,32 @@ def unread_places(conn: Connection, counts: dict, *, context=None) -> dict:
     return {r.id: r.native_id for r in conn.execute(query) if access.project_id_from_scope_id(r.scope_id) == r.native_id}
 
 
-def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False) -> dict:
-    row = placement(conn, context, sid, answer=answer, archived=archived)
+def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False, card=None) -> dict:
+    # A projected Inbox card already has this reader's clock and words. Check
+    # list placement independently without selecting the winner a second time.
+    row = placement(conn, context, sid, answer=answer and card is None, archived=archived,
+                    at=card['last_activity_at'] if card is not None else None)
     if row is None:
         return {}
     fields = {"project_id": row.native_id, "sorted_at": row.sorted_at}
     if is_partner_topic(sid):
         fields["partner"] = sessions.get_session(conn, sid, authorization_context=context)["partner"]
-    if answer:
-        fields["sentence"] = _sentences(conn, [row._mapping], context).get(sid)
+    if card is not None:
+        fields['sentence'] = card['sentence']
+    elif answer:
+        # Live fields are asked for only while topics are on.
+        fields["sentence"] = messages_service.row_sentences(
+            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
     return fields
 
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     require_enabled(conn)
-    if not placement(conn, context, sid):
+    place = placement(conn, context, sid)
+    if place is None:
         raise ListError(404, "not_found")
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.manages(context))
-    return {"row": _rows(conn, [sid], counts, context)[sid]}
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, only_session=sid, topics=access.manages(context))
+    return {"row": _rows(conn, [sid], counts, context, {sid: place.sorted_at})[sid]}
 
 
 def readers(conn: Connection, pid: str, binding) -> int | None:

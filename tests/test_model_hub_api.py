@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1377,6 +1377,91 @@ async def test_model_demand_during_startup(tmp_path, monkeypatch, caplog, ending
     await asyncio.wait_for(resume, 1)
     if ending == "shutdown":
         await asyncio.wait_for(shutdown, 1)
+
+
+@pytest.mark.asyncio
+async def test_source_add_waits_for_a_routine_engine_swap_to_take_orders(tmp_path, monkeypatch):
+    """A first Source added during startup activation waits for admission instead of 503."""
+    import vibe.model_hub_runtime.admission as admission_module
+    from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+
+    monkeypatch.setattr(admission_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 2.0)
+
+    class GatedAdapter(FakeAdapter):
+        lifecycle = None
+
+        def __init__(self):
+            super().__init__()
+            self._engine_admission = EngineAdmission()
+            self.withdrawn = self._engine_admission.withdrawn
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def provision_transient_credential(self, vendor, secret, base_url):
+            return await super().provision_transient_credential(vendor, secret, base_url)
+
+    service, store, adapter = _service(tmp_path, GatedAdapter())
+    adapter._engine_admission.close("engine_updating")
+    task = asyncio.create_task(
+        service.create_source(
+            {
+                "kind": "api_key",
+                "vendor": "custom",
+                "display_name": "Relay",
+                "base_url": "https://relay.example/v1",
+                "key": "sk-test-orders-wait",
+            }
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert not task.done() and store.config.sources == []
+    adapter._engine_admission.reopen()
+    created = await asyncio.wait_for(task, 1)
+    assert created["source"]["vendor"] == "custom"
+    assert len(store.config.sources) == 1
+
+
+@pytest.mark.asyncio
+async def test_source_add_wait_for_a_routine_engine_swap_is_bounded(tmp_path, monkeypatch):
+    import vibe.model_hub_runtime.admission as admission_module
+    from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+
+    monkeypatch.setattr(admission_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 0.05)
+
+    class GatedAdapter(FakeAdapter):
+        lifecycle = None
+
+        def __init__(self):
+            super().__init__()
+            self._engine_admission = EngineAdmission()
+            self.withdrawn = self._engine_admission.withdrawn
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def provision_transient_credential(self, vendor, secret, base_url):
+            return await super().provision_transient_credential(vendor, secret, base_url)
+
+    service, store, adapter = _service(tmp_path, GatedAdapter())
+    adapter._engine_admission.close("engine_updating")
+    with pytest.raises(ModelHubError) as error:
+        await asyncio.wait_for(
+            service.create_source(
+                {
+                    "kind": "api_key",
+                    "vendor": "custom",
+                    "display_name": "Relay",
+                    "base_url": "https://relay.example/v1",
+                    "key": "sk-test-orders-timeout",
+                }
+            ),
+            1,
+        )
+    assert (error.value.code, error.value.status) == ("engine_down", 503)
+    assert store.config.sources == []
 
 
 @pytest.mark.asyncio
@@ -8675,10 +8760,10 @@ async def test_manual_pass_owns_grant_across_restart_and_snapshots(tmp_path, ini
     snapshot = store.config.to_payload()
     service, store, _ = _service(tmp_path, adapter)
     store.config = ModelHubConfig.from_payload(snapshot)
-    for report in (None, SignInRequired("refresh_token_expired", datetime.now(timezone.utc))):
+    for report in (None, SignInRequired("refresh_token_expired", service.now() - timedelta(minutes=1))):
         row, = await service.read_sources()
         assert row["state"]["status"] == "standby" and "manual_test_identity" not in row
-    assert len(reads) == int(initially_blocked)  # No Test admission or later inventory read.
+    assert len(reads) == int(initially_blocked) + 2  # Both views check for dated terminal evidence.
     assert len([e for e in service.events.list() if e["kind"] == "recover"]) == int(initially_blocked)
     service._mark_source_unverified(store.config.sources[0])  # Same credential_ref, different generation.
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8715,7 +8800,7 @@ async def test_manual_pass_save_refusal_then_retry(tmp_path, monkeypatch, error)
     service._mark_source_unverified(source)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8777,7 +8862,7 @@ async def test_unchanged_inventory_poll_between_admission_and_pass_does_not_fenc
     service, store, adapter, source = _v8_renewal_fixture(tmp_path)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"

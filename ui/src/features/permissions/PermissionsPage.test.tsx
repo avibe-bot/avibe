@@ -272,36 +272,38 @@ describe('PermissionsPage state model', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
     expect(screen.getByText('permissions.access.reads.viewer')).toBeTruthy();
-    expect(screen.queryByText('permissions.access.reads.member')).toBeNull();
     // A Viewer only reads.
     expect(screen.queryByText('permissions.access.memberDoes')).toBeNull();
 
     fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     expect(screen.getByText('permissions.access.memberDoes')).toBeTruthy();
-    expect(screen.getByText('permissions.access.reads.member')).toBeTruthy();
     expect(screen.queryByText('permissions.access.reads.viewer')).toBeNull();
   });
 
   it.each([
-    ['viewer', 'viewer'],
-    ['editor', 'member'],
-    ['member', 'member'],
-  ] as const)('an entry of today with the role %s is told what a %s reads', async (role, sentence) => {
+    ['viewer', 'permissions.access.reads.viewer'],
+    ['editor', 'permissions.access.memberDoes'],
+    ['member', 'permissions.access.memberDoes'],
+  ] as const)('an entry of today with the role %s is told its one-sentence rule', async (role, sentence) => {
     const policy = response();
     policy.projection.access.entries = [{ kind: 'email', value: 'sara@example.com', role }];
     api.getPermissions.mockResolvedValue(policy);
     renderPage();
 
     fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.editAccess' }));
-    expect(screen.getByText(`permissions.access.reads.${sentence}`)).toBeTruthy();
+    expect(screen.getByText(sentence)).toBeTruthy();
   });
 
   it('keeps each sentence with its role and its rule in both languages', () => {
-    // Only a Viewer is held back by a restricted Project; a Member reads that one too.
+    // Only a Viewer is held back by a restricted Project; a Member gets the one-sentence rule covering Projects and Show Pages.
     expect(en.permissions.access.reads.viewer).toContain("you haven't restricted");
-    expect(en.permissions.access.reads.member).not.toContain('restricted');
+    expect(en.permissions.access.memberDoes).toBe(
+      'Can do what you can: read every Project, every Show Page and every word you and your Bots have exchanged, and have Agents run commands on the computer Avibe runs on. Cannot add or remove people, or unlink or transfer this Avibe.',
+    );
     expect(zh.permissions.access.reads.viewer).toContain('没有单独限制');
-    expect(zh.permissions.access.reads.member).toContain('所有项目');
+    expect(zh.permissions.access.memberDoes).toBe(
+      '能做的和你一样：看所有项目、展示页面，还有你和伙伴说过的每一句话，让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员、解绑或转让这台 Avibe。',
+    );
     for (const help of [en.permissions.projects.modeHelp.restricted, en.permissions.projects.modeHelp.owner_only]) expect(help).toContain('Members');
     for (const help of [zh.permissions.projects.modeHelp.restricted, zh.permissions.projects.modeHelp.owner_only]) expect(help).toContain('管理者');
     expect(topicsEn.permissions.projects.reads).toContain('every topic');

@@ -104,7 +104,7 @@ const click = async () => {
 };
 
 beforeEach(() => {
-  writeInboxFilter('unread', 0);
+  writeInboxFilter('unread');
 });
 
 afterEach(() => {
@@ -137,7 +137,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('shows the next page on the All tab, and goes when the feed ends', async () => {
-    writeInboxFilter('all', 0);
+    writeInboxFilter('all');
     const server = fakeServer(31, {});
     await mount();
     expect(cards()).toHaveLength(30);
@@ -150,7 +150,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('answers a click at once while another read of the feed is out, then loads the page', async () => {
-    writeInboxFilter('all', 0);
+    writeInboxFilter('all');
     const server = fakeServer(45, {});
     await mount();
     server.hold = true;
@@ -174,7 +174,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('reads past a page that only brings conversations already shown', async () => {
-    writeInboxFilter('all', 0);
+    writeInboxFilter('all');
     const server = fakeServer(70, {});
     await mount();
     // Restored conversations further down are already on screen (a foreground
@@ -198,7 +198,7 @@ describe('Inbox "Load more"', () => {
   });
 
   it('does not leave the indicator behind when the reader leaves while a click waits', async () => {
-    writeInboxFilter('all', 0);
+    writeInboxFilter('all');
     const server = fakeServer(45, {});
     let leave: () => void = () => {};
     let indicator = false;

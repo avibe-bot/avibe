@@ -50,6 +50,7 @@ export function Fixture() {
   const chat = location.pathname.startsWith('/chat/');
   const [sessions, setSessions] = useState(history.slice(0, 60));
   const [unread, setUnread] = useState(Object.fromEntries(history.map((row) => [row.session_id, 1])));
+  const [markedUnread, setMarkedUnread] = useState<ReadonlySet<string>>(() => new Set());
   const markRead = useCallback(async (id: string) => {
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     setUnread((prev) => {
@@ -58,6 +59,18 @@ export function Fixture() {
       delete next[id];
       return next;
     });
+    setMarkedUnread((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    return true;
+  }, []);
+  const markUnread = useCallback(async (id: string) => {
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    setUnread((prev) => ({ ...prev, [id]: Math.max(prev[id] ?? 0, 1) }));
+    setMarkedUnread((prev) => new Set(prev).add(id));
     return true;
   }, []);
   const addActivity = () => {
@@ -79,13 +92,13 @@ export function Fixture() {
     };
   }, []);
   return <WorkbenchInboxContext.Provider value={{
-    inboxSessions: sessions, unreadBySession: unread, totalUnread: Object.keys(unread).length,
+    inboxSessions: sessions, unreadBySession: unread, markedUnread, totalUnread: Object.keys(unread).length,
     unreadSessions: Object.keys(unread).length,
     badgeTotal: Object.keys(unread).length,
     nextCursor: sessions.length < 90 ? 'next' : null,
     feedStatus: 'loaded',
     loading: false, loadingMore: false, refresh: async () => {},
-    loadMore: async () => { setSessions(history); }, markRead, markAllRead: () => { setUnread({}); }, commitMarkAllRead: () => {}, activateFeed,
+    loadMore: async () => { setSessions(history); }, markRead, markUnread, markAllRead: () => { setUnread({}); setMarkedUnread(new Set()); }, commitMarkAllRead: () => {}, activateFeed,
   }}>
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground md:block md:h-auto md:overflow-visible">
       {!chat && <header className="h-16 shrink-0 border-b border-border px-4 py-5 md:hidden">Inbox</header>}

@@ -41,7 +41,8 @@ export function WorkbenchPageHeader({
     <div className={clsx('flex items-center gap-4', stackActionsOnMobile && 'flex-wrap')}>
       <div
         className={clsx(
-          'flex size-10 shrink-0 items-center justify-center rounded-[10px] border',
+          // Below 360 px the title and the actions need the room; the open tab above shows the same icon.
+          'flex size-10 shrink-0 items-center justify-center rounded-[10px] border max-[359px]:hidden',
           ACCENT_BOX[accent],
         )}
       >

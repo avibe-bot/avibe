@@ -1059,15 +1059,17 @@ const NON_KEY_LITERALS = [
   'modelHub.errors.backend_model_in_route',
   'modelHub.errors.backend_model_locked',
   'modelHub.errors.backend_model_origin_immutable',
+  'modelHub.errors.avault_authorization_required',
   'modelHub.errors.candidate_suppliers_changed',
   'modelHub.errors.engine_down',
   'modelHub.errors.models_dev_unavailable',
   'modelHub.errors.native_login_in_progress',
   'modelHub.errors.native_subscription_exists',
+  'modelHub.errors.outside_gui_session',
+  'modelHub.errors.stale_login_session',
   'modelHub.errors.submission_rejected_other_attempt',
 
   // Storage keys. Namespaced on purpose, which is also why they read like keys.
-  'avibe.agents.tab.v1',
   'avibe.devices.claim',
   'avibe.editor.fontSize.v1',
   'avibe.editor.recents.v1',

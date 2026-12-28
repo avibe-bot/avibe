@@ -23,7 +23,7 @@ function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
   const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
   const { requests: pendingDeviceRequests } = usePendingDeviceRequestsList();
   const liveBadge = needsLiveInboxBadge
-    ? (inbox.totalUnread ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
+    ? (inbox.badgeTotal ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
     : 0;
 
   return useMemo(() => {

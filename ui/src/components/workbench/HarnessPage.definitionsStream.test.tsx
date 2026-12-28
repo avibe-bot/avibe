@@ -92,7 +92,7 @@ const jsonFor = (path: string) => {
   if (path.startsWith(HARNESS_BOOTSTRAP)) {
     return {
       counts: { tasks: {}, watches: {}, runs: {} },
-      page: { tasks: [], counts: {}, has_more: false },
+      page: { runs: [], counts: {}, has_more: false },
     };
   }
   if (path.startsWith('/api/workbench/prefs')) return { background_work_banner_enabled: false };
@@ -118,7 +118,7 @@ const mountAsEditor = () =>
               capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
             }}
           >
-            <MemoryRouter initialEntries={['/harness']}>
+            <MemoryRouter initialEntries={['/harness?tab=runs']}>
               <HarnessPage />
             </MemoryRouter>
           </InstanceAuthorizationContext.Provider>

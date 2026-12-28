@@ -56,6 +56,7 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from core.resource_governance import (
     observe_agent_resource_pressure,
@@ -4129,6 +4130,7 @@ class CodexAgent(BaseAgent):
             context=request.context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
+            names_topics=topics_have_names(),
             **await native_prompt_folder(getattr(request, "working_path", None), managed_skill_project_base(request.context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",

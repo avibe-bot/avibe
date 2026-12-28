@@ -334,7 +334,7 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
-    # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # + 2 Owner-only topic-list setting methods and 4 Viewer reads.
     # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
@@ -347,7 +347,10 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only damaged remote-access reset methods (local operator).
     # + 1 Viewer message versions read, gated by the projected transcript row.
     # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
-    assert len(endpoints) == 528
+    # + 1 Member reaction on a message of a chat he may write in.
+    assert len(endpoints) == 531
+    assert ("GET", "/api/topic-list/search") in endpoints
+    assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/messages/msg_test/versions").minimum_role == "viewer"
     assert ("GET", "/api/archived-chats") in endpoints
@@ -411,7 +414,7 @@ def test_complete_registered_api_management_inventory():
     for action in ("check", "update", "auto-update"):
         path = f"/api/dependencies/model-hub-engine/{action}"
         assert ("POST", path) in endpoints
-        assert http_authorization_policy("POST", path).minimum_role == "owner"
+        assert http_authorization_policy("POST", path).minimum_role == "member"
     for method, path in (
         ("GET", "/api/web-push/live-activities/turn"),
         ("GET", "/api/web-push/live-activities/{activity_id}"),
@@ -509,6 +512,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
+        "POST /api/sessions/example/mark-unread": "viewer",
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
         "GET /api/bots/example/card": "viewer",
@@ -533,6 +537,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",
@@ -753,7 +758,7 @@ def test_connection_route_honors_runtime_override(management_http, monkeypatch):
     assert result.get_json() == {'operation': 'test-override'}
 
 
-@pytest.mark.parametrize('role,expected', [(None, 401), ('viewer', 403), ('editor', 403), ('member', 403), ('owner', 200)])
+@pytest.mark.parametrize('role,expected', [(None, 401), ('viewer', 403), ('editor', 200), ('member', 200), ('owner', 200)])
 def test_connection_page_role_gate(management_http, role, expected):
     request = management_http(role, authenticated=role is not None)
     route = '/api/devices/connection'
@@ -792,8 +797,8 @@ def test_manager_saves_config_credentials_and_reads_masked_result(management_htt
     assert "xoxb-test-member-token" not in json.dumps(response.get_json())
     assert response.get_json()["runtime"]["log_level"] == "DEBUG"
     switches = response.get_json()["remote_access"]["vibe_cloud"]
-    assert ("direct" in switches) is (role == "owner")
-    assert ("public_relay_trial" in switches) is (role == "owner")
+    assert "direct" in switches
+    assert "public_relay_trial" in switches
 
 
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
@@ -819,7 +824,7 @@ def test_generic_config_hides_cocoon_policy_without_resetting_persistence(manage
         assert response.status_code == 200, response.get_json()
         body = response.get_json()
         setting = body.get("model_hub", {}).get("hosted_tools", {}).get("web_search", {})
-        if role == "owner":
+        if role in {"owner", "member", "editor"}:
             assert setting["source_filter_policy"] == policy.to_payload()
         else:
             assert "source_filter_policy" not in setting and "source_filter" not in setting
@@ -988,19 +993,22 @@ def test_connected_accounts_require_instance_owner_before_ipc(management_http, m
     monkeypatch.setattr(internal_client, "_resolve_endpoint", endpoint)
     monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
     path = "/api/platforms/connected-accounts"
-    for role in ("viewer", "member", None):
+    for role in ("viewer", None):
         request = management_http(role, authenticated=role is not None)
         assert request("GET", path).status_code in {401, 403}
         if role:
             catalog = request("GET", "/api/platforms")
             assert catalog.status_code == 200 and b"connected_account" not in catalog.content
     assert calls == []
-    owner = management_http("owner")
-    response = owner("GET", path)
-    assert response.get_json() == {"platforms": {"slack": {"connected_account": account}}}
-    assert "no-store" in response.headers["Cache-Control"]
+    for role in ("member", "owner"):
+        caller = management_http(role)
+        response = caller("GET", path)
+        assert response.status_code == 200
+        assert response.get_json() == {"platforms": {"slack": {"connected_account": account}}}
+        assert "no-store" in response.headers["Cache-Control"]
     accounts.clear()
-    assert owner("GET", path).get_json() == {"platforms": {}}
+    assert management_http("member")("GET", path).get_json() == {"platforms": {}}
+    assert management_http("owner")("GET", path).get_json() == {"platforms": {}}
 
 
 @pytest.mark.parametrize("platform", ["slack", "telegram", "discord"])
@@ -1015,13 +1023,15 @@ def test_saved_im_verification_only_returns_identity_to_owner(management_http, m
     else:
         monkeypatch.setattr(api, f"{platform}_auth_test_async", verify)
     path = f"/api/{platform}/auth_test"
-    member = management_http("member")
-    assert member("POST", path, payload={}).status_code == 403
-    assert member("POST", path, payload={"bot_token": "supplied"}).status_code == 403
-    owner = management_http("owner")
-    assert owner("POST", path, payload={"bot_token": ""}).get_json() == result
+    viewer = management_http("viewer")
+    assert viewer("POST", path, payload={}).status_code == 403
+    assert viewer("POST", path, payload={"bot_token": "supplied"}).status_code == 403
+    for role in ("member", "owner"):
+        caller = management_http(role)
+        assert caller("POST", path, payload={"bot_token": ""}).get_json() == result
     result = {"ok": False, "error": "provider_error"}
-    assert owner("POST", path, payload={}).get_json() == result
+    for role in ("member", "owner"):
+        assert management_http(role)("POST", path, payload={}).get_json() == result
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
@@ -1112,19 +1122,24 @@ def test_scope_bot_patch_requires_web_owner(management_http):
     agents = VibeAgentStore()
     agents.ensure_main_bot_agent()
     agents.close()
-    owner, member = management_http("owner"), management_http("member")
+    owner, member, viewer = management_http("owner"), management_http("member"), management_http("viewer")
     path = "/api/settings/scope"
     body = {
         "platform": "telegram", "scope": "channel", "id": "chat", "expected_agent_name": None,
         "changes": {"routing": {"bot_handle": "main"}, "require_bind": False},
     }
+    member_body = {**body, "changes": {"routing": {"bot_handle": "main"}}}
+    assert viewer("PATCH", path, payload=member_body).status_code == 403
+    # Member cannot bind a Bot while disabling require_bind.
     assert member("PATCH", path, payload=body).status_code == 403
     missing = owner("PATCH", path, payload={**body, "changes": {"routing": {"bot_handle": "missing"}}})
     assert missing.status_code == 400 and missing.get_json()["code"] == "bot_not_found"
-    saved = owner("PATCH", path, payload=body).get_json()
-    assert saved["settings"]["bot_available"] is True and "needs_new_session" not in saved
+    saved = member("PATCH", path, payload=member_body).get_json()
+    assert saved["settings"]["bot_available"] is True and saved["settings"]["require_bind"] is True and "needs_new_session" not in saved
     clear = {**body, "expected_bot_handle": "main", "changes": {"routing": {"bot_handle": None}}}
-    assert member("PATCH", path, payload=clear).status_code == 403
+    assert viewer("PATCH", path, payload=clear).status_code == 403
+    assert member("PATCH", path, payload=clear).status_code == 200
+    assert owner("PATCH", path, payload=body).status_code == 200
     assert owner("PATCH", path, payload=clear).status_code == 200
 
 
@@ -1224,7 +1239,7 @@ def test_member_workbench_preferences_round_trip(management_http):
     assert request("GET", "/api/workbench/prefs").get_json()["background_work_banner_enabled"] is False
 
 
-@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["viewer"])
 def test_im_verification_requires_instance_owner(management_http, monkeypatch, role):
     request = management_http(role, organization_role="owner")
     for platform in ("slack", "discord", "telegram", "lark"):
@@ -1235,7 +1250,7 @@ def test_im_verification_requires_instance_owner(management_http, monkeypatch, r
         for payload in ({}, draft, proxy, {**draft, **proxy}):
             response = request("POST", f"/api/{platform}/auth_test", payload=payload)
             assert response.status_code == 403
-            assert response.get_json()["required_role"] == "owner"
+            assert response.get_json()["required_role"] == "member"
 
     for action in ("start", "stop"):
         monkeypatch.setattr(api, f"lark_temp_ws_{action}", lambda *a: pytest.fail("unexpected dispatch"))

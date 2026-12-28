@@ -72,29 +72,20 @@ def unknown_address(conn: Connection, *, authorization_context=None) -> dict:
 
 
 def resolve_run_address(args) -> SendAddress | None:
-    """Called in the admission worker. Legacy explicit targets keep their kind."""
+    """Whom ``vibe send`` names, asked in the admission worker. ``agent run`` names nobody: it brings in somebody new."""
     from storage.db import get_cached_sqlite_engine
+    from vibe.authorization import default_authorization_context
 
-    if hasattr(args, "send_address"):
-        from vibe.authorization import default_authorization_context
-
-        address = parse_address(args.send_address)
-        ctx = default_authorization_context()
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            target = address.target(conn)
-        if not ctx.can_manage_instance:
-            raise AddressError("unknown_address", address.name)
-        vars(args).update(target)
-        return address
-    for key in ("bot", "session_id"):
-        value = (getattr(args, key, None) or "").strip()
-        if re.fullmatch(r"[^/]+/[0-9]+", value):
-            name, suffix = value.split("/")
-            if not re.fullmatch(r"[1-9][0-9]{0,18}", suffix) or int(suffix) >= 2**63:
-                raise AddressError("wrong_answer", name, suffix)
-            setattr(args, key, name)
-            return SendAddress(name, int(suffix))
-    return None
+    if not hasattr(args, "send_address"):
+        return None
+    address = parse_address(args.send_address)
+    ctx = default_authorization_context()
+    with get_cached_sqlite_engine(read_only=True).connect() as conn:
+        target = address.target(conn)
+    if not ctx.can_manage_instance:
+        raise AddressError("unknown_address", address.name)
+    vars(args).update(target)
+    return address
 
 
 def sender_address(conn: Connection, session_id: str) -> str:

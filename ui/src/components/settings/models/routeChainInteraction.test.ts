@@ -61,4 +61,22 @@ describe("route chain interaction owner", () => {
     expect(replaced.grab).toBeNull();
     expect(replaced.draft).toEqual([hops[0], replacement, hops[2]]);
   });
+
+  it("gives duplicate source+model hops distinct stable rowIds that travel with their row", () => {
+    const duplicateHops: RouteHop[] = [
+      { source_id: "src_a", model_id: "model_a" },
+      { source_id: "src_a", model_id: "model_a" },
+      { source_id: "src_b", model_id: "model_b" },
+    ];
+    const initial = createRouteChainInteraction(duplicateHops);
+    expect(new Set(initial.rowIds).size).toBe(3);
+
+    const grabbed = advanceRouteChainInteraction(initial, { type: "begin-grab", index: 0 });
+    const moved = advanceRouteChainInteraction(grabbed, { type: "move-grab-to", index: 2 });
+    expect(moved.rowIds).toEqual([initial.rowIds[1], initial.rowIds[2], initial.rowIds[0]]);
+
+    const cancelled = advanceRouteChainInteraction(moved, { type: "cancel-grab" });
+    expect(cancelled.rowIds).toEqual(initial.rowIds);
+    expect(cancelled.draft).toEqual(duplicateHops);
+  });
 });

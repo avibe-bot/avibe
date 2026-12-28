@@ -34,6 +34,11 @@ class RenderedInput(UserMessage):
     image_lines: tuple[str, ...] = ()
     quoted_body: bool = False
     unnumbered_room_header: bool = False
+    #: What ``ComposedInput`` says of the header: its line of facts, the piece of it that is each letter's own
+    #: (``AgentInputMetadata.letters``), and what need not be said again while the model sees it.
+    line: str = ""
+    letters: tuple[str, ...] = ()
+    said: tuple[str, ...] = ()
 
 
 def _harness_spec(payload: dict[str, Any]) -> dict[str, Any]:
@@ -321,7 +326,7 @@ def surviving_input(
                         listed.append(outcome)
     labels = [s["source"] for s in survivors]
     label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    from core.agent_input import SPEAKING_TRANSITION_LINE, quote_forged_headers
+    from core.agent_input import HOW_SENTENCES, SPEAKING_NEWS, joined_letters, quote_forged_headers
     from storage.message_deliveries import TURN_CARRY_LINES
 
     hints = {f"[{s['hint']}]" for s in survivors if s["hint"]}
@@ -330,20 +335,30 @@ def surviving_input(
     handoff = header[:size] if size else _handoff_from_header(header)
     if handoff:
         header = header.removeprefix(handoff + "\n\n")
-    transition = SPEAKING_TRANSITION_LINE in header.splitlines()
+    letters = render.get("letters") or []  # Older batches have none, and are rebuilt as they always were.
+    above, below = [line for line in header.splitlines() if line in SPEAKING_NEWS][:1], header.splitlines()
+    if letters and len(letters) == len(ids):
+        # Each letter takes its own piece along. The rest of the line stays as it was, and so do the sentences that explain it.
+        line = render["line"]
+        mark, whole = line[: line.index(letters[0])], joined_letters(letters)
+        named = mark + joined_letters([piece for i, piece in zip(ids, letters) if i not in removed_ids]) + line[len(mark) + len(whole):]
+        at = len(below) - 1 - below[::-1].index(line)  # The last one: a plan above it may quote the whole line.
+        kept, above, below = HOW_SENTENCES, below[:at], below[at + 1:]  # What stood above it, a plan of its own, was not theirs.
+    else:
+        named, kept = f"[Harness: {label}]", hints
     lines = [
         *([handoff + "\n"] if handoff else []),
-        *([SPEAKING_TRANSITION_LINE] if transition else []),
-        f"[Harness: {label}]",
+        *above,
+        named,
         *(
             line
-            for line in header.splitlines()
-            if line in hints or (carry and line == f"[{carry}]") or line.startswith("[Now: ")
+            for line in below
+            if line in kept or (carry and line == f"[{carry}]") or line.startswith("[Now: ")
         ),
     ]
     body = sep.join(s["text"] for s in survivors if s["text"].strip())
     if render.get("quoted_body"):
-        body = quote_forged_headers(body)
+        body = quote_forged_headers(body, released=not letters)
     if listed:
         body = "\n".join(([body, ""] if body else []) + ["[User Attachments]", *listed])
     # The renderer has one text block followed by images; any earlier text

@@ -114,7 +114,7 @@ vibe model-requests show <id>
 vibe model-requests export <id> --to <dir>
 ```
 
-- The commands run at the Owner role floor, since the attempts hold every Session's prompts.
+- The commands run at the Member role floor (Owners and Members); Viewers are refused. Because the attempts hold every Session's prompts and full request payloads, Owners should know that granting Member access exposes full model requests across sessions.
 - `list` and `show` print the JSON envelope with metadata only, never a body.
 - `export` reads only from the store, by a validated id. It copies the attempt's files into a new private
   directory `<dir>/<id>/`, and refuses a symbolic-link destination or an existing export.

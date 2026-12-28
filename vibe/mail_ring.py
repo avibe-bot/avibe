@@ -80,19 +80,18 @@ class _Keys:
         if (scope.get("method") != "POST" or scope.get("query_string")
                 or scope.get("raw_path", PATH.encode()) != PATH.encode() or suspend_elapsed() >= self.until):
             return False
-        bearer = length = None
+        bearer = framed = None
         for name, value in scope["headers"]:
             name = name.lower()
             if name == b"authorization":
                 if bearer is not None:
                     return False
                 bearer = value
-            elif name == b"content-length":
-                if length is not None or value != b"0":
+            elif name in (b"content-length", b"transfer-encoding"):
+                # The tunnel announces the same empty body as length 0 over QUIC and as chunked over HTTP/2. It is never read.
+                if framed is not None or value.lower() != (b"0" if name == b"content-length" else b"chunked"):
                     return False
-                length = value
-            elif name == b"transfer-encoding":
-                return False
+                framed = value
         if not bearer or len(bearer) > 4096 or not bearer.startswith(b"Bearer "):
             return False
         try:

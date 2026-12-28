@@ -109,6 +109,36 @@ describe('ChatFindBar', () => {
     expect(onStep).not.toHaveBeenCalled();
   });
 
+  it('shows search failed with retry instead of No matches when searchError is true', () => {
+    void i18n.changeLanguage('en');
+    const onRetry = vi.fn();
+
+    render(
+      <ChatFindBar
+        variant="desktop"
+        query="retention"
+        onQueryChange={vi.fn()}
+        currentMatch={0}
+        totalMatches={0}
+        searching={false}
+        searchError={true}
+        onRetry={onRetry}
+        focusNonce={1}
+        onStep={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText('No matches')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('Search failed');
+    const input = screen.getByLabelText('Find in chat') as HTMLInputElement;
+    expect(input.value).toBe('retention');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe('retention');
+  });
+
   it('preserves active and passive Find highlights inside media FileCard titles', () => {
     void i18n.changeLanguage('en');
     const { container } = render(

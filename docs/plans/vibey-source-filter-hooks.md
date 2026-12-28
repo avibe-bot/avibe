@@ -6,7 +6,7 @@ See the [simple mode and rewrite log design](vibey-source-filter-simple-mode.md)
 
 ## Implementation (phase 1)
 
-- **Setting.** Owner-only `GET` / `PUT /api/settings/experimental/source-filter` accepts partial updates to
+- **Setting.** Member-floor (Owner or Member) `GET` / `PUT /api/settings/experimental/source-filter` accepts partial updates to
   `enabled`, `scope` and `session_ids`; `GET .../sessions` discovers selectable Sessions. The additive
   `model_hub.hosted_tools.web_search.source_filter_policy` object stores that policy. The released `source_filter`
   boolean is true only for enabled/all, so older releases cannot widen selected scope on downgrade. Old true
@@ -228,7 +228,7 @@ The run facts (attempts, usage, cost) are not part of the request (§6).
   are the canonical argument check (for example an empty query) and, for fetch, the full safety gate
   (`web-fetch.md` §3.1). A check that fails becomes the gateway's ordinary error output, which then reaches
   `after_*`.
-- **Script blocks:** the model receives a neutral tool error. Only owner Settings gets the optional `reason` through
+- **Script blocks:** the model receives a neutral tool error. Only manager (Owner or Member) Settings gets the optional `reason` through
   `hooks[name].last_block`, not the tool record, transcript, action log or rewrite log. See the
   [owner status contract](vibey-source-filter-simple-mode.md#owner-settings-api).
 

@@ -453,7 +453,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
       const arrives = (id: string, unread: number) => act(async () => {
         const row = { session_id: 'session-new', unread_count: unread, last_activity_at: new Date().toISOString() };
         for (const events of handlers) {
-          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', created_at: new Date().toISOString() });
+          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', delivered_at: null, created_at: new Date().toISOString() });
           events.onInboxSessionUpdated?.(row as InboxSession);
         }
       });
@@ -471,13 +471,19 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
 
       // An older row that a read fills in is no news.
       await act(async () => {
-        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', created_at: '2026-08-14T00:00:00Z' });
+        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', delivered_at: null, created_at: '2026-08-14T00:00:00Z' });
       });
       expect(calls()).toEqual(['read', ['while-away']]);
 
+      // One he had read says something else: unread again, and the same question.
+      await act(async () => {
+        for (const events of handlers) events.onMessageUpdated?.({ ...projectedMessage('while-there', 'other words'), author: 'agent', source: 'agent', type: 'result', delivered_at: null, revision: 2, created_at: new Date().toISOString() });
+      });
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there']]));
+
       // He is back at the mouse.
       act(() => { window.dispatchEvent(new Event('pointerdown')); });
-      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], ['while-there'], 'read']));
     } finally {
       vi.useRealTimers();
     }
@@ -3220,7 +3226,7 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
   });
 
-  it('goes to a quoted message, twice too, in a chat that a notification opened', async () => {
+  it.each(['once it stands there', 'in the very moment it appears'])('goes to a quoted message, twice too, in a chat that a notification opened: tapped %s', async (when) => {
     const reached: string[] = [];
     Element.prototype.scrollIntoView = function reach(this: Element) {
       reached.push(this.closest('[data-message-id]')?.getAttribute('data-message-id') ?? '');
@@ -3237,6 +3243,14 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
     mocks.api.listSessionMessages.mockResolvedValue({ messages: inOrder, next_before_id: null, next_after_id: null });
     // The real address bar: the page reads it, and a notification's mark stays in it after the first jump.
     window.history.replaceState(null, '', '/chat/session-new?msg=msg-answer&from=notification');
+    // Before the page has cleared the notification's message out of the address.
+    const appears = new MutationObserver(() => {
+      const quote = screen.queryByRole('button', { name: 'Which picture?' });
+      if (!quote) return;
+      appears.disconnect();
+      fireEvent.click(quote);
+    });
+    if (when === 'in the very moment it appears') appears.observe(document.body, { childList: true, subtree: true });
     render(
       <BrowserRouter>
         <Routes>
@@ -3244,7 +3258,8 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
         </Routes>
       </BrowserRouter>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Which picture?' }));
+    const quote = await screen.findByRole('button', { name: 'Which picture?' });
+    if (when === 'once it stands there') fireEvent.click(quote);
     await screen.findByText('And the headings.');
     await waitFor(() => expect(reached.filter((id) => id === 'msg-asked')).toHaveLength(1));
     expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', { aroundId: 'msg-asked', cache: false });

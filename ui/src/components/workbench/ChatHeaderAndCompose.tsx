@@ -4,7 +4,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search, Square } from 'lucide-react';
+import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, RotateCcw, Search, Square } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
@@ -42,7 +42,7 @@ export interface ComposeProps {
   /** The live route picker for the composer's action row; null when read-only. */
   actions: React.ReactNode;
   readVoiceContext: ComposerProps['readVoiceContext'];
-  readHeldRevision?: ComposerProps['readHeldRevision'];
+  readHeldRevisions?: ComposerProps['readHeldRevisions'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
   busy: boolean;
   sessionId: string;
@@ -63,9 +63,11 @@ export interface ComposeProps {
   sendsNow?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
+  /** The quote that goes with the next message. */
+  above?: React.ReactNode;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -87,8 +89,9 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSearchAgents={onSearchAgents}
         onSearchSessions={onSearchSessions}
         readVoiceContext={readVoiceContext}
-        readHeldRevision={readHeldRevision}
+        readHeldRevisions={readHeldRevisions}
         layout="stacked"
+        above={above}
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +
         // placeholder props rather than swapping in a notice bar. ``busy`` is NOT
@@ -302,6 +305,9 @@ export interface ChatHeaderBarProps {
   onStop?: () => void;
   /** Open the reset-conversation confirmation for a Bot's permanent Session. */
   onResetConversation?: () => void;
+  /** Bring an ended partner topic back without writing (replaces End topic in ⋯). */
+  onRestoreTopic?: () => void;
+  restoringTopic?: boolean;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
   /** A topic with a partner: whose face stands before the title. */
@@ -310,7 +316,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -418,7 +424,22 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const stopActions: SessionActionDescriptor[] = onStop
     ? [{ id: 'stop', group: 'stop', icon: Square, label: t('chat.stopNow'), danger: true, onSelect: onStop }]
     : [];
-  const baseWritableActions = [...botActions, ...(sessionActions ?? [])];
+  // An ended partner topic puts Bring back in place of End topic at the top of ⋯.
+  const restoreTopicActions: SessionActionDescriptor[] = onRestoreTopic
+    ? [
+        {
+          id: 'restore',
+          group: 'end',
+          icon: RotateCcw,
+          label: t('chat.archived.restore'),
+          mint: true,
+          pending: restoringTopic,
+          disabled: restoringTopic,
+          onSelect: onRestoreTopic,
+        },
+      ]
+    : [];
+  const baseWritableActions = [...restoreTopicActions, ...botActions, ...(sessionActions ?? [])];
   const writableHeaderActions = writable
     ? [
         ...baseWritableActions.filter((action) => action.group !== 'lifecycle'),

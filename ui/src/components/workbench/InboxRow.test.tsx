@@ -12,8 +12,10 @@ import { InboxRow } from './InboxRow';
 const t = ((key: string, opts?: Record<string, unknown>) => {
   if (key === 'topics.summary.image') return 'Image';
   if (key === 'topics.summary.imageNamed') return `Image: ${opts?.name}`;
+  if (key === 'topics.summary.you') return `You: ${opts?.words}`;
   if (key === 'workbench.untitledSession') return 'Untitled topic';
   if (key === 'workbench.inbox.markRead') return 'Mark read';
+  if (key === 'workbench.inbox.markUnread') return 'Mark unread';
   if (key === 'common.relative.justNow') return 'just now';
   return key;
 }) as unknown as TFunction;
@@ -161,8 +163,9 @@ describe('InboxRow (variant 2 shared row)', () => {
     expect(link.querySelector('[data-inbox-place]')).toBeNull();
   });
 
-  it('gives touch screen readers an sr-only Mark read button on unread rows, and omits it for viewers or read rows', () => {
+  it('gives touch screen readers an sr-only Mark read / Mark unread button, hover counterparts on page and peek, and omits both for viewers', () => {
     const onMarkRead = vi.fn();
+    const onMarkUnread = vi.fn();
     const view = render(
       <MemoryRouter>
         <InboxRow
@@ -177,6 +180,7 @@ describe('InboxRow (variant 2 shared row)', () => {
           t={t}
           onOpen={vi.fn()}
           onMarkRead={onMarkRead}
+          onMarkUnread={onMarkUnread}
         />
       </MemoryRouter>,
     );
@@ -187,12 +191,60 @@ describe('InboxRow (variant 2 shared row)', () => {
     fireEvent.click(btn);
     expect(onMarkRead).toHaveBeenCalledWith('ses_row');
 
-    // Viewer (canMark=false): no Mark read button at all.
+    // Read row on touch: sr-only Mark unread button.
     view.rerender(
       <MemoryRouter>
         <InboxRow
-          session={makeSession()}
-          unread={1}
+          session={makeSession({ unread_count: 0, unread: false })}
+          unread={0}
+          quiet={false}
+          bot={undefined}
+          botLabel=""
+          canMark
+          finePointer={false}
+          minute={0}
+          t={t}
+          onOpen={vi.fn()}
+          onMarkRead={onMarkRead}
+          onMarkUnread={onMarkUnread}
+        />
+      </MemoryRouter>,
+    );
+    const unreadBtn = screen.getByRole('button', { name: 'Mark unread' });
+    expect(unreadBtn.className).toContain('sr-only');
+    fireEvent.click(unreadBtn);
+    expect(onMarkUnread).toHaveBeenCalledWith('ses_row');
+
+    // Read row on desktop hover popover (`surface="peek"`): shows Mark unread hover button.
+    onMarkUnread.mockClear();
+    view.rerender(
+      <MemoryRouter>
+        <InboxRow
+          session={makeSession({ unread_count: 0, unread: false })}
+          unread={0}
+          quiet={false}
+          bot={undefined}
+          botLabel=""
+          canMark
+          finePointer
+          surface="peek"
+          minute={0}
+          t={t}
+          onOpen={vi.fn()}
+          onMarkRead={onMarkRead}
+          onMarkUnread={onMarkUnread}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Mark unread' }));
+    expect(onMarkUnread).toHaveBeenCalledWith('ses_row');
+
+    // Viewer (canMark=false): no Mark read or Mark unread button at all.
+    view.rerender(
+      <MemoryRouter>
+        <InboxRow
+          session={makeSession({ unread_count: 0, unread: false })}
+          unread={0}
           quiet={false}
           bot={undefined}
           botLabel=""
@@ -202,10 +254,25 @@ describe('InboxRow (variant 2 shared row)', () => {
           t={t}
           onOpen={vi.fn()}
           onMarkRead={onMarkRead}
+          onMarkUnread={onMarkUnread}
         />
       </MemoryRouter>,
     );
     expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Mark unread' })).toBeNull();
+  });
+
+  it('draws the row again when only who spoke has changed', () => {
+    const shared = {
+      unread: 0, quiet: false, bot: undefined, botLabel: '', canMark: false, finePointer: true, minute: 0, t, onOpen: vi.fn(), onMarkRead: vi.fn(),
+    };
+    const session = makeSession({ summary: { text: 'Ship it' } });
+    const view = render(<MemoryRouter><InboxRow {...shared} session={session} /></MemoryRouter>);
+    expect(screen.getByText('Ship it')).toBeTruthy();
+    view.rerender(
+      <MemoryRouter><InboxRow {...shared} session={{ ...session, summary: { text: 'Ship it', speaker: { kind: 'you' } } }} /></MemoryRouter>,
+    );
+    expect(screen.getByText('You: Ship it')).toBeTruthy();
   });
 
   it('always draws a 24 px TopicFace even when partner and agent_backend are absent', () => {

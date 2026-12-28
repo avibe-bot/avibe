@@ -29,7 +29,7 @@ import {
   WatchDetail,
 } from './HarnessPage';
 import { agentDisplayName, loadHarnessAgentCatalog } from './harnessAgents';
-import { harnessEmptyStateKey, harnessTabFromParam } from './harnessTabs';
+import { harnessRunsEmptyStateKey } from './harnessTabs';
 import { RUN_TYPES, harnessSessionState, runRowTitle, runStatusLabel, runTypeLabel, runTypeOptions } from './harnessRuns';
 
 const i18n = createInstance();
@@ -157,29 +157,10 @@ const task = (overrides: Partial<HarnessTask>): HarnessTask =>
 // depending on the copy.
 const key = (k: string) => k;
 
-describe('harnessTabFromParam', () => {
-  it('opens the tab a link names', () => {
-    expect(harnessTabFromParam('watches')).toBe('watches');
-    expect(harnessTabFromParam('runs')).toBe('runs');
-  });
-
-  it('lands a link to a tab that no longer exists on Tasks', () => {
-    // ?tab=webhooks is still in bookmarks and in old chat messages. It must
-    // open a real tab, not a page with nothing lit.
-    expect(harnessTabFromParam('webhooks')).toBe('tasks');
-    expect(harnessTabFromParam('')).toBe('tasks');
-    expect(harnessTabFromParam(null)).toBe('tasks');
-  });
-});
-
-describe('harnessEmptyStateKey', () => {
-  it.each([
-    ['tasks', 'harness.emptyTasks', 'harness.noTaskMatches'],
-    ['watches', 'harness.emptyWatches', 'harness.noWatchMatches'],
-    ['runs', 'harness.emptyRuns', 'harness.noRunMatches'],
-  ] as const)('distinguishes an empty store from an empty %s view', (kind, emptyKey, filteredKey) => {
-    expect(harnessEmptyStateKey(kind, false)).toBe(emptyKey);
-    expect(harnessEmptyStateKey(kind, true)).toBe(filteredKey);
+describe('harnessRunsEmptyStateKey', () => {
+  it('distinguishes an empty store from an empty runs view', () => {
+    expect(harnessRunsEmptyStateKey(false)).toBe('harness.emptyRuns');
+    expect(harnessRunsEmptyStateKey(true)).toBe('harness.noRunMatches');
   });
 });
 

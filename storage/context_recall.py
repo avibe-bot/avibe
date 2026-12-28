@@ -59,9 +59,13 @@ class Recall:
                     )
                 self._view(table, f'SELECT {columns} FROM main.{table} r WHERE {predicate}')
 
+    def private(self, name):
+        """A name nobody can guess, for a source of our own that may read more than the statement."""
+        self.sources[name] = 'recall_' + secrets.token_hex(16)
+        return self.sources[name]
+
     def _view(self, name, select):
-        private = 'recall_' + secrets.token_hex(16)
-        self.sources[name] = private
+        private = self.private(name)
         self.db.execute(f'CREATE TEMP VIEW {private} AS {select}')
         self.db.execute(f'CREATE TEMP VIEW {name} AS SELECT * FROM temp.{private}')
 
@@ -80,7 +84,7 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
-        if table == 'agent_messages' and database == 'main':
+        if table in {'agent_messages', 'message_search_words'} and database == 'main':
             # The public name could also be an untrusted CTE. Only the private
             # projection created after the statement was supplied may read it.
             return bool(source and source == self.sources.get('transcript'))
@@ -96,6 +100,8 @@ class Recall:
             return False
         if table == 'agent_runs' and source == self.sources['sessions']:
             return column not in {'id', 'session_id', 'source_actor', 'source_kind', 'session_policy', 'created_at'}
+        if source and (table, column) == ('messages', 'session_id') and source == self.sources.get('sessions_there_are'):
+            return False  # For the transcript's step from one Session to the next. What they said it reads through the mask.
         if table in _FILTERS:
             return source != self.sources[table]
         if table == 'payload_blobs':

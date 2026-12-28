@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import re
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
@@ -88,13 +90,13 @@ class _Queue:
                                               metadata={**meta, "watch_hook_outcome": "event"})
         elif kind in {"callback", "hook", "cli"}:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
-                                              agent_backend="vibey", source_kind=kind, callback_active=False,
+                                              agent_backend="vibey", source_kind=kind,
                                               source_actor=f"child-{len(self.turns)}:terminal:succeeded" if kind == "callback" else None)
         else:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
                                               agent_backend="vibey", source_kind="agent", source_actor=CALLER,
                                               delivery_intent="queue" if kind == "queued" else "steer",
-                                              callback_session_id=CALLER, callback_active=True, metadata={"callback_mode": "failure"})
+                                              callback_session_id=CALLER, metadata={"callback_mode": "failure"})
         claimed = self.runs.claim(run.id)
         assert claimed
         await self.service._execute_claimed_request(claimed)
@@ -242,8 +244,7 @@ async def test_trials_do_not_consume_tasks_queued_behind_a_wait(blocked, clock):
     scheduled = await q.reply("scheduled", "Report ready")
     by_hand = await q.reply("scheduled", "Check ready")
     assert scheduled.endswith("Daily report") and by_hand.endswith("Manual check")
-    hint = "[Scheduled for 2026-11-29T11:30:00+00:00; delivered 40 minutes late: check that it still applies before acting.]"
-    assert scheduled.count(hint) == 1 and "delivered " not in by_hand
+    assert re.search(r'^\[Harness: Task .*, due (?:\d\d-\d\d )?\d\d:\d\d, 40 minutes late', scheduled, re.M) and " late" not in by_hand
     assert len(q.turns) == len({tid for tid, _, _ in q.turns}) == 7
     assert [text for kind, text in q.chat() if kind == "result"] == ["Plan ready", "Report ready", "Check ready"]
     for rid, answer in ((daily, "Report ready"), (manual, "Check ready")):

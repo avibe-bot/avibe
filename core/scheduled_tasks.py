@@ -130,7 +130,6 @@ from storage.background import (
 from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, TOPIC_INPUT, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
-from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 
@@ -693,7 +692,6 @@ class ScheduledTaskService:
         self.request_store = request_store or TaskExecutionStore()
         # Controller CLI waiters publish immutable snapshots for off-loop scans.
         # They vanish on shutdown; only a read terminal result answers the pair durably.
-        self.sync_waiting_run_ids: frozenset[str] = frozenset()
         _quiet_apscheduler_loggers()
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self.scheduler.add_listener(
@@ -785,6 +783,10 @@ class ScheduledTaskService:
         self._sweep_ownership_unavailable_logged = False
         self._requires_service_lease = runtime.service_instance_lock_attached_to_process()
         self._drain_dirty = True
+        try:  # Before anything is settled that a stopped service left behind.
+            self.request_store.adopt_waited_runs()
+        except Exception:
+            logger.exception("Could not take over the Runs that a command of an older version waited for")
         self._recover_activity_lifecycle()
 
     def recover_processing_requests(self) -> None:
@@ -2598,7 +2600,8 @@ class ScheduledTaskService:
                     coalesce=True,
                     max_instances=1,
                     **(
-                        {"misfire_grace_time": ONE_SHOT_MISFIRE_GRACE_SECONDS}
+                        # A plan of the Session itself is late after a sleep of the machine, never lost.
+                        {"misfire_grace_time": None if isinstance((task.metadata or {}).get("plan"), dict) else ONE_SHOT_MISFIRE_GRACE_SECONDS}
                         if task.schedule_type == "at" else {}
                     ),
                     args=[
@@ -3541,7 +3544,7 @@ class ScheduledTaskService:
             # The sender's own callback may fail independently. Wait for that
             # outcome, not another participant's successful callback.
             callback_status, callback_id = await self._run_runtime_sync(
-                dispatch_return_state, store.engine, run_id, waiting=run_id in self.sync_waiting_run_ids, prewrite=prewrite,
+                dispatch_return_state, store.engine, run_id, prewrite=prewrite,
             )
         elif origin_id:
             # A steered participant's callback answers its sender, not the owner
@@ -5274,70 +5277,34 @@ class ScheduledTaskService:
         )
         if isinstance(parent_resource_context, Mapping):
             callback_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = dict(parent_resource_context)
-        failure_only = (
-            isinstance(run_metadata, Mapping)
-            and run_metadata.get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY) == AGENT_RUN_CALLBACK_FAILURE_ONLY
-        )
-        if status == "canceled" and isinstance(run_metadata, Mapping) and run_metadata.get("quota_stopped"):
-            # A sync waiter can detach after Stop won, before reading the result.
-            # The stored line names a stopping Session; to that Session it reads "you".
-            from storage.quota_callers import stopped_for
-
-            own = stopped_for({"metadata": dict(run_metadata), "result_text": run["result_text"]}, callback_session_id)
-            return enqueue_session_callback(
-                self.request_store, session_id=callback_session_id, message=own or run["result_text"],
-                source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
-                metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
-            )
-        if failure_only and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
+        if isinstance(run_metadata, Mapping) and run_metadata.get('withdrawn') and callback_session_id == run.get('source_actor'):
             return None  # The sender already got the withdrawal result.
-        if failure_only and status not in {"failed", "canceled"}:
-            return None
+        if status not in {"failed", "canceled"}:
+            return None  # A result is a letter its author writes.
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)
-        if privacy is TurnResultPrivacy.QUIET:
-            return None
         private_message = private_turn_result_message(status, privacy) if privacy is not TurnResultPrivacy.SHAREABLE else None
-        if status in {"failed", "canceled"}:
-            terminal_message = private_message or self._did_not_complete_text(run, status=status)
-            if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
-                from core.send_address import sender_address
+        terminal_message = private_message or self._did_not_complete_text(run, status=status)
+        if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
+            from core.send_address import sender_address
+            from storage.agent_messages import first_words_of
 
-                target = run["session_id"]
-                if sqlite_store := self.request_store.sqlite_backend:
-                    with sqlite_store.engine.connect() as conn:
-                        target = sender_address(conn, target)
-                callback_metadata["failed_message_target"] = target
-                callback_metadata["failed_message_number"] = run_metadata["message_number"]
-            # No callback was asked for on a failure-only Run. An explicit
-            # callback failure uses the very same incomplete-run notice.
-            terminal_callback = enqueue_session_callback(
-                self.request_store,
-                session_id=callback_session_id,
-                message=terminal_message,
-                source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
-                # Withdrawal is the author's own action, not an answer from the receiver.
-                source_session_id=None if (run_metadata or {}).get('withdrawn') else str(run.get("session_id") or "").strip() or None,
-                parent_run_id=run_id or None,
-                metadata=callback_metadata,
-            )
-            if terminal_callback is not None or failure_only:
-                return terminal_callback
+            target = run["session_id"]
+            if sqlite_store := self.request_store.sqlite_backend:
+                with sqlite_store.engine.connect() as conn:
+                    target = sender_address(conn, target)
+                    callback_metadata["failed_message_words"] = first_words_of(conn, run_metadata["message_number"])
+            callback_metadata["failed_message_target"] = target
+            callback_metadata["failed_message_number"] = run_metadata["message_number"]
         return enqueue_session_callback(
             self.request_store,
             session_id=callback_session_id,
-            message=private_message or self._build_callback_message(run),
-            source_actor=run_id,
-            source_session_id=str(run.get("session_id") or "").strip() or None,
+            message=terminal_message,
+            source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
+            # Withdrawal is the author's own action, not an answer from the receiver.
+            source_session_id=None if (run_metadata or {}).get('withdrawn') else str(run.get("session_id") or "").strip() or None,
             parent_run_id=run_id or None,
             metadata=callback_metadata,
         )
-
-    def _build_callback_message(self, run: dict[str, Any]) -> str:
-        status = _normalize_requested_run_status(run.get("status")) or str(run.get("status") or "")
-        result_text = str(run.get("result_text") or "").strip()
-        if not result_text:
-            result_text = self._fallback_callback_result(run, status=status)
-        return result_text.strip()
 
     def _did_not_complete_text(self, run: dict[str, Any], *, status: str) -> str:
         """What the sender is told about a run that did not complete, with the reason when one is known.
@@ -8892,12 +8859,6 @@ class ScheduledTaskService:
         )
         source_kind = (metadata or {}).get("source_kind")
         source_actor = (metadata or {}).get("source_actor")
-        suppress_report_hint = await self._store_step(
-            self._has_dispatch_pair,
-            source_kind=source_kind,
-            dispatcher_session_id=session_id,
-            recipient_session_id=source_actor,
-        )
 
         return MessageContext(
             user_id=session_target_context["user_id"],
@@ -8938,6 +8899,8 @@ class ScheduledTaskService:
                 # Human label for the same definition, so an outward echo of the
                 # injected prompt can name what fired instead of an opaque id.
                 "task_definition_name": definition_name,
+                # A plan of the Session's own closing slip comes back under its own header (``core.session_plans``).
+                **({"task_plan": plan} if isinstance(plan := (metadata or {}).get("plan"), dict) else {}),
                 # The definition's STORED instruction, i.e. the part of this run's
                 # prompt a person actually wrote. A watch / hook / webhook prompt is
                 # composed for the agent to read and appends machine-generated
@@ -8958,8 +8921,8 @@ class ScheduledTaskService:
                 ),
                 "source_kind": source_kind,
                 "source_actor": source_actor,
-                **{key: metadata[key] for key in ("message_number", "message_sender", "answers",
-                                                 "failed_message_number", "failed_message_target")
+                **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
+                                                 "failed_message_number", "failed_message_target", "failed_message_words")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),
@@ -8969,7 +8932,6 @@ class ScheduledTaskService:
                 "callback_session_id": (metadata or {}).get("callback_session_id"),
                 "callback_mode": (metadata or {}).get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY),
                 "no_reply": bool((metadata or {}).get(AGENT_RUN_NO_REPLY_METADATA_KEY)),
-                "suppress_report_hint": suppress_report_hint,
                 "suppress_delivery": bool(target_info.suppress_delivery) if target_info else False,
                 "agent_session_target": (
                     {
@@ -8992,31 +8954,6 @@ class ScheduledTaskService:
                 ),
             },
         )
-
-    def _has_dispatch_pair(
-        self,
-        *,
-        source_kind: Any,
-        dispatcher_session_id: Optional[str],
-        recipient_session_id: Optional[str],
-    ) -> bool:
-        """Probe the accepted dispatch ledger for a reverse Session pair."""
-
-        dispatcher = str(dispatcher_session_id or "").strip()
-        recipient = str(recipient_session_id or "").strip()
-        if str(source_kind or "").strip() != "agent":
-            return False
-        if not dispatcher or not recipient or dispatcher == recipient:
-            return False
-        backend = self.request_store.sqlite_backend
-        if backend is None:
-            return False
-        with backend.engine.connect() as conn:
-            return has_dispatch_pair(
-                conn,
-                sender_session_id=dispatcher,
-                recipient_session_id=recipient,
-            )
 
     def _definition_display_fields(
         self, definition_id: Optional[str]

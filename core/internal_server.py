@@ -38,12 +38,13 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
 from core import control_ipc
 from config.atomic_io import write_atomic
+from core.json_response import JSONResponse
 from core.delivery_target import normalize_message_kind
 from core.services.dispatch import SOURCE_SCHEDULED
 from modules.im.base import MessageContext
@@ -234,6 +235,7 @@ def create_app(
     mark_controller_process()
     app = FastAPI(
         title="avibe internal dispatch",
+        default_response_class=JSONResponse,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -443,9 +445,6 @@ def create_app(
 
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
-            payload.get("operation") == "agent.run" and isinstance(arguments, dict)
-            and arguments.get("sync_run") is True
-        ) or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
             and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
         )
@@ -454,8 +453,8 @@ def create_app(
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
-        # Approval, sync-result and device voice waiters belong to this connection.
-        # Disconnect releases Vault ownership, sync-wait suppression and upstream audio/model calls,
+        # Approval and device voice waiters belong to this connection.
+        # Disconnect releases Vault ownership and upstream audio/model calls,
         # not later acknowledge a result which no caller can receive. Ordinary
         # admitted mutations still finish independently of their connection.
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"

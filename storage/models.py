@@ -242,6 +242,9 @@ agent_sessions = Table(
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("last_active_at", String, nullable=True),
+    Column("marked_unread_at", String),
+    Index("ix_agent_sessions_marked", "marked_unread_at", "id", "scope_id", "status", "visibility",
+          sqlite_where=text("marked_unread_at IS NOT NULL")),
     # A thread is ONE session per (scope, anchor). The invariant shipped in the
     # Alembic revision only (20260601_0011), while ``SQLiteSessionsService.__init__``
     # calls ``metadata.create_all`` — so any DB born from models-only, including
@@ -283,6 +286,9 @@ agent_sessions = Table(
     ),
     Index("ix_agent_sessions_native_session", "native_session_id"),
 )
+
+# Opt in explicitly: legacy readers of select(agent_sessions) also run on pre-0153 databases.
+agent_sessions.c.marked_unread_at._omit_from_statements = True
 
 session_who_lines = Table(
     "session_who_lines", metadata,
@@ -1277,6 +1283,19 @@ message_search_documents = Table(
 )
 message_search_state = Table(
     "message_search_state", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("cursor", Text, nullable=True),
+    Column("ready", Integer, nullable=False, server_default="0"),
+)
+# What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
+message_search_words = Table(
+    "message_search_words", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("message_id", Text, nullable=False, unique=True),
+    Column("text", Text, nullable=False),
+)
+message_search_words_state = Table(
+    "message_search_words_state", metadata,
     Column("id", Integer, primary_key=True, nullable=False),
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),

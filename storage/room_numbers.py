@@ -6,7 +6,7 @@ import logging
 
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import is_partner_topic
 from storage.optional_step import StepFailed, optional_step
 
 
@@ -20,13 +20,15 @@ def number_for(conn: Connection, room_session_id: str, message_id: str) -> int |
         WHERE room_message_id=? AND receiver_session_id=?''', (message_id, room_session_id)).scalar_one_or_none()
 
 
+def of_web_chat(row) -> bool:
+    """A message of a Web chat. A partner's has no Project, any other Session's may have one."""
+    return row.get('platform', 'avibe') == 'avibe' and str(row.get('scope_id') or 'avibe::').startswith('avibe::')
+
+
 def record(conn: Connection, row: dict) -> None:
     """Called only after winning the Message insert or a visibility transition."""
     sid = row.get('session_id')
-    if (not sid or row['platform'] != 'avibe' or row['type'] not in WORD_TYPES
-            or row['id'].startswith('topic:') or row.get('scope_id') is not None):
-        return
-    if not (is_partner_topic(sid) or is_bot_session_id(sid)):
+    if not sid or not of_web_chat(row) or row['type'] not in WORD_TYPES or row['id'].startswith('topic:'):
         return
     try:
         with optional_step(conn):
@@ -38,6 +40,18 @@ def record(conn: Connection, row: dict) -> None:
         row['number'] = number
 
 
+def _speaks(conn, sid, row) -> bool:
+    """A word said in a Turn that speaks is numbered because of that Turn: the switch can have changed since it began, and
+    without a number the word would be refused while its final message is shown to nobody."""
+    from storage import turn_speech
+
+    if turn_speech.held_back(conn, sid):
+        turn = json.loads(row.get('metadata_json') or '{}').get('turn_id') if row['author'] == 'agent' else None
+        if not turn or not turn_speech.marked(conn, turn):
+            return False
+    return turn_speech.in_web_chat(conn, sid)
+
+
 def _allocate(conn, sid, row):
     if is_partner_topic(sid):
         sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
@@ -46,7 +60,7 @@ def _allocate(conn, sid, row):
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return
-    elif visible_bot_session_agent_id(conn, sid):
+    elif _speaks(conn, sid, row):
         sender = sid
     else:
         return
@@ -57,7 +71,19 @@ def _allocate(conn, sid, row):
         SELECT ?, ?, ?, 'room', 'room', 0, ?
         WHERE NOT EXISTS (SELECT 1 FROM agent_messages WHERE room_message_id=? AND receiver_session_id=?)''',
         (row['id'], sender if row['author'] == 'agent' else None, sid, row['created_at'], row['id'], sid))
-    return result.lastrowid if result.rowcount else None
+    return result.lastrowid if result.rowcount else number_for(conn, sid, row['id'])
+
+
+def reserve(conn: Connection, room: str, message_id: str) -> None:
+    """The number of words that are about to be given to a program which keeps its own memory: it reads them only once, so
+    their number has to stand above them then. The Message takes it over when the words are taken in."""
+    from config.json_time import utc_now_iso_z
+
+    try:
+        with optional_step(conn):
+            _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable ahead of Message=%s', message_id)
 
 
 def promoted(conn: Connection, mid: str) -> None:
@@ -79,8 +105,7 @@ def attach(conn: Connection, rows: list[dict], sid: str | None = None) -> None:
         room = sid or row.get('session_id')
         # Find supplies the room explicitly and filters before dropping type.
         eligible = row['type'] in WORD_TYPES if 'type' in row else sid is not None
-        if (eligible and row.get('scope_id') is None and row.get('platform', 'avibe') == 'avibe'
-                and (is_bot_session_id(room) or is_partner_topic(room))):
+        if eligible and room and of_web_chat(row):
             by_id[row.get('id') or row['message_id']] = (room, row)
     if not by_id:
         return

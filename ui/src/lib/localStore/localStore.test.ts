@@ -12,6 +12,7 @@ import { SIGN_OUT_GENERATION_KEY, bumpSignOutGeneration } from '../signOutGenera
 import {
   beginLocalStoreRead,
   forgetLocalStoreSession,
+  applyLocalStoreBotsChanged,
   applyLocalStoreSessionActivity,
   noteLocalStoreStreamGap,
   noteLocalStoreStreamState,
@@ -693,6 +694,38 @@ describe('session rows', () => {
     expect(cleared?.agent_name).toBeNull();
     expect(cleared?.reasoning_effort).toBeNull();
     expect(cleared?.speed).toBeNull();
+  });
+
+  it('propagates partner route patches and bots.changed clears to cached topics of that partner', async () => {
+    const now = Date.now();
+    await tail(rows(1, 2, 'ses_cso'), null, now, 'ses_cso');
+    await recordLocalStorePage(
+      beginLocalStoreRead('top_cso_1', now),
+      { kind: 'tail' },
+      { messages: rows(1, 2, 'top_cso_1'), next_before_id: null },
+      session('top_cso_1', { visibility: 'topic', partner: 'cso', person_id: 'ses_cso', model: 'old-model' }),
+    );
+    await recordLocalStorePage(
+      beginLocalStoreRead('top_pm_1', now),
+      { kind: 'tail' },
+      { messages: rows(1, 2, 'top_pm_1'), next_before_id: null },
+      session('top_pm_1', { visibility: 'topic', partner: 'pm', person_id: 'ses_pm', model: 'pm-model' }),
+    );
+
+    patchLocalStoreSessionRoute('ses_cso', {
+      agent_name: 'cso',
+      model: 'claude-opus-5-6',
+      reasoning_effort: 'high',
+      speed: 'fast',
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('top_cso_1'))?.session?.model).toBe('claude-opus-5-6'), SETTLE);
+    expect((await readLocalStoreWindow('top_cso_1'))?.session?.reasoning_effort).toBe('high');
+    expect((await readLocalStoreWindow('top_pm_1'))?.session?.model).toBe('pm-model');
+
+    applyLocalStoreBotsChanged('cso');
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('top_cso_1'))?.session?.model).toBeNull(), SETTLE);
+    expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBeNull();
+    expect((await readLocalStoreWindow('top_pm_1'))?.session?.model).toBe('pm-model');
   });
 });
 

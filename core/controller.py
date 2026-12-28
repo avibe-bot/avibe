@@ -2969,8 +2969,7 @@ class Controller:
             self._loop_watchdog.start()
             self._schedule_model_hub_snapshot_reconcile()
             self.show_git_checkpoint_service.start()
-            # Internal control-IPC ASGI server for the Web UI / future
-            # ``vibe agent run --sync`` cross-process callers. Lives on
+            # Internal control-IPC ASGI server for the Web UI and the CLI. Lives on
             # the same loop as the IM dispatch path so they share one
             # asyncio scheduler. See core/internal_server.py.
             try:
@@ -3324,6 +3323,17 @@ class Controller:
                 "Message search index maintenance failed (%s, sqlite_code=%s)",
                 type(original).__name__, code if type(code) is int else None,
             )
+        if not self._message_search_pending and not (cancel_event and cancel_event.is_set()):
+            # The search index first: people wait for it. Then the copy of the words, at the same unhurried pace.
+            from storage import message_search_words
+
+            try:
+                self._message_search_pending = message_search_words.run_pass(get_cached_sqlite_engine(), cancel_event=cancel_event) == "pending"
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning("Filling the copy of the words failed (%s, sqlite_code=%s)",
+                               type(original).__name__, code if type(code) is int else None)
         now = time.monotonic()
         # No import, scan or extra checkout on the first (startup) pass.
         if not hasattr(self, "_next_tool_result_check"):

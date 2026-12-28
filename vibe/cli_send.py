@@ -11,13 +11,14 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
+_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
-  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
-  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody, and the earlier words stay readable (--withdraw removes them)
-  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet
+  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message
+  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
+  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
+  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
-  --no-reply        no answer and no read receipt wanted
+  --no-reply        no answer wanted
   --when now        joins the running Turn, or starts one (default)
   --when next       waits until the running Turn has ended
   --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody
@@ -32,8 +33,8 @@ _HELP_MAILBOX = _HELP.replace(
     "Send a message to a Bot or a Session of this Avibe.",
     "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
-    "sesr3l8q5w2n7 (a Session), or product/50414",
-    "sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414",
+    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414",
+    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -136,6 +137,7 @@ def add_send_parser(subparsers: Any) -> None:
     change = parser.add_mutually_exclusive_group()
     change.add_argument("--edit", action="store_true")
     change.add_argument("--withdraw", action="store_true")
+    change.add_argument("--react", metavar="EMOJI")
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
@@ -329,17 +331,7 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
 
 
 def _is_own_room_target(target_name: str, speech_call: str) -> bool:
-    if not speech_call or not target_name:
-        return False
-    from core.bots import bot_handle_for_session_id
-    from core.caller_context import caller_context_from_env
-    from storage.agent_session_rows import is_partner_topic
-
-    if is_partner_topic(target_name):
-        return True
-    caller = caller_context_from_env()
-    own_handle = bot_handle_for_session_id(caller.session_id) if caller is not None else None
-    return bool(own_handle and target_name == own_handle)
+    return bool(speech_call and target_name and _is_own_room(target_name))
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
@@ -355,7 +347,8 @@ def _read_words(text_file: str | None) -> tuple[str, str | None]:
                 data = ""
         else:
             data = Path(text_file).read_bytes() if text_file else ""
-        text = data.decode("utf-8") if isinstance(data, bytes) else data
+        from vibe.cli_text import file_text
+        text = file_text(data, "stdin" if text_file in (None, "-", "/dev/stdin") else "--text-file")
     except UnicodeDecodeError:
         return "", "the text is not UTF-8."
     except (OSError, ValueError) as exc:
@@ -656,14 +649,15 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
 
 #: Why a message to the user stays as it is, for ``--edit`` and ``--withdraw`` alike.
 _UNCHANGED = {
-    "not_partner": "only a Bot can change what it said to the user.",
+    "not_partner": "only the Session that sent it with `vibe send` can change it.",
     "not_owner": "this Turn runs for somebody who is neither the owner nor a Member of this Avibe.",
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",
     "room_archived": "{archived}.{back}",
     "frozen": "the user has written below it.",
-    "superseded": "it is not your latest message there any more.",
+    "reacted": "the user has put {emoji} on it.",
+    "superseded": "it can no longer be changed.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
     "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
@@ -674,16 +668,74 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable", "unsupported_content"})
+_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:
-    from core.bots import bot_handle_for_session_id
+    """A guess before the service decides: a topic, or the chat this Session has with the user."""
     from core.caller_context import caller_context_from_env
     from storage.agent_session_rows import is_partner_topic
+    from storage.rooms import as_called, spoken_in
 
     caller = caller_context_from_env()
-    return is_partner_topic(name) or bool(caller and name == bot_handle_for_session_id(caller.session_id))
+    sid = caller.session_id if caller else None
+    if is_partner_topic(name) or spoken_in(sid, name):
+        return True
+    if not sid or name != sid:
+        return False
+    try:
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bool(spoken_in(sid, as_called(conn, sid, name)))
+    except Exception:
+        return False
+
+
+#: Why an emoji does not stand on a message, where the reason is not one of ``_UNCHANGED``.
+_NOT_REACTED = {
+    "not_partner": "only the Session the user wrote it to can put an emoji on it.",
+    "not_his": "{ref} is not a message of the user in a topic of yours.",
+    "no_numbers": "messages of this chat have no numbers yet.",
+    "eyes": "👀 says that you have seen it, and the page shows that by itself, so there is nothing to send.",
+    "unknown_emoji": "that emoji is not in the set the page can show. Take 👍 ❤️ 😂 🎉 ✅ 👏 🙏 🔥 💯 🤔 or another common one, or say it in words.",
+}
+
+
+def _react(args: argparse.Namespace) -> int:
+    """``--react``: an emoji on a message of the user, by the number its input came with."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    ref, refused = args.address.strip(), "No emoji put there"
+    name, _, number = ref.partition("/")
+    if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen:
+        return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
+    own_room = _is_own_room(name)
+    if not number:
+        return _error(f"{refused}: say which message, as in {_safe(name) or 'product'}/50433.")
+    if not own_room:
+        return _error(f"{refused}: " + _NOT_REACTED["not_his"].format(ref=_safe(ref)))
+    try:
+        response = internal_client.control_request_sync(
+            new_request("room.react", {"command": "room", "room_command": "react", "ref": ref, "emoji": args.react}).to_payload(),
+            timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+    except internal_client.InternalServerUnavailable:
+        return _error(f"{refused}: the Avibe service is not running.")
+    except internal_client.InternalServerTimeout:
+        response = {"execution": "execution_unknown", "payload": {}}
+    payload = response["payload"]
+    code = str(payload.get("code") or "")
+    if response["execution"] == "execution_unknown" or code == "execution_unknown":
+        return _error("Not certain: no clear answer came from the service. The same command again is safe.")
+    if payload.get("ok"):
+        print(f"{payload['emoji']} is on {ref}. Nobody was notified." if payload.get("changed") else f"{payload['emoji']} is on {ref} already.")
+        return 0
+    sentence = _NOT_REACTED.get(code) or _UNCHANGED.get(code)
+    if sentence is None:
+        return _error(f"{refused}: " + str(payload.get("error") or code or "the request failed."))
+    facts = {**payload, "address": name}
+    return _error(f"{refused}: " + sentence.format(ref=_safe(ref), archived=archived_fact(facts), back=way_back(facts)))
 
 
 def _change(args: argparse.Namespace) -> int:
@@ -735,7 +787,8 @@ def _change(args: argparse.Namespace) -> int:
             print(f"{ref} is withdrawn already." if args.withdraw else f"{ref} says that already.")
         else:
             print(f"Withdrawn: {ref}. A notification already shown keeps the old words." if args.withdraw
-                  else f"Changed {ref}. The number stays; nobody was notified.")
+                  else f"Changed {ref}. The user had read it, so it notifies again." if payload.get("unread")
+                  else f"Changed {ref}. The user has not read it yet.")
         print_put_away(payload)
         return 0
     unsent = text if code in (_UNSENT_CODES | {"not_running"}) else None
@@ -748,7 +801,7 @@ def _change(args: argparse.Namespace) -> int:
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
     return _error(f"{refused}: " + sentence.format(
         ref=_safe(ref), archived=archived_fact({**payload, "address": name}), back=way_back({**payload, "address": name}),
-        count=payload.get("count"), limit=payload.get("limit")) + anew, unsent=unsent)
+        count=payload.get("count"), limit=payload.get("limit"), emoji=payload.get("emoji")) + anew, unsent=unsent)
 
 
 def add_retired_room_parser(subparsers: Any) -> None:
@@ -766,6 +819,8 @@ def cmd_retired_room(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
+    if args.react is not None:
+        return _react(args)
     if args.edit or args.withdraw:
         return _change(args)
     if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):

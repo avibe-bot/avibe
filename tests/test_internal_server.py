@@ -37,6 +37,7 @@ from sqlalchemy import select, update
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import internal_server, session_turns
+from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
 from core.controller import Controller
 from core.message_context import build_context_turn_sink_key, resolve_turn_sink_key
 from core.vibe_agents import VibeAgentStore
@@ -8601,16 +8602,15 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
     [
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01"},
-            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
-            # Where the result goes, once per distinct target (docs/plans/bots.md D4).
-            ["[Write back with `vibe send sescaller01 <<'MSG_END'` when the work is done, when you need a decision, "
-             "or when a problem changes the plan; not for progress.]"],
+            "[Harness: agent run run-1 from #<sescaller01>, write back when done; agent run run-2 from #<sescaller01>, write back when done]",
+            # How to write back, once for all of them (docs/plans/bots.md D4).
+            [WRITE_BACK_HOW],
             id="agent-runs-from-one-caller",
         ),
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01", "no_reply": True},
-            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
-            ["[No reply needed. If you do not do it, tell the sender.]"],
+            "[Harness: agent run run-1 from #<sescaller01>, no reply needed; agent run run-2 from #<sescaller01>, no reply needed]",
+            [NO_REPLY_HOW],
             id="informational-runs-from-one-caller",
         ),
         pytest.param(
@@ -8654,7 +8654,10 @@ def test_flush_merged_batch_names_each_bodys_sender(tmp_path, monkeypatch, trigg
     assert text == "first body\n\n---\n\nsecond body"
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(object(), context, human=False))
     rendered = prepared.render(text, types.SimpleNamespace(include_time_info=False, include_user_info=True))
-    assert rendered.splitlines()[0] == expected
+    # The first input of a chat in a Project says so, once for all of them.
+    place = context.platform_specific["topic_place"]
+    assert place.startswith('in Project "proj_')
+    assert rendered.splitlines()[0] == f"{expected[:-1]}, {place}]"
     assert rendered.splitlines()[1 : 1 + len(hints) + 1] == [*hints, "first body"]
 
 
