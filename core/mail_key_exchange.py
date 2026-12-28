@@ -91,10 +91,20 @@ class KeyListExchange:
         except TwoLists as two:
             turn.commit(self._two_lists, two)
             return False
-        newest = file.newest()
+        service, newest = turn.exchange, file.newest()
         if newest and newest != known and (not known or newest.head.n >= known.head.n and newest.head.time >= known.head.time):
             turn.commit(self._put, self.slot, _wire(newest))
-        return true and page.more and file.tip() > tip
+            service.list_lies = 0
+        if true:
+            return page.more and file.tip() > tip
+        service.list_lies += 1
+        if service.list_lies < 2:
+            return False
+        # Twice, and nothing was confirmed in between: it may be our own beginning that belongs to another list. Fetched anew from the
+        # first line, the same answers are the proof of two lists, or simply the true one.
+        self._away(file)
+        service.list_lies = 0
+        return True
 
     def _known(self) -> Signed | None:
         with self.turn.engine.connect() as conn:

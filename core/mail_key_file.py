@@ -2,7 +2,7 @@
 the database, of its backups or of what a Bot may ask.
 
 A page from avibe.bot is taken as a whole or not at all. What counts is only what a signed head covers and our own arithmetic
-confirms. Contract B2 and its additions, draft 3.
+confirms. Contract B2 and its additions, draft 4.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 from typing import NamedTuple
 
-from core.mail_key_list import START, Head, Heads, Line, link, mark, parse, signed
+from core.mail_key_list import START, Head, Heads, Line, link, mark, number_in, parse, signed
 
 #: The public halves of the job that signs how far the list goes: the one in use, and the one that is kept offline. As long as there is
 #: none in the build, nothing is fetched and nothing is written.
@@ -90,14 +90,19 @@ class KeyFile:
                 raise NotThis
             rows = []
             for raw in lines[:max(0, max(each.head.n for each in good) - n)]:
-                n, value, line = n + 1, link(value, raw), parse(raw)
-                rows.append((n, line and line.number, raw, value))
+                n, value = n + 1, link(value, raw)
+                rows.append((n, number_in(raw), raw, value))
             db.executemany("INSERT INTO lines VALUES (?,?,?,?)", rows)
             had = [Signed(Head(at, value, time), key, sig) for time, at, value, key, sig in db.execute("SELECT * FROM heads ORDER BY time")]
             said, ours = {}, [*had]
             for each in [*had, *good]:  # Two words about the same line, wherever our own lines go.
                 if said.setdefault(each.head.n, each).head.value != each.head.value:
                     raise TwoLists(said[each.head.n], each)
+            longest = None
+            for each in sorted([*had, *good], key=lambda each: (each.head.time, -each.head.n)):
+                if longest and each.head.n < longest.head.n and each.head.time > longest.head.time:
+                    raise TwoLists(longest, each)  # Later and shorter: an honest job never signs that.
+                longest = each if not longest or each.head.n > longest.head.n else longest
             wrong = []
             for each in good:
                 if each.head.n <= n:  # Of what a later page brings it speaks again with that one.
@@ -110,10 +115,8 @@ class KeyFile:
             if lie:
                 db.execute("DELETE FROM lines WHERE n>?", (reach,))
             for time, at, value, key, sig in sorted((each.head.time, each.head.n, each.head.value, each.key, each.sig) for each in ours[len(had):]):
-                # The job never signs a shorter list later. Such a head proves nothing, and nothing is said against ours.
-                if not db.execute("SELECT 1 FROM heads WHERE time<? AND n>? OR time>? AND n<? LIMIT 1", (time, at, time, at)).fetchone():
-                    db.execute("INSERT INTO heads VALUES (?,?,?,?,?) ON CONFLICT(time) DO UPDATE SET n=excluded.n, value=excluded.value, key=excluded.key,"
-                               " sig=excluded.sig WHERE excluded.n>n", (time, at, value, key, sig))
+                db.execute("INSERT INTO heads VALUES (?,?,?,?,?) ON CONFLICT(time) DO UPDATE SET n=excluded.n, value=excluded.value, key=excluded.key,"
+                           " sig=excluded.sig WHERE excluded.n>n", (time, at, value, key, sig))
             # Of the hours in which nothing was added only the first and the last say something.
             db.execute("DELETE FROM heads WHERE time NOT IN (SELECT min(time) FROM heads GROUP BY n UNION SELECT max(time) FROM heads GROUP BY n)")
             return not lie
@@ -129,20 +132,30 @@ class KeyFile:
 
     def of(self, number: str) -> list[tuple[int, Line]]:
         with self._open() as db:
-            return [(n, parse(raw)) for n, raw in (db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,)) if db else ())]
+            return _meant(db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,)) if db else ())
+
+    def strange(self, number: str) -> list[int]:
+        """Lines that name this number and whose kind or shape is not known here: an Avibe too old to read them."""
+        with self._open() as db:
+            return [n for n, raw in (db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,)) if db else ()) if parse(raw) is None]
 
     def all(self) -> Iterator[tuple[int, Line]]:
         """Every line with a meaning, in order."""
         with self._open() as db:
             for n, raw in db.execute("SELECT n, raw FROM lines WHERE number IS NOT NULL ORDER BY n") if db else ():
-                yield n, parse(raw)
+                if line := parse(raw):
+                    yield n, line
 
     def named(self, list_key: bytes, name: str) -> list[tuple[int, Line]]:
         """All lines of every number that was ever given this name. Only who tries them all can say which: a line tells nobody its name."""
         with self._open() as db:
             numbers = {number for number, said in (db.execute("SELECT number, substr(raw, -32) FROM lines WHERE number IS NOT NULL") if db else ())
                        if hmac.compare_digest(said, mark(list_key, number, name))}
-            return sorted((n, parse(raw)) for number in numbers for n, raw in db.execute("SELECT n, raw FROM lines WHERE number=?", (number,)))
+            return sorted(each for number in numbers for each in _meant(db.execute("SELECT n, raw FROM lines WHERE number=?", (number,))))
+
+
+def _meant(rows) -> list[tuple[int, Line]]:
+    return [(n, line) for n, raw in rows if (line := parse(raw))]
 
 
 def _tip(db: sqlite3.Connection) -> tuple[int, bytes]:

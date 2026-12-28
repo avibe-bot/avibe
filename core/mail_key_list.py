@@ -49,12 +49,16 @@ def _lp(value: bytes) -> bytes:
     return len(value).to_bytes(4, "big") + value
 
 
+def number_in(raw: bytes) -> str | None:
+    """Whom a line names, also one of a kind that is not known here."""
+    size = int.from_bytes(raw[1:5], "big")
+    number = raw[5:5 + size].decode("latin-1") if 0 < size <= 128 and len(raw) >= 5 + size else ""
+    return number if _NUMBER.fullmatch(number) else None
+
+
 def parse(raw: bytes) -> Line | None:
     """None: a line of a kind or a shape that is not known here. It has no meaning, and it does not spoil the list."""
-    size = int.from_bytes(raw[1:5], "big")
-    if not raw or not 0 < size <= 128 or len(raw) != 5 + size + 96:
-        return None
-    if not _NUMBER.fullmatch(number := raw[5:5 + size].decode("latin-1")):
+    if (number := number_in(raw)) is None or len(raw) != 5 + (size := len(number)) + 96:
         return None
     seal, sign, mark = (raw[at:at + 32] for at in range(5 + size, len(raw), 32))
     kind, keys = raw[0], (seal != _ZERO, sign != _ZERO)

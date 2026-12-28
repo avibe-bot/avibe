@@ -229,6 +229,60 @@ def test_a_full_disk_and_a_dead_line_change_nothing_for_letters(listed, monkeypa
     assert listed.relay.calls["list"] == 1 and listed.outcome("One", sent.letter_id) == "accepted"
 
 
+def test_after_the_second_lie_in_a_row_the_copy_begins_anew(listed):
+    """We have followed another list, and avibe.bot serves the true one again. Asked only from our end on, it would be a lie for ever."""
+    lines, heads, page = listed.relay.listed
+    other = [*lines[:2], *_lines("inst_X")]
+    listed.relay.listed = [other, [_head(3, _values(other)[3], 500)], page]
+    _hour(listed)
+    assert _file(listed).tip() == 3
+    listed.relay.listed = [lines, heads[1:], page]
+    _hour(listed)
+    assert _file(listed).tip() == 3 and "two" not in _said(listed)  # Once can be a lie of avibe.bot alone: our copy stays.
+    asked = listed.relay.calls["list"]
+    _hour(listed)
+    listed.tick("One")
+    assert listed.relay.calls["list"] - asked == 5  # Two pages to the second lie, and at once three from the first line on.
+    said = _said(listed)["two"]
+    assert {said["ours"]["n"], said["theirs"]["n"]} == {3, 7}
+
+
+def test_a_liar_does_not_keep_us_busy_and_the_true_list_comes_after_him(listed):
+    lines, heads, page = listed.relay.listed
+    _hour(listed)
+    more = [*lines, *_lines("inst_7", "inst_8")]
+    end = _head(9, _values(more)[9], 3000)
+    listed.relay.listed = [[*lines, *_lines("inst_X", "inst_Y")], [*heads, end], page]
+    for _ in range(6):
+        before = listed.relay.calls["list"]
+        _hour(listed)
+        assert listed.relay.calls["list"] - before <= 6 and "two" not in _said(listed)
+    listed.relay.listed = [more, [*heads, end], page]
+    for _ in range(3):
+        _hour(listed)
+    assert _file(listed).tip() == 9 and _file(listed).heads().newest == 3000 and "two" not in _said(listed)
+
+
+def test_two_lies_with_something_confirmed_between_them_are_not_in_a_row(listed):
+    lines, heads, page = listed.relay.listed
+    false = [*lines[:5], *_lines("inst_X", "inst_Y")]
+    _hour(listed)
+    listed.relay.listed[0], file = [*lines], _file(listed)
+    away, gone = mail_key_exchange.KeyListExchange._away, []
+    try:
+        mail_key_exchange.KeyListExchange._away = staticmethod(lambda each: (gone.append(each), away(each)))
+        for n in range(1, 4):
+            longer = [*lines, *_lines(*(f"inst_more{k}" for k in range(n)))]
+            end = _head(7 + n, _values(longer)[7 + n], 3000 + n)
+            listed.relay.listed = [[*longer[:-1], *false[-1:]], [end], page]
+            _hour(listed)
+            listed.relay.listed = [longer, [end], page]
+            _hour(listed)
+            assert file.tip() == 7 + n and not gone
+    finally:
+        mail_key_exchange.KeyListExchange._away = staticmethod(away)
+
+
 def test_the_newest_head_never_goes_back(listed):
     _hour(listed)
     lines, heads, page = listed.relay.listed
@@ -236,4 +290,5 @@ def test_the_newest_head_never_goes_back(listed):
         path.unlink()
     listed.relay.listed = [lines[:5], [_head(5, listed.values[5], 9000)], page]  # Signed later, for a shorter list. The job never does that.
     _hour(listed, restart=True)
-    assert _said(listed)[""]["n"] == 7
+    said = _said(listed)
+    assert said[""]["n"] == 7 and (said["two"]["ours"]["n"], said["two"]["theirs"]["n"]) == (7, 5)  # Both words together are the proof.

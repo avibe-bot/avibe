@@ -124,12 +124,38 @@ def test_of_two_heads_of_one_moment_the_longer_one_counts(copy, pages, order):
     assert copy.heads().since(3) == 1000 and copy.newest().head.n == 3
 
 
-def test_a_shorter_list_later_moves_no_clock(copy):
+@pytest.mark.parametrize("known", ["before", "together", "with others", "the shorter first"])
+def test_a_list_that_is_shorter_later_is_said_like_two_lists(copy, known):
+    """An honest job never signs that. Taken in silence it would keep the clock fresh while the last lines never count."""
+    lines = _lines(*"ABCDEFG")
+    values = _values(lines)
+    longer, shorter = _head(7, values[7], 1000), _head(5, values[5], 3000)
+    before = {"before": [longer], "with others": [_head(5, values[5], 500), longer], "the shorter first": [shorter]}.get(known, [])
+    if before:
+        assert copy.take(0, lines[:max(each.head.n for each in before)], before)
+    with pytest.raises(TwoLists) as two:
+        copy.take(copy.tip(), lines[copy.tip():], [longer, shorter])
+    assert (two.value.ours, two.value.theirs) == (longer, shorter)
+    assert copy.newest() == (before[-1] if before else None)
+
+
+def test_a_shorter_list_earlier_is_the_history_of_ours(copy):
     lines = _lines("A", "B")
     values = _values(lines)
     copy.take(0, lines, [_head(2, values[2], 1000)])
-    copy.take(2, [], [_head(1, values[1], 5000), _head(2, values[2], 500), _head(0, rules.START, 6000)])
-    assert copy.heads().newest == 1000 and copy.heads().since(1) == 500
+    copy.take(2, [], [_head(1, values[1], 400), _head(2, values[2], 500), _head(0, rules.START, 300)])
+    assert copy.heads().newest == 1000 and (copy.heads().since(1), copy.heads().since(2)) == (400, 500) and copy.newest().head.n == 2
+
+
+def test_a_line_of_a_kind_that_we_do_not_know_is_kept_with_whom_it_names(copy):
+    """It has no meaning, and whoever it names can be told that this Avibe is too old to read it."""
+    known = _lines("A", "B")
+    strange = b"\x09" + known[0][1:]
+    longer = b"\x0a" + known[0][1:] + b"more"
+    lines = [known[0], strange, known[1], longer, b"\x09odd", b"\x09\x00\x00\x00\x02A", b"\x09\x00\x00\x00\x01 "]
+    copy.take(0, lines, [_head(7, _values(lines)[7], 1000)])
+    assert copy.tip() == 7 and copy.strange("A") == [2, 4] and copy.strange("B") == copy.strange("C") == []
+    assert [n for n, _ in copy.all()] == [1, 3] and [n for n, _ in copy.of("A")] == [1] and [n for n, _ in copy.named(KEY, "name-0")] == [1]
 
 
 def test_quiet_hours_leave_two_heads_and_not_one_for_each(copy):
