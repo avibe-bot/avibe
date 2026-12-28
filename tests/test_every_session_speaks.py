@@ -716,6 +716,25 @@ async def test_only_where_everybody_who_waits_can_be_reached(chat, asked, reache
         assert turn_speech.marked(conn, second) is reached
 
 
+@pytest.mark.parametrize('asked,told', [
+    (dict(source_kind='cli'), 'your final message is its answer and the user sees it'), (dict(source_kind='cli', no_reply=True), 'the user sees your final message'),
+    (dict(source_kind='cli', post_to='channel'), None), (dict(source_kind='cli', deliver_key='slack::channel::C1'), None),  # Read somewhere else.
+    (dict(source_kind='hook'), 'the user sees your final message'), (dict(source_kind='hook', post_to='channel'), None),  # A Task failed; nobody asked.
+    (dict(source_kind='agent', source_actor='sesk8m4q2p7x'), None), (dict(source_kind='scheduler'), None),
+])
+@pytest.mark.parametrize('every', [True, False])
+def test_an_input_without_an_address_says_who_reads_the_final_message(chat, asked, told, every):
+    engine, _, _, sid = chat
+    asked = dict(asked)
+    spec = dict(task_execution_id='run_1', source_kind=asked['source_kind'], no_reply=asked.pop('no_reply', False))
+    row = dict(id='run_1', run_type='agent_run', status='queued', session_id=sid, created_at='n', updated_at='n', metadata_json='{}', **asked)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"INSERT INTO agent_runs ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+        turn_speech.set_every_session(conn, every)  # Who never speaks with the command reads what it always has.
+    with engine.connect() as conn:
+        assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': told} if told and every else {})
+
+
 @pytest.mark.asyncio
 async def test_who_is_near_does_not_speak_in_its_chat(chat, tmp_path):
     """A Session of another Project, a fork of this one, and a command it left behind when its Turn had ended."""

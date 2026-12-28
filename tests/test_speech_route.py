@@ -22,6 +22,7 @@ from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from vibe import ui_server
 from vibe.authorization import AuthorizationContext
+from vibe.cli_send import ROOM_REFUSALS
 
 
 async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
@@ -211,7 +212,16 @@ async def test_what_a_script_writes_to_its_own_session_is_a_letter_to_it(talk, m
 async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk, monkeypatch):
     tid, _, _, call = await _call(talk, marked=False, main=True)
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
-    assert send_room(None, _request('main')) is None
+    # Its other Turns speak with this command, and in this one the final message is read. As a letter the words would come
+    # back to itself, and the user would never see them.
+    assert send_room(None, _request('main')) is None  # Topics are off: it speaks in no Turn, and this is a letter as ever.
+    with talk[0].begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+    refused = send_room(None, _request('main'))
+    assert refused == {'ok': False, 'code': 'room_final_is_read', 'handle': 'main'}
+    assert ROOM_REFUSALS[refused['code']] == 'in this Turn the user reads your final message. Write it there.'
+    # What it plainly means as a letter to itself stays one.
+    assert send_room(None, _request('main', queue=True)) is send_room(None, _request('main', later=True)) is None
     seen = []
 
     async def execute(_, ctx):

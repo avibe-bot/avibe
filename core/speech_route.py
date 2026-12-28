@@ -92,7 +92,7 @@ def _identity(token: str) -> CallInstance | None:
     return None
 
 
-def _denial(conn, sid, handle, *, stale=False):
+def _denial(conn, sid, handle, *, stale=False, own=False):
     from storage import turn_speech
     from storage.message_deliveries import active_turn
 
@@ -101,6 +101,9 @@ def _denial(conn, sid, handle, *, stale=False):
         return {'ok': False, 'code': 'room_background', 'handle': handle}
     if stale or (not turn and turn_speech.speaks(conn, sid)):
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    if own and turn and turn_speech.speaks(conn, sid):
+        # Its other Turns speak this way. Taken as a letter, the words would come back to itself, and he would never see them.
+        return {'ok': False, 'code': 'room_final_is_read', 'handle': handle}
     return None
 
 
@@ -148,7 +151,7 @@ def send_room(controller, request) -> dict | None:
         return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.
     if not token:
         with engine.connect() as conn:
-            return _denial(conn, sid, handle)
+            return _denial(conn, sid, handle, own=name == handle and not (args.get('queue') or args.get('later')))
     if not call:
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
     try:

@@ -196,6 +196,18 @@ def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]
     return [run for run, kind, actor, posted in runs if posted or not (kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
 
 
+def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dict[str, str]:
+    """The fact for the line of an input that has no address, in a Session that otherwise speaks with ``vibe send``: its Turn has
+    the old way, and the Session remembers the other one."""
+    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN
+
+    asked = {str(spec.get('task_execution_id')): spec.get('source_kind') == 'cli' and spec.get('no_reply') is not True for spec in sources}
+    without = reads_the_final_message(conn, list(asked)) if asked else []
+    if not without or posted(conn, without) or not speaks(conn, session_id):
+        return {}
+    return {run: FINAL_IS_ITS_ANSWER if asked[run] else FINAL_IS_SEEN for run in without}
+
+
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
     """Whether one of these inputs, or what it goes on with, was said in a topic: no final message can answer there, whoever
     else waits in the same Turn."""
