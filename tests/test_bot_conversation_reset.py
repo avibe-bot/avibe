@@ -439,7 +439,12 @@ async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, t
         assert new_wire.count(first) == new_wire.count(second) == 1
         assert new_wire.index(b"conversation reset by the user") < new_wire.index(first) < new_wire.index(second)
         expected = ["discard old work", *steers, "Conversation reset"]
-        assert visible == (expected if forwarded else [*expected, "answer after reset"])
+        assert visible == expected
+        if not forwarded:
+            assert any(
+                row.kind == "response" and "answer after reset" in repr(row.message.content)
+                for row in await bot.context_rows()
+            )
     finally:
         running.cancel()
         if reset is not None:
@@ -752,8 +757,11 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         _owner_settled(engine, failed)
     assert len(bot.provider.requests) == 3
     assert len(bot.rows("notify")) == 2
-    history = [*bot.rows("user"), *bot.rows("result")]
-    assert any(row["content_text"] == "old reply" for row in history)
+    history = [*bot.rows("user"), *bot.rows("assistant")]
+    assert any(
+        row.kind == "response" and "old reply" in repr(row.message.content)
+        for row in await bot.context_rows()
+    )
 
     controller = TurnController()
     controller.agent_service.agents["vibey"] = bot.agent
@@ -785,7 +793,7 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 1
         denied = json.loads(capsys.readouterr().err)
         assert denied["details"]["minimum_role"] == "member"
-        assert [*bot.rows("user"), *bot.rows("result")] == history
+        assert [*bot.rows("user"), *bot.rows("assistant")] == history
         for key, value in CallerContext(
             session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
         ).to_env().items():
@@ -801,15 +809,18 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 0
         receipt = json.loads(capsys.readouterr().out)
     assert receipt["ok"] and receipt["session_id"] == bot_id
-    assert [*bot.rows("user"), *bot.rows("result")] == history
+    assert [*bot.rows("user"), *bot.rows("assistant")] == history
     assert any(row["id"] == receipt["message_id"] and row["content_text"] == "已重置对话"
                for row in bot.rows("notify"))
     assert context_view(await bot.context_rows()).messages == ()
     await bot.agent.handle_message(bot.request("new input"))
+    assert any(
+        row.kind == "response" and "recovered reply" in repr(row.message.content)
+        for row in await bot.context_rows()
+    )
     with engine.connect() as conn:
         readable = messages_service.list_session_messages(conn, session_id=bot_id)["messages"]
-    assert any(row["text"] == "recovered reply" for row in readable)
-    assert {row["id"] for row in history} <= {row["id"] for row in readable}
+    assert {row["id"] for row in bot.rows("user") if row["content_text"] != "new input"} <= {row["id"] for row in readable}
     controller.cli_control_stores.close()
 
 

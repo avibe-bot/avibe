@@ -94,6 +94,7 @@ IOS_GATE_TRIGGER_PATHS: tuple[str, ...] = (
     "ui/**",
     "vibe/data/api_key_vendors.json",
     "vibe/data/media_types.json",
+    "vibe/data/reaction_emojis.json",
     "vibe/data/vault_sandbox_release.json",
     "vibe/message_types.json",
 )

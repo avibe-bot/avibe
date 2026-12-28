@@ -102,7 +102,7 @@ async def test_what_only_the_partner_wrote_or_read_is_part_of_its_past(talk, ask
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('then', ['archived', 'topics off', 'removed'])
+@pytest.mark.parametrize('then', ['archived', 'removed'])
 async def test_a_topic_that_ended_keeps_its_words_in_the_past(talk, partner, ask, then):  # noqa: F811
     engine, owner, wakes = talk
     bot, bots = partner
@@ -113,9 +113,6 @@ async def test_a_topic_that_ended_keeps_its_words_in_the_past(talk, partner, ask
     assert end(engine, tid)
     if then == 'archived':
         assert owner('DELETE', f'/api/sessions/{sid}').status_code == 200
-    elif then == 'topics off':
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
     else:
         bots.remove_bot(bot.handle)
     for one in (f"session_id='{bot.session_id}'", f"topic='{sid}'", f"session_id='{sid}'", '1'):

@@ -175,8 +175,11 @@ async def test_bot_thread_recovery_never_reexecutes_committed_tool(
         notices = harness.rows("notify")
         assert sum("could not continue this conversation" in row["content_text"] for row in notices) == 1
         assert "private replacement failure" not in repr(notices)
-    result_rows = [row for row in harness.rows("result") if row["content_text"] == "final reply"]
-    assert len(result_rows) == (0 if replacement_status == 503 else 1)
+    context_replies = [
+        row for row in await harness.context_rows()
+        if row.kind == "response" and "final reply" in repr(row.message.content)
+    ]
+    assert len(context_replies) == (0 if replacement_status == 503 else 1)
 
 
 async def test_returned_steer_is_pinned_when_the_failed_request_auto_continues(

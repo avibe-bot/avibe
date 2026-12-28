@@ -10,6 +10,8 @@ declare module 'virtual:emoji-catalog' {
     version: number,
     /** 1 for a country or subdivision flag, which some systems draw as letters. */
     flag: 0 | 1,
+    /** 1 when it can be put on a message (`vibe/data/reaction_emojis.json`). */
+    message: 0 | 1,
     /** CLDR name, then keywords. */
     en: string[],
     zh: string[],

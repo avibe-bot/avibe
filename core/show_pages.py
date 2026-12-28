@@ -2841,7 +2841,7 @@ def show_page_runtime_recovery_html(
     <style>
       :root {{
         color-scheme: light;
-        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f6f7f9;
         color: #172033;
       }}
@@ -2956,7 +2956,7 @@ def show_page_runtime_recovery_html(
         padding: 0 14px;
         background: #0f172a;
         color: #fff;
-        font: 700 14px/1 Inter, ui-sans-serif, system-ui;
+        font: 700 14px/1 ui-sans-serif, system-ui;
         cursor: pointer;
       }}
       .show-recovery-button.secondary {{
@@ -3317,7 +3317,7 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 """
 

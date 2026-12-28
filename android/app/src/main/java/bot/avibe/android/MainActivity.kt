@@ -14,6 +14,7 @@ import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -50,10 +51,12 @@ open class MainActivity : Activity() {
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
     private var notificationPermissionNeeded = false
+    private var notificationPermissionRequestInFlight = false
+    private var notificationPermissionResult: ((Boolean) -> Unit)? = null
     private var permissionResult: ((Boolean) -> Unit)? = null
     private var accountPageResult: (() -> Unit)? = null
     private val documents = DocumentActions(this)
-    private val unreadNotifications = UnreadNotifications(this)
+    private val unreadNotifications = UnreadNotifications(this, ::notificationLaunchIntent)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
     private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
     private val webViewSupportNoticeKey by lazy {
@@ -188,23 +191,31 @@ open class MainActivity : Activity() {
     }
 
     private fun setUnreadCount(count: Int) {
-        notificationPermissionNeeded = unreadNotifications.set(count, isForeground) || notificationPermissionNeeded
+        val enabled = localNotificationsEnabled()
+        notificationPermissionNeeded =
+            unreadNotifications.set(count, isForeground, enabled) || notificationPermissionNeeded
+        if (!enabled) return
         maybeRequestNotificationPermission()
     }
 
     private fun setUnreadSessions(counts: Map<String, Int>) {
-        notificationPermissionNeeded = unreadNotifications.setSessions(counts, isForeground) || notificationPermissionNeeded
+        val enabled = localNotificationsEnabled()
+        notificationPermissionNeeded =
+            unreadNotifications.setSessions(counts, isForeground, enabled) || notificationPermissionNeeded
+        if (!enabled) return
         maybeRequestNotificationPermission()
     }
 
     private fun maybeRequestNotificationPermission() {
         if (Build.VERSION.SDK_INT < 33 || !isForeground || !hasWindowFocus() ||
-            !notificationPermissionNeeded || permissionResult != null ||
+            !localNotificationsEnabled() || !notificationPermissionNeeded ||
+            notificationPermissionRequestInFlight || permissionResult != null ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
             preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)
         ) return
         // If the first new reply arrived in the background, ask on return.
         preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
+        notificationPermissionRequestInFlight = true
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
     }
 
@@ -213,8 +224,67 @@ open class MainActivity : Activity() {
         unreadNotifications.reset()
     }
 
+    private fun localNotificationsEnabled() =
+        preferences.getBoolean(LOCAL_NOTIFICATIONS_ENABLED, true)
+
+    private fun localNotificationStatus(): LocalNotificationStatus =
+        localNotificationStatus(
+            localNotificationsEnabled(),
+            unreadNotifications.permission(
+                preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false),
+            ),
+        )
+
+    private fun enableLocalNotifications(result: (LocalNotificationStatus) -> Unit) {
+        if (!isForeground || permissionResult != null || notificationPermissionResult != null) {
+            result(localNotificationStatus())
+            return
+        }
+        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, true).apply()
+        val complete: (Boolean) -> Unit = {
+            result(localNotificationStatus())
+        }
+        if (notificationPermissionRequestInFlight) {
+            notificationPermissionResult = complete
+            return
+        }
+        val permission = unreadNotifications.permission(
+            preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false),
+        )
+        if (permission == LocalNotificationPermission.GRANTED) {
+            result(localNotificationStatus())
+            return
+        }
+        if (Build.VERSION.SDK_INT < 33 ||
+            preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)
+        ) {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            })
+            result(localNotificationStatus())
+            return
+        }
+        preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
+        notificationPermissionRequestInFlight = true
+        notificationPermissionResult = complete
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+    }
+
+    private fun testLocalNotifications(): LocalNotificationTestResult {
+        val status = localNotificationStatus()
+        val posted = status.state == "on" && unreadNotifications.test()
+        return LocalNotificationTestResult(localNotificationStatus(), posted)
+    }
+
+    private fun disableLocalNotifications(): LocalNotificationStatus {
+        preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, false).apply()
+        notificationPermissionNeeded = false
+        unreadNotifications.clearAll()
+        return localNotificationStatus()
+    }
+
     private fun requestRecordingPermission(result: (Boolean) -> Unit) {
-        if (permissionResult != null || !isForeground) {
+        if (permissionResult != null || notificationPermissionRequestInFlight || !isForeground) {
             result(false)
             return
         }
@@ -224,7 +294,14 @@ open class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == RECORDING_PERMISSION) {
+        if (requestCode == NOTIFICATION_PERMISSION) {
+            notificationPermissionRequestInFlight = false
+            val result = notificationPermissionResult
+            notificationPermissionResult = null
+            root.post {
+                result?.invoke(grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED)
+            }
+        } else if (requestCode == RECORDING_PERMISSION) {
             val result = permissionResult
             permissionResult = null
             root.post { result?.invoke(grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED) }
@@ -253,6 +330,8 @@ open class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        notificationPermissionRequestInFlight = false
+        notificationPermissionResult = null
         permissionResult = null
         accountPageResult = null
         closeOnboarding()
@@ -289,6 +368,13 @@ open class MainActivity : Activity() {
     }
 
     private fun forceCompatibility() = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra(FORCE_COMPATIBILITY, false)
+
+    private fun notificationLaunchIntent() = Intent(this, javaClass).apply {
+        if (isolatedProcess) {
+            intent.getStringExtra(COMPATIBILITY_SCOPE)?.let { putExtra(COMPATIBILITY_SCOPE, it) }
+            if (forceCompatibility()) putExtra(FORCE_COMPATIBILITY, true)
+        }
+    }
 
     private fun prepareLauncherStorage(): Boolean {
         val state = getSharedPreferences("account_launcher", MODE_PRIVATE)
@@ -441,6 +527,10 @@ open class MainActivity : Activity() {
             setUnreadCount = ::setUnreadCount,
             setUnreadSessions = ::setUnreadSessions,
             resetUnreadCount = ::resetUnreadCount,
+            localNotificationStatus = ::localNotificationStatus,
+            enableLocalNotifications = ::enableLocalNotifications,
+            testLocalNotifications = ::testLocalNotifications,
+            disableLocalNotifications = ::disableLocalNotifications,
             profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
             setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
@@ -665,6 +755,7 @@ open class MainActivity : Activity() {
         const val NOTIFICATION_PERMISSION = 42
         const val ACCOUNT_PAGE = 45
         const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
+        const val LOCAL_NOTIFICATIONS_ENABLED = "local_notifications_enabled"
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))
         val fixtureExternal = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48653"))
