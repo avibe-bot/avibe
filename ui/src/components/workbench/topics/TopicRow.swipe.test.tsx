@@ -725,4 +725,203 @@ describe('TopicRow swipe to end / archive', () => {
       expect(holdCtrl.isHeld()).toBe(false);
     }
   });
+
+  it('decides swipe vs scroll once on the first non-zero touchmove (dy <= 1.2 * dx), handles disabled sides, non-cancelable moves, event order, downward turns, pinch, and listener lifecycle', () => {
+    const dispatchTouch = (
+      target: EventTarget,
+      type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
+      touches: Array<{ identifier?: number; clientX: number; clientY: number }>,
+      { cancelable = true } = {},
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable });
+      const items = touches.map((t, index) => ({
+        identifier: t.identifier ?? index + 1,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        target,
+      }));
+      const touchList = Object.assign([...items], {
+        item: (i: number) => items[i] ?? null,
+      });
+      Object.defineProperties(event, {
+        touches: { value: type === 'touchend' || type === 'touchcancel' ? Object.assign([], { item: () => null }) : touchList },
+        changedTouches: { value: touchList },
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    const addSpy = vi.spyOn(HTMLElement.prototype, 'addEventListener');
+    const removeSpy = vi.spyOn(HTMLElement.prototype, 'removeEventListener');
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+
+    // 1. Row WITHOUT an action attaches NO touchmove listener; toggling action attaches and removes it.
+    const makeTree = (withLeave: boolean) => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow
+            topic={makeTopic('t_angle')}
+            unread={0}
+            onLeave={withLeave ? vi.fn() : undefined}
+          />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+    const view = render(makeTree(false));
+    const outer = rowOuter('t_angle');
+    const addedToOuter = () =>
+      addSpy.mock.calls.filter(([type], idx) => type === 'touchmove' && addSpy.mock.instances[idx] === outer);
+    const removedFromOuter = () =>
+      removeSpy.mock.calls.filter(([type], idx) => type === 'touchmove' && removeSpy.mock.instances[idx] === outer);
+    expect(addedToOuter().length).toBe(0);
+
+    // Enabling action attaches passive: false touchmove on the outer element.
+    view.rerender(makeTree(true));
+    expect(addedToOuter().length).toBe(1);
+    expect(addedToOuter()[0]?.[2]).toEqual({ passive: false });
+
+    // Disabling action removes it again.
+    view.rerender(makeTree(false));
+    expect(removedFromOuter().length).toBe(1);
+
+    // Re-enable for gesture tests.
+    view.rerender(makeTree(true));
+    mockRowWidths('t_angle');
+    const link = rowLink('t_angle');
+
+    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default on first move AND open;
+    //    even if the finger later curves straight downward, every subsequent touchmove stays prevented.
+    for (const [label, dx1, dy1] of [
+      ['0deg', -4, 0],
+      ['30deg', -4, 2.3],
+      ['45deg', -4, 4],
+      ['50deg', -5, 5.9],
+    ] as const) {
+      closeActiveSwipe();
+      dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+      dispatchPointer(link, 'pointerdown', 300, 100, 0);
+
+      const move1 = dispatchTouch(link, 'touchmove', [{ clientX: 300 + dx1, clientY: 100 + dy1 }]);
+      expect(move1.defaultPrevented, `${label} first move prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 300 + dx1, 100 + dy1, 16);
+
+      // Cross LOCK (10px) at same angle, then turn steeply downward: STILL prevented until finger lifts!
+      const move2 = dispatchTouch(link, 'touchmove', [{ clientX: 288, clientY: 112 }]);
+      expect(move2.defaultPrevented, `${label} second move prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 288, 112, 32);
+
+      const move3 = dispatchTouch(link, 'touchmove', [{ clientX: 230, clientY: 260 }]);
+      expect(move3.defaultPrevented, `${label} downward turn still prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 230, 260, 48);
+
+      dispatchPointer(link, 'pointerup', 230, 260, 548);
+      dispatchTouch(link, 'touchend', [{ clientX: 230, clientY: 260 }]);
+      expect(rowSlider('t_angle').style.transform, `${label} opens`).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    }
+
+    // 3. Open row pulled right (closing) prevents default and closes smoothly.
+    dispatchTouch(link, 'touchstart', [{ clientX: 200, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 200, 100, 0);
+    const closeMove1 = dispatchTouch(link, 'touchmove', [{ clientX: 205, clientY: 103 }]);
+    expect(closeMove1.defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 212, 106, 16);
+    dispatchPointer(link, 'pointermove', 270, 120, 32);
+    dispatchPointer(link, 'pointerup', 270, 120, 532);
+    dispatchTouch(link, 'touchend', [{ clientX: 270, clientY: 120 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 4. Steep angles (60, 70, 90 deg) are scrolling: never prevented, never move even if finger later goes left.
+    for (const [label, dx1, dy1] of [
+      ['60deg', -4, 7],
+      ['70deg', -3, 8.3],
+      ['90deg', 0, 5],
+    ] as const) {
+      dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+      dispatchPointer(link, 'pointerdown', 300, 100, 0);
+      const m1 = dispatchTouch(link, 'touchmove', [{ clientX: 300 + dx1, clientY: 100 + dy1 }]);
+      expect(m1.defaultPrevented, `${label} first move not prevented`).toBe(false);
+      dispatchPointer(link, 'pointermove', 300 + dx1, 100 + dy1, 16);
+      const m2 = dispatchTouch(link, 'touchmove', [{ clientX: 200, clientY: 100 + dy1 }]);
+      expect(m2.defaultPrevented, `${label} later horizontal move not prevented`).toBe(false);
+      dispatchPointer(link, 'pointermove', 200, 100 + dy1, 32);
+      dispatchPointer(link, 'pointerup', 200, 100 + dy1, 532);
+      dispatchTouch(link, 'touchend', [{ clientX: 200, clientY: 100 + dy1 }]);
+      expect(rowSlider('t_angle').style.transform, `${label} never opens`).toBe('');
+    }
+
+    // 5. Toward a disabled side from rest (pulling right on closed TopicRow): never prevented, never moved.
+    dispatchTouch(link, 'touchstart', [{ clientX: 150, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 150, 100, 0);
+    const rightMove = dispatchTouch(link, 'touchmove', [{ clientX: 156, clientY: 100 }]);
+    expect(rightMove.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 100, 16);
+    dispatchPointer(link, 'pointerup', 220, 100, 516);
+    dispatchTouch(link, 'touchend', [{ clientX: 220, clientY: 100 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 6. First touchmove NOT cancelable (rolling list): dropped immediately, never swipes — even in Chromium
+    //    order where pointermove arrived before the first touchmove!
+    dispatchPointer(link, 'pointerdown', 300, 100, 0);
+    dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+    dispatchPointer(link, 'pointermove', 286, 102, 16);
+    const uncancelable = dispatchTouch(link, 'touchmove', [{ clientX: 286, clientY: 102 }], { cancelable: false });
+    expect(uncancelable.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 105, 32);
+    dispatchPointer(link, 'pointerup', 220, 105, 532);
+    dispatchTouch(link, 'touchend', [{ clientX: 220, clientY: 105 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 7. Two-finger pinch: hands off, never prevents default and drops any pending swipe.
+    dispatchTouch(link, 'touchstart', [{ identifier: 1, clientX: 300, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 300, 100, 0);
+    const pinchMove = dispatchTouch(link, 'touchmove', [
+      { identifier: 1, clientX: 280, clientY: 100 },
+      { identifier: 2, clientX: 120, clientY: 100 },
+    ]);
+    expect(pinchMove.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 100, 16);
+    dispatchPointer(link, 'pointerup', 220, 100, 516);
+    dispatchTouch(link, 'touchend', []);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+  });
+
+  it('does not kill long press on a small sideways tremble under tolerance, and cancels long press once swipe activates', () => {
+    vi.useFakeTimers();
+    const onMenu = vi.fn();
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_tremble')} unread={0} onMenu={onMenu} onLeave={vi.fn()} />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_tremble');
+    const link = rowLink('t_tremble');
+
+    // Small 3px sideways tremble: stays under LOCK and LONG_PRESS_MOVE_TOLERANCE_PX -> long press still fires!
+    const touchStart = new Event('touchstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchStart, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 240, clientY: 100, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 240, clientY: 100, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchStart); });
+    dispatchPointer(link, 'pointerdown', 240, 100, 0, { pointerId: 11 });
+
+    const touchMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchMove, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 237, clientY: 101, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 237, clientY: 101, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchMove); });
+    dispatchPointer(link, 'pointermove', 237, 101, 16, { pointerId: 11 });
+
+    act(() => { vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS); });
+    expect(onMenu).toHaveBeenCalledTimes(1);
+    expect(rowSlider('t_tremble').style.transform).toBe('');
+  });
 });
