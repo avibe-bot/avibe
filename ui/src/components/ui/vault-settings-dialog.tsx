@@ -59,6 +59,10 @@ function unlockWindowChoice(seconds: number | undefined): VaultUnlockWindowChoic
   return '600';
 }
 
+// A response's `policy` must be a complete, well-formed policy before we confirm it into the
+// sandbox mirror. An `ok:true` payload that omits/malforms `policy` (skewed deploy, partial
+// failure) must be treated as a load/save failure — never confirmed — so it can't bypass the
+// fail-closed handshake path (a policy object with missing fields would normalize to relaxed).
 function hasValidPolicy(res: { policy?: unknown } | null | undefined): boolean {
   return isValidVaultSessionPolicyShape(res?.policy);
 }
@@ -142,7 +146,13 @@ export const VaultSettingsDialog: React.FC<{
   const [stagedChange, setStagedChange] = useState<StagedPasskeyChange | null>(null);
   const [pendingReconcile, setPendingReconcile] = useState<PendingPasskeyReconcile | null>(null);
 
+  // Serialize autosaves: only one PATCH in flight at a time. The controls are `disabled` while
+  // saving, but this synchronous ref also blocks the sub-frame race (two changes fired before the
+  // disable renders), so responses never interleave — a stale failure can't leave an optimistic
+  // value displayed, and a slow response can't overwrite a newer one.
   const saveInFlightRef = useRef(false);
+  // Tracks a staged rotation sitting idle in `change-verify` so dismissing/closing the dialog
+  // fires a single scoped `/cancel` without waiting 5 minutes for TTL expiry.
   const verifyStagedIdRef = useRef<string | null>(null);
   const pendingHighlightBeforeIdsRef = useRef<string[] | null>(null);
   const pendingReconcileBeforeIdsRef = useRef<string[] | null>(null);
@@ -187,6 +197,9 @@ export const VaultSettingsDialog: React.FC<{
   const applyLoadedSettings = useCallback(
     (res: Awaited<ReturnType<typeof api.getVaultSettings>>, { silent }: { silent: boolean }) => {
       if (res?.ok && hasValidPolicy(res)) {
+        // Derive the controls from the validated `policy`, not the unvalidated `settings` — a
+        // skewed deploy could return a valid policy with a missing/malformed `settings` block,
+        // and reading `settings` would default the controls to relaxed values.
         setUnlockWindow(unlockWindowChoice(res.policy.windowSeconds));
         setStrict(res.policy.strictApprovals);
         setVaultSandboxPolicy(res.policy);
@@ -358,6 +371,10 @@ export const VaultSettingsDialog: React.FC<{
     };
   }, [open, api, applyLoadedSettings, cancelStagedRotation]);
 
+  // Auto-save on change — a settings dialog with immediate controls reads best without a Save button.
+  // The control is updated optimistically for instant feedback, so `revert` restores the prior value
+  // if the daemon rejects the change (otherwise the control would show a value that wasn't saved).
+  // The daemon returns the normalized settings + policy, so mirror both back on success.
   const save = useCallback(
     async (patch: Partial<VaultSettings>, revert: () => void): Promise<boolean> => {
       saveInFlightRef.current = true;
@@ -388,10 +405,15 @@ export const VaultSettingsDialog: React.FC<{
   );
 
   const onUnlockWindowChange = (next: VaultUnlockWindowChoice) => {
+    // Ignore a change that races an in-flight save (controls are also `disabled` while saving); the
+    // controlled value stays put, so nothing optimistic is left unsaved.
     if (saveInFlightRef.current) return;
     const prev = unlockWindow;
     setUnlockWindow(next);
     void save({ unlock_window_seconds: Number(next) }, () => setUnlockWindow(prev)).then((ok) => {
+      // Shortening the window is a tightening (the vault locks sooner) — force the same cross-tab
+      // re-handshake as enabling Strict so it applies on every unlock path immediately, not just on
+      // the next explicit unlock. Lengthening is a relaxation and safely waits for the next unlock.
       if (ok && Number(next) < Number(prev)) vault.lockAndResetForPolicyChange();
     });
   };
@@ -402,6 +424,11 @@ export const VaultSettingsDialog: React.FC<{
     setStrict(next);
     void save({ strict_approvals: next }, () => setStrict(prev)).then((ok) => {
       if (!(ok && next && !prev)) return;
+      // Enabling Strict must bite immediately, in every tab — not only on the next explicit unlock.
+      // The sandbox pins its enforced policy at handshake and its internal auto-unlock reuses that
+      // pin, so `lockAndResetForPolicyChange` broadcasts a reset that makes every tab drop its
+      // sandbox client and re-handshake under the new Strict policy (a plain lock would leave
+      // siblings re-unlocking stale). Disabling is a relaxation and safely waits for the next unlock.
       vault.lockAndResetForPolicyChange();
     });
   };
