@@ -61,7 +61,7 @@ _REFUSED = {
     "topic_list_disabled": "topics are turned off in this Avibe.",
     "no_bot": "there is no Bot {handle} here.",
     "no_topic": "there is no topic {address}. `vibe topic` lists yours.",
-    "app_room": "this is no topic but a room of a chat app: {address}. You know of it what was written to you there, no command reads more.",
+    "app_room": "this is a room of a chat app, not a topic: {address}. `vibe topic` does not reach it.",
     "no_message": "there is no message {number} in {address}.",
     "of_another": "{address} is a topic of {handle}, and only {handle} changes it.",
     "main_topic": "{address} is your main topic. It carries your name and stays where it is.",

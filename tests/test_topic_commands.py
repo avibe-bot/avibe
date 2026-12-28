@@ -249,7 +249,7 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert (await vibe('topic', 'read', 'research')).startswith('research (its main topic)')
     assert await vibe('topic', 'read', 'topaaaaaaaaaa') == 'There is no topic topaaaaaaaaaa. `vibe topic` lists yours.'
     for room in ('discord::channel::840512', 'telegram::channel::-100123::thread::7'):
-        of_an_app = f'his is no topic but a room of a chat app: {room}. You know of it what was written to you there, no command reads more.'
+        of_an_app = f'his is a room of a chat app, not a topic: {room}. `vibe topic` does not reach it.'
         assert await vibe('topic', 'read', room) == await vibe('topic', 'read', f'{room}/332') == 'T' + of_an_app
         assert await vibe('topic', 'title', room, 'x') == 'Not changed: t' + of_an_app
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
