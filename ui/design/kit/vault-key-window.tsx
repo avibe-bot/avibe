@@ -1,0 +1,301 @@
+// The security window (sandbox.avibe.bot, a 520 × 760 popup on a desktop and a full screen on a phone) for a
+// second passkey, for changing one, and for opening with the other when one has changed (proposal;
+// ui/design: vault/two-passkeys-window/*). Its owner is the vault-sandbox repository; these are drawn here,
+// as vault/passkey/change-tap* are, so the whole way can be read in one place.
+//
+// One window carries all three steps. 添加第二把 and 更换 open it directly, so what used to stand in an
+// Avibe dialog before it is said here, above the first button. Between steps 2 and 3 the window reloads
+// itself (the `preparing` state) and asks for nothing. Every system prompt needs a press inside this window.
+import type { ReactNode } from 'react';
+import { ChevronDown, Fingerprint, Loader2 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+
+import { Button } from '@/components/ui/button';
+
+import {
+  APPLE_PASSWORDS,
+  inApplePasswords,
+  vaultKeyItself,
+  vaultKeyName,
+  vaultKeyPlace,
+  vaultKeyShort,
+  type VaultKey,
+} from './vault-keys';
+import { SandboxScreen } from './vault-passkey';
+
+/** Where the window came from: a synthetic instance. */
+const HOST = 'demo-app.avibe.bot';
+
+type Action = { label: string; icon?: boolean };
+
+function KeyWindow({
+  title,
+  step,
+  subject = HOST,
+  children,
+  error,
+  cancel = '取消',
+  action,
+  link,
+  busy,
+}: {
+  title: string;
+  step?: 1 | 2 | 3;
+  /** The line under the title: whose vault this is, or which secret is being opened. */
+  subject?: string;
+  children?: ReactNode;
+  /** Why the last press did not count. The step stays as it was, so it can be pressed again. */
+  error?: string;
+  cancel?: string | null;
+  action?: Action;
+  /** The other way, as text under the buttons. */
+  link?: string;
+  /** Work the window does by itself: no buttons. */
+  busy?: string;
+}) {
+  return (
+    <SandboxScreen>
+      <div className="w-full max-w-sm rounded-2xl border border-edge bg-surface p-6 shadow-elevation-2">
+        {step ? <span className="text-xs font-medium text-muted">第 {step} 步，共 3 步</span> : null}
+        <h1 className="mt-1 text-balance text-lg font-semibold leading-snug tracking-tight">{title}</h1>
+        <p className="mt-1 break-all text-xs text-muted">{subject}</p>
+        <div className="mt-4 flex flex-col gap-3 border-t border-border pt-4 text-sm leading-relaxed">
+          {busy ? (
+            <span role="status" className="flex items-center gap-2.5">
+              <Loader2 className="size-4 shrink-0 animate-spin text-mint-ink" />
+              {busy}
+            </span>
+          ) : children}
+        </div>
+        {error ? (
+          <p
+            role="alert"
+            className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-passkey-body leading-relaxed text-destructive-ink"
+          >
+            {error}
+          </p>
+        ) : null}
+        {action && !busy ? (
+          <div className="mt-6 flex gap-2.5">
+            {cancel ? <Button type="button" variant="outline" className="h-11 px-4">{cancel}</Button> : null}
+            <Button type="button" className="h-11 min-w-0 flex-1 px-3">
+              {action.icon === false ? null : <Fingerprint />}
+              {action.label}
+            </Button>
+          </div>
+        ) : null}
+        {link ? (
+          <button
+            type="button"
+            className="mt-3 flex min-h-10 w-full cursor-pointer items-center justify-center text-passkey-body font-medium text-cyan-ink hover:underline"
+          >
+            {link}
+          </button>
+        ) : null}
+      </div>
+    </SandboxScreen>
+  );
+}
+
+/** The three lines for someone without 1Password, closed until asked for. */
+function OtherPlaces({ open }: { open?: boolean }) {
+  return (
+    <details open={open} className="group text-passkey-body">
+      <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+        没有 1Password，还能存到哪里？
+        <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" />
+      </summary>
+      <ul className="mt-1.5 flex flex-col gap-1.5 rounded-lg bg-field px-3 py-2.5">
+        <li className="font-medium">1Password</li>
+        <li><span className="font-medium">硬件安全密钥</span>（目前只能在 Chrome 里用）</li>
+        <li><span className="font-medium">别的密码管理器也能试</span>，不行会当场告诉你，原来的不受影响。</li>
+      </ul>
+    </details>
+  );
+}
+
+const APPLE_CARD_HINT = '系统卡片若默认选了苹果「密码」，点卡片上的「其他选项」改选 1Password。';
+
+/** Where the first one is decides what 「另一个位置」 is: not 苹果「密码」 beside 苹果「密码」, but 苹果「密码」
+ *  beside 1Password is as good as any. */
+function useApart(first: VaultKey) {
+  const { i18n } = useTranslation();
+  return inApplePasswords(first) ? null : vaultKeyPlace(first, i18n.language);
+}
+
+/** A second passkey, step 1: say what will happen, and confirm with the one there is. */
+export function AddConfirmWindow({ first, protectedCount, placesOpen }: { first: VaultKey; protectedCount: number; placesOpen?: boolean }) {
+  const apart = useApart(first);
+  return (
+    <KeyWindow step={1} title="添加第二把通行密钥" action={{ label: '用现有通行密钥确认' }}>
+      <p>先用现有的通行密钥确认，再在另一个位置创建第二把。{protectedCount} 个保护档条目原样不变。</p>
+      <p>
+        {apart
+          ? `请存到与${apart}分开的地方，比如苹果「密码」；两把都在${apart}里不算备份。`
+          : '请存到 1Password 等与现有钥匙分开的地方；两把都在苹果「密码」里不算备份。'}
+      </p>
+      {apart ? null : <OtherPlaces open={placesOpen} />}
+    </KeyWindow>
+  );
+}
+
+/** Step 2: create it somewhere else. A refusal is read from the store the new passkey names, before anything
+ *  is saved to the vault. */
+export function AddCreateWindow({
+  first,
+  phone,
+  placesOpen,
+  refused,
+}: {
+  first: VaultKey;
+  /** iOS puts 苹果「密码」 first on its own card, so the way round it is said before the card opens. */
+  phone?: boolean;
+  placesOpen?: boolean;
+  refused?: 'same-place' | 'unsupported';
+}) {
+  const apart = useApart(first);
+  const refusal = {
+    'same-place': `这把也存在${apart ?? APPLE_PASSWORDS}里，和第一把是同一个位置，没有保存。请选别的位置再试一次。`,
+    unsupported: '存在这个位置的通行密钥打不开保护档，没有保存。请选别的位置再试一次，原来的不受影响。',
+  };
+  return (
+    <KeyWindow
+      step={2}
+      title="在另一个位置创建第二把"
+      error={refused ? refusal[refused] : undefined}
+      action={{ label: '创建第二把通行密钥' }}
+    >
+      <p>
+        {apart
+          ? `请保存到与${apart}分开的地方，比如苹果「密码」，不要再存进${apart.trimEnd()}。`
+          : '请保存到 1Password 等与现有钥匙分开的地方，不要再存进苹果「密码」。'}
+      </p>
+      {phone && !apart ? <p>{APPLE_CARD_HINT}</p> : null}
+      {apart ? null : <OtherPlaces open={placesOpen} />}
+    </KeyWindow>
+  );
+}
+
+/** Between steps 2 and 3 the window reloads into an empty sandbox: a moment, and nothing to press. */
+export function PreparingWindow() {
+  return <KeyWindow step={3} title="用新通行密钥试开" busy="正在准备试开…" />;
+}
+
+/** Step 3 of adding: the new one has to open the vault once, from nothing, before it counts. */
+export function AddTryWindow({ place, failed }: { place: string | null; failed?: boolean }) {
+  return (
+    <KeyWindow
+      step={3}
+      title="用新通行密钥试开"
+      error={failed ? '这一次没能打开，现有设置没有改动。可以再试一次。' : undefined}
+      action={{ label: '用新通行密钥试开' }}
+    >
+      <p>
+        试开一次确认这把新钥匙{place ? `（${place}）` : ''}真能打开。试开通过后两把同时可用；没通过不会改动现有设置。
+      </p>
+    </KeyWindow>
+  );
+}
+
+/** 更换, step 1. With two, the other one confirms and the one being changed is never asked for. The last
+ *  sentence, about an old backup, is said here and nowhere else. */
+export function ReplaceConfirmWindow({ old, other, protectedCount }: { old: VaultKey; other: VaultKey | null; protectedCount: number }) {
+  const { i18n } = useTranslation();
+  const short = other ? vaultKeyShort(other, i18n.language) : null;
+  return (
+    <KeyWindow step={1} title="更换通行密钥" action={{ label: short ? `用${short}确认` : '用现有通行密钥确认' }}>
+      <p className="font-medium">将换掉{vaultKeyItself(old, i18n.language)}，{protectedCount} 个条目会重新加密。</p>
+      <p>
+        先用{short ? `另一把（${short.trim()}）` : '它'}确认，再创建新的；新的试开成功后，旧的立刻停用，中途取消不会改动现有保险库。
+      </p>
+      <p>换完后旧通行密钥再也打不开现在的保险库；但如果有人此前已拿走旧备份和旧通行密钥，旧备份里的内容他仍能打开。</p>
+    </KeyWindow>
+  );
+}
+
+/** 更换, step 2: a new one, or, with another passkey still in hand, the old one ended now without it. */
+export function ReplaceCreateWindow({ other, refused, phone }: { other: VaultKey | null; refused?: boolean; phone?: boolean }) {
+  const { i18n } = useTranslation();
+  const apart = other ? vaultKeyPlace(other, i18n.language) : null;
+  return (
+    <KeyWindow
+      step={2}
+      title="创建新的通行密钥"
+      error={refused ? `这把也存在${apart}里，和另一把是同一个位置，没有保存。请选别的位置再试一次。` : undefined}
+      action={{ label: '创建新的通行密钥' }}
+      link={other ? '手边没有新的，先让旧的作废' : undefined}
+    >
+      <p>{apart ? `请保存到与${apart}分开的地方。` : '可以和旧的存在同一个位置，也可以换个地方。'}</p>
+      {phone && other && inApplePasswords(other) ? <p>{APPLE_CARD_HINT}</p> : null}
+    </KeyWindow>
+  );
+}
+
+/** 更换, step 2, the other way: end the old one now. It takes effect on this press; one passkey is left. */
+export function RevokeWindow({ old, other, protectedCount }: { old: VaultKey; other: VaultKey; protectedCount: number }) {
+  const { i18n } = useTranslation();
+  return (
+    <KeyWindow title="先让旧的作废" cancel="返回" action={{ label: '确认作废旧钥匙', icon: false }}>
+      <p className="font-medium">确认后，{protectedCount} 个条目会重新加密，{vaultKeyItself(old, i18n.language)}立刻作废。</p>
+      <p>
+        之后只剩{vaultKeyPlace(other, i18n.language)}这一把；如果它也出故障或丢失，{protectedCount} 个条目会找不回来，建议尽快再加第二把。
+      </p>
+    </KeyWindow>
+  );
+}
+
+/** 更换, step 3. */
+export function ReplaceTryWindow({ protectedCount }: { protectedCount: number }) {
+  return (
+    <KeyWindow step={3} title="用新通行密钥试开" action={{ label: '用新通行密钥试开' }}>
+      <p>试开一次确认新钥匙能打开；通过后 {protectedCount} 个条目会重新加密，旧的立刻停用。</p>
+    </KeyWindow>
+  );
+}
+
+/** The re-encryption itself, all of it or none of it. */
+export function ReencryptingWindow({ protectedCount }: { protectedCount: number }) {
+  return <KeyWindow title="更换通行密钥" busy={`正在重新加密 ${protectedCount} 个条目，请保持这个窗口打开。`} />;
+}
+
+/** The approval this window asks for today, before anything goes wrong: shown as the way in, not proposed. */
+export function ApproveWindow({ secretName, session, command }: { secretName: string; session: string; command: string }) {
+  const facts = [['会话', session], ['命令', command], ['密钥', secretName]] as const;
+  return (
+    <KeyWindow title="批准保护档访问" subject="1 个保护档项目" action={{ label: '确认批准' }}>
+      <dl className="flex flex-col gap-2.5">
+        {facts.map(([label, value]) => (
+          <div key={label} className="flex flex-col gap-0.5">
+            <dt className="text-xs text-muted">{label}</dt>
+            <dd className={label === '会话' ? 'text-passkey-body' : 'break-all font-mono text-xs leading-relaxed'}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </KeyWindow>
+  );
+}
+
+/** The passkey was right and what it gave had changed: the other one finishes the same approval or reveal,
+ *  here and now. Only the other one is asked for. */
+export function OpenWithOtherWindow({
+  failed,
+  other,
+  secretName,
+  protectedCount,
+}: {
+  failed: VaultKey;
+  other: VaultKey;
+  secretName: string;
+  protectedCount: number;
+}) {
+  const { i18n } = useTranslation();
+  return (
+    <KeyWindow
+      title={`${vaultKeyName(failed, i18n.language)}打不开保护档了`}
+      subject={secretName}
+      action={{ label: `改用${vaultKeyShort(other, i18n.language)}继续` }}
+    >
+      <p>验证通过了，但它打不开保护档了：它给的钥匙和原来不一样。{protectedCount} 个条目都在，用另一把就能打开。</p>
+    </KeyWindow>
+  );
+}
