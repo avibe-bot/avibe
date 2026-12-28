@@ -10906,6 +10906,34 @@
       "dealingLine_one": "{{address}} · {{count}} letter",
       "dealingLine_other": "{{address}} · {{count}} letters"
     },
+    "own": {
+      "section": "My other Avibes",
+      "mine": "It is mine",
+      "notMine": "Not mine",
+      "ask": {
+        "appeared": "A new Avibe in your account",
+        "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
+        "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
+        "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
+        "until": "Until you answer it counts as a stranger: its letters wake no partner.",
+        "waiting_one": "{{count}} thing waits for your decision.",
+        "waiting_other": "{{count}} things wait for your decision."
+      },
+      "card": {
+        "kind": "On another Avibe of yours · {{avibe}}",
+        "sinceLabel": "Added",
+        "notMine": "{{avibe}} is not mine",
+        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk."
+      },
+      "gone": {
+        "subtitle": "You said that this one is not yours.",
+        "what": "Its letters are in Junk, and it can no longer write to partners here. Partners that had read one were told that it was not from an Avibe of yours.",
+        "warning": "It is in your account, so somebody else may be signed in to your account.",
+        "seeAccount": "See the Avibes in your account",
+        "fromNowOn": "From now on every new Avibe is asked about first.",
+        "mistake": "A mistake, it is mine"
+      }
+    },
     "mail": {
       "title": "Mail",
       "tabs": {

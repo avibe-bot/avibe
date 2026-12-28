@@ -24,6 +24,18 @@ import {
   type FriendListRowModel,
 } from './friendsModel';
 
+/** A partner on another Avibe of his, in 「我的实例」: one row for each name of each such Avibe. */
+export type OwnListRowModel = {
+  /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
+  key: string;
+  /** How he calls it, or its own name. */
+  title: string;
+  /** The Avibe it lives on. */
+  avibe: string;
+  line?: string | null;
+  tone?: 'default' | 'warning' | 'failed';
+};
+
 export interface ContactsPageViewProps {
   /** Mobile sub-tab strip rendered above the page header when viewing the list. */
   topStrip?: ReactNode;
@@ -39,6 +51,10 @@ export interface ContactsPageViewProps {
   } | null;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
+  /** 「我的实例」: the partners on his other Avibes, newest dealings first, between this Avibe's and the friends.
+   *  Empty: the section is not drawn. */
+  ownPartners?: readonly OwnListRowModel[];
+  onSelectOwn?: (row: OwnListRowModel) => void;
   /** Outside friends and pending outgoing requests, a kind of their own under 「我的好友」, when `letters` is on. */
   outsideFriends?: readonly FriendListRowModel[];
   /** Blocked request entries shown in a separate grey section 「已拉黑」 when non-empty. */
@@ -89,6 +105,8 @@ export function ContactsPageView({
   headerActions,
   requestsRow = null,
   partners,
+  ownPartners = [],
+  onSelectOwn,
   outsideFriends = [],
   blocked = [],
   inviteHint = null,
@@ -149,12 +167,14 @@ export function ContactsPageView({
   }, []);
 
   const hasOutside = outsideFriends.length > 0;
+  const hasOwn = ownPartners.length > 0;
   // This Avibe's own list is never empty once it was read (the main partner is always there). So with no
   // partner in hand the section still answers for itself: it is being read, or could not be read. It is not
-  // "nobody", and the friends below must not stand there as if they were the whole page.
+  // "nobody", and what stands below must not look like the whole page.
   const partnersUnread = partners.length === 0 && (partnersLoading || Boolean(listError));
-  const drawHere = partners.length > 0 || partnersUnread || !hasOutside;
-  const twoKinds = hasOutside && (partners.length > 0 || partnersUnread);
+  const drawHere = partners.length > 0 || partnersUnread || !(hasOutside || hasOwn);
+  // A heading where more than one kind is drawn.
+  const twoKinds = [partners.length > 0 || partnersUnread, hasOwn, hasOutside].filter(Boolean).length > 1;
   /** What could not be read of the friends, or how one gets a first friend: under the last list that is drawn. */
   const friendsNote = friendsLoadError ? (
     <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
@@ -272,6 +292,35 @@ export function ContactsPageView({
                     ))}
                   </ContactsGroup>
                 ) : null}
+                {hasOutside || hasOwn ? null : friendsNote}
+              </section>
+            ) : null}
+
+            {hasOwn ? (
+              <section data-contacts-kind="own" className="flex flex-col gap-1.5">
+                {twoKinds ? <PageSectionTitle title={t('contacts.own.section')} /> : null}
+                <ContactsGroup>
+                  {ownPartners.map((row) => (
+                    <ContactsRow
+                      key={row.key}
+                      dataHandle={row.key}
+                      lead={
+                        <span
+                          aria-hidden="true"
+                          className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
+                        >
+                          {monogramInitial(row.title)}
+                        </span>
+                      }
+                      title={row.title}
+                      aside={row.avibe}
+                      line={row.line}
+                      tone={row.tone}
+                      selected={selectedOutsideKey === row.key}
+                      onSelect={onSelectOwn ? () => onSelectOwn(row) : undefined}
+                    />
+                  ))}
+                </ContactsGroup>
                 {hasOutside ? null : friendsNote}
               </section>
             ) : null}
