@@ -41,7 +41,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 _DENIED_TABLES = frozenset({"agent_messages", "message_search_words", "message_search_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
-                            "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
+                            "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known", "mail_sending",
                             "message_revision_heads", "message_revisions", "message_revision_splits",
                             "state_meta", "vault_secrets", "vault_standard_upgrade_staged",
                             "vault_audit_access_snapshots", "remote_account_refs", "remote_device_proofs",

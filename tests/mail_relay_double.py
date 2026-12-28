@@ -115,7 +115,7 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384}.get(action.removeprefix("strangers/"), 2048)
+                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_200_000}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
@@ -179,6 +179,11 @@ class RelayDouble:
         self.older = False  # A build that knows nothing of strangers.
         self.owned = None  # Whose they are: {Avibe: person}. None: a build that cannot say which are his.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
+        self.outgoing = None  # Ordinary mail that went out: {letter_id: [whose, call, state, reason, number, change]}. None: not for them.
+        self.amazon = []  # What was handed over. Each once.
+        self.said = []  # Its next answers instead of taking it: (status, body), or a state.
+        self.changes = 0
+        self.ask_until = None
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -283,6 +288,37 @@ class RelayDouble:
             row=dict(id=key, letter_id=letter_id, key_id=self.keys[to].key_id, sealed=sealed, outside=True))
         return key
 
+    def becomes(self, letter_id, state, reason=None, number=True):
+        """Amazon's word about a mail."""
+        self.changes += 1
+        row = self.outgoing[letter_id]
+        row[2:4], row[5] = [state, reason], self.changes
+        if number:
+            row[4] = f"<{len(self.outgoing):04}-{letter_id[:8]}@ap-southeast-1.amazonses.com>"
+
+    def ordinary(self, name, action, body):
+        """Rules of avibe-backend's lib/mail/outgoing. Its row comes before every limit, and before Amazon."""
+        if self.outgoing is None:
+            return 404, {"error": "not_found"}
+        if action == "outcomes":
+            assert body.keys() == {"after"}
+            rows = sorted((row for row in self.outgoing.values() if row[0] == name and row[5] > body["after"]), key=lambda row: row[5])[:100]
+            return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
+                             last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
+        assert body.keys() == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
+        if body["key_id"] != self.keys[name].key_id or not self.live(name):
+            return 409, {"error": "state_changed"}
+        if row := self.outgoing.get(body["letter_id"]):
+            return (200, dict(state=row[2], reason=row[3], message_id=row[4])) if row[1] == body else (409, {"error": "different_letter"})
+        said = self.said.pop(0) if self.said else "sent"
+        if not isinstance(said, str):
+            return said
+        self.outgoing[body["letter_id"]] = [name, body, "sending", None, None, 0]
+        self.amazon.append(body)
+        self.becomes(body["letter_id"], said, number=said not in ("sending", "uncertain", "refused"))
+        row = self.outgoing[body["letter_id"]]
+        return 200, dict(state=row[2], reason=row[3], message_id=row[4])
+
     def stranger(self, name, action, body):
         """Rules of avibe-backend's lib/mail/strangers.ts. The row never names who wrote it."""
         if self.older:
@@ -364,6 +400,8 @@ class RelayDouble:
             return 200, record()
         if action.startswith("strangers/"):
             return self.stranger(name, action.partition("/")[2], body)
+        if action.startswith("outside/"):
+            return self.ordinary(name, action.partition("/")[2], body)
         if action in ("put", "delete"):
             if action == "put":
                 x, a = body["seal_key"], body["sign_key"]

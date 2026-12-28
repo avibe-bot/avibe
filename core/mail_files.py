@@ -49,6 +49,17 @@ def _name(wanted: str, used: set[str]) -> str:
     return name
 
 
+def outgoing_name(wanted: str) -> str:
+    """As avibe.bot takes it and somebody else will read it: one plain name of at most a hundred bytes, with its ending. The rules are
+    those of its lib/mail/outgoing/letter.ts, and `tests/fixtures/mail_sending_names.json` is what both sides are held to."""
+    seen = "".join(ch for ch in unicodedata.normalize("NFC", wanted) if unicodedata.category(ch) != "Cf").replace("=?", "=_")
+    kept = " ".join(seen.split())
+    stem, dot, end = kept.rpartition(".")
+    if len(kept.encode()) > 100 and stem and len(end.encode()) < 20:
+        kept = stem.encode()[:99 - len(end.encode())].decode(errors="ignore").rstrip() + dot + end
+    return _name(kept, set())
+
+
 def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
     """What the letter's row says about its files, and where its whole text is if it is a long one."""
     long = len(text.encode()) > SHOWN

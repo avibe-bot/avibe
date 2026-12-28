@@ -1378,13 +1378,16 @@ vibe inbox fetch li@acme.example/50414
   their letters stand in the same lists as `a stranger`, wake nobody, come after
   everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
+  sends one, to somebody in the user's contacts only. `vibe outbox` shows what became
+  of it: that it is out, that it came back and why, never that it was read. It is never
+  sent twice; one whose fate nobody knows is shown as not certain.
 - Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
   `vibe inbox read` says first what is proven about its sender, then the name it
   gives itself, its subject and its text, and last its files with the path of
   each; nobody has checked them. A long text is shown to 16 KB, with the path of
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
-  number says why. None can be written to such an address yet, and nobody outside is told
-  when a mail went to a name nobody has here.
+  number says why. Nobody outside is told when a mail went to a name nobody has here.
 - A file too large for the letter can wait at avibe.bot, sealed for this Avibe,
   for 6 days at most (25 MB and ten files in one mail; what found no room there
   is named as left behind). With a letter that wakes you such files come by

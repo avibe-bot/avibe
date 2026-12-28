@@ -74,7 +74,17 @@ def outside_released(conn: Connection) -> bool:
         select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
 
 
+SENDING_RELEASED = False
+
+
+def sending_released(conn: Connection) -> bool:
+    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers."""
+    return outside_released(conn) and (SENDING_RELEASED or bool(conn.scalar(select(
+        select(state_meta.c.key).filter_by(key="letters.sending", value_json="true").exists()))))
+
+
 OUTSIDE_WORD = "letters.outside_word"
+SENDING_WORD = "letters.sending_word"  # What avibe.bot said last about sending from here.
 
 
 def outside_word(conn: Connection) -> str | None:

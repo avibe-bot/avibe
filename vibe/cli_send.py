@@ -40,6 +40,17 @@ _HELP_MAILBOX = _HELP.replace(
     "sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
+_HELP_ORDINARY = _HELP_MAILBOX.replace(
+    "or a letter to another one.", "a letter to another one, or an ordinary mail to somebody in your user's contacts.",
+).replace(
+    "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
+).replace(
+    "  --no-reply        no answer wanted\n",
+    "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
+    "  --file PATH       a file for an ordinary mail, up to 10 and 3 MB together; give it once for each\n"
+    "  --no-reply        no answer wanted\n",
+)
+
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
 #: Single shared confirmation echo for every ``vibe send`` (Session and partner room alike).
 SENT_ECHO = "Sent as {address}/{number}{answering}."
@@ -133,10 +144,23 @@ def format_sent_echo(address: str, number: int, *, answers: int | None = None) -
     return SENT_ECHO.format(address=str(address or "").strip(), number=number, answering=answering)
 
 
+def _ordinary_mail_goes_out() -> bool:
+    """For the help alone. What may be sent is decided by the service."""
+    try:
+        from config import paths
+        from core.mail_names import sending_released
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(paths.get_sqlite_state_path(), read_only=True).connect() as conn:
+            return sending_released(conn)
+    except Exception:
+        return False
+
+
 def add_send_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("send", help="Send a message to a Bot or Session",
                                    usage=_HELP.splitlines()[0].removeprefix("usage: "),
-                                   exact_help=lambda: _HELP_MAILBOX if caller_has_mailbox() else _HELP,
+                                   exact_help=lambda: _HELP if not caller_has_mailbox() else _HELP_ORDINARY if _ordinary_mail_goes_out() else _HELP_MAILBOX,
                                    plain_error=_PARSE_ERROR, allow_abbrev=False)
     change = parser.add_mutually_exclusive_group()
     change.add_argument("--edit", action="store_true")
@@ -145,6 +169,8 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
+    parser.add_argument("--subject", metavar="TEXT")
+    parser.add_argument("--file", dest="files", action="append", metavar="PATH")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
     parser.add_argument("--reopen", action="store_true")
@@ -432,7 +458,7 @@ def _is_letter_address(raw: str) -> bool:
 
 
 def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
-    from vibe.mail_cli import OUTCOME_SENTENCES, _quote_subject, _shown_addr, outcome_sentence
+    from vibe.mail_cli import OUTCOME_SENTENCES, _ORDINARY_OUTCOME_SENTENCES, _quote_subject, _shown_addr, outcome_sentence
 
     code = payload.get("code", "")
     if code in {"not_offered", "instance_access_forbidden"}:
@@ -480,8 +506,19 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     if code in {"invalid_address", "bare_avibe"}:
         bad = _quote_subject(raw_address)
         return _error(f"Not sent: {bad} is not an address. One on another Avibe looks like qa@harbor.")
+    if payload.get("ordinary"):
+        number = payload.get("number")
+        return _error(f"{outcome_sentence(code, str(base_addr))} It is {shown}/{number} in `vibe outbox --all`.")
+    if code in _ORDINARY_OUTCOME_SENTENCES and "." in avibe:
+        return _error(outcome_sentence(code, str(base_addr)))
     fixed = {
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
+        "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
+        "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
+        "answers_automatic": f"{shown}/{raw_address.strip().partition('/')[2]} was written by a machine. An answer to it needs your user, and there is no page for that yet.",
+        "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
+        "files_too_large": "the files are larger than 3 MB together.",
+        "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "not_a_bot": "only a Bot can have a mailbox.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
         "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',
@@ -521,7 +558,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
 def _send_letter(args: argparse.Namespace) -> int:
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, OPERATION_WAIT_SECONDS, new_request
     from vibe import internal_client
-    from vibe.mail_cli import ANSWERS_QUIET, _shown_addr
+    from vibe.mail_cli import ANSWERS_QUIET, _shown_addr, outcome_sentence
 
     if args.extra:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
@@ -538,7 +575,9 @@ def _send_letter(args: argparse.Namespace) -> int:
                 if exc.code != "unknown_address":
                     return _refusal(exc.code, exc.name, exc.suffix, "")
         return _error(f"Not sent: {reason}")
-    request = new_request("letter.send", {"address": args.address, "message": message})
+    # Read by the service, so the whole path. Only what is there: an older service knows neither of the two.
+    more = {**({"subject": args.subject} if args.subject else {}), **({"files": [os.path.abspath(name) for name in args.files]} if args.files else {})}
+    request = new_request("letter.send", {"address": args.address, "message": message, **more})
     wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
         response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + wait)
@@ -571,7 +610,12 @@ def _send_letter(args: argparse.Namespace) -> int:
     if _JSON_OUTPUT.get():
         _success(shown, number, run_id=None, human="")
         return 0
-    if outcome == "accepted" and payload.get("stranger") is True:
+    if payload.get("ordinary") and outcome in ("accepted", "waiting"):
+        kept = outcome == "waiting" and not payload.get("attempted_at")
+        head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)
+        said = outcome_sentence(outcome, shown, attempted_at=payload.get("attempted_at"))
+        line = said if outcome == "waiting" and not kept else f"{head} {said}"
+    elif outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (
             f"{format_sent_echo(shown, number, answers=answers)} {avibe} is no friend of this Avibe: the letter waits at "
