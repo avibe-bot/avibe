@@ -372,6 +372,7 @@ final class WebViewFactory {
     private var keyboardViewportLayoutControllers: [
         ObjectIdentifier: KeyboardViewportLayoutController
     ] = [:]
+    let selectionTouchForwarder = SelectionEndGuard.TouchForwarder()
     private lazy var nativeConfiguration = NativeBridgeConfiguration.make(
         instanceOrigin: instanceOrigin,
         websiteDataStore: websiteDataStore,
@@ -448,7 +449,10 @@ final class WebViewFactory {
         deviceLinkAdmission: { [weak self] webView, origin in
             self?.deviceLinkAdmission(webView, origin)
         },
-        deviceLinkEnabled: deviceLinkEnabled
+        deviceLinkEnabled: deviceLinkEnabled,
+        onSelectionFollow: { [weak self] webView in
+            self?.selectionTouchForwarder.follow(in: webView)
+        }
     )
 
     init(
@@ -1088,10 +1092,10 @@ final class WebViewController: UIViewController {
         retainedWebView = created
         created.tintColor = Self.resolvedWebViewTintColor(for: pageColorScheme)
         observePrimaryNavigationState(created)
-        let selectionForwarder = SelectionEndGuard.TouchForwarder()
+        let selectionForwarder = makeWebViewFactory().selectionTouchForwarder
         created.addGestureRecognizer(
-            NativeHoldTouchObserver { webView, phase, point in
-                selectionForwarder.handle(phase, at: point, in: webView)
+            NativeHoldTouchObserver { [weak selectionForwarder] webView, phase, point in
+                selectionForwarder?.handle(phase, at: point, in: webView)
             }
         )
         NativeHoldCapture.shared.watch(created)

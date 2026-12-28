@@ -2768,12 +2768,14 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
 
     typealias TouchPointHandler = @MainActor (WKWebView, TouchPhase, CGPoint) -> Void
 
+    private let capture: NativeHoldCapture
     private let onTouch: TouchPointHandler?
     private weak var tracked: UITouch?
     /// A touch was handed to the capture and its end not yet.
     private var following = false
 
-    init(onTouch: TouchPointHandler? = nil) {
+    init(capture: NativeHoldCapture = .shared, onTouch: TouchPointHandler? = nil) {
+        self.capture = capture
         self.onTouch = onTouch
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
@@ -2783,18 +2785,24 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard tracked == nil, let touch = touches.first, let webView = view as? WKWebView else { return }
+        if tracked != nil || touches.count > 1 {
+            if let webView = view as? WKWebView {
+                onTouch?(webView, .cancelled, .zero)
+            }
+            return
+        }
+        guard let touch = touches.first, let webView = view as? WKWebView else { return }
         tracked = touch
         following = true
         let point = touch.location(in: webView)
-        onTouch?(webView, .began, point)
-        NativeHoldCapture.shared.touchDown(
+        capture.touchDown(
             at: point, in: webView, timestamp: touch.timestamp,
             deliveredAfterMs: max(0, Int(((ProcessInfo.processInfo.systemUptime - touch.timestamp) * 1000).rounded())),
             // The touch itself knows where the finger is and when it lifts,
             // whether or not UIKit goes on telling this recogniser.
             touch: { [weak touch, weak webView] in Self.state(of: touch, in: webView) }
         )
+        onTouch?(webView, .began, point)
     }
 
     /// What `touch` says of itself: when it lifted, by its own time (nil
@@ -2809,8 +2817,8 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked, touches.contains(tracked), let webView = view as? WKWebView else { return }
         let point = tracked.location(in: webView)
+        capture.touchMoved(to: point, in: webView)
         onTouch?(webView, .moved, point)
-        NativeHoldCapture.shared.touchMoved(to: point, in: webView)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -2826,8 +2834,8 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         self.tracked = nil
         following = false
         if let webView = view as? WKWebView {
+            capture.touchEnded(in: webView, timestamp: tracked.timestamp)
             onTouch?(webView, cancelled ? .cancelled : .ended, tracked.location(in: webView))
-            NativeHoldCapture.shared.touchEnded(in: webView, timestamp: tracked.timestamp)
         }
         // Never a gesture of its own: the next touch starts it afresh.
         state = .failed
@@ -2844,11 +2852,12 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         if following, let webView = view as? WKWebView {
             let touchState = Self.state(of: tracked, in: webView)
             if let lifted = touchState.liftedAt {
-                if let point = touchState.point {
-                    let phase: TouchPhase = tracked?.phase == .cancelled ? .cancelled : .ended
-                    onTouch?(webView, phase, point)
-                }
-                NativeHoldCapture.shared.touchEnded(in: webView, timestamp: lifted)
+                capture.touchEnded(in: webView, timestamp: lifted)
+            }
+            if touchState.liftedAt != nil, tracked?.phase == .ended, let point = touchState.point {
+                onTouch?(webView, .ended, point)
+            } else {
+                onTouch?(webView, .cancelled, .zero)
             }
         }
         following = false
