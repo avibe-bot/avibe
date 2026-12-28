@@ -2047,12 +2047,18 @@ def main() -> int:
         )
         configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
 
-        # Ensure main partner (`ses_main`), pin model, create partner topic + sender session (Topics always ON on rc34+).
+        # Ensure main partner (`ses_main`), pin model, enable Topics if toggle still exists (rc34), create topic.
         main_resp = api.call("GET", "/api/sessions/main")
         main_sess = main_resp.get("session") if isinstance(main_resp.get("session"), dict) else main_resp
         if main_sess.get("id") != "ses_main":
             raise Row6Error(f"unexpected_main_session:{main_resp}")
         api.call("PATCH", "/api/sessions/ses_main", {"model": MID})
+
+        try:
+            api.call("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
+        except Row6Error as exc:
+            if "_404:" not in str(exc) and "_405:" not in str(exc):
+                raise
 
         topic_resp = api.call("POST", "/api/sessions", {"partner": "main"})
         topic_sess = topic_resp.get("session") if isinstance(topic_resp.get("session"), dict) else topic_resp
