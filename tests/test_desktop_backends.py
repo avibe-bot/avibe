@@ -623,7 +623,7 @@ def test_the_tree_of_a_live_owner_stays_whatever_the_ui_pidfile_says(
             seen_at_start.append(_running(pids))
             raise RuntimeError("no Runtime starts in this test")
 
-        monkeypatch.setattr(restart_supervisor, "_stop_service_for_restart", lambda runtime_ids: (True, 0.0))
+        monkeypatch.setattr(restart_supervisor, "_stop_service_for_restart", lambda runtime_ids, **kwargs: (True, 0.0))
         monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
         monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", start)
 

@@ -23,6 +23,8 @@ import { seenChats } from '../../seenChats';
 import { atHand } from '../../atHand';
 import { inFlightGetSince } from '../../inFlightGets';
 import { passages } from '../../passages';
+import { isPendingTopicId, listPendingVoiceSessionIds } from '../../pendingTopicCreate';
+import { sessionDraftAttachmentsCache } from '../../sessionDraftAttachmentsCache';
 import { sessionDraftQuotes } from '../../sessionDraftQuotes';
 import type { Passage } from '../../letters';
 import type { Stands } from '../../reactions';
@@ -106,8 +108,25 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    createSession: (payload: WorkbenchSessionCreate): Promise<WorkbenchSession> =>
-      postJson('/api/sessions', payload),
+    createSession: (
+      payload: WorkbenchSessionCreate,
+      options?: { quiet?: boolean },
+    ): Promise<WorkbenchSession> => {
+      if (payload.reuse_empty) {
+        const excluded = new Set<string>(payload.exclude_session_ids ?? []);
+        const addIfReal = (sid: string) => {
+          if (sid && !isPendingTopicId(sid)) excluded.add(sid);
+        };
+        for (const sid of drafts.persistence.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftAttachmentsCache.listNonEmptySessionIds()) addIfReal(sid);
+        for (const sid of sessionDraftQuotes.listSessionIds()) addIfReal(sid);
+        for (const sid of listPendingVoiceSessionIds()) addIfReal(sid);
+        if (excluded.size > 0) {
+          payload = { ...payload, exclude_session_ids: Array.from(excluded).slice(0, 64) };
+        }
+      }
+      return postJson('/api/sessions', payload, options);
+    },
     forkSession: (sessionId: string): Promise<WorkbenchSession> =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
     getSession: async (
@@ -242,6 +261,29 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       drafts.clearSessionDraftCaches(sessionId);
       clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       return payload;
+    },
+    discardEmptySession: async (
+      sessionId: string,
+      options?: { keepalive?: boolean; token?: string | null },
+    ): Promise<{ ok: boolean; deleted: boolean }> => {
+      const qs = options?.token ? `?token=${encodeURIComponent(options.token)}` : '';
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/empty${qs}`;
+      try {
+        const { res, payloadJson } = await requestJson<{ ok?: boolean; deleted?: boolean }>(
+          path,
+          { method: 'DELETE', ...(options?.keepalive ? { keepalive: true } : {}) },
+          path,
+          { handleError: false },
+        );
+        const deleted = Boolean(res.ok && payloadJson?.deleted);
+        if (deleted) {
+          drafts.clearSessionDraftCaches(sessionId);
+          void forgetLocalStoreSession(sessionId);
+        }
+        return { ok: res.ok, deleted };
+      } catch {
+        return { ok: false, deleted: false };
+      }
     },
     restoreSession: async (sessionId: string): Promise<{ session: WorkbenchSession }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/restore`;

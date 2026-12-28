@@ -40,6 +40,7 @@ from storage.lock import (
     MigrationFileLock,
     MigrationLockTimeout,
     fcntl_available,
+    probe_lock_holder,
     try_windows_exclusive_lock,
     unlock_windows_exclusive_lock,
 )
@@ -1908,9 +1909,33 @@ class ManagedRuntimeManager:
             self._install_reason = self._reason("platform_unsupported")
         return archive
 
+    def _archive_download_paths(self, archive: ManagedRuntimeArchive) -> tuple[Path, Path]:
+        cached = self.runtime_dir / "downloads" / self._archive_cache_name(archive)
+        return cached, cached.with_suffix(cached.suffix + ".tmp")
+
+    def download_progress(self) -> dict[str, int] | None:
+        """Read the partial archive for a live install of the selected target."""
+        if probe_lock_holder(self._install_file_lock_path) != "held":
+            return None
+        manifest = self._load_manifest(allow_network=False)
+        archive = self._manifest_archive_for_platform(manifest) if manifest else None
+        if archive is None:
+            return None
+        _, partial = self._archive_download_paths(archive)
+        try:
+            if not _is_regular_file(partial):
+                return None
+            downloaded = partial.stat().st_size
+        except OSError:
+            return None
+        progress = {"downloaded_bytes": downloaded}
+        if archive.size is not None:
+            progress["total_bytes"] = archive.size
+        return progress
+
     def _resolve_manifest_archive(self, archive: ManagedRuntimeArchive) -> Path | None:
         self._install_reason = None
-        cached = self.runtime_dir / "downloads" / self._archive_cache_name(archive)
+        cached, temporary = self._archive_download_paths(archive)
         if _is_regular_file(cached) and self._downloaded_archive_matches(cached, archive):
             return cached
         if self.offline:
@@ -1922,7 +1947,6 @@ class ManagedRuntimeManager:
             self._install_reason = self._reason("archive_url_unsupported")
             return None
         cached.parent.mkdir(parents=True, exist_ok=True)
-        temporary = cached.with_suffix(cached.suffix + ".tmp")
         try:
             fetch_to_path(
                 archive.url,

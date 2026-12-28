@@ -113,6 +113,31 @@ export class SessionDraftAttachmentsCache {
     return cloneAttachments(this.readState(sessionId).attachments);
   }
 
+  /** Session IDs with locally staged draft attachments. */
+  listNonEmptySessionIds(): string[] {
+    if (this.sealed) return [];
+    const candidates = new Set<string>(this.memory.keys());
+    const target = getSafeLocalStorage(this.storage);
+    if (target && typeof target.length === 'number' && typeof target.key === 'function') {
+      try {
+        for (let i = 0; i < target.length; i += 1) {
+          const key = target.key(i);
+          if (key && key.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)) {
+            const encoded = key.slice(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX.length);
+            if (encoded) candidates.add(decodeURIComponent(encoded));
+          }
+        }
+      } catch {
+        // Best-effort storage enumeration.
+      }
+    }
+    const result: string[] = [];
+    for (const sid of candidates) {
+      if (this.read(sid).length > 0) result.push(sid);
+    }
+    return result;
+  }
+
   write(sessionId: string, attachments: readonly SessionDraftAttachment[]): number {
     const next = cloneAttachments(attachments.filter(isAttachment));
     const current = this.readState(sessionId);

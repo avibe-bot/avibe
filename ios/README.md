@@ -104,6 +104,7 @@ and Web resizing cannot both run.
   This uses a private WebKit class, an App Review risk the owner accepted on
   2026-11-08 (`docs/plans/ios-app.md` section 5). Keyboard QuickType
   suggestions are unaffected. The bundled sign-in page keeps the default bar.
+- A shake offers to undo typing only while the keyboard is up (`ShakeToUndo`).
 - External application schemes from top-level browsing contexts use
   `UIApplication`.
 - JavaScript alerts, confirmations, and prompts use native alerts. Their

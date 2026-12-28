@@ -88,6 +88,7 @@ import { COMPOSER_COLUMN } from './composerColumn';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
+import { registerPendingVoiceReader } from '../../lib/pendingTopicCreate';
 import {
   sessionDraftAttachmentsCache,
   type SessionDraftAttachment,
@@ -260,6 +261,8 @@ const voiceSessionsById = new Map<string, VoiceRecordingSession>();
 const voiceSessionLocksDraft = (session?: VoiceRecordingSession): boolean => (
   session != null && ['recording', 'transcribing', 'ready'].includes(session.status)
 );
+
+registerPendingVoiceReader(() => Array.from(voiceSessionsById.keys()));
 
 const newVoiceDictationId = (): string => (
   globalThis.crypto?.randomUUID?.()
@@ -529,6 +532,10 @@ export interface ComposerProps {
   sessionId?: string;
   /** Home drafts stage local files and transcribe voice without a server session. */
   stageMedia?: boolean;
+  /** Observe live attachment list changes (e.g. keeping a pending topic alive while files are staged). */
+  onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
+  /** Declarative signal of whether the composer currently holds any unsent text, attachment, or voice capture. */
+  onUnsentContentChange?: (hasUnsent: boolean) => void;
   /** What stands above the box and goes with the message: the quote he chose. */
   above?: React.ReactNode;
   /** Focus the textarea on mount (desktop only — skipped on touch devices so it
@@ -605,6 +612,8 @@ export interface ComposerHandle {
   focusInput: () => void;
   /** What stands in the box now. */
   readText: () => string;
+  /** True when the user has typed text, staged attachments, voice capture, or an in-flight send. */
+  hasUnsentContent: () => boolean;
 }
 
 /** A press on one of the box's controls is that control's, never a hold. */
@@ -648,6 +657,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   actions,
   sessionId,
   stageMedia = false,
+  onAttachmentsChange,
+  onUnsentContentChange,
   above,
   autoFocus = false,
   onSearchAgents,
@@ -663,6 +674,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const { showToast } = useToast();
   const [value, setValue] = useState('');
   const [homeVoiceKey] = useState(() => `draft:${newLocalId()}`);
+  const prevSessionIdRef = useRef<string | undefined>(sessionId);
+  const migratedVoiceKeyRef = useRef<string | null>(null);
   const voiceKey = sessionId ?? (stageMedia ? homeVoiceKey : undefined);
   const currentVoiceKey = useRef(voiceKey);
   useEffect(() => { currentVoiceKey.current = voiceKey; }, [voiceKey]);
@@ -903,57 +916,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   // Restore only durable ready chips when the session changes. In-flight uploads
   // intentionally stay in this mount's state and disappear on navigation.
-  useEffect(() => {
-    attachmentsHydratedRef.current = false;
-    attachmentFilesRef.current.clear();
-    const restored = sessionId
-      ? sessionDraftAttachmentsCache.read(sessionId).map((attachment): ComposerAttachment => ({
-        ...attachment,
-        localId: newLocalId(),
-        status: 'ready',
-      }))
-      : [];
-    setAttachments(restored);
-    attachmentsHydratedRef.current = true;
-    setRealtimeAnnouncement('');
-    setVoiceRetainedSession(null);
-    setRestoringRecording(
-      voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
-    );
-  }, [sessionId, voiceKey]);
-
-  // Attachment persistence is independent from text draft CAS. It also covers
-  // image-only/file-only drafts, where the text callback never fires.
-  useEffect(() => {
-    if (!sessionId || !attachmentsHydratedRef.current) return;
-    sessionDraftAttachmentsCache.write(sessionId, readySessionDraftAttachments(attachments));
-  }, [attachments, sessionId]);
-
-  useEffect(() => () => {
-    for (const url of stagedUrlsRef.current) URL.revokeObjectURL(url);
-    // A home draft has no durable chat to restore into after a real departure.
-    const voice = voiceSessionsById.get(homeVoiceKey);
-    // Its audio stays on the device, for the Home composer's pending voice items.
-    voice?.keeper?.release();
-    voice?.abortController.abort();
-    voiceSessionsById.delete(homeVoiceKey);
-  }, [homeVoiceKey]);
-
-  const removeAttachment = (localId: string) => {
-    const url = attachments.find((attachment) => attachment.localId === localId)?.url;
-    if (url && stagedUrlsRef.current.delete(url)) URL.revokeObjectURL(url);
-    attachmentFilesRef.current.delete(localId);
-    const next = attachments.filter((attachment) => attachment.localId !== localId);
-    if (!next.length && !valueRef.current.trim()) setInputSurface(undefined);
-    setAttachments(next);
-    if (sessionId && !pendingRef.current) {
-      sessionDraftAttachmentsCache.write(sessionId, readySessionDraftAttachments(next));
-    }
-  };
-
+  // When a pending topic adopts its real sessionId on the same mounted Composer
   // Upload one already-staged file, then flip its chip to ready or retryable.
   // ``sid`` is threaded in so the fan-out below stays typed after the guard.
-  const uploadOne = async (file: File, localId: string, sid: string) => {
+  const uploadOne = useCallback(async (file: File, localId: string, sid: string) => {
     try {
       const json = await uploadWorkbenchAttachment(sid, file, localId);
       if (attachmentFilesRef.current.get(localId) !== file) return;
@@ -984,6 +950,125 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         a.localId === localId ? { ...a, status: 'error', retryable } : a
       )));
       showToast(t(workbenchUploadErrorTranslationKey(error)), 'error');
+    }
+  }, [showToast, t]);
+  const uploadOneRef = useLatestRef(uploadOne);
+
+  const onDraftChangeRef = useLatestRef(onDraftChange);
+  const attachmentsRef = useLatestRef(attachments);
+  // Reset attachments on navigation; when adopting a newly created topic from pending
+  // (undefined -> realId), promote in-memory staged attachments into the normal upload-and-cache
+  // lifecycle so files added before adoption survive navigation just like files added afterward.
+  // Split from voiceKey restoration so finishing a voice take (voiceKey: homeVoiceKey -> realId)
+  // never resets staged attachments while sessionId stays on the same adopted chat.
+  useEffect(() => {
+    const prevSessionId = prevSessionIdRef.current;
+    prevSessionIdRef.current = sessionId;
+    const adoptedFromPending = prevSessionId === undefined && sessionId !== undefined;
+    attachmentsHydratedRef.current = false;
+    if (!adoptedFromPending) {
+      attachmentFilesRef.current.clear();
+    }
+    const restored = sessionId
+      ? sessionDraftAttachmentsCache.read(sessionId).map((attachment): ComposerAttachment => ({
+        ...attachment,
+        localId: newLocalId(),
+        status: 'ready',
+      }))
+      : [];
+    if (adoptedFromPending) {
+      const liveVoice = voiceSessionsById.get(homeVoiceKey);
+      if (liveVoice) {
+        voiceSessionsById.delete(homeVoiceKey);
+        liveVoice.sessionId = sessionId;
+        liveVoice.keeper?.retarget(sessionId);
+        voiceSessionsById.set(sessionId, liveVoice);
+        currentVoiceKey.current = sessionId;
+        migratedVoiceKeyRef.current = sessionId;
+      } else if (recordingSessionRef.current?.sessionId === homeVoiceKey) {
+        // Capture startup (mic permission / pipeline.start()) spanned adoption: retarget now so
+        // registration, keeper durability, and error/stop handlers bind to the adopted session.
+        recordingSessionRef.current.sessionId = sessionId;
+        recordingSessionRef.current.keeper?.retarget(sessionId);
+        currentVoiceKey.current = sessionId;
+        migratedVoiceKeyRef.current = sessionId;
+      }
+      const pendingStaged = attachmentsRef.current.filter(
+        (item): item is ComposerAttachment & { file: File } => item.status === 'staged' && Boolean(item.file),
+      );
+      const stagedIds = new Set(pendingStaged.map((item) => item.localId));
+      for (const item of pendingStaged) {
+        attachmentFilesRef.current.set(item.localId, item.file);
+      }
+      setAttachments((cur) => {
+        const kept = cur
+          .filter((item) => item.status === 'staged' || item.status === 'uploading')
+          .map((item) => (
+            stagedIds.has(item.localId)
+              ? { ...item, status: 'uploading' as const, file: undefined }
+              : item
+          ));
+        return kept.length > 0 ? [...restored, ...kept] : restored;
+      });
+      if (pendingStaged.length > 0) {
+        const queue = pendingStaged.map(({ file, localId }) => ({ file, localId }));
+        const worker = async () => {
+          let next = queue.shift();
+          while (next) {
+            await uploadOneRef.current(next.file, next.localId, sessionId);
+            next = queue.shift();
+          }
+        };
+        void Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, queue.length) }, worker));
+      }
+    } else {
+      setAttachments(restored);
+    }
+    attachmentsHydratedRef.current = true;
+  }, [attachmentsRef, homeVoiceKey, sessionId, uploadOneRef]);
+
+  useEffect(() => {
+    setRealtimeAnnouncement('');
+    if (voiceKey && migratedVoiceKeyRef.current === voiceKey) {
+      migratedVoiceKeyRef.current = null;
+      return;
+    }
+    setVoiceRetainedSession(null);
+    setRestoringRecording(
+      voiceKey != null && voiceSessionLocksDraft(voiceSessionsById.get(voiceKey)),
+    );
+  }, [voiceKey]);
+
+  useEffect(() => {
+    onAttachmentsChange?.(attachments);
+  }, [attachments, onAttachmentsChange]);
+
+  // Attachment persistence is independent from text draft CAS. It also covers
+  // image-only/file-only drafts, where the text callback never fires.
+  useEffect(() => {
+    if (!sessionId || !attachmentsHydratedRef.current) return;
+    sessionDraftAttachmentsCache.write(sessionId, readySessionDraftAttachments(attachments));
+  }, [attachments, sessionId]);
+
+  useEffect(() => () => {
+    for (const url of stagedUrlsRef.current) URL.revokeObjectURL(url);
+    // A home draft has no durable chat to restore into after a real departure.
+    const voice = voiceSessionsById.get(homeVoiceKey);
+    // Its audio stays on the device, for the Home composer's pending voice items.
+    voice?.keeper?.release();
+    voice?.abortController.abort();
+    voiceSessionsById.delete(homeVoiceKey);
+  }, [homeVoiceKey]);
+
+  const removeAttachment = (localId: string) => {
+    const url = attachments.find((attachment) => attachment.localId === localId)?.url;
+    if (url && stagedUrlsRef.current.delete(url)) URL.revokeObjectURL(url);
+    attachmentFilesRef.current.delete(localId);
+    const next = attachments.filter((attachment) => attachment.localId !== localId);
+    if (!next.length && !valueRef.current.trim()) setInputSurface(undefined);
+    setAttachments(next);
+    if (sessionId && !pendingRef.current) {
+      sessionDraftAttachmentsCache.write(sessionId, readySessionDraftAttachments(next));
     }
   };
 
@@ -1198,7 +1283,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (session.abortController.signal.aborted) return;
     const activeHere = (
       !unmountedRef.current
-      && voiceKey === session.sessionId
+      && currentVoiceKey.current === session.sessionId
       && voiceSessionsById.get(session.sessionId) === session
     );
     if (session.status === 'ready' && session.transcript) {
@@ -1228,10 +1313,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       retainSettledVoiceSession(session);
       showToast(t(voiceErrorTranslationKey(session)), 'error');
     }
-  }, [insertVoiceTranscript, retainSettledVoiceSession, voiceKey, showToast, t]);
+  }, [insertVoiceTranscript, retainSettledVoiceSession, showToast, t]);
+  const presentVoiceSessionRef = useLatestRef(presentVoiceSession);
 
   const finishVoiceSession = async (session: VoiceRecordingSession) => {
-    const activeHere = !unmountedRef.current && voiceKey === session.sessionId;
+    const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
       transcribingRef.current = true;
       setTranscribing(true);
@@ -1239,7 +1325,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
     try {
       await finalizeVoiceSession(session);
-      presentVoiceSession(session);
+      presentVoiceSessionRef.current(session);
     } finally {
       session.stopWatchingLock?.();
       if (recordingSessionRef.current === session) recordingSessionRef.current = null;
@@ -1251,7 +1337,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   };
 
   const finishRealtimeVoiceSession = async (session: VoiceRecordingSession) => {
-    const activeHere = !unmountedRef.current && voiceKey === session.sessionId;
+    const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
       transcribingRef.current = true;
       setTranscribing(true);
@@ -1287,7 +1373,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     })();
     try {
       await session.finalization;
-      presentVoiceSession(session);
+      presentVoiceSessionRef.current(session);
     } finally {
       session.stopWatchingLock?.();
       if (recordingSessionRef.current === session) recordingSessionRef.current = null;
@@ -1610,7 +1696,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             session.realtime?.abort();
             restoreRealtimePreview(session);
             reportVoiceFinalization(session, 'empty');
-            if (!unmountedRef.current && voiceKey === session.sessionId) {
+            if (!unmountedRef.current && currentVoiceKey.current === session.sessionId) {
               showToast(t(emptyVoiceTranslationKey(session)), 'error');
             }
             deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
@@ -1652,14 +1738,21 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       const startedAt = Date.now();
       session.startedAt = startedAt;
 
-      const previous = voiceSessionsById.get(voiceKey);
+      const activeVoiceKey = prevSessionIdRef.current ?? session.sessionId;
+      if (session.sessionId === homeVoiceKey && activeVoiceKey !== homeVoiceKey) {
+        session.sessionId = activeVoiceKey;
+        session.keeper?.retarget(activeVoiceKey);
+        currentVoiceKey.current = activeVoiceKey;
+      }
+      const targetVoiceKey = session.sessionId;
+      const previous = voiceSessionsById.get(targetVoiceKey);
       if (previous) {
         // A retained batch may have settled while microphone setup was pending.
         // Preserve it until the user explicitly retries or discards it.
         pipeline.abort();
         return;
       }
-      voiceSessionsById.set(voiceKey, session);
+      voiceSessionsById.set(targetVoiceKey, session);
       setVoiceRetainedSession(null);
       setRecordingSeconds(0);
       recordingTickerRef.current = setInterval(() => {
@@ -1946,6 +2039,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);
+  const hasAnyUnsentContent = hasComposerText || attachments.length > 0 || voiceFlowActive || holdBusy;
+  useEffect(() => {
+    onUnsentContentChange?.(hasAnyUnsentContent);
+  }, [hasAnyUnsentContent, onUnsentContentChange]);
   // A take owns the box from the press to its end: Enter and Send wait, so its staged files go
   // with one message only.
   const canSubmitNow = canSubmit && !holdBusy;
@@ -1996,6 +2093,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     appendToDraft(words);
     return true;
   };
+  const prevHoldSessionIdRef = useRef(sessionId);
+  const { retarget: retargetHold } = hold;
+  useEffect(() => {
+    const prev = prevHoldSessionIdRef.current;
+    prevHoldSessionIdRef.current = sessionId;
+    if (prev === undefined && sessionId !== undefined) {
+      retargetHold(sessionId);
+    }
+  }, [retargetHold, sessionId]);
+
   const sendKeptVoiceText = async (
     words: string,
     extraMetadata?: Record<string, unknown> | null,
@@ -2327,6 +2434,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       focusInput();
     },
     readText: () => valueRef.current,
+    hasUnsentContent: () =>
+      valueRef.current.trim().length > 0
+      || attachments.length > 0
+      || voiceDraftLocked()
+      || pendingRef.current,
   }));
 
   useLayoutEffect(() => {
@@ -2391,6 +2503,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         started = false;
       }
       if (started === false) {
+        const adoptedNow = sessionId === undefined && prevSessionIdRef.current !== undefined;
+        const adoptedId = adoptedNow ? prevSessionIdRef.current : undefined;
         if (sessionId && sendGeneration !== undefined) {
           sessionDraftAttachmentsCache.writeIfGeneration(
             sessionId,
@@ -2399,7 +2513,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           );
         }
         if (!unmountedRef.current) {
-          setAttachments((cur) => (cur.length ? cur : sent));
+          const restoredFromCache = adoptedId
+            ? sessionDraftAttachmentsCache.read(adoptedId).map((attachment): ComposerAttachment => ({
+              ...attachment,
+              localId: newLocalId(),
+              status: 'ready',
+            }))
+            : [];
+          const restoredAttachments = restoredFromCache.length > 0 ? restoredFromCache : sent;
+          setAttachments((cur) => (cur.length ? cur : restoredAttachments));
         }
         if (!valueRef.current.trim()) {
           // Only restore when the user hasn't started a new draft during the
@@ -2421,7 +2543,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               mentionRef.current?.setText(submitted, { focus: !closeKeyboard });
             }
           }
-          onDraftChange?.(submitted);
+          const notifyDraft = adoptedNow ? onDraftChangeRef.current : onDraftChange;
+          notifyDraft?.(submitted);
         }
       } else {
         void nativeHapticImpact('light');
@@ -2597,7 +2720,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </div>
   );
 
-  const onDraftChangeRef = useLatestRef(onDraftChange);
   const attachmentsLengthRef = useLatestRef(attachments.length);
   const uploadFilesRef = useLatestRef(uploadFiles);
   const submitRef = useLatestRef(submit);

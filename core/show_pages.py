@@ -1444,7 +1444,29 @@ class ShowPageStore:
                     )
                 return self._reconcile_resource_policy(ownership)
 
-    def ensure(self, session_id: str, *, user_context: Any = None) -> ShowPage:
+    @staticmethod
+    def _publish_empty_promotion(session_id: str, scope_id: str | None) -> None:
+        try:
+            from vibe.sse_broker import broker
+
+            broker.publish(
+                "session.activity",
+                {"session_id": session_id, "scope_id": scope_id, "event": "created"},
+            )
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "show_pages: failed to publish session promotion for %s", session_id, exc_info=True
+            )
+
+    def ensure(
+        self,
+        session_id: str,
+        *,
+        user_context: Any = None,
+        require_session: bool = False,
+    ) -> ShowPage:
         session_id = validate_session_id(session_id)
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
@@ -1458,13 +1480,40 @@ class ShowPageStore:
             created_at=now,
             updated_at=now,
         )
+        promoted = False
+        promoted_scope_id: str | None = None
         with config_file_lock():
             with self.engine.begin() as conn:
+                from storage import empty_topic
+                from storage.agent_session_rows import reserve_write_lock
+
+                reserve_write_lock(conn)
                 existing = self._existing_page_for_use(conn, session_id, context, ownership)
                 if existing is not None:
                     return existing
                 self._require_project_edit_access(conn, session_id, context)
                 self._require_create_access(context)
+                session_row = conn.execute(
+                    select(
+                        agent_sessions.c.status,
+                        agent_sessions.c.scope_id,
+                        agent_sessions.c.metadata_json,
+                    ).where(agent_sessions.c.id == session_id)
+                ).first()
+                if session_row is None:
+                    if require_session:
+                        raise ShowPageError(
+                            "Cannot create a Show Page for an unknown session.",
+                            code="session_not_found",
+                        )
+                else:
+                    if not empty_topic.visible_to_context(session_row.metadata_json, context):
+                        raise ShowPageError(
+                            "Cannot create a Show Page for an unknown session.",
+                            code="session_not_found",
+                        )
+                    promoted = empty_topic.mark_non_empty(conn, session_id)
+                    promoted_scope_id = session_row.scope_id
                 conn.execute(
                     insert(show_pages).values(
                         session_id=page.session_id,
@@ -1476,6 +1525,8 @@ class ShowPageStore:
                         updated_at=page.updated_at,
                     )
                 )
+        if promoted:
+            self._publish_empty_promotion(session_id, promoted_scope_id)
         return page
 
     def ensure_active(self, session_id: str, *, user_context: Any = None) -> tuple[ShowPage, bool]:
@@ -1492,29 +1543,40 @@ class ShowPageStore:
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
         now = _utc_now_iso()
+        promoted = False
+        promoted_scope_id: str | None = None
         with config_file_lock():
             with self.engine.begin() as conn:
+                from storage import empty_topic
+                from storage.agent_session_rows import reserve_write_lock
+
+                reserve_write_lock(conn)
                 existing = self._existing_page_for_use(conn, session_id, context, ownership)
                 if existing is not None:
                     return existing, False
                 self._require_project_edit_access(conn, session_id, context)
                 self._require_create_access(context)
-                status = conn.execute(
-                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
-                ).scalar_one_or_none()
-                if status is None:
-                    # Unknown session — don't create an orphan page row not tied to any
-                    # session lifecycle/archive cleanup (other session-scoped APIs also
-                    # treat a missing session as absent).
+                session_row = conn.execute(
+                    select(
+                        agent_sessions.c.status,
+                        agent_sessions.c.scope_id,
+                        agent_sessions.c.metadata_json,
+                    ).where(agent_sessions.c.id == session_id)
+                ).first()
+                if session_row is None or not empty_topic.visible_to_context(session_row.metadata_json, context):
+                    # Unknown or another principal's private empty session — don't create an orphan page row.
                     raise ShowPageError(
                         "Cannot create a Show Page for an unknown session.",
                         code="session_not_found",
                     )
+                status = session_row.status
                 if _page_closed(session_id, status):
                     raise ShowPageError(
                         "Cannot create a Show Page for an archived session.",
                         code="session_archived",
                     )
+                promoted = empty_topic.mark_non_empty(conn, session_id)
+                promoted_scope_id = session_row.scope_id
                 created = False
                 row = None
                 for _ in range(20):
@@ -1548,7 +1610,10 @@ class ShowPageStore:
                         "Could not allocate a unique share ID.",
                         code="share_id_allocation_failed",
                     )
-                return _page_from_row(conn, row), created
+                page = _page_from_row(conn, row)
+        if promoted:
+            self._publish_empty_promotion(session_id, promoted_scope_id)
+        return page, created
 
     def is_archived(self, session_id: str) -> bool:
         """Whether the session is archived (terminal). Archived sessions reject Show Page

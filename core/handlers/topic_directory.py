@@ -137,8 +137,14 @@ def _list(engine, caller, args, invocation) -> dict:
         agent = visible_bot_session_agent_id(conn, main) if is_valid_handle(handle) else None
         if not agent:
             raise TopicRefused('no_bot', handle=handle)
+        from storage import empty_topic
+
         c = agent_sessions.c
-        mine = (c.visibility == 'topic', func.json_extract(c.metadata_json, '$.partner_agent_id') == agent)
+        mine = (
+            c.visibility == 'topic',
+            func.json_extract(c.metadata_json, '$.partner_agent_id') == agent,
+            empty_topic.sql_visible_to(caller.authority),
+        )
         state = c.status == ('archived' if args.archived else 'active')
         latest = func.coalesce(func.nullif(c.last_active_at, ''), c.created_at).desc()
         query = select(c.id).where(*mine, state).order_by(latest, c.id)

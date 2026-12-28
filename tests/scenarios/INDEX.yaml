@@ -35,6 +35,7 @@ capabilities:
       - tests/e2e/test_model_hub_migration_persisted.py
       - tests/e2e/test_model_hub_mock_upstream.py
       - tests/e2e/test_model_hub_routing.py
+      - tests/e2e/test_model_hub_refused_key.py
       - tests/e2e/test_model_hub_backend_settings.py
       - tests/e2e/test_model_hub_catalog_consumer.py
       - tests/e2e/test_codex_request_metadata.py
@@ -78,6 +79,7 @@ capabilities:
       - tests/test_model_hub_admission.py
       - tests/test_model_hub_vibey_consumer.py
       - tests/test_model_hub_needs_person_launch.py
+      - tests/test_model_hub_final_refusal.py
       - tests/test_model_hub_hosted_pinning.py
       - tests/test_model_hub_config.py
       - tests/test_model_hub_legacy_opencode_migration.py
@@ -119,6 +121,7 @@ capabilities:
       - tests/test_model_hub_hosted_executor.py
       - tests/test_model_hub_keenable.py
       - tests/test_model_hub_youcom.py
+      - tests/test_model_hub_searchapi.py
       - tests/test_model_hub_parallel.py
       - tests/test_model_hub_keyless_catalog.py
       - tests/test_model_hub_search_chain.py

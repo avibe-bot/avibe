@@ -15,7 +15,7 @@ import socket
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 DESKTOP_ENDPOINT_SCHEMA_VERSION: Literal[1] = 1
 DESKTOP_RUNTIME_ID_ENV = "AVIBE_DESKTOP_RUNTIME_ID"
@@ -76,8 +76,14 @@ def desktop_runtime_id(base_env: Mapping[str, str] | None = None) -> str | None:
     return _runtime_id_value(env.get(DESKTOP_RUNTIME_ID_ENV, ""))
 
 
-def _desktop_tree_runtime_id(executable: str | os.PathLike[str] | None) -> str | None:
-    """The id of the private tree whose interpreter *executable* is, or None.
+class _DesktopTree(NamedTuple):
+    root: Path
+    runtime_id: str
+    node_entrypoint: str | None
+
+
+def _desktop_tree(executable: str | os.PathLike[str] | None) -> _DesktopTree | None:
+    """Locate the marked private tree whose interpreter *executable* is.
 
     Only the marker at the root of that tree counts: the directory the
     interpreter's own layout puts the root at, holding a valid
@@ -99,11 +105,11 @@ def _desktop_tree_runtime_id(executable: str | os.PathLike[str] | None) -> str |
         root = parents[len(dirs)]
         marker = root / DESKTOP_RUNTIME_MARKER_NAME
         if os.path.lexists(marker):
-            return _desktop_marker_runtime_id(root, marker, interpreter)
+            return _read_desktop_tree(root, marker, interpreter)
     return None
 
 
-def _desktop_marker_runtime_id(root: Path, marker: Path, interpreter: Path) -> str | None:
+def _read_desktop_tree(root: Path, marker: Path, interpreter: Path) -> _DesktopTree | None:
     try:
         if marker.is_symlink() or not marker.is_file():
             return None
@@ -128,9 +134,15 @@ def _desktop_marker_runtime_id(root: Path, marker: Path, interpreter: Path) -> s
     try:
         if (root / entrypoint).resolve(strict=True) != interpreter:
             return None
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
-    return runtime_id
+    node = manifest.get("node_entrypoint")
+    return _DesktopTree(root, runtime_id, node if isinstance(node, str) and node else None)
+
+
+def _desktop_tree_runtime_id(executable: str | os.PathLike[str] | None) -> str | None:
+    tree = _desktop_tree(executable)
+    return tree.runtime_id if tree else None
 
 
 def desktop_caller_provenance() -> frozenset[str]:
@@ -166,6 +178,25 @@ def private_desktop_node_bin(base_env: Mapping[str, str] | None = None) -> Path 
     """Return the verified bundled Node.js executable, when available."""
 
     return _private_desktop_runtime_file(DESKTOP_NODE_BIN_ENV, base_env, executable=True)
+
+
+def bundled_desktop_node_bin() -> Path | None:
+    """Find Node in this interpreter's Desktop bundle without launcher environment."""
+
+    tree = _desktop_tree(sys.executable)
+    if tree is None or tree.node_entrypoint is None:
+        return None
+    entrypoint = Path(tree.node_entrypoint)
+    if entrypoint.is_absolute():
+        return None
+    try:
+        candidate = (tree.root / entrypoint).resolve(strict=True)
+        candidate.relative_to(tree.root)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
 def private_desktop_npm_cli(base_env: Mapping[str, str] | None = None) -> Path | None:
@@ -227,6 +258,18 @@ def _private_desktop_runtime_file(
     if not resolved.is_file() or (executable and not os.access(resolved, os.X_OK)):
         return None
     return resolved
+
+
+def is_desktop_trampoline(path: Path) -> bool:
+    # The two wrappers rendered by desktop/runtime-host/src/trampoline.rs.
+    try:
+        if path.is_file() and os.access(path, os.X_OK):
+            with path.open("rb") as script:
+                lines = script.read(128).splitlines()
+            return len(lines) > 1 and lines[1] in (b"# AVIBE_DESKTOP_TRAMPOLINE_V1", b"rem AVIBE_DESKTOP_TRAMPOLINE_V1")
+    except OSError:
+        return False
+    return False
 
 
 def is_private_desktop_runtime_path(

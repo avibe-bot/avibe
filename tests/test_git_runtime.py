@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
+import shlex
 import stat
 import tarfile
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from config import paths
 from core import git_runtime, managed_runtime
 from core.git_runtime import GitRuntimeManager
 
@@ -470,6 +474,115 @@ def test_pending_manifest_fails_closed_before_download(tmp_path: Path, monkeypat
     assert result["reason"] == "git_runtime_unpublished"
 
 
+def test_repair_activates_checkpoints_in_the_running_service(tmp_path, monkeypatch):
+    from core import show_git
+    from core.handlers.cli_requests import handle_control_request
+    from core.inbox_events import bus
+    from vibe import cli, internal_client, runtime
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("VIBE_GIT_MANIFEST_PATH", str(_write_manifest(tmp_path, _write_git_archive(tmp_path))))
+    monkeypatch.setenv("AVIBE_SHOW_GIT_DORMANT_SWEEP", "0")
+    monkeypatch.setattr(git_runtime, "_manager", None)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **_: os.getpid())
+    service = show_git.ShowGitCheckpointService()
+    controller = SimpleNamespace(show_git_checkpoint_service=service)
+    checkpointed = []
+    monkeypatch.setattr(service, "_checkpoint_turn_end", lambda session_id, _: checkpointed.append(session_id))
+
+    def request(payload, **_):
+        return asyncio.run(handle_control_request(controller, payload))
+
+    monkeypatch.setattr(internal_client, "control_request_sync", request)
+    service.start()
+    try:
+        assert cli._show_git_checkpoint_items()[0]["code"] == "runtime.show_git_unavailable"
+        repair = cli._repair_git_runtime()
+        assert repair["status"] == "repaired"
+        assert repair["checkpointing_active"] is True
+
+        state = json.loads(paths.get_show_git_runtime_status_path().read_text())
+        assert state["active"] is True
+        assert state["service_pid"] == os.getpid()
+        assert service.git is not None
+        assert service.git.path == GitRuntimeManager().resolve_git_path()
+        bus.publish("turn.end", {"session_id": "ses_git_repair"})
+        assert service._worker.drain(2)
+        assert checkpointed == ["ses_git_repair"]
+        with monkeypatch.context() as cli_process:
+            cli_process.setattr(show_git, "_checkpoint_service_active", None)
+            assert cli._show_git_checkpoint_items() == []
+            assert "show_git_checkpoints" not in json.loads(runtime.render_status(detect_extra_processes=False))
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("clt_available", [False, True], ids=["without-clt", "with-clt"])
+def test_managed_git_diagnostics_and_agent_path_on_mac(tmp_path, monkeypatch, clt_available):
+    from vibe import api, cli
+
+    manifest = _write_manifest(tmp_path, _write_git_archive(tmp_path))
+    manager = GitRuntimeManager(manifest_path=manifest)
+    installed = manager.ensure()
+    assert installed["ok"], installed
+    monkeypatch.setattr(git_runtime, "_manager", manager)
+    monkeypatch.setattr(api, "dependencies_status", lambda **_: {"deps": []})
+
+    marker = tmp_path / "system-probes"
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    for name in ("git", "python3"):
+        shim = shims / name
+        shim.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} >> {shlex.quote(str(marker))}\nexit 1\n")
+        shim.chmod(0o755)
+    xcode_select = shims / "xcode-select"
+    xcode_select.write_text(
+        "#!/bin/sh\nprintf '%s\\n' /Library/Developer/CommandLineTools\n"
+        if clt_available else "#!/bin/sh\nexit 1\n"
+    )
+    xcode_select.chmod(0o755)
+    later_bin = tmp_path / "later"
+    later_bin.mkdir()
+    (later_bin / "git").write_text("#!/bin/sh\nexit 0\n")
+    (later_bin / "git").chmod(0o755)
+
+    # Model the Apple shim ahead of a standalone Git under an isolated home.
+    original_path = os.pathsep.join(["/usr/bin", str(later_bin)])
+    monkeypatch.setenv("PATH", original_path)
+    monkeypatch.setattr(git_runtime.platform, "system", lambda: "Darwin")
+    real_which = git_runtime.shutil.which
+
+    def macos_which(name, mode=os.F_OK | os.X_OK, path=None):
+        if name == "git" and path in {"/usr/bin", original_path}:
+            return "/usr/bin/git"
+        return real_which(name, mode=mode, path=path)
+
+    monkeypatch.setattr(git_runtime.shutil, "which", macos_which)
+    real_popen = git_runtime.subprocess.Popen
+    clt_probes = []
+
+    def redirected_popen(argv, *args, **kwargs):
+        executable = Path(argv[0])
+        if executable.parent in {Path("."), Path("/usr/bin")} and (shims / executable.name).is_file():
+            if executable.name == "xcode-select":
+                clt_probes.append(argv)
+            argv = [str(shims / executable.name), *argv[1:]]
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(git_runtime.subprocess, "Popen", redirected_popen)
+    status = cli._git_runtime_status()
+    assert status["path"] == installed["path"]
+    assert status["agent"]["path"] == ("/usr/bin/git" if clt_available else installed["path"])
+    assert [item["code"] for item in cli._managed_dependencies_doctor_items()] == ["dependencies.git-runtime.ready"]
+    env = {"PATH": original_path}
+    changed = git_runtime.prepend_vendored_git_to_path(env, base_env={}, working_dir=tmp_path / "workspace")
+    assert changed == (not clt_available)
+    expected_path = original_path if clt_available else os.pathsep.join([str(Path(installed["path"]).parent), original_path])
+    assert env["PATH"] == expected_path
+    assert clt_probes and all(probe == ["/usr/bin/xcode-select", "-p"] for probe in clt_probes)
+    assert not marker.exists(), marker.read_text() if marker.exists() else ""
+
+
 def test_status_reports_platform_and_agent_resolution_orders(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -478,14 +591,12 @@ def test_status_reports_platform_and_agent_resolution_orders(
     system = tmp_path / "system" / "bin" / "git"
 
     class FakeManager:
-        def resolve_git_path(self) -> Path:
-            return vendored
-
         def status(self) -> dict[str, object]:
             return {"installed": True, "path": str(vendored), "version": "vendored-version"}
 
     monkeypatch.setattr(git_runtime, "get_git_runtime_manager", lambda: FakeManager())
-    monkeypatch.setattr(git_runtime, "resolve_system_git_path", lambda: system)
+    monkeypatch.setenv("PATH", str(system.parent))
+    monkeypatch.setattr(git_runtime.shutil, "which", lambda name, path: str(system) if name == "git" else None)
     monkeypatch.setattr(git_runtime, "_probe_git_version", lambda path: pytest.fail("status executed Git"))
 
     status = git_runtime.git_runtime_status()
@@ -658,11 +769,13 @@ def test_agent_path_injection_uses_explicit_fallback_when_path_is_absent(
 
     seen_paths: list[str] = []
 
-    def missing_system_git(*, env):
-        seen_paths.append(env["PATH"])
+    def missing_system_git(name, *, path):
+        assert name == "git"
+        seen_paths.append(path)
         return None
 
-    monkeypatch.setattr(git_runtime, "resolve_system_git_path", missing_system_git)
+    monkeypatch.setattr(git_runtime.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(git_runtime.shutil, "which", missing_system_git)
     env: dict[str, str] = {}
     base_path = os.pathsep.join(["/usr/local/bin", "/usr/bin"])
 
@@ -691,9 +804,8 @@ def test_agent_path_injection_preserves_empty_path_and_never_leaks_parent(
 
     monkeypatch.setenv("PATH", "/parent/process/bin")
     monkeypatch.setattr(
-        git_runtime,
-        "resolve_system_git_path",
-        lambda **kwargs: pytest.fail("empty target PATH must not probe parent PATH"),
+        git_runtime.shutil, "which",
+        lambda *args, **kwargs: pytest.fail("empty target PATH must not probe parent PATH"),
     )
     env = {"PATH": ""}
 
@@ -721,9 +833,8 @@ def test_agent_path_injection_absent_path_does_not_leak_parent(
 
     monkeypatch.setenv("PATH", "/parent/process/bin")
     monkeypatch.setattr(
-        git_runtime,
-        "resolve_system_git_path",
-        lambda **kwargs: pytest.fail("explicit empty fallback must not probe parent PATH"),
+        git_runtime.shutil, "which",
+        lambda *args, **kwargs: pytest.fail("explicit empty fallback must not probe parent PATH"),
     )
     env: dict[str, str] = {}
 
@@ -743,9 +854,8 @@ def test_agent_path_injection_never_shadows_safe_system_git(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        git_runtime,
-        "resolve_system_git_path",
-        lambda *, env: Path("/usr/local/bin/git") if env["PATH"] == "/usr/local/bin" else None,
+        git_runtime.shutil, "which",
+        lambda name, *, path: "/usr/local/bin/git" if name == "git" and path == "/usr/local/bin" else None,
     )
 
     class UnexpectedManager:
@@ -780,9 +890,8 @@ def test_agent_path_injection_shadows_workspace_prefix_before_system_git(
             return vendored
 
     monkeypatch.setattr(
-        git_runtime,
-        "resolve_system_git_path",
-        lambda **kwargs: pytest.fail("workspace prefix must fail closed before probing later PATH entries"),
+        git_runtime.shutil, "which",
+        lambda *args, **kwargs: pytest.fail("workspace prefix must fail closed before probing later PATH entries"),
     )
     original_path = f"{workspace_bin}{os.pathsep}/usr/bin"
     env = {"PATH": original_path}
@@ -814,9 +923,8 @@ def test_agent_path_injection_rejects_workspace_symlink_to_system_bin(
             return vendored
 
     monkeypatch.setattr(
-        git_runtime,
-        "resolve_system_git_path",
-        lambda **kwargs: pytest.fail("workspace symlink must be rejected before Git lookup"),
+        git_runtime.shutil, "which",
+        lambda *args, **kwargs: pytest.fail("workspace symlink must be rejected before Git lookup"),
     )
     original_path = f"{workspace_bin}{os.pathsep}/usr/bin"
     env = {"PATH": original_path}
@@ -832,12 +940,13 @@ def test_agent_path_injection_rejects_workspace_symlink_to_system_bin(
     assert env["PATH"] == f"{vendored.parent}{os.pathsep}{original_path}"
 
 
-def test_agent_path_injection_treats_macos_shim_as_gitless_without_clt(
+def test_agent_path_injection_shadows_symlink_to_macos_shim(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vendored = tmp_path / "runtime" / "bin" / "git"
-    calls: list[list[str]] = []
+    symlink = tmp_path / "git"
+    symlink.symlink_to("/usr/bin/git")
 
     class FakeManager:
         @staticmethod
@@ -845,20 +954,14 @@ def test_agent_path_injection_treats_macos_shim_as_gitless_without_clt(
             return vendored
 
     monkeypatch.setattr(git_runtime.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(git_runtime.shutil, "which", lambda name, path=None: "/usr/bin/git")
+    monkeypatch.setattr(git_runtime.shutil, "which", lambda name, path=None: str(symlink))
 
-    def missing_clt(argv, **kwargs):
-        calls.append(argv)
+    def no_developer_tools(argv, **kwargs):
+        assert argv == ["/usr/bin/xcode-select", "-p"]
+        return git_runtime.subprocess.CompletedProcess(argv, 1, "", "")
 
-        class Result:
-            returncode = 1
-            stdout = ""
-            stderr = "missing"
-
-        return Result()
-
-    monkeypatch.setattr(git_runtime.subprocess, "run", missing_clt)
-    env = {"PATH": "/usr/bin"}
+    monkeypatch.setattr(git_runtime.subprocess, "run", no_developer_tools)
+    env = {"PATH": str(tmp_path)}
 
     changed = git_runtime.prepend_vendored_git_to_path(
         env,
@@ -868,5 +971,4 @@ def test_agent_path_injection_treats_macos_shim_as_gitless_without_clt(
     )
 
     assert changed is True
-    assert calls == [["/usr/bin/xcode-select", "-p"]]
-    assert env["PATH"] == f"{vendored.parent}{os.pathsep}/usr/bin"
+    assert env["PATH"] == f"{vendored.parent}{os.pathsep}{tmp_path}"

@@ -99,9 +99,17 @@ def cmd_runs_show(args):
         cli._print_task_error(cli.TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id}))
         return 1
     if getattr(args, "brief", False):
-        cli._print_cli_payload("agent_run", run=cli._cli_run_result_payload(store, run, brief=True))
+        cli._print_cli_payload(
+            "agent_run",
+            run=cli._cli_run_result_payload(
+                store,
+                run,
+                brief=True,
+                include_withheld_reason=True,
+            ),
+        )
         return 0
-    run_payload = cli._cli_run_result_payload(store, run)
+    run_payload = cli._cli_run_result_payload(store, run, include_withheld_reason=True)
     session_runtime = cli._live_session_runtime_for_run(run_payload)
     if session_runtime is not None:
         run_payload["session_runtime"] = session_runtime

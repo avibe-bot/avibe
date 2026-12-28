@@ -1,5 +1,6 @@
 """A friend's changed key stops the letters: the person hears of it, once."""
 import asyncio
+from dataclasses import asdict
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -38,7 +39,7 @@ def test_the_debt_is_written_with_the_stop_and_goes_with_its_reason(client):
     assert mail_key_notices.owed(engine, client.binding) is None
     _stop(client)
     owed = mail_key_notices.owed(engine, client.binding)
-    assert BOB.label in owed.payload_json
+    assert BOB.label in owed.said["address"]
     with pytest.raises(MailError):  # Stopped already: nothing new to tell.
         client.queue("ses_alice", ROTATED, "bob", "", "another")
     assert mail_key_notices.owed(engine, client.binding) == owed
@@ -102,6 +103,13 @@ def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatc
     text, = told()
     assert mail_key_notices.owed(engine, BINDING) is work._key_notice is None
     assert f"{BOB.label} 的钥匙换了，和它的信停了。" in text and "「不再是好友」" in text
+
+    # The main partner goes by its name in his language, as long as nobody has given it another.
+    now = mail._now()
+    with engine.begin() as conn:
+        mail_key_notices.tell(conn, asdict(BINDING), "day:main", "mail.notice.dayFull", "qa@harbor", now, name=None, count=60, until=now.isoformat())
+    asyncio.run(work.process(None))
+    assert told()[-1].startswith("歪比今天给 qa@harbor 写满了 60 封信，要到 ")
 
 
 def test_a_round_neither_scans_for_the_debt_nor_fails_over_it(client, monkeypatch):

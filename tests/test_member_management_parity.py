@@ -22,7 +22,7 @@ from config.v2_settings import BindCode, ChannelSettings, GuildSettings, Setting
 from storage.importer import ensure_sqlite_state
 from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
-from vibe import api, internal_client, remote_access, ui_server
+from vibe import api, internal_client, local_caller, remote_access, ui_server
 from vibe.authorization import (
     AuthorizationContext,
     InstanceAuthorizationError,
@@ -57,6 +57,8 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_platforms", reconciled)
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    # No socket here, so nobody to look at: the user's own browser. Who else it could be is asked in tests/test_local_caller.py.
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *args: local_caller.Caller("browser"))
 
     def connect(role="member", *, organization_role="member", authenticated=True, access_source=None):
         client = ui_server.app.test_client()
@@ -351,7 +353,10 @@ def test_complete_registered_api_management_inventory():
     # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
     # + 1 owner's wish for a large file of a letter, under the same check.
     # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
-    assert len(endpoints) == 534
+    # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
+    assert len(endpoints) == 535
+    assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
+    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
     assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints

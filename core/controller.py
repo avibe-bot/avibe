@@ -2413,6 +2413,7 @@ class Controller:
         self,
         raw_session_id: str,
         *,
+        authorization_context: Any = None,
         deadline_seconds: float = 5.0,
     ) -> dict[str, Any]:
         """Archive one Workbench session through its serialized lifecycle."""
@@ -2467,6 +2468,7 @@ class Controller:
                     return workbench_sessions_service.get_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         existing = await asyncio.to_thread(read_session)
@@ -2489,6 +2491,7 @@ class Controller:
                     return workbench_sessions_service.archive_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         async def archive_operation() -> dict[str, Any]:

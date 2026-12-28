@@ -725,4 +725,436 @@ describe('TopicRow swipe to end / archive', () => {
       expect(holdCtrl.isHeld()).toBe(false);
     }
   });
+
+  it('decides swipe vs scroll once on the first non-zero touchmove (dy <= 1.2 * dx), handles disabled sides, non-cancelable moves, event order, downward turns, pinch, and listener lifecycle', () => {
+    const dispatchTouch = (
+      target: EventTarget,
+      type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
+      touches: Array<{ identifier?: number; clientX: number; clientY: number }>,
+      { cancelable = true } = {},
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable });
+      const items = touches.map((t, index) => ({
+        identifier: t.identifier ?? index + 1,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        target,
+      }));
+      const touchList = Object.assign([...items], {
+        item: (i: number) => items[i] ?? null,
+      });
+      Object.defineProperties(event, {
+        touches: { value: type === 'touchend' || type === 'touchcancel' ? Object.assign([], { item: () => null }) : touchList },
+        changedTouches: { value: touchList },
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    const addSpy = vi.spyOn(HTMLElement.prototype, 'addEventListener');
+    const removeSpy = vi.spyOn(HTMLElement.prototype, 'removeEventListener');
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+
+    // 1. Row WITHOUT an action attaches NO touchmove listener; toggling action attaches and removes it.
+    const makeTree = (withLeave: boolean) => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow
+            topic={makeTopic('t_angle')}
+            unread={0}
+            onLeave={withLeave ? vi.fn() : undefined}
+          />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+    const view = render(makeTree(false));
+    const outer = rowOuter('t_angle');
+    const addedToOuter = () =>
+      addSpy.mock.calls.filter(([type], idx) => type === 'touchmove' && addSpy.mock.instances[idx] === outer);
+    const removedFromOuter = () =>
+      removeSpy.mock.calls.filter(([type], idx) => type === 'touchmove' && removeSpy.mock.instances[idx] === outer);
+    expect(addedToOuter().length).toBe(0);
+
+    // Enabling action attaches passive: false touchmove on the outer element.
+    view.rerender(makeTree(true));
+    expect(addedToOuter().length).toBe(1);
+    expect(addedToOuter()[0]?.[2]).toEqual({ passive: false });
+
+    // Disabling action removes it again.
+    view.rerender(makeTree(false));
+    expect(removedFromOuter().length).toBe(1);
+
+    // Re-enable for gesture tests.
+    view.rerender(makeTree(true));
+    mockRowWidths('t_angle');
+    const link = rowLink('t_angle');
+
+    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default once travel reaches LOCK (8 px) AND open;
+    //    even if the finger later curves straight downward, every subsequent touchmove stays prevented.
+    for (const [label, dx1, dy1] of [
+      ['0deg', -9, 0],
+      ['30deg', -8, 4.6],
+      ['45deg', -6, 6],
+      ['50deg', -6, 7.1],
+    ] as const) {
+      closeActiveSwipe();
+      dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+      dispatchPointer(link, 'pointerdown', 300, 100, 0);
+
+      const move1 = dispatchTouch(link, 'touchmove', [{ clientX: 300 + dx1, clientY: 100 + dy1 }]);
+      expect(move1.defaultPrevented, `${label} first move prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 300 + dx1, 100 + dy1, 16);
+
+      // Cross horizontal LOCK (8px) at same angle, then turn steeply downward: STILL prevented until finger lifts!
+      const move2 = dispatchTouch(link, 'touchmove', [{ clientX: 288, clientY: 112 }]);
+      expect(move2.defaultPrevented, `${label} second move prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 288, 112, 32);
+
+      const move3 = dispatchTouch(link, 'touchmove', [{ clientX: 230, clientY: 260 }]);
+      expect(move3.defaultPrevented, `${label} downward turn still prevented`).toBe(true);
+      dispatchPointer(link, 'pointermove', 230, 260, 48);
+
+      dispatchPointer(link, 'pointerup', 230, 260, 548);
+      dispatchTouch(link, 'touchend', [{ clientX: 230, clientY: 260 }]);
+      expect(rowSlider('t_angle').style.transform, `${label} opens`).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    }
+
+    // 3. Open row pulled right (closing) prevents default and closes smoothly.
+    dispatchTouch(link, 'touchstart', [{ clientX: 200, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 200, 100, 0);
+    const closeMove1 = dispatchTouch(link, 'touchmove', [{ clientX: 208, clientY: 104 }]);
+    expect(closeMove1.defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 212, 106, 16);
+    dispatchPointer(link, 'pointermove', 270, 120, 32);
+    dispatchPointer(link, 'pointerup', 270, 120, 532);
+    dispatchTouch(link, 'touchend', [{ clientX: 270, clientY: 120 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 4. Steep angles (60, 70, 90 deg) are scrolling: never prevented, never move even if finger later goes left.
+    for (const [label, dx1, dy1] of [
+      ['60deg', -5, 8.7],
+      ['70deg', -3, 8.3],
+      ['90deg', 0, 9],
+    ] as const) {
+      dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+      dispatchPointer(link, 'pointerdown', 300, 100, 0);
+      const m1 = dispatchTouch(link, 'touchmove', [{ clientX: 300 + dx1, clientY: 100 + dy1 }]);
+      expect(m1.defaultPrevented, `${label} first move not prevented`).toBe(false);
+      dispatchPointer(link, 'pointermove', 300 + dx1, 100 + dy1, 16);
+      const m2 = dispatchTouch(link, 'touchmove', [{ clientX: 200, clientY: 100 + dy1 }]);
+      expect(m2.defaultPrevented, `${label} later horizontal move not prevented`).toBe(false);
+      dispatchPointer(link, 'pointermove', 200, 100 + dy1, 32);
+      dispatchPointer(link, 'pointerup', 200, 100 + dy1, 532);
+      dispatchTouch(link, 'touchend', [{ clientX: 200, clientY: 100 + dy1 }]);
+      expect(rowSlider('t_angle').style.transform, `${label} never opens`).toBe('');
+    }
+
+    // 5. Toward a disabled side from rest (pulling right on closed TopicRow): never prevented, never moved.
+    dispatchTouch(link, 'touchstart', [{ clientX: 150, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 150, 100, 0);
+    const rightMove = dispatchTouch(link, 'touchmove', [{ clientX: 162, clientY: 100 }]);
+    expect(rightMove.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 100, 16);
+    dispatchPointer(link, 'pointerup', 220, 100, 516);
+    dispatchTouch(link, 'touchend', [{ clientX: 220, clientY: 100 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 6. First touchmove NOT cancelable (rolling list): dropped immediately, never swipes — even in Chromium
+    //    order where pointermove arrived before the first touchmove!
+    dispatchPointer(link, 'pointerdown', 300, 100, 0);
+    dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
+    dispatchPointer(link, 'pointermove', 286, 102, 16);
+    const uncancelable = dispatchTouch(link, 'touchmove', [{ clientX: 286, clientY: 102 }], { cancelable: false });
+    expect(uncancelable.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 105, 32);
+    dispatchPointer(link, 'pointerup', 220, 105, 532);
+    dispatchTouch(link, 'touchend', [{ clientX: 220, clientY: 105 }]);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+
+    // 7. Two-finger pinch: hands off, never prevents default and drops any pending swipe.
+    dispatchTouch(link, 'touchstart', [{ identifier: 1, clientX: 300, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 300, 100, 0);
+    const pinchMove = dispatchTouch(link, 'touchmove', [
+      { identifier: 1, clientX: 280, clientY: 100 },
+      { identifier: 2, clientX: 120, clientY: 100 },
+    ]);
+    expect(pinchMove.defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 220, 100, 16);
+    dispatchPointer(link, 'pointerup', 220, 100, 516);
+    dispatchTouch(link, 'touchend', []);
+    expect(rowSlider('t_angle').style.transform).toBe('');
+  });
+
+  it('does not kill long press on a small sideways tremble under tolerance, and cancels long press once swipe activates', () => {
+    vi.useFakeTimers();
+    const onMenu = vi.fn();
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_tremble')} unread={0} onMenu={onMenu} onLeave={vi.fn()} />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_tremble');
+    const link = rowLink('t_tremble');
+
+    // Small 3px sideways tremble: stays under LOCK and LONG_PRESS_MOVE_TOLERANCE_PX -> long press still fires!
+    const touchStart = new Event('touchstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchStart, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 240, clientY: 100, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 240, clientY: 100, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchStart); });
+    dispatchPointer(link, 'pointerdown', 240, 100, 0, { pointerId: 11 });
+
+    const touchMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchMove, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 237, clientY: 101, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 237, clientY: 101, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchMove); });
+    dispatchPointer(link, 'pointermove', 237, 101, 16, { pointerId: 11 });
+
+    act(() => { vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS); });
+    expect(onMenu).toHaveBeenCalledTimes(1);
+    expect(rowSlider('t_tremble').style.transform).toBe('');
+  });
+
+  it('reattaches the passive: false touchmove listener to the new outer element after exiting inline rename', () => {
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const makeTree = (renaming: boolean) => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow
+            topic={makeTopic('t_rename')}
+            unread={0}
+            renaming={renaming}
+            onRenameDone={vi.fn()}
+            onLeave={vi.fn()}
+          />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+
+    const view = render(makeTree(false));
+    const firstOuter = rowOuter('t_rename');
+
+    // Enter inline rename (unmounts outer swipe div while TopicRow stays mounted), then exit.
+    view.rerender(makeTree(true));
+    view.rerender(makeTree(false));
+    const restoredOuter = rowOuter('t_rename');
+    expect(restoredOuter).not.toBe(firstOuter);
+
+    mockRowWidths('t_rename');
+    const link = rowLink('t_rename');
+    const touchStart = new Event('touchstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchStart, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 300, clientY: 100, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 300, clientY: 100, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchStart); });
+
+    const touchMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchMove, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 294, clientY: 106, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 294, clientY: 106, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchMove); });
+
+    expect(touchMove.defaultPrevented).toBe(true);
+  });
+
+  it('waits LOCK (8 px) before deciding (real-thumb jitter and <8 px taps stay unprevented) and suppresses click when an open row closes on drift', () => {
+    const dispatchTouch = (
+      target: EventTarget,
+      type: 'touchstart' | 'touchmove' | 'touchend',
+      touches: Array<{ identifier?: number; clientX: number; clientY: number }>,
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      const items = touches.map((t, index) => ({
+        identifier: t.identifier ?? index + 1,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        target,
+      }));
+      const touchList = Object.assign([...items], { item: (i: number) => items[i] ?? null });
+      Object.defineProperties(event, {
+        touches: { value: type === 'touchend' ? Object.assign([], { item: () => null }) : touchList },
+        changedTouches: { value: touchList },
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const mountAtProjects = () => {
+      const view = render(
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <MemoryRouter initialEntries={['/projects']}>
+            <Routes>
+              <Route path="/projects" element={<TopicRow topic={makeTopic('t_thumb')} unread={0} onLeave={vi.fn()} />} />
+              <Route path="/chat/:sessionId" element={<ChatDestination />} />
+            </Routes>
+          </MemoryRouter>
+        </WorkbenchProjectsActionsContext.Provider>,
+      );
+      mockRowWidths('t_thumb');
+      return view;
+    };
+
+    // 1. First move (-0.3, 0), then straight down 60 px: nothing prevented, row stays still.
+    const view = mountAtProjects();
+    const link = rowLink('t_thumb');
+    dispatchTouch(link, 'touchstart', [{ clientX: 240, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 240, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239.7, clientY: 100 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239.7, 100, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239.7, clientY: 160 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239.7, 160, 32);
+    dispatchPointer(link, 'pointerup', 239.7, 160, 48);
+    dispatchTouch(link, 'touchend', [{ clientX: 239.7, clientY: 160 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+
+    // 2. First move (-1, 1), then straight down 60 px: nothing prevented, row stays still.
+    dispatchTouch(link, 'touchstart', [{ clientX: 240, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 240, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239, clientY: 101 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239, 101, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239, clientY: 161 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239, 161, 32);
+    dispatchPointer(link, 'pointerup', 239, 161, 48);
+    dispatchTouch(link, 'touchend', [{ clientX: 239, clientY: 161 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+
+    // 3. First move (-6, 6) (distance 8.5 >= 8): prevented immediately and opens cleanly.
+    dispatchTouch(link, 'touchstart', [{ clientX: 260, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 260, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 254, clientY: 106 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 254, 106, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 248, clientY: 112 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 248, 112, 32);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 190, clientY: 170 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 190, 170, 48);
+    dispatchPointer(link, 'pointerup', 190, 170, 548);
+    dispatchTouch(link, 'touchend', [{ clientX: 190, clientY: 170 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+
+    // 4. Open row tapped with small drifts (1 px down, 7 px left, (-6, 5), and 10 px down past LOCK):
+    //    every one closes the row and NEVER opens the chat.
+    for (const [dx, dy] of [
+      [0, 1],
+      [-7, 0],
+      [-6, 5],
+      [0, 10],
+    ] as const) {
+      if (rowSlider('t_thumb').style.transform === '') {
+        pullLeft(link, 50);
+        expect(rowSlider('t_thumb').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+      }
+      dispatchTouch(link, 'touchstart', [{ clientX: 160, clientY: 100 }]);
+      dispatchPointer(link, 'pointerdown', 160, 100, 0);
+      expect(dispatchTouch(link, 'touchmove', [{ clientX: 160 + dx, clientY: 100 + dy }]).defaultPrevented).toBe(false);
+      dispatchPointer(link, 'pointermove', 160 + dx, 100 + dy, 16);
+      dispatchPointer(link, 'pointerup', 160 + dx, 100 + dy, 60);
+      dispatchTouch(link, 'touchend', [{ clientX: 160 + dx, clientY: 100 + dy }]);
+      fireEvent.click(link, { clientX: 160 + dx, clientY: 100 + dy, detail: 1 });
+      expect(rowSlider('t_thumb').style.transform).toBe('');
+      expect(screen.queryByTestId('chat-page')).toBeNull();
+    }
+    view.unmount();
+
+    // 5. Row at rest tapped with 3 px left, 7 px left, or (-6, 5) drift (< 8 px): nothing prevented, chat OPENS.
+    for (const [dx, dy] of [
+      [-3, 0],
+      [-7, 0],
+      [-6, 5],
+    ] as const) {
+      const restView = mountAtProjects();
+      const restLink = rowLink('t_thumb');
+      dispatchTouch(restLink, 'touchstart', [{ clientX: 160, clientY: 100 }]);
+      dispatchPointer(restLink, 'pointerdown', 160, 100, 0);
+      expect(dispatchTouch(restLink, 'touchmove', [{ clientX: 160 + dx, clientY: 100 + dy }]).defaultPrevented).toBe(false);
+      dispatchPointer(restLink, 'pointermove', 160 + dx, 100 + dy, 16);
+      dispatchPointer(restLink, 'pointerup', 160 + dx, 100 + dy, 60);
+      dispatchTouch(restLink, 'touchend', [{ clientX: 160 + dx, clientY: 100 + dy }]);
+      fireEvent.click(restLink, { clientX: 160 + dx, clientY: 100 + dy, detail: 1 });
+      expect(screen.getByTestId('chat-page').textContent).toBe('t_thumb');
+      restView.unmount();
+    }
+  });
+
+  it('settles on window capture pointerup/pointercancel elsewhere, ignores foreign pointerIds, recovers from a missing pointerup, and removes window listeners on unmount', () => {
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const view = render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_top')} unread={0} onLeave={vi.fn()} />
+          <TopicRow topic={makeTopic('t_below')} unread={0} onLeave={vi.fn()} />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_top', 't_below');
+
+    const topLink = rowLink('t_top');
+    const belowLink = rowLink('t_below');
+
+    // 1. Open row pulled past half, foreign pointerId's pointerup does nothing, then real pointerup on t_below opens at width.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 21 });
+    dispatchPointer(topLink, 'pointermove', 318, 107, 16, { pointerId: 21 });
+    dispatchPointer(topLink, 'pointermove', 250, 147, 32, { pointerId: 21 });
+    const midPullTransform = rowSlider('t_top').style.transform;
+    expect(midPullTransform).not.toBe('');
+
+    dispatchPointer(belowLink, 'pointerup', 250, 147, 40, { pointerId: 99 });
+    expect(rowSlider('t_top').style.transform).toBe(midPullTransform);
+
+    dispatchPointer(belowLink, 'pointerup', 250, 147, 540, { pointerId: 21 });
+    expect(rowSlider('t_top').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    expect(rowSlider('t_below').style.transform).toBe('');
+    closeActiveSwipe();
+
+    // 2. pointercancel dispatched elsewhere returns the row to rest.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 22 });
+    dispatchPointer(topLink, 'pointermove', 318, 107, 16, { pointerId: 22 });
+    dispatchPointer(topLink, 'pointermove', 250, 147, 32, { pointerId: 22 });
+    expect(rowSlider('t_top').style.transform).not.toBe('');
+    dispatchPointer(belowLink, 'pointercancel', 250, 147, 48, { pointerId: 22 });
+    expect(rowSlider('t_top').style.transform).toBe('');
+
+    // 3. No pointerup/pointercancel at all, then a new primary touch (new pointerId): row resets and swipes again.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 23 });
+    dispatchPointer(topLink, 'pointermove', 318, 100, 16, { pointerId: 23 });
+    dispatchPointer(topLink, 'pointermove', 240, 100, 32, { pointerId: 23 });
+    expect(rowSlider('t_top').style.transform).not.toBe('');
+
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 500, { pointerId: 24 });
+    expect(rowSlider('t_top').style.transform).toBe('');
+    dispatchPointer(topLink, 'pointermove', 318, 100, 516, { pointerId: 24 });
+    dispatchPointer(topLink, 'pointermove', 260, 100, 532, { pointerId: 24 });
+    dispatchPointer(topLink, 'pointerup', 260, 100, 1032, { pointerId: 24 });
+    expect(rowSlider('t_top').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    closeActiveSwipe();
+
+    // 4. Unmount in the middle of a pull leaves no pointerup/pointercancel listener on window.
+    const addWinSpy = vi.spyOn(window, 'addEventListener');
+    const removeWinSpy = vi.spyOn(window, 'removeEventListener');
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 25 });
+    dispatchPointer(topLink, 'pointermove', 318, 100, 16, { pointerId: 25 });
+    const addedEnd = addWinSpy.mock.calls.filter(([type]) => type === 'pointerup' || type === 'pointercancel');
+    expect(addedEnd.length).toBe(2);
+
+    view.unmount();
+    for (const [type, handler, capture] of addedEnd) {
+      expect(removeWinSpy).toHaveBeenCalledWith(type, handler, capture);
+    }
+  });
 });

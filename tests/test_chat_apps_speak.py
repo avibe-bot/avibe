@@ -318,6 +318,24 @@ def test_what_the_command_says_of_what_the_app_did(invoke, monkeypatch):  # noqa
         assert run(SID) == (code, line + '\n') and submit.call_count == 1
 
 
+def test_a_script_that_reads_the_json_line_is_told_of_a_missing_file_beside_it(invoke, monkeypatch, capsys):  # noqa: F811
+    import io
+    import sys
+
+    from core.control_requests import result
+    from vibe.cli import build_parser
+    from vibe.cli_send import cmd_send
+
+    monkeypatch.setenv('AVIBE_SPEECH_CALL', TURN)
+    monkeypatch.setenv('AVIBE_SESSION_ID', SID)
+    monkeypatch.setattr(sys, 'stdin', io.StringIO('With a file'))
+    invoke[1].return_value = result({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt (too big)']})
+    assert cmd_send(build_parser().parse_args(['send', SID, '--json'])) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {'address': SID, 'number': 7, 'run_id': None} and out.count('\n') == 1
+    assert err == 'But Lark did not take note.txt (too big).\n'
+
+
 @pytest.mark.asyncio
 async def test_a_card_that_lark_refuses_is_a_refusal():
     """Every word with buttons is one there: without this it had no second form, and "may have arrived"."""

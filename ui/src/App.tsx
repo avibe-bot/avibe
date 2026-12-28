@@ -25,7 +25,7 @@ import {
   ContactsPage,
   InboxPage,
   LazyAccessBlocked,
-  NewTopicPage,
+  RedirectNewTopic,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
@@ -1304,7 +1304,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
     <Route path="/archived" element={<ArchivedChatsPage />} />
-    <Route path="/topics/new" element={<NewTopicPage />} />
+    <Route path="/topics/new" element={<RedirectNewTopic />} />
     <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 

@@ -1,6 +1,7 @@
 import type { VoiceTranscriptionSegment } from './voiceTranscription';
 import {
   deleteVoiceTake,
+  readVoiceTakes,
   saveVoiceTake,
   saveVoiceTakeAudio,
   updateVoiceTake,
@@ -31,6 +32,7 @@ export class VoiceTakeKeeper {
   private fence: VoiceTakeFence | null = null;
   private writes: Promise<unknown> = Promise.resolve();
   private ended = false;
+  private forgotten = false;
   /** The take's record was written once: every later write only updates it, so a take another
    *  tab discarded or sent meanwhile stays gone. */
   private created = false;
@@ -79,6 +81,25 @@ export class VoiceTakeKeeper {
     this.save();
   }
 
+  /** Transfer a kept take from a pending home target to the newly adopted session id.
+   *  Also migrates an already-`setAside()` take in place without resurrecting a deleted one or
+   *  overwriting newer pending-voice transcription state. */
+  retarget(target: string): void {
+    if (this.forgotten || !target || this.take.target === target) return;
+    const previousTarget = this.take.target;
+    this.take.target = target;
+    if (!this.created) return;
+    if (!this.ended) {
+      this.save();
+      return;
+    }
+    this.queue(async () => {
+      const stored = (await readVoiceTakes(previousTarget)).find((item) => item.id === this.take.id);
+      if (!stored) return;
+      await updateVoiceTake({ ...stored, target, updatedAt: Date.now() }, this.currentFence());
+    });
+  }
+
   /** Transcribed: the text is kept until it lands. */
   transcribed(text: string): void {
     if (this.ended) return;
@@ -92,6 +113,7 @@ export class VoiceTakeKeeper {
   forget(): void {
     if (this.ended) return;
     this.ended = true;
+    this.forgotten = true;
     // Held until it is gone: the pending voice items never see it in between.
     this.queue(async () => {
       await deleteVoiceTake(this.take.id);

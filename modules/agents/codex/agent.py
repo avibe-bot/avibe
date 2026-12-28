@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
@@ -37,6 +37,7 @@ from core.managed_skills import (
 from core.native_dispatch_phase import (
     backend_dispatch_attempted,
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
@@ -264,6 +265,10 @@ class CodexResumeUnavailableError(RuntimeError):
             "Not starting a new conversation to avoid silently losing context — start a new session to continue."
         )
         super().__init__(f"{msg} ({detail})" if detail else msg)
+
+
+class CodexProviderChangeRefusedError(RuntimeError):
+    """Codex keeps a thread on the provider it began on and refused to resume it on another one."""
 
 
 class CodexAgent(BaseAgent):
@@ -891,6 +896,10 @@ class CodexAgent(BaseAgent):
             # fallbacks).
             if isinstance(e, (CodexResumeUnavailableError, CodexResponseTooLargeError)):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
+            if isinstance(e, CodexProviderChangeRefusedError):
+                # Codex answers the same until the provider is changed back. Held, the input would block every later
+                # one, so it goes back to the person as not sent.
+                mark_prewrite_input_retired(request.context, "codex_provider_change_refused", unsent=True)
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
             if not isinstance(e, FolderTimeout):
@@ -905,6 +914,8 @@ class CodexAgent(BaseAgent):
             output = terminal_output_for(request)
             if getattr(transport, "_process", None) is not None and self._process_exited(transport):
                 output = process_ended(output)
+            if isinstance(e, CodexProviderChangeRefusedError):
+                output = replace(output, metadata={**output.metadata, "input_unsent": True})
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -3146,7 +3157,7 @@ class CodexAgent(BaseAgent):
         return max(idle_timeout * multiplier, floor)
 
     def _is_recoverable_transport_error(self, error: Exception) -> bool:
-        if isinstance(error, (CodexResponseTooLargeError, FolderTimeout)):
+        if isinstance(error, (CodexResponseTooLargeError, CodexProviderChangeRefusedError, FolderTimeout)):
             return False
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
@@ -3946,6 +3957,12 @@ class CodexAgent(BaseAgent):
             except Exception as e:
                 if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
+                if isinstance(e, CodexRPCError) and await self._resolve_resume_model_provider_override(
+                    transport, request, persisted
+                ):
+                    # Avibe asked for another provider. The answer's words differ by direction and version, and some
+                    # begin like a lost directory's, but no restart changes it.
+                    raise CodexProviderChangeRefusedError(str(e)) from e
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
                     # retry) — not context loss, keep.
