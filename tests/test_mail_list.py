@@ -72,7 +72,7 @@ def _check(homes):
     """Every row opens, by what stands in it. Whatever can be opened has its row."""
     shown = {row["id"]: row for box in ("all", "junk") for row in _all(homes, box=box)}
     for row in shown.values():
-        letter = _opened(homes, row["id"], row["box"], row["who"]["id"], row["partner"]["bot"])
+        letter = _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"])
         assert letter and letter["id"] == row["id"] and letter["at"] == row["at"] and letter["subject"] == row["title"], row
         if row["box"] == "letters":
             assert all(letter[key] == row[key] for key in ("mine", "state")) and letter["friend"]["address"] == row["who"]["address"]
@@ -85,7 +85,7 @@ def _check(homes):
     for row in letters:
         bot = row.to_bot if row.route == "incoming" else row.from_bot
         opens = any(_opened(homes, row.id, box, None, None) for box in ("strangers", "junk")) or bot and any(
-            _opened(homes, row.id, "letters", card, bot) for card in cards if card)
+            _opened(homes, row.id, "letters", card, bot) for card in (*cards, row.id) if card)
         assert bool(opens) == (row.id in shown), row
     return shown
 
@@ -109,6 +109,55 @@ def test_every_row_opens_and_whatever_opens_has_a_row(homes, post):  # noqa: F81
                 created_at="2026-12-26T00:00:00+00:00")],
         ]))
         _check(homes)
+
+
+def test_what_a_partner_writes_with_an_avibe_that_is_no_friend_stands_in_the_list_and_opens(homes):  # noqa: F811
+    """What it told an outsider, and the answer that then woke it."""
+    _open(homes)
+    for body in ("a question", "and another one"):
+        assert _send(homes, body, "Two", to="alice").outcome == "accepted"
+    _pull(homes, "One")
+    for n, body in enumerate(("the answer", "to another partner")):
+        _send(homes, body, "One", to=("bob", "carol")[n])
+    _pull(homes, "Two")
+    rows = _all(homes)
+    assert {(row["first"], row["mine"], row["box"], row["state"], row["reason"]) for row in rows} == {
+        ("a question", True, "letters", "left", None), ("and another one", True, "letters", "left", None),
+        ("the answer", False, "letters", None, None), ("to another partner", False, "strangers", None, "avibe")}
+    assert all(row["who"]["address"] == "alice@one" and row["who"]["name"] is None and row["who"]["id"] is None and row["who"]["kind"] == "stranger" for row in rows)
+    assert len(_all(homes, bot="bob")) == 3 and [row["first"] for row in _all(homes, bot="carol")] == ["to another partner"]
+    answer = next(row for row in rows if row["first"] == "the answer")
+    opened = _opened(homes, answer["id"], "letters", answer["id"], "bob")
+    assert opened["stranger"] and opened["friend"] == dict(address="alice@one", name=None) and opened["more"] == 2
+    older = _opened(homes, opened["older"], "letters", opened["older"], "bob")
+    assert older["mine"] and older["state"] == "left" and older["stranger"]
+    assert _opened(homes, answer["id"], "letters", answer["id"], "carol") is None  # Not this partner's.
+    homes.relay.advance(40 * 86400)
+    assert next(row for row in _all(homes) if row["mine"])["state"] == "left"  # Nothing ever comes back, so no day makes it a failure.
+    _check(homes)
+    # Without our switch for strangers there is no trace of it.
+    _write(homes, models.state_meta.delete().filter_by(key="letters.strangers"))
+    assert _all(homes) == [] and _opened(homes, answer["id"], "letters", answer["id"], "bob") is None
+
+
+def test_one_that_he_let_through_stands_there_too_and_a_later_friend_keeps_his_own_card(homes):  # noqa: F811
+    _open(homes)
+    _send(homes, "let me in")
+    _pull(homes)
+    row, = _all(homes)
+    assert row["box"] == "strangers"
+    _write(homes, models.mail_letters.update().values(stranger=None), work.delete().where(work.c.kind == "quiet"))  # As a yes to this one letter leaves it.
+    row, = _all(homes)
+    assert (row["box"], row["who"]["kind"]) == ("letters", "stranger") and _check(homes)
+    assert _send(homes, "an answer", "Two", to="alice").outcome == "accepted"
+    with homes.use("Two").engine.begin() as conn:
+        from tests.test_mail_exchange import _friend
+        from core.mail_pins import Binding
+        _friend(conn, homes.relay.keys["One"], Binding("https://backend.test", "Two"))
+        conn.execute(models.mail_friends.update().values(entry_id="entry", nickname="Desk"))
+    # Made a friend by hand here, so that the letters of before stay what they were: under its address, not under his name for it.
+    assert all(row["who"]["name"] is None and row["who"]["id"] is None for row in _all(homes)) and _all(homes, card="entry") == []
+    _check(homes)
 
 
 def test_a_row_says_who_which_way_and_the_first_words(homes, post):  # noqa: F811
