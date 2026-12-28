@@ -1222,3 +1222,29 @@ def test_wait_for_session_idle_returns_immediately_on_v2_interrupted_turn_and_wa
     )
     asyncio.run(manager.wait_for_session_idle(inbox_server, "oc-3", "/repo", timeout_seconds=2.0))
     assert inbox_server.list_pending_inbox_items.await_count == 2
+
+    trailing_user_in_progress = [
+        {"info": {"id": "u1", "role": "user", "time": {"created": 50}}, "parts": []},
+        {"info": {"id": "a1", "role": "assistant", "time": {"created": 100}}, "parts": []},
+        {"info": {"id": "u2", "role": "user", "time": {"created": 120}}, "parts": []},
+    ]
+    trailing_user_server = SimpleNamespace(
+        get_session_status=AsyncMock(return_value=None),
+        list_pending_inbox_items=AsyncMock(return_value=[]),
+        list_messages=AsyncMock(side_effect=[trailing_user_in_progress, completed_step]),
+    )
+    asyncio.run(manager.wait_for_session_idle(trailing_user_server, "oc-4", "/repo", timeout_seconds=2.0))
+    assert trailing_user_server.list_messages.await_count == 2
+
+    async def _hung_status(_sid: str, _dir: str):
+        await asyncio.sleep(10.0)
+        return {"type": "busy"}
+
+    hung_server = SimpleNamespace(
+        get_session_status=_hung_status,
+        list_pending_inbox_items=AsyncMock(return_value=[]),
+        list_messages=AsyncMock(return_value=completed_step),
+    )
+    started = time.monotonic()
+    asyncio.run(manager.wait_for_session_idle(hung_server, "oc-5", "/repo", timeout_seconds=0.15))
+    assert time.monotonic() - started < 0.5

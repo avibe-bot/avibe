@@ -22,7 +22,6 @@ from vibe.opencode_config import (
     OPENCODE_REASONING_VARIANTS,
     get_opencode_custom_provider_adapter,
     load_first_opencode_user_config,
-    opencode_provider_settings,
     read_opencode_provider_auth_entries,
 )
 
@@ -605,34 +604,76 @@ class OpenCodeServerClient:
         return cls._safe_url(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", "")))
 
     @staticmethod
-    def _diagnostic_adapter(provider_id: str, provider_config: Dict[str, Any]) -> Optional[str]:
+    def _diagnostic_adapter(
+        provider_id: str,
+        provider_config: Dict[str, Any],
+        *,
+        is_v2: bool = False,
+    ) -> Optional[str]:
         adapter = get_opencode_custom_provider_adapter(provider_id, provider_config)
         if adapter in {"anthropic-compatible", "openai-compatible"}:
             return adapter
-        npm = provider_config.get("package") or provider_config.get("npm")
+        npm = (
+            provider_config.get("package") or provider_config.get("npm")
+            if is_v2
+            else provider_config.get("npm")
+        )
         if provider_id == "anthropic" or npm == "@ai-sdk/anthropic":
             return "anthropic-compatible"
         if provider_id == "openai" or npm == "@ai-sdk/openai-compatible":
             return "openai-compatible"
         return None
 
+    @staticmethod
+    def _extract_diagnostic_credentials(entry: Any, settings_key: str) -> tuple[str, str]:
+        if not isinstance(entry, dict):
+            return "", ""
+        options = entry.get(settings_key)
+        if not isinstance(options, dict):
+            return "", ""
+        raw_url = options.get("baseURL")
+        raw_key = options.get("apiKey")
+        base_url = raw_url.strip() if isinstance(raw_url, str) else ""
+        api_key = raw_key if isinstance(raw_key, str) else ""
+        return base_url, api_key
+
     def _provider_api_diagnostic_sync(self, provider_id: str, model_id: str) -> Optional[str]:
         probe = load_first_opencode_user_config(logger_instance=logger)
-        provider_config = probe.providers.get(provider_id)
-        if not isinstance(provider_config, dict):
-            return None
-        options = opencode_provider_settings(provider_config)
-        if not options:
-            return None
-        base_url = options.get("baseURL")
-        api_key = options.get("apiKey")
-        if not isinstance(api_key, str) or not api_key:
-            api_key = self._auth_json_api_key(provider_id)
-        if not isinstance(base_url, str) or not base_url.strip() or not isinstance(api_key, str) or not api_key:
+        is_v2 = getattr(self, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+        raw_v1_providers = probe.config.get("provider")
+        v1_entry = raw_v1_providers.get(provider_id) if isinstance(raw_v1_providers, dict) else None
+        if not is_v2:
+            if not isinstance(v1_entry, dict):
+                return None
+            provider_config = v1_entry
+            base_url, api_key = self._extract_diagnostic_credentials(v1_entry, "options")
+            if not api_key:
+                api_key = self._auth_json_api_key(provider_id) or ""
+        else:
+            raw_v2_providers = probe.config.get("providers")
+            v2_entry = raw_v2_providers.get(provider_id) if isinstance(raw_v2_providers, dict) else None
+            has_v1 = isinstance(v1_entry, dict)
+            has_v2 = isinstance(v2_entry, dict)
+            if has_v1 and has_v2:
+                v1_creds = self._extract_diagnostic_credentials(v1_entry, "options")
+                v2_creds = self._extract_diagnostic_credentials(v2_entry, "settings")
+                if v1_creds != v2_creds:
+                    return None
+                provider_config = v2_entry
+                base_url, api_key = v2_creds
+            elif has_v2:
+                provider_config = v2_entry
+                base_url, api_key = self._extract_diagnostic_credentials(v2_entry, "settings")
+            elif has_v1:
+                provider_config = v1_entry
+                base_url, api_key = self._extract_diagnostic_credentials(v1_entry, "options")
+            else:
+                return None
+        if not base_url or not api_key:
             return None
 
         base_url = base_url.rstrip("/")
-        adapter = self._diagnostic_adapter(provider_id, provider_config)
+        adapter = self._diagnostic_adapter(provider_id, provider_config, is_v2=is_v2)
         if adapter == "anthropic-compatible":
             endpoint_path = "/messages"
             headers = {

@@ -469,35 +469,63 @@ class OpenCodeSessionManager:
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
         poll_interval = 0.25
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 get_status = getattr(server, "get_session_status", None)
                 if callable(get_status):
-                    status = await get_status(session_id, directory)
+                    status = await asyncio.wait_for(
+                        get_status(session_id, directory),
+                        timeout=remaining,
+                    )
                     if isinstance(status, dict) and status.get("type") not in (None, "idle"):
-                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
                         continue
 
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 list_inbox = getattr(server, "list_pending_inbox_items", None)
                 if callable(list_inbox):
-                    pending_inbox = await list_inbox(session_id, directory)
+                    pending_inbox = await asyncio.wait_for(
+                        list_inbox(session_id, directory),
+                        timeout=remaining,
+                    )
                     if pending_inbox:
-                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
                         continue
 
-                messages = await list_session_messages(server, session_id, directory, tail_only=True)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                messages = await asyncio.wait_for(
+                    list_session_messages(server, session_id, directory, tail_only=True),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                if deadline - time.monotonic() <= 0:
+                    break
+                sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+                continue
             except Exception as err:
                 logger.debug(f"Failed to poll OpenCode session {session_id} for idle: {err}")
-                await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+                sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
                 continue
 
             in_progress = False
             for message in reversed(messages):
                 info = message.get("info", {})
-                role = info.get("role")
-                if role == "user":
-                    break
-                if role != "assistant":
+                if info.get("role") != "assistant":
                     continue
                 time_info = info.get("time") or {}
                 in_progress = not bool(time_info.get("completed"))
@@ -506,7 +534,9 @@ class OpenCodeSessionManager:
             if not in_progress:
                 return
 
-            await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
 
         logger.warning(
             "OpenCode session %s did not reach idle state within %.1fs",

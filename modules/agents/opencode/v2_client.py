@@ -1373,17 +1373,28 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         directory: str,
         *,
         model_hub_models: dict[str, Any] | None,
+        connected_only: bool = True,
     ) -> Dict[str, Any]:
         try:
             catalog = await self._fetch_provider_catalog(directory)
+            providers = catalog["providers"]
+            if connected_only:
+                providers = [p for p in providers if p.get("connected")]
             return _public_opencode_catalog(
-                {"providers": catalog["providers"], "default": catalog["default"]},
+                {"providers": providers, "default": catalog["default"]},
                 runtime_provider_ids=self._active_model_hub_provider_ids(),
                 model_hub_models=model_hub_models,
             )
         except Exception as e:
             logger.warning("Failed to get OpenCode V2 available models: %s", e)
             return {"providers": [], "default": {}}
+
+    async def get_native_available_models(self, directory: str) -> Dict[str, Any]:
+        return await self._get_available_models(
+            directory,
+            model_hub_models=None,
+            connected_only=False,
+        )
 
     @staticmethod
     def _merge_config_response(resp: Any) -> Dict[str, Any]:

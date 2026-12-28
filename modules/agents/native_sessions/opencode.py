@@ -143,19 +143,33 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         try:
             with closing(self._connect()) as conn:
                 tables = self._table_names(conn)
-                v2_known_ids: set[str] = set()
+                v2_child_ids: set[str] = set()
+                v2_archived_ts: dict[str, float] = {}
                 if "session_v2" in tables:
                     v2_cols = self._table_columns(conn, "session_v2")
                     if "id" in v2_cols and "directory" in v2_cols:
                         placeholders = ", ".join("?" for _ in dir_candidates)
-                        v2_known_ids = {
-                            str(row[0])
-                            for row in conn.execute(
-                                f"SELECT id FROM session_v2 WHERE directory IN ({placeholders})",
-                                dir_candidates,
-                            ).fetchall()
-                            if row and row[0]
-                        }
+                        parent_expr = "parent_id" if "parent_id" in v2_cols else "NULL"
+                        archived_expr = "time_archived" if "time_archived" in v2_cols else "NULL"
+                        updated_expr = "time_updated" if "time_updated" in v2_cols else "NULL"
+                        created_expr = "time_created" if "time_created" in v2_cols else "NULL"
+                        for row_id, parent_id, archived_ms, updated_ms, created_ms in conn.execute(
+                            f"SELECT id, {parent_expr}, {archived_expr}, {updated_expr}, {created_expr} "
+                            f"FROM session_v2 WHERE directory IN ({placeholders})",
+                            dir_candidates,
+                        ).fetchall():
+                            if not row_id:
+                                continue
+                            sid = str(row_id)
+                            if parent_id is not None:
+                                v2_child_ids.add(sid)
+                            elif archived_ms is not None:
+                                ts_candidates = [
+                                    dt.timestamp()
+                                    for raw in (archived_ms, updated_ms, created_ms)
+                                    if (dt := dt_from_ts(raw, millis=True)) is not None
+                                ]
+                                v2_archived_ts[sid] = max(ts_candidates) if ts_candidates else 0.0
                     for item in self._query_session_table_metadata(
                         conn, "session_v2", "v2", working_path, dir_candidates
                     ):
@@ -164,11 +178,14 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     for item in self._query_session_table_metadata(
                         conn, "session", "v1", working_path, dir_candidates
                     ):
-                        if item.native_session_id in v2_known_ids:
+                        sid = item.native_session_id
+                        if sid in v2_child_ids:
                             continue
-                        existing = by_id.get(item.native_session_id)
+                        if sid in v2_archived_ts and item.sort_ts <= v2_archived_ts[sid]:
+                            continue
+                        existing = by_id.get(sid)
                         if existing is None or item.sort_ts > existing.sort_ts:
-                            by_id[item.native_session_id] = item
+                            by_id[sid] = item
         except Exception as exc:
             logger.warning("Failed to list OpenCode sessions for %s: %s", working_path, exc)
         return sorted(by_id.values(), key=lambda item: (item.sort_ts, item.native_session_id), reverse=True)

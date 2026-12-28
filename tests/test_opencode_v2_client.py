@@ -24,6 +24,7 @@ from modules.agents.opencode import client_manager as oc_client_manager
 from modules.agents.opencode import picker_inventory
 from modules.agents.opencode import server as oc_server
 from modules.agents.opencode.agent import OpenCodeAgent
+from modules.agents.opencode.client import OpenCodeServerClient
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.session import (
     OPENCODE_CONTINUITY_MARKER,
@@ -2842,13 +2843,30 @@ def test_v2_default_config_filters_hub_providers_and_catalog_keeps_omitted_varia
                         "releaseDate": "2026-11-01",
                         "capabilities": {"reasoning": True},
                     },
+                    {
+                        "id": "no-reason",
+                        "providerID": "openai",
+                        "name": "No Reason",
+                        "release_date": "2024-01-01",
+                        "capabilities": {"reasoning": False},
+                    },
+                    {
+                        "id": "deepseek-chat",
+                        "providerID": "deepseek",
+                        "name": "DeepSeek Chat",
+                    },
                 ]
             }
         )
 
     async def handle_provider(_req):
         return web.json_response(
-            {"data": [{"id": "openai", "name": "OpenAI", "integrationID": "openai", "activation": "enabled"}]}
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "integrationID": "openai", "activation": "enabled"},
+                    {"id": "deepseek", "name": "DeepSeek", "integrationID": "deepseek", "activation": "disabled"},
+                ]
+            }
         )
 
     async def handle_integration(_req):
@@ -2869,13 +2887,36 @@ def test_v2_default_config_filters_hub_providers_and_catalog_keeps_omitted_varia
 
         async with _v2_client_server(routes) as (direct_client, _b, _p):
             models = await direct_client.get_available_models(str(tmp_path))
-            openai_provider = next(p for p in models["providers"] if p["id"] == "openai")
+            assert [p["id"] for p in models["providers"]] == ["openai"]
+            openai_provider = models["providers"][0]
             zeta = openai_provider["models"]["zeta-new"]
             assert "variants" not in zeta
             assert zeta["release_date"] == "2026-11-01"
-            assert resolve_opencode_reasoning_effort(models, "high", "openai/zeta-new") == "high"
+            assert (
+                resolve_opencode_reasoning_effort(
+                    {"providerID": "openai", "modelID": "zeta-new"},
+                    "high",
+                    models,
+                )
+                == "high"
+            )
+            assert (
+                resolve_opencode_reasoning_effort(
+                    {"providerID": "openai", "modelID": "no-reason"},
+                    "high",
+                    models,
+                )
+                is None
+            )
             items = build_opencode_model_option_items(models, max_total=10)
-            assert [item["value"] for item in items] == ["openai/zeta-new", "openai/alpha-old"]
+            assert [item["value"] for item in items] == [
+                "openai/zeta-new",
+                "openai/alpha-old",
+                "openai/no-reason",
+            ]
+
+            native_models = await direct_client.get_native_available_models(str(tmp_path))
+            assert {p["id"] for p in native_models["providers"]} == {"openai", "deepseek"}
 
     asyncio.run(_run())
 
@@ -2910,34 +2951,114 @@ def test_binary_version_does_not_cache_transient_failure_and_ignores_nonzero_std
     assert oc_client_manager._binary_version(inputs) == "2.0.32"
 
 
-def test_v2_provider_api_diagnostic_reads_v2_providers_settings_and_package(
+def test_v2_provider_api_diagnostic_isolates_v1_and_v2_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Contract: Provider API diagnostics inspect V2 providers/settings/package blocks and report HTML base URLs."""
+    """Contract: V2 provider diagnostics read single-source V2 credentials, never post V1 keys to V2 URLs, and V1 stays V1-only."""
     home = _setup_isolated_home(tmp_path, monkeypatch, "v2_diag_home")
+    hits: list[str] = []
 
-    async def handle_chat(_req):
+    async def handle_chat(req):
+        hits.append(req.headers.get("authorization", ""))
         return web.Response(text="<!doctype html><html><body>Login</body></html>", content_type="text/html")
 
     routes = [("POST", "/chat/completions", handle_chat)]
 
     async def _run():
-        async with _v2_client_server(routes) as (client, base_url, _port):
+        async with _v2_client_server(routes) as (v2_client, base_url, _port):
             cfg_path = home / ".config" / "opencode" / "opencode.json"
+            auth_path = home / ".local" / "share" / "opencode" / "auth.json"
+            auth_path.parent.mkdir(parents=True, exist_ok=True)
+            auth_path.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-legacy-v1"}}), encoding="utf-8")
+
             cfg_path.write_text(
                 json.dumps(
                     {
                         "providers": {
                             "my-relay": {
                                 "package": "@ai-sdk/openai-compatible",
-                                "settings": {"baseURL": base_url, "apiKey": "sk-test"},
+                                "settings": {"baseURL": base_url, "apiKey": "sk-v2-inline"},
                             }
                         }
                     }
                 ),
                 encoding="utf-8",
             )
-            diag = await client.get_provider_api_diagnostic("my-relay", "gpt-test")
+            diag = await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test")
             assert diag is not None and "HTML page" in diag
+            assert hits == ["Bearer sk-v2-inline"]
+
+            hits.clear()
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "my-relay": {
+                                "npm": "@ai-sdk/openai-compatible",
+                                "options": {"baseURL": "https://old.example/v1", "apiKey": "sk-v1-old"},
+                            }
+                        },
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            v1_client = OpenCodeServerClient(base_url=base_url)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url, "apiKey": "sk-v2-inline"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "my-relay": {
+                                "npm": "@ai-sdk/openai-compatible",
+                                "options": {"baseURL": base_url},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v1_diag = await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test")
+            assert v1_diag is not None and "HTML page" in v1_diag
+            assert hits == ["Bearer sk-legacy-v1"]
 
     asyncio.run(_run())
