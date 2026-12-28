@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from storage import empty_topic, message_deliveries, projects_service, topic_list_setting
 from storage.db import get_cached_sqlite_engine
@@ -589,3 +590,27 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
         assert archived["status"] == "archived"
         assert empty_topic.opened_empty_by(archived.get("metadata")) == "remote:member"
     assert asyncio.iscoroutinefunction(ui_server.sessions_archive)
+
+    # Stale Project workdir: changing scope_settings.workdir must not reuse an untouched chat bound to the old folder.
+    folder_a = str(tmp_path / "folder_a")
+    folder_b = str(tmp_path / "folder_b")
+    os.makedirs(folder_a, exist_ok=True)
+    os.makedirs(folder_b, exist_ok=True)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(workdir=folder_a)
+        )
+    s_a = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert s_a.status_code == 201 and s_a.get_json()["workdir"] == os.path.abspath(folder_a)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(workdir=folder_b)
+        )
+    s_b = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert s_b.status_code == 201
+    assert s_b.get_json()["id"] != s_a.get_json()["id"]
+    assert s_b.get_json()["workdir"] == os.path.abspath(folder_b)

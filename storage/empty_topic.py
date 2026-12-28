@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import reserve_write_lock
+from storage.agent_session_rows import normalize_workdir, reserve_write_lock
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import (
     agent_events,
@@ -290,6 +290,7 @@ def find_reusable(
     agent_id: str | None = None,
     agent_name: str | None = None,
     agent_backend: str | None = None,
+    expected_workdir: str | None = None,
     exclude_ids: Collection[str] = (),
     now_iso: str | None = None,
 ) -> str | None:
@@ -304,6 +305,7 @@ def find_reusable(
     owner = creator_key(context)
     visibility = "topic" if partner_agent_id else "foreground"
     expected_backend = agent_backend or None
+    expected_wd = normalize_workdir(expected_workdir) if expected_workdir is not None else None
     excluded = set(exclude_ids)
     items = _read_candidates(conn, owner)
     if not items:
@@ -336,9 +338,15 @@ def find_reusable(
             continue
 
         row = conn.execute(
-            select(c.scope_id, c.visibility, c.agent_id, c.agent_name, c.agent_backend, c.metadata_json).where(
-                c.id == sid
-            )
+            select(
+                c.scope_id,
+                c.visibility,
+                c.agent_id,
+                c.agent_name,
+                c.agent_backend,
+                c.workdir,
+                c.metadata_json,
+            ).where(c.id == sid)
         ).first()
         if row is None or row.visibility != visibility or row.scope_id != scope_id:
             dirty = True
@@ -355,6 +363,7 @@ def find_reusable(
             row.agent_id != agent_id
             or row.agent_name != agent_name
             or (row.agent_backend or None) != expected_backend
+            or (expected_wd is not None and normalize_workdir(row.workdir) != expected_wd)
         ):
             dirty = True
             continue

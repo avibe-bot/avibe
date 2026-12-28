@@ -12996,9 +12996,11 @@ def sessions_create():
             if reuse_empty and allow_empty_lifecycle:
                 from sqlalchemy import and_, select
                 from storage import project_access_service as _pas
+                from storage.agent_session_rows import normalize_workdir, snapshot_scope_workdir
                 from storage.models import agents, scope_settings, scopes
 
                 reuse_agent_id, reuse_agent_name, reuse_agent_backend = agent_id, agent_name, (agent_backend or None)
+                expected_workdir = normalize_workdir(workdir) if root else None
                 skip_reuse = False
                 if not root:
                     if conn.scalar(select(scopes.c.id).where(scopes.c.id == scope_id)) is None:
@@ -13007,6 +13009,7 @@ def sessions_create():
                         raise workbench_sessions_service.ProjectAccessDeniedError
                     if not _pas.is_active_project(conn, project_id):
                         raise workbench_sessions_service.ProjectArchivedError(project_id)
+                    expected_workdir = snapshot_scope_workdir(conn, scope_id) or normalize_workdir(os.getcwd())
                     # Mirror create_session's Project default inheritance (outerjoin enabled agents
                     # for backend, since Project settings write scope_settings.agent_name). If the
                     # advisory default is inaccessible to this caller, fall through to create_session's
@@ -13049,6 +13052,7 @@ def sessions_create():
                         agent_id=reuse_agent_id,
                         agent_name=reuse_agent_name,
                         agent_backend=reuse_agent_backend,
+                        expected_workdir=expected_workdir,
                         exclude_ids=exclude_ids,
                     )
             if reused_id is not None:
