@@ -8,9 +8,10 @@ import WebKit
 /// The script runs only in an isolated `WKContentWorld` on the main frame of
 /// the primary instance WebView. Native code sends only touch phase and
 /// WebView coordinates; no selected text leaves the page and nothing is logged.
-@MainActor
 enum SelectionEndGuard {
-    static let contentWorld = WKContentWorld.world(name: "avibe.selectionEnd")
+    static var contentWorld: WKContentWorld {
+        WKContentWorld.world(name: "avibe.selectionEnd")
+    }
 
     static func scriptSource(instanceOrigin: WebOrigin, bundle: Bundle = .main) -> String? {
         guard
@@ -42,13 +43,13 @@ enum SelectionEndGuard {
     final class TouchForwarder {
         private let moveIntervalSeconds: TimeInterval
         private let now: () -> TimeInterval
-        private let evaluate: (WKWebView, String) -> Void
+        private let evaluate: @MainActor (WKWebView, String) -> Void
         private var lastMoveForwardTime: TimeInterval = -.infinity
 
         init(
             moveIntervalSeconds: TimeInterval = 0.020,
             now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-            evaluate: @escaping (WKWebView, String) -> Void = { webView, script in
+            evaluate: @escaping @MainActor (WKWebView, String) -> Void = { webView, script in
                 webView.evaluateJavaScript(
                     script,
                     in: nil,
