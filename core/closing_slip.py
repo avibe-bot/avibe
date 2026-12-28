@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+import logging
 import re
 from typing import Any, Iterable, Mapping
 
@@ -19,6 +20,8 @@ from sqlalchemy.engine import Connection
 from core.reply_enhancer import strip_silent_blocks
 from storage.models import MESSAGE_TURN_ID_SQL
 
+logger = logging.getLogger(__name__)
+
 KEYS = ("doing", "did", "next")
 DID_LIMIT = 2000
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
@@ -27,9 +30,10 @@ NET = "closing_net"
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
 _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
-#: One on lines of its own, as a text ends with it.
-_LAST = re.compile(r'^[ \t]*(?=\{\s*(?:"(?:doing|did|next)"\s*:|\}))', re.MULTILINE)
-_EMPTY = re.compile(r'\{\s*\}\s*(?:```\s*)?\Z')
+#: Where one may begin that a text ends with; the empty one only on a line of its own.
+_HABIT = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?<![^\n])\{\}(?=[ \t]*(?:\n|\Z))')
+_JSON = json.JSONDecoder(strict=False)
+_FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -132,41 +136,94 @@ def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return facts
 
 
-def by_habit(said: str) -> tuple[str, dict[str, Any]]:
-    """A text without the slips it ends with, and what they said. One inside an explanation, or in a fence behind words, stays."""
-    words, facts = said, {}
-    if not _SLIP.search(said):
-        return words, facts
-    for line in (0, *reversed([sign.start() for sign in _LAST.finditer(said)])):  # First whether it is nothing else.
-        slip = read(words[line:])
-        if not slip.prose and (slip.facts or slip.broken or _EMPTY.search(words)):
-            words, facts = words[:line].rstrip(), joined((slip.facts, facts))
-        elif line:
-            break  # Words, or an object that says nothing of ours: ``{"next": "/page/2"}`` is an answer.
-    return words, facts
+def _nothing_else(value: Any) -> bool:
+    """A slip has our keys alone, each in its own shape. Whatever else opens with one of them is somebody's answer."""
+    if not isinstance(value, dict) or not set(value) <= set(KEYS) or value == {"next": None}:
+        return False
+    if any(not isinstance(value.get(key), (str, type(None))) for key in ("doing", "did")):
+        return False
+    plans = value.get("next")
+    return plans is None or isinstance(plans, dict) and all(
+        plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} for plan in plans.values())
 
 
-def for_people(conn: Connection, session_id: str, said: str, *, final: bool) -> str:
-    """What a person sees of a text in a Turn that was asked for no slip.
+def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
+    """The words of a text that ends with slips, its quick replies, and what the slips said. None when it ends with none.
+
+    ``read`` is for a Turn that was asked for a slip, and nobody is shown its words. Here somebody reads them, so a doubt
+    leaves the text whole: a slip shown is a blemish, an answer lost is a loss. Of 1,263 last texts that real models ended
+    with a slip none was broken or had another key; 26 had words before it. One that the words before it point at is
+    shown on purpose: the owner asked what a slip looks like (2026-12-28). Every sign is looked at once, and nothing is copied.
+    """
+    from core.reply_enhancer import button_block
+
+    if not (signs := [sign.start() for sign in _HABIT.finditer(said)]):
+        return None
+    buttons = button_block(said)
+    end, slips, misses = _back(said, len(said) - len(buttons)), [], 0
+    for start in reversed(signs):
+        if misses > 8:  # A plan may be called like a key of ours. Else what stands there is no slip.
+            break
+        misses += 1
+        fence = said.endswith("```", 0, end)
+        try:
+            value, stop = _JSON.raw_decode(said, start)
+        except (ValueError, RecursionError):
+            continue
+        if stop != (_back(said, end - 3) if fence else end) or not _nothing_else(value):
+            continue
+        lead = _back(said, start)
+        own_line = not lead or "\n" in said[lead:start]
+        if fence:
+            if not (opening := _FENCE.search(said, max(0, lead - 40), lead)):
+                continue
+            lead, own_line = _back(said, opening.start()), True
+        if lead and (said[lead - 1] in ":：" if own_line else said[lead - 1] not in ".!?…。！？"):
+            continue
+        slips.append(_known(value))
+        end, misses = lead, 0
+    return (said[:end], buttons, joined(reversed(slips))) if slips else None
+
+
+def _back(text: str, end: int) -> int:
+    """Where the text ends without the space at its end."""
+    while end and text[end - 1].isspace():
+        end -= 1
+    return end
+
+
+def for_people(conn: Connection, session_id: str, said: str, message: Any, *, final: bool) -> str:
+    """What a person sees of this text of a message in a Turn that was asked for no slip.
 
     A Session writes one there out of habit: the switch is off again, or a script's letter began the Turn and its final
     message is read (test machine, 2026-12-29). Only one that was ever asked for slips does; elsewhere such an object is
-    the answer. Of a final message that is nothing else its ``did`` is left, which says in words what the Turn did.
+    the answer. Of a final message that is nothing else, what the slip says in words is left, if it did not choose silence.
     """
-    words, facts = by_habit(said)
-    if words == said or not _writes_slips(conn, session_id):
+    from storage.agent_transcript import render_text
+
+    if (found := by_habit(said)) is None:
         return said
-    return words or (facts.get("did", "") if final else "")
+    try:
+        if not _writes_slips(conn, session_id):
+            return said
+    except Exception:  # One damaged row is no reason to lose the answer.
+        logger.warning("Could not look for old slips of Session=%s", session_id, exc_info=True)
+        return said
+    words, buttons, facts = found
+    if not words and final and "<silent" not in render_text(message).lower():
+        words = facts.get("did") or facts.get("doing") or ""
+    return words + buttons
 
 
 def _writes_slips(conn: Connection, session_id: str) -> bool:
-    """Whether this Session is asked for slips or once was, also as the one it was forked from: they stand in its memory."""
+    """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
     from storage.agent_transcript import _ancestry
     from storage.turn_speech import slip_enabled
 
     return slip_enabled(conn) or any(conn.execute(sql(
-        f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1"),
-        {"sid": member}).first() for member, _ in _ancestry(conn, session_id))
+        f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
+        "AND (:until IS NULL OR context_seq <= :until) LIMIT 1"), {"sid": member, "until": until}).first()
+        for member, until in _ancestry(conn, session_id))
 
 
 def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:

@@ -616,7 +616,8 @@ class SQLiteTranscriptStore:
                 from core.closing_slip import for_people, read
 
                 # A slip beside a command is for the system too, not a step.
-                shown = read(shown).prose if spoken.get("slip") is True else for_people(conn, session_id, shown, final=final or superseded)
+                shown = read(shown).prose if spoken.get("slip") is True else for_people(
+                    conn, session_id, shown, stored_message, final=final or superseded)
             kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,
