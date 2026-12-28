@@ -2134,7 +2134,8 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
 
     sent = harness.controller.im_client.sent
     empty_copy = i18n_t("vibeyAgent.error.emptyResponse", language)
-    refusal_copy = i18n_t("vibeyAgent.refusalNotice.own", language, provider=ORIGIN.provider)
+    # Both unanswered own turns ("say nothing" and "say something unsafe") are skipped together.
+    refusal_copy = i18n_t("vibeyAgent.refusalNotice.mixed", language, provider=ORIGIN.provider)
     # Each failed final carries its own explanation in its row.
     assert sent == [empty_copy, refusal_copy]
     assert sorted(row["content_text"] for row in harness.rows("error")) == sorted([empty_copy, refusal_copy])
