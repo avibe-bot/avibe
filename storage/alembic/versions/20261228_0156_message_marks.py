@@ -32,6 +32,7 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.create_index("ix_keeps_person", "message_keeps", ["person", "kept_at"], if_not_exists=True)
+    op.create_index("ix_keeps_message", "message_keeps", ["message_id"], if_not_exists=True)
 
 
 def downgrade() -> None:

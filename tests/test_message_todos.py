@@ -35,7 +35,7 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
         assert owner('PUT', path+'keep', payload={**body, 'kept': True}).get_json() == {'kept': True}
     first, second = owner('GET', '/api/todos').get_json()['todos']
     assert first['line'] == 'Choose this or this' and first['by'] == {'kind': 'me'}
-    assert second['words'] == {'text': 'this', 'nth': 1, 'of': 2} and second['n'] == 2
+    assert second['words'] == {'text': 'this', 'nth': 1, 'of': 2, 'stands': True} and second['n'] == 2
     saved = owner('GET', '/api/keeps').get_json()['keeps']
     assert [entry['words'] for entry in saved] == [second['words'], None]
     for waits, changed in ((False, True), (False, False), (True, True)):
@@ -43,6 +43,19 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
         data = owner('GET', '/api/todos').get_json()
         assert len(data['todos']) == 1+waits and len(data['struck_today']) == int(not waits)
     assert len(wakes) == number
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET content_text='my_file_name' WHERE id=?", (mid,))
+    first, second = owner('GET', '/api/todos').get_json()['todos']
+    assert first['line'] == 'my_file_name' and not second['words']['stands']
+    saved = owner('GET', '/api/keeps').get_json()['keeps'][0]
+    assert saved['line'] == 'this' and not saved['words']['stands']
+    for route, key in [('keep', 'kept'), ('todo', 'waits')]:
+        payload = {'words': saved['words'], key: True}
+        stale = owner('PUT', path+route, payload=payload)
+        assert stale.status_code == 409 and stale.get_json()['error']['code'] == 'message_changed'
+        assert owner('PUT', path+route, payload={**payload, key: False}).status_code == 200
+    assert len(owner('GET', '/api/keeps').get_json()['keeps']) == 1
+    assert len(owner('GET', '/api/todos').get_json()['todos']) == 1
 
 
 async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk, here):  # noqa: F811
