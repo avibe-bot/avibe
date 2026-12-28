@@ -111,6 +111,38 @@ def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, ho
     submit.assert_not_called()
 
 
+@pytest.mark.parametrize("first, second", [
+    ("vibe send discord::channel::840512723741966396/50433", "vibe send main/50434"),
+    ("vibe send topk7m2x9qf4c/50433", "vibe send main/50434"),
+    ("vibe send qa@harbor/50433", "vibe send main/50434"),
+    ("vibe topic new --title 'The table'", "vibe send main/50434"),
+    ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["room", "topic", "letter", "new-topic", "edit"])
+@pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'"])
+def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkeypatch, tmp_path, capsys, first, second, broken):
+    """What the shell really hands to the first command, by the shell itself: the second command and its private words."""
+    import subprocess
+
+    run, submit = invoke
+    call = f"{first} <<'MSG_END'\nThe table is booked.\n{broken}\n{second} <<'MSG_END'\nYou owe 4,000.\nMSG_END\n"
+    subprocess.run(["bash", "-c", f'vibe() {{ n=$((n+1)); cat > {tmp_path}/$n; }}\n{call}'], check=True, capture_output=True)
+    assert [path.name for path in tmp_path.iterdir()] == ["1"]
+    given = (tmp_path / "1").read_text()
+    assert "You owe 4,000." in given
+    argv = __import__("shlex").split(first)
+    monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda *_: True)
+    if argv[1] == "topic":
+        from vibe.topic_cli import cmd_topic
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO(given))
+        code = cmd_topic(cli.build_parser().parse_args(argv[1:]))
+        out, said = capsys.readouterr()
+        assert not out
+    else:
+        code, said = run(*argv[2:], stdin=given)
+    assert code == 1 and f'the text goes on behind the line "{broken}"' in said and "4,000" not in said
+    submit.assert_not_called()
+
+
 @pytest.mark.parametrize("text", [
     "So you write it:\nvibe send product <<'MSG_END'\nThe build is done.\nMSG_END\nand nothing more.\n",  # Closed by another word.
     "MSG_END' is wrong, so:\nMSG_END\n", "It ends with MSG_END '\n", "> MSG_END '\n"])
