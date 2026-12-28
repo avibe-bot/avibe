@@ -6820,6 +6820,8 @@
       "type": "Type",
       "triggeredBy": "Triggered by",
       "result": "Result",
+      "resultInChat": "In its chat",
+      "resultSaidNothing": "It said nothing",
       "error": "Error",
       "timing": "Timing",
       "nextRun": "Next run",
