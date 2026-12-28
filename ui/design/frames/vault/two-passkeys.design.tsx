@@ -4,7 +4,7 @@
 // setup with new words (`copy`). What the buttons open is vault/two-passkeys-window.
 // Desktop and phone; zh. Synthetic data only.
 //   notice-*     the one line on the page: one passkey (closed once, gone for good), one that stopped working
-//   settings-*   the list: one, two, just added, a place the browser did not name, a member who may only look
+//   settings-*   the list: one, two, just added, a place the browser did not name; for a member, only how many
 //   lost-*       「通行密钥丢了？」 with two
 // There is no reminder on a timer anywhere. A passkey's line in settings is the only place its last use shows.
 import type { ReactNode } from 'react';
@@ -27,6 +27,7 @@ import {
   first,
   firstDead,
   firstDrifted,
+  firstSameDay,
   PROTECTED_COUNT as N,
   quiet,
   replacement,
@@ -101,8 +102,8 @@ const vault = (status: Vault['status']): Vault => ({
 // The first-time setup reads these today; only the words change.
 const setupCopy: WorkbenchFixtures['copy'] = {
   'vaults.protectedUnlock.passkeyUnrecoverableWarning': {
-    zh: '只用 1 把通行密钥也能正常使用；但如果它所在的位置出故障，保护档里的条目会找不回来。以后随时可以在设置里加第二把。',
-    en: 'One passkey is enough to use this. But if the place it is stored in fails, the Protected entries cannot be recovered. You can add a second one in settings at any time.',
+    zh: '以后随时可以在设置里加第二把。',
+    en: 'You can add a second one in settings at any time.',
   },
   'vaults.protectedUnlock.passkeyAck': {
     zh: '我明白，只用 1 把时一旦它出故障或丢失，保护档条目无法找回。',
@@ -130,7 +131,7 @@ const setup = (name: string, title: string, click?: FrameSpec['click']): FrameSp
 
 const designFrames = frames([
   // 1. One passkey
-  ...setup('setup', '首次设置 · 只说一句实话'),
+  ...setup('setup', '首次设置 · 实话写在勾选那一句里'),
   ...setup('setup-ready', '首次设置 · 勾完就能用，不拦着要第二把', ['role=checkbox']),
   ...both('notice-one', '保险库 · 只有一把时，页顶一行', quiet, page(onePasskey)),
   ...both('notice-one-closed', '保险库 · 关掉以后：这一行不再出现', quiet, page(null)),
@@ -158,11 +159,14 @@ const designFrames = frames([
       note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
     />,
   ))),
-  ...both('settings-added-unplaced', '保护档设置 · 第二把认不出存在哪里', quiet, page(null, settings(
+  ...both('settings-added-unplaced', '保护档设置 · 浏览器没说第二把存在哪里：用创建日期称呼它', quiet, page(null, settings(
     <VaultKeysSection
       keys={[first, secondUnplaced]} protectedCount={N} badge={{ keyId: 'second', text: '已添加' }}
       note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
     />,
+  ))),
+  ...both('settings-same-day', '保护档设置 · 两把都只有日期、又是同一天建的：加上时间', quiet, page(null, settings(
+    <VaultKeysSection keys={[firstSameDay, secondUnplaced]} protectedCount={N} />,
   ))),
   ...both('settings-two', '保护档设置 · 两把，平常的一天', quiet, page(null, settings(<VaultKeysSection keys={[first, second]} protectedCount={N} />))),
   ...both('settings-member', '保护档设置 · 不是所有者：只看到有几把', quiet, page(null, settings(

@@ -14,12 +14,12 @@ import { Button } from '@/components/ui/button';
 
 import {
   APPLE_PASSWORDS,
-  inApplePasswords,
   isToday,
+  vaultKeyInText,
   vaultKeyItself,
   vaultKeyName,
-  vaultKeyPlace,
   vaultKeyShort,
+  vaultKeyTakes,
   type VaultKey,
 } from './vault-keys';
 import { SandboxScreen } from './vault-passkey';
@@ -102,7 +102,7 @@ function KeyWindow({
   );
 }
 
-/** The three lines for someone without 1Password, closed until asked for. */
+/** For someone without 1Password, closed until asked for. */
 function OtherPlaces({ open }: { open?: boolean }) {
   return (
     <details open={open} className="group text-passkey-body">
@@ -111,7 +111,6 @@ function OtherPlaces({ open }: { open?: boolean }) {
         <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" />
       </summary>
       <ul className="mt-1.5 flex flex-col gap-1.5 rounded-lg bg-field px-3 py-2.5">
-        <li className="font-medium">1Password</li>
         <li><span className="font-medium">硬件安全密钥</span>（目前只能在 Chrome 里用）</li>
         <li><span className="font-medium">别的密码管理器也能试</span>，不行会当场告诉你，原来的不受影响。</li>
       </ul>
@@ -119,27 +118,31 @@ function OtherPlaces({ open }: { open?: boolean }) {
   );
 }
 
-const APPLE_CARD_HINT = '系统卡片若默认选了苹果「密码」，点卡片上的「其他选项」改选 1Password。';
-
-/** Where the first one is decides what 「另一个位置」 is: not 苹果「密码」 beside 苹果「密码」, but 苹果「密码」
- *  beside 1Password is as good as any. */
-function useApart(first: VaultKey) {
-  const { i18n } = useTranslation();
-  return inApplePasswords(first) ? null : vaultKeyPlace(first, i18n.language);
+/** Where a new one may go, in one line, given where the passkey that stays is. iOS puts 苹果「密码」 first on its
+ *  own card, so on a phone the line says how to leave it, before the card opens. */
+function putElsewhere(stays: VaultKey, phone?: boolean): string {
+  const taken = vaultKeyTakes(stays);
+  if (taken === APPLE_PASSWORDS) {
+    return phone
+      ? '系统卡片若默认选了苹果「密码」，点「其他选项」改选 1Password。'
+      : '请存到 1Password 等分开的地方，不要存进苹果「密码」。';
+  }
+  return taken ? `请存到苹果「密码」等分开的地方，不要存进${taken.trimEnd()}。` : '请存到与现有钥匙分开的地方。';
 }
 
 /** A second passkey, step 1: say what will happen, and confirm with the one there is. */
 export function AddConfirmWindow({ first, protectedCount, placesOpen }: { first: VaultKey; protectedCount: number; placesOpen?: boolean }) {
-  const apart = useApart(first);
+  const taken = vaultKeyTakes(first);
+  const apple = taken === APPLE_PASSWORDS;
   return (
     <KeyWindow step={1} title="添加第二把通行密钥" action={{ label: '用现有通行密钥确认' }}>
       <p>先用现有的通行密钥确认，再在另一个位置创建第二把。{protectedCount} 个保护档条目原样不变。</p>
       <p>
-        {apart
-          ? `请存到与${apart}分开的地方，比如苹果「密码」；两把都在${apart}里不算备份。`
-          : '请存到 1Password 等与现有钥匙分开的地方；两把都在苹果「密码」里不算备份。'}
+        {taken
+          ? `请存到${apple ? ' 1Password ' : APPLE_PASSWORDS}等与现有钥匙分开的地方；两把都在${taken}里不算备份。`
+          : '请存到与现有钥匙分开的地方；两把在同一个位置不算备份。'}
       </p>
-      {apart ? null : <OtherPlaces open={placesOpen} />}
+      {apple ? <OtherPlaces open={placesOpen} /> : null}
     </KeyWindow>
   );
 }
@@ -161,17 +164,16 @@ export function AddCreateWindow({
   refused,
 }: {
   first: VaultKey;
-  /** iOS puts 苹果「密码」 first on its own card, so the way round it is said before the card opens. */
   phone?: boolean;
   placesOpen?: boolean;
   refused?: 'same-place' | 'unsupported';
 }) {
-  const apart = useApart(first);
+  const taken = vaultKeyTakes(first);
   const refusal = {
-    'same-place': {
-      error: `这把也存在${apart ?? APPLE_PASSWORDS}里，和第一把是同一个位置，没有加到保险库里。请选别的位置再试一次。`,
-      aside: leftBehind(apart ?? APPLE_PASSWORDS, first),
-    },
+    'same-place': taken ? {
+      error: `这把也存在${taken}里，和第一把是同一个位置，没有加到保险库里。请选别的位置再试一次。`,
+      aside: leftBehind(taken, first),
+    } : {},
     unsupported: {
       error: '存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。',
       aside: '那个位置若多出一把今天建的，可以删掉；原来的通行密钥不受影响。',
@@ -184,13 +186,8 @@ export function AddCreateWindow({
       {...(refused ? refusal[refused] : {})}
       action={{ label: '创建第二把通行密钥' }}
     >
-      <p>
-        {apart
-          ? `请保存到与${apart}分开的地方，比如苹果「密码」，不要再存进${apart.trimEnd()}。`
-          : '请保存到 1Password 等与现有钥匙分开的地方，不要再存进苹果「密码」。'}
-      </p>
-      {phone && !apart ? <p>{APPLE_CARD_HINT}</p> : null}
-      {apart ? null : <OtherPlaces open={placesOpen} />}
+      <p>{putElsewhere(first, phone)}</p>
+      {taken === APPLE_PASSWORDS ? <OtherPlaces open={placesOpen} /> : null}
     </KeyWindow>
   );
 }
@@ -220,10 +217,10 @@ export function AddTryWindow({ place, failed }: { place: string | null; failed?:
  *  sentence, about an old backup, is said here and nowhere else. */
 export function ReplaceConfirmWindow({ old, other, protectedCount }: { old: VaultKey; other: VaultKey | null; protectedCount: number }) {
   const { i18n } = useTranslation();
-  const short = other ? vaultKeyShort(other, i18n.language) : null;
+  const short = other ? vaultKeyShort(other, i18n.language, old) : null;
   return (
     <KeyWindow step={1} title="更换通行密钥" action={{ label: short ? `用${short}确认` : '用现有通行密钥确认' }}>
-      <p className="font-medium">将换掉{vaultKeyItself(old, i18n.language)}，{protectedCount} 个条目会重新加密。</p>
+      <p className="font-medium">将换掉{vaultKeyItself(old, i18n.language, other)}，{protectedCount} 个条目会重新加密。</p>
       <p>
         先用{short ? `另一把（${short.trim()}）` : '它'}确认，再创建新的；新的试开成功后，旧的立刻停用，中途取消不会改动现有保险库。
       </p>
@@ -234,19 +231,19 @@ export function ReplaceConfirmWindow({ old, other, protectedCount }: { old: Vaul
 
 /** 更换, step 2: a new one, or, with another passkey still in hand, the old one ended now without it. */
 export function ReplaceCreateWindow({ other, refused, phone }: { other: VaultKey | null; refused?: boolean; phone?: boolean }) {
-  const { i18n } = useTranslation();
-  const apart = other ? vaultKeyPlace(other, i18n.language) : null;
+  const taken = other ? vaultKeyTakes(other) : null;
+  let where = '可以和旧的存在同一个位置，也可以换个地方。';
+  if (other) where = taken && taken !== APPLE_PASSWORDS ? `请保存到与${taken}分开的地方。` : putElsewhere(other, phone);
   return (
     <KeyWindow
       step={2}
       title="创建新的通行密钥"
-      error={refused && apart ? `这把也存在${apart}里，和另一把是同一个位置，没有加到保险库里。请选别的位置再试一次。` : undefined}
-      aside={refused && apart && other ? leftBehind(apart, other) : undefined}
+      error={refused && taken ? `这把也存在${taken}里，和另一把是同一个位置，没有加到保险库里。请选别的位置再试一次。` : undefined}
+      aside={refused && taken && other ? leftBehind(taken, other) : undefined}
       action={{ label: '创建新的通行密钥' }}
       link={other ? '手边没有新的，先让旧的作废' : undefined}
     >
-      <p>{apart ? `请保存到与${apart}分开的地方。` : '可以和旧的存在同一个位置，也可以换个地方。'}</p>
-      {phone && other && inApplePasswords(other) ? <p>{APPLE_CARD_HINT}</p> : null}
+      <p>{where}</p>
     </KeyWindow>
   );
 }
@@ -256,9 +253,9 @@ export function RevokeWindow({ old, other, protectedCount }: { old: VaultKey; ot
   const { i18n } = useTranslation();
   return (
     <KeyWindow title="先让旧的作废" cancel="返回" action={{ label: '确认作废旧钥匙', icon: false }}>
-      <p className="font-medium">确认后，{protectedCount} 个条目会重新加密，{vaultKeyItself(old, i18n.language)}立刻作废。</p>
+      <p className="font-medium">确认后，{protectedCount} 个条目会重新加密，{vaultKeyItself(old, i18n.language, other)}立刻作废。</p>
       <p>
-        之后只剩{vaultKeyPlace(other, i18n.language)}这一把；如果它也出故障或丢失，{protectedCount} 个条目会找不回来，建议尽快再加第二把。
+        之后只剩{vaultKeyInText(other, i18n.language, old)}这一把；如果它也出故障或丢失，{protectedCount} 个条目会找不回来，建议尽快再加第二把。
       </p>
     </KeyWindow>
   );
@@ -311,11 +308,26 @@ export function OpenWithOtherWindow({
   const { i18n } = useTranslation();
   return (
     <KeyWindow
-      title={`${vaultKeyName(failed, i18n.language)}打不开保护档了`}
+      title={`${vaultKeyName(failed, i18n.language, other)}打不开保护档了`}
       subject={secretName}
-      action={{ label: `改用${vaultKeyShort(other, i18n.language)}继续` }}
+      action={{ label: `改用${vaultKeyShort(other, i18n.language, failed)}继续` }}
     >
       <p>验证通过了，但它打不开保护档了：它给的钥匙和原来不一样。{protectedCount} 个条目都在，用另一把就能打开。</p>
+    </KeyWindow>
+  );
+}
+
+/** The end of the way: the other one gave a changed key too, or there is only the one. The entries are intact
+ *  and a device that opened the vault before may still open them, so nothing is to be deleted meanwhile. */
+export function NothingOpensWindow({ only, secretName, protectedCount }: { only?: boolean; secretName: string; protectedCount: number }) {
+  return (
+    <KeyWindow
+      title={only ? '这把通行密钥打不开保护档了' : '两把通行密钥都打不开保护档'}
+      subject={secretName}
+      action={{ label: '再试一次' }}
+    >
+      <p>{protectedCount} 个条目都还在。换一台以前用过的设备再试：它可能还打得开。</p>
+      <p className="font-medium">先别删任何一把通行密钥。</p>
     </KeyWindow>
   );
 }

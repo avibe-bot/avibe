@@ -3,7 +3,7 @@
 // screen; the page behind it is in vault/two-passkeys. vault-sandbox owns and builds these.
 //   add-*        添加第二把: confirm, create elsewhere (and what is refused), try it once
 //   replace-*    更换, confirmed by the other one: create, or end the old one now; then try, then re-encrypt
-//   other-key    one has changed: finish the same approval with the other
+//   other-key    one has changed: finish the same approval with the other; none-open when that fails too
 import type { ReactNode } from 'react';
 
 import { frames, type FrameSpec } from '../../frame';
@@ -12,6 +12,7 @@ import {
   AddCreateWindow,
   AddTryWindow,
   ApproveWindow,
+  NothingOpensWindow,
   OpenWithOtherWindow,
   PreparingWindow,
   ReencryptingWindow,
@@ -20,7 +21,17 @@ import {
   ReplaceTryWindow,
   RevokeWindow,
 } from '../../kit/vault-key-window';
-import { COMMAND, first, firstToday, PROTECTED_COUNT as N, second, SECRET_NAME, SESSION_TITLE } from './two-passkeys-fixtures';
+import {
+  COMMAND,
+  first,
+  firstSameDay,
+  firstToday,
+  PROTECTED_COUNT as N,
+  second,
+  SECRET_NAME,
+  secondUnplaced,
+  SESSION_TITLE,
+} from './two-passkeys-fixtures';
 
 /** One step in the desktop's popup and on a phone. */
 const both = (name: string, title: string, render: (phone: boolean) => ReactNode): FrameSpec[] => [
@@ -42,7 +53,7 @@ const designFrames = frames([
   ...both('add-2-first-in-1password', '添加第二把 · 第一把在 1Password：第 2 步', (phone) => <AddCreateWindow first={second} phone={phone} />),
   ...both('add-3-preparing', '第 2 步和第 3 步之间：窗口自己刷新', () => <PreparingWindow />),
   ...both('add-3', '添加第二把 · 第 3 步：试开', () => <AddTryWindow place="1Password" />),
-  ...both('add-3-unplaced', '添加第二把 · 第 3 步：试开（认不出存在哪里）', () => <AddTryWindow place={null} />),
+  ...both('add-3-unplaced', '添加第二把 · 第 3 步：试开（浏览器没说存在哪里）', () => <AddTryWindow place={null} />),
   ...both('add-3-failed', '添加第二把 · 试开没成功', () => <AddTryWindow place="1Password" failed />),
 
   // 一把变了
@@ -50,10 +61,15 @@ const designFrames = frames([
   ...both('other-key', '一把变了 · 当场改用另一把', () => (
     <OpenWithOtherWindow failed={first} other={second} secretName={SECRET_NAME} protectedCount={N} />
   )),
+  ...both('none-open', '两把都打不开', () => <NothingOpensWindow secretName={SECRET_NAME} protectedCount={N} />),
+  ...both('none-open-only', '只有一把，也打不开', () => <NothingOpensWindow only secretName={SECRET_NAME} protectedCount={N} />),
 
   // 更换
   ...both('replace-1', '更换 · 第 1 步：用另一把确认', () => <ReplaceConfirmWindow old={first} other={second} protectedCount={N} />),
   ...both('replace-1-swapped', '更换 · 第 1 步：换掉 1Password 里的那把', () => <ReplaceConfirmWindow old={second} other={first} protectedCount={N} />),
+  ...both('replace-1-same-day', '更换 · 第 1 步：两把是同一天建的', () => (
+    <ReplaceConfirmWindow old={firstSameDay} other={secondUnplaced} protectedCount={N} />
+  )),
   ...both('replace-1-only', '更换 · 第 1 步：只有一把', () => <ReplaceConfirmWindow old={first} other={null} protectedCount={N} />),
   ...both('replace-2', '更换 · 第 2 步：创建新的，或先让旧的作废', (phone) => <ReplaceCreateWindow other={second} phone={phone} />),
   ...both('replace-2-same-place', '更换 · 又存进了 1Password：不收', (phone) => <ReplaceCreateWindow other={second} phone={phone} refused />),

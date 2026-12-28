@@ -19,7 +19,7 @@ import {
 } from '@/components/ui/vault-passkey-views';
 import { cn } from '@/lib/utils';
 
-import { keyFact, vaultKeyName, vaultKeyPlace, type VaultKey } from './vault-keys';
+import { keyFact, vaultKeyInText, vaultKeyName, type VaultKey } from './vault-keys';
 
 /** What the line at the top of the Vaults page has to say. The passkeys are named from their own data. */
 export type VaultKeyNoticeState =
@@ -41,40 +41,49 @@ export function VaultKeyNotice({ state }: { state: VaultKeyNoticeState }) {
   if (state.kind === 'one') {
     text = `目前只有 1 把通行密钥。如果它所在的位置出故障，${state.protectedCount} 个保护档条目会打不开。`;
   } else {
-    const failed = `「${vaultKeyName(state.failed, language)}」`;
-    const other = vaultKeyPlace(state.other, language);
+    const failed = `「${vaultKeyName(state.failed, language, state.other)}」`;
+    const other = vaultKeyInText(state.other, language, state.failed);
     text = state.kind === 'stopped'
       ? `${failed}已打不开保护档，目前由${other}保护你的 ${state.protectedCount} 个条目。`
       : `${failed}给的钥匙变了，它可能已经打不开保护档。建议现在用${other}试开并更换它。`;
   }
   const Icon = tone === 'gold' ? TriangleAlert : KeyRound;
   return (
-    <div
-      role={tone === 'gold' ? 'alert' : 'note'}
-      className={cn(
-        'flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm sm:items-center',
-        tone === 'gold' ? 'border-gold/40 bg-gold/10' : 'border-edge bg-surface shadow-elevation-0',
-      )}
-    >
-      <Icon className={cn('mt-0.5 size-4 shrink-0 sm:mt-0', tone === 'gold' ? 'text-gold-ink' : 'text-muted')} aria-hidden />
-      <div className="flex min-w-0 flex-1 flex-col items-start gap-2.5 sm:flex-row sm:items-center sm:gap-4">
-        <span className="min-w-0 leading-relaxed text-foreground sm:flex-1">{text}</span>
-        <Button type="button" variant="outline" size="xs" className="shrink-0 max-md:h-10 max-md:px-4">
-          {action}
-        </Button>
+    // The warm tint is the shipped setup panel's, which lies on a card. On the page it needs a surface of its
+    // own under it, or the page's glow shows through and turns it brown.
+    <div className={cn('rounded-xl bg-surface', closable && 'shadow-elevation-0')}>
+      <div
+        role={tone === 'gold' ? 'alert' : 'note'}
+        className={cn(
+          'flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm sm:items-center',
+          tone === 'gold' ? 'border-gold/40 bg-gold/10' : 'border-edge',
+        )}
+      >
+        <Icon className={cn('mt-0.5 size-4 shrink-0 sm:mt-0', tone === 'gold' ? 'text-gold-ink' : 'text-muted')} aria-hidden />
+        <div className="flex min-w-0 flex-1 flex-col items-start gap-2.5 sm:flex-row sm:items-center sm:gap-4">
+          <span className="min-w-0 leading-relaxed text-foreground sm:flex-1">{text}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className={cn('shrink-0 max-md:h-10 max-md:px-4', tone === 'gold' && 'border-gold/40 bg-surface')}
+          >
+            {action}
+          </Button>
+        </div>
+        {closable ? (
+          <Button type="button" variant="ghost" size="icon" className="-my-1 -mr-2 shrink-0 text-muted max-md:-mt-2" aria-label="关闭">
+            <X className="size-4" />
+          </Button>
+        ) : null}
       </div>
-      {closable ? (
-        <Button type="button" variant="ghost" size="icon" className="-my-1 -mr-2 shrink-0 text-muted max-md:-mt-2" aria-label="关闭">
-          <X className="size-4" />
-        </Button>
-      ) : null}
     </div>
   );
 }
 
 const FAULT = { dead: '已失效', drifted: '可能已失效' } as const;
 
-function KeyRow({ vaultKey, badge }: { vaultKey: VaultKey; badge?: string }) {
+function KeyRow({ vaultKey, beside, badge }: { vaultKey: VaultKey; beside?: VaultKey; badge?: string }) {
   const { i18n } = useTranslation();
   const { fault } = vaultKey;
   return (
@@ -82,7 +91,7 @@ function KeyRow({ vaultKey, badge }: { vaultKey: VaultKey; badge?: string }) {
       <div className="flex items-center gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
-            {vaultKeyName(vaultKey, i18n.language)}
+            {vaultKeyName(vaultKey, i18n.language, beside)}
             {badge ? (
               <Badge variant="success" className="px-1.5 py-0 text-2xs">
                 <Check className="size-2.5" />
@@ -163,7 +172,12 @@ export function VaultKeysSection({
       <div className="pl-12">
         <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
           {keys.map((key) => (
-            <KeyRow key={key.id} vaultKey={key} badge={badge?.keyId === key.id ? badge.text : undefined} />
+            <KeyRow
+              key={key.id}
+              vaultKey={key}
+              beside={keys.find((other) => other !== key)}
+              badge={badge?.keyId === key.id ? badge.text : undefined}
+            />
           ))}
         </ul>
         {note?.done || note?.aside ? (

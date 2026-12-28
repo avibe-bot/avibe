@@ -17,7 +17,10 @@ export const first: VaultKey = { id: 'first', createdAt: FIRST_CREATED, last: { 
 export const firstToday: VaultKey = { ...first, createdAt: now };
 export const second: VaultKey = { id: 'second', place: '1Password', createdAt: '2026-01-04T08:00:00Z', last: { kind: 'verified', at: '2026-03-12T08:00:00Z' } };
 export const secondJustNow: VaultKey = { ...second, createdAt: now, last: { kind: 'verified', at: now } };
-export const secondUnplaced: VaultKey = { ...secondJustNow, place: null };
+/** Its store did not say. Added the day after the first, so its name reads 「12 月 28 日建的通行密钥」. */
+export const secondUnplaced: VaultKey = { ...secondJustNow, place: null, createdAt: new Date(2025, 11, 28, 14, 20).toISOString() };
+/** The first one, had it been created that same day: both names then carry the time. */
+export const firstSameDay: VaultKey = { ...first, createdAt: new Date(2025, 11, 28, 9, 5).toISOString() };
 export const secondInUse: VaultKey = { ...second, last: { kind: 'used', at: now } };
 export const firstDead: VaultKey = { ...first, fault: { kind: 'dead', since: now } };
 export const firstDrifted: VaultKey = { ...first, fault: { kind: 'drifted', since: now } };
