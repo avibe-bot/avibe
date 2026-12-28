@@ -191,14 +191,18 @@ open class MainActivity : Activity() {
     }
 
     private fun setUnreadCount(count: Int) {
-        if (!localNotificationsEnabled()) return
-        notificationPermissionNeeded = unreadNotifications.set(count, isForeground) || notificationPermissionNeeded
+        val enabled = localNotificationsEnabled()
+        notificationPermissionNeeded =
+            unreadNotifications.set(count, isForeground, enabled) || notificationPermissionNeeded
+        if (!enabled) return
         maybeRequestNotificationPermission()
     }
 
     private fun setUnreadSessions(counts: Map<String, Int>) {
-        if (!localNotificationsEnabled()) return
-        notificationPermissionNeeded = unreadNotifications.setSessions(counts, isForeground) || notificationPermissionNeeded
+        val enabled = localNotificationsEnabled()
+        notificationPermissionNeeded =
+            unreadNotifications.setSessions(counts, isForeground, enabled) || notificationPermissionNeeded
+        if (!enabled) return
         maybeRequestNotificationPermission()
     }
 
@@ -275,7 +279,7 @@ open class MainActivity : Activity() {
     private fun disableLocalNotifications(): LocalNotificationStatus {
         preferences.edit().putBoolean(LOCAL_NOTIFICATIONS_ENABLED, false).apply()
         notificationPermissionNeeded = false
-        unreadNotifications.reset()
+        unreadNotifications.clearAll()
         return localNotificationStatus()
     }
 

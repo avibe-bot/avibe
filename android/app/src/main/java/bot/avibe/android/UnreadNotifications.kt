@@ -33,19 +33,23 @@ internal class UnreadNotifications(private val activity: Activity) {
         }
     }
 
-    fun set(count: Int, foreground: Boolean): Boolean {
-        val action = state.set(count, foreground)
+    fun set(count: Int, foreground: Boolean, notificationsEnabled: Boolean = true): Boolean {
+        val action = state.set(count, foreground, notificationsEnabled)
         when (action) {
             UnreadNotificationState.Action.NONE -> Unit
             UnreadNotificationState.Action.CLEAR -> clear()
             UnreadNotificationState.Action.POST -> post(count, null)
         }
-        return count > 0
+        return notificationsEnabled && count > 0
     }
 
-    fun setSessions(counts: Map<String, Int>, foreground: Boolean): Boolean {
+    fun setSessions(
+        counts: Map<String, Int>,
+        foreground: Boolean,
+        notificationsEnabled: Boolean = true,
+    ): Boolean {
         if (current?.sessionId?.let { it !in counts } == true || counts.isEmpty()) clear()
-        val replies = conversations.update(counts) ?: return false
+        val replies = conversations.update(counts, notificationsEnabled) ?: return false
         if (!foreground) post(replies.count, replies.sessionId)
         return true
     }
