@@ -64,13 +64,10 @@ from core.runtime_ownership import (
 )
 from core.services.agent_steering import (
     ActiveSteerTarget,
-    RestartOwnerRetireOutcome,
-    RestartOwnerRetireResult,
     SteerOutcome,
     SteerReconcileRequest,
     SteerRequest,
     SteerResult,
-    retire_result,
     result as steer_result,
 )
 from core.system_prompt_injection import (
@@ -165,8 +162,6 @@ _ASYNC_PROMPT_RESULT_CONFIRMATION_TIMEOUT_SECONDS = 5.0
 # same-turn steer.
 _STEER_POST_WRITE_STATUS_SETTLE_SECONDS = 0.1
 _RESTORED_IM_REGISTRATION_RETRY_DELAY_SECONDS = 0.25
-_RESTART_OWNER_ABORT_TIMEOUT_SECONDS = 5.0
-_RESTART_OWNER_CLEANUP_TIMEOUT_SECONDS = 2.0
 _RESTORED_IM_PLATFORMS = {"slack", "discord", "telegram", "lark", "wechat"}
 _CALLER_CONTEXT_BINDING_REFRESH_SECONDS = 60 * 60
 _CALLER_CONTEXT_BINDING_RETRY_SECONDS = 1.0
@@ -1021,12 +1016,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         # their own cleanup. A forced refresh never cancels these again, and a
         # restored poll it interrupted retires its own durable record.
         self._settling_request_tasks: set[asyncio.Task] = set()
-        # Exact restored owners whose native interrupt was accepted while
-        # task/poll cleanup continued beyond the first bounded wait.
-        self._restart_owner_interrupts: dict[
-            tuple[str, str, str],
-            tuple[str, str, asyncio.Task],
-        ] = {}
         # The generation each running native turn is bound to, by base session.
         self._session_generations: Dict[str, OpenCodeGeneration] = {}
         # Binding releases and reaps run apart from the turn that ends them, so
@@ -2615,220 +2604,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         ):
             return None
         return state.native_turn_id
-
-    async def retire_restored_owner(
-        self,
-        target: ActiveSteerTarget,
-        *,
-        expected_native_turn_id: str,
-    ) -> RestartOwnerRetireResult:
-        """Abort and retire one exact restored poll before core settles its Turn."""
-
-        base_session_id = target.runtime_key
-        lock = self._session_manager.get_session_lock(base_session_id)
-        async with lock:
-            task = self._active_requests.get(base_session_id)
-            state = self._steering_states.get(base_session_id)
-            request_session = self._session_manager.get_request_session(base_session_id)
-            if (
-                task is None
-                or state is None
-                or state.task is not task
-                or not state.restored
-                or state.logical_turn_id != target.logical_turn_id
-                or state.native_turn_id != expected_native_turn_id
-                or request_session is None
-            ):
-                return retire_result(
-                    RestartOwnerRetireOutcome.NOT_ACTIVE,
-                    reason="exact_restored_owner_changed",
-                )
-            native_session_id, directory, _session_key = request_session
-            if native_session_id != state.native_session_id:
-                return retire_result(
-                    RestartOwnerRetireOutcome.NOT_ACTIVE,
-                    reason="native_session_binding_changed",
-                )
-            server = state.generation
-            if server is None:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="runtime_generation_unavailable",
-                )
-            retirement_key = (
-                state.target_session_id,
-                target.logical_turn_id,
-                expected_native_turn_id,
-            )
-            try:
-                poll_info = await asyncio.to_thread(
-                    self.sessions.get_active_poll,
-                    native_session_id,
-                )
-            except Exception as exc:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="active_poll_unreadable",
-                    error_type=type(exc).__name__,
-                )
-            poll_owner = self._poll_owner(poll_info) if poll_info is not None else ()
-            if (
-                poll_info is None
-                or str(poll_owner[0] or "") != base_session_id
-                or str(poll_owner[4] or "") != target.logical_turn_id
-                or (
-                    str(poll_owner[2] or "")
-                    and str(getattr(server, "generation_id", "") or "")
-                    and str(poll_owner[2] or "")
-                    != str(getattr(server, "generation_id", "") or "")
-                )
-            ):
-                return retire_result(
-                    RestartOwnerRetireOutcome.NOT_ACTIVE,
-                    reason="active_poll_owner_changed",
-                )
-            if task in self._settling_request_tasks or state.closing:
-                done, _pending = await asyncio.wait(
-                    {task},
-                    timeout=_RESTART_OWNER_CLEANUP_TIMEOUT_SECONDS,
-                )
-                if done and not await self._active_poll_is_persisted(native_session_id):
-                    self._restart_owner_interrupts.pop(retirement_key, None)
-                    return retire_result(
-                        RestartOwnerRetireOutcome.RETIRED,
-                        reason="restored_owner_cleanup_completed",
-                    )
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="restored_owner_cleanup_pending",
-                )
-
-            try:
-                async with asyncio.timeout(_RESTART_OWNER_ABORT_TIMEOUT_SECONDS):
-                    async with state.lock:
-                        if (
-                            state.task is not task
-                            or self._active_requests.get(base_session_id) is not task
-                            or self._session_manager.get_request_session(base_session_id)
-                            != request_session
-                            or state.logical_turn_id != target.logical_turn_id
-                            or state.native_turn_id != expected_native_turn_id
-                        ):
-                            return retire_result(
-                                RestartOwnerRetireOutcome.NOT_ACTIVE,
-                                reason="exact_restored_owner_changed",
-                            )
-                        accepted = await server.abort_session(
-                            native_session_id,
-                            directory,
-                        )
-                        if not accepted:
-                            return retire_result(
-                                RestartOwnerRetireOutcome.REFUSED,
-                                reason="native_interrupt_refused",
-                            )
-                        self._restart_owner_interrupts[retirement_key] = (
-                            base_session_id,
-                            native_session_id,
-                            task,
-                        )
-                        state.closing = True
-                        self._settling_request_tasks.add(task)
-                        task.add_done_callback(self._settling_request_tasks.discard)
-                        task.cancel()
-            except TimeoutError:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="native_interrupt_timed_out",
-                )
-            except Exception as exc:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="native_interrupt_failed",
-                    error_type=type(exc).__name__,
-                )
-
-            done, _pending = await asyncio.wait(
-                {task},
-                timeout=_RESTART_OWNER_CLEANUP_TIMEOUT_SECONDS,
-            )
-            if not done:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="restored_owner_cleanup_timed_out",
-                )
-            if await self._active_poll_is_persisted(native_session_id):
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="active_poll_cleanup_unconfirmed",
-                )
-            self._restart_owner_interrupts.pop(retirement_key, None)
-            return retire_result(
-                RestartOwnerRetireOutcome.RETIRED,
-                reason="native_interrupt_and_poll_retirement_confirmed",
-            )
-
-    async def confirm_restored_owner_retired(
-        self,
-        target_session_id: str,
-        *,
-        expected_logical_turn_id: str,
-        expected_native_turn_id: str,
-    ) -> RestartOwnerRetireResult:
-        """Confirm delayed cleanup after this adapter accepted an exact interrupt."""
-
-        retirement_key = (
-            target_session_id,
-            expected_logical_turn_id,
-            expected_native_turn_id,
-        )
-        owner = self._restart_owner_interrupts.get(retirement_key)
-        if owner is None:
-            return retire_result(
-                RestartOwnerRetireOutcome.NOT_ACTIVE,
-                reason="no_accepted_restart_interrupt",
-            )
-        base_session_id, native_session_id, interrupted_task = owner
-        task = self._active_requests.get(base_session_id)
-        state = self._steering_states.get(base_session_id)
-        if (
-            task is not None
-            and not task.done()
-            and state is not None
-            and state.task is task
-            and state.logical_turn_id == expected_logical_turn_id
-            and state.native_turn_id == expected_native_turn_id
-        ):
-            return retire_result(
-                RestartOwnerRetireOutcome.UNKNOWN,
-                reason="restored_owner_cleanup_pending",
-            )
-        if not interrupted_task.done():
-            return retire_result(
-                RestartOwnerRetireOutcome.UNKNOWN,
-                reason="restored_owner_cleanup_pending",
-            )
-        try:
-            poll_info = await asyncio.to_thread(
-                self.sessions.get_active_poll,
-                native_session_id,
-            )
-        except Exception as exc:
-            return retire_result(
-                RestartOwnerRetireOutcome.UNKNOWN,
-                reason="active_poll_unreadable",
-                error_type=type(exc).__name__,
-            )
-        if poll_info is not None:
-            return retire_result(
-                RestartOwnerRetireOutcome.UNKNOWN,
-                reason="active_poll_cleanup_unconfirmed",
-            )
-        self._restart_owner_interrupts.pop(retirement_key, None)
-        return retire_result(
-            RestartOwnerRetireOutcome.RETIRED,
-            reason="accepted_interrupt_cleanup_confirmed",
-        )
 
     async def steer_active_turn(
         self,

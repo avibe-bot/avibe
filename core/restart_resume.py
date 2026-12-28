@@ -45,16 +45,6 @@ class RestartResumeDecision:
     reason: str
 
 
-@dataclass(frozen=True)
-class RestartRetirementAttempt:
-    """One claim on the Turn's shared no-progress restart budget."""
-
-    allowed: bool
-    streak: int
-    response_seq: int | None
-    reason: str
-
-
 class RestartResumeCoordinator:
     """Choose recovery without taking ownership away from the durable Turn."""
 
@@ -105,38 +95,6 @@ class RestartResumeCoordinator:
         if plan == "wait":
             return RestartResumeDecision("wait", "accepted_steer_not_materialized")
         return RestartResumeDecision("unavailable", "vibey_resume_not_eligible")
-
-    def retirement_attempt(
-        self,
-        conn: Connection,
-        turn: dict[str, Any],
-        *,
-        retry: bool,
-    ) -> RestartRetirementAttempt:
-        """Claim an exact-owner retirement try from the existing restart budget.
-
-        The first try counts the current process restart once. A refused or
-        unknown retirement advances that same receipt before another try, so a
-        second retry counter cannot outlive or outrank the three-restart limit.
-        """
-
-        previous = deliveries.restart_receipt(turn)
-        if retry and previous.get("restart_process") == PROCESS_TOKEN:
-            streak = int(previous.get("restart_streak") or 0) + 1
-            response_seq = previous.get("restart_response_seq")
-        else:
-            streak, response_seq = restart_streak(conn, turn)
-        streak = min(streak, RESTART_RESUME_LIMIT)
-        return RestartRetirementAttempt(
-            allowed=streak < RESTART_RESUME_LIMIT,
-            streak=streak,
-            response_seq=response_seq,
-            reason=(
-                "restart_budget_available"
-                if streak < RESTART_RESUME_LIMIT
-                else "restart_budget_exhausted"
-            ),
-        )
 
 def _opencode_native_session(native_turn_id: str) -> str:
     parts = str(native_turn_id or "").split(":", 2)

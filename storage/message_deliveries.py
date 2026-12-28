@@ -1983,41 +1983,6 @@ def rotate_restart_generation(
     )
 
 
-def record_restart_observation(
-    conn: Connection,
-    turn_id: str,
-    *,
-    expected_version: int,
-    streak: int,
-    response_seq: int | None,
-    process: str,
-) -> dict[str, Any] | None:
-    """Advance the one durable restart budget without changing native ownership."""
-
-    turn = get_turn(conn, turn_id)
-    if (
-        turn is None
-        or turn["state"] not in TURN_OWNER_STATES
-        or int(turn["version"]) != expected_version
-    ):
-        return None
-    receipt = _start_receipt(turn)
-    receipt.update(
-        {
-            "restart_streak": streak,
-            "restart_response_seq": response_seq,
-            "restart_process": process,
-        }
-    )
-    return cas_turn(
-        conn,
-        turn_id,
-        expected_version=expected_version,
-        expected_states=TURN_OWNER_STATES,
-        values={"start_receipt_json": _canonical_json(receipt)},
-    )
-
-
 def rebind_restored_native_generation(
     conn: Connection,
     turn_id: str,

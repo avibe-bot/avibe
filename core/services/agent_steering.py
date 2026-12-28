@@ -26,15 +26,6 @@ class SteerOutcome(str, Enum):
     UNKNOWN = "unknown"
 
 
-class RestartOwnerRetireOutcome(str, Enum):
-    """Whether an exact backend owner stopped before core settles its Turn."""
-
-    RETIRED = "retired"
-    NOT_ACTIVE = "not_active"
-    REFUSED = "refused"
-    UNKNOWN = "unknown"
-
-
 @dataclass(frozen=True)
 class SteerRequest:
     """One guarded insertion with original text and session-resolved attachments."""
@@ -68,15 +59,6 @@ class SteerResult:
 
 
 @dataclass(frozen=True)
-class RestartOwnerRetireResult:
-    """Typed retirement receipt for one exact restored native owner."""
-
-    outcome: RestartOwnerRetireOutcome
-    reason: str | None = None
-    details: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class ActiveSteerTarget:
     """Live AgentService gate state passed to a backend adapter."""
 
@@ -94,19 +76,6 @@ def result(
     **details: Any,
 ) -> SteerResult:
     return SteerResult(outcome=outcome, reason=reason, details=details)
-
-
-def retire_result(
-    outcome: RestartOwnerRetireOutcome,
-    *,
-    reason: str | None = None,
-    **details: Any,
-) -> RestartOwnerRetireResult:
-    return RestartOwnerRetireResult(
-        outcome=outcome,
-        reason=reason,
-        details=details,
-    )
 
 
 def _context_session_ids(context: Any) -> set[str]:
@@ -197,92 +166,6 @@ def active_steer_identity(
     if not native_turn_id:
         return None
     return target.logical_turn_id, native_turn_id
-
-
-async def retire_restored_owner(
-    controller: Any,
-    backend: str,
-    session_id: str,
-    *,
-    expected_logical_turn_id: str,
-    expected_native_turn_id: str,
-) -> RestartOwnerRetireResult:
-    """Ask one adapter to stop and retire an exact restored owner.
-
-    Core may settle or release the Turn only after ``RETIRED``. A refusal or an
-    unknown outcome leaves the durable owner in place for bounded recovery.
-    """
-
-    targets = [
-        target
-        for target in _active_targets(controller, backend, session_id)
-        if target.logical_turn_id == expected_logical_turn_id
-    ]
-    if not targets:
-        service = getattr(controller, "agent_service", None)
-        backend_agent = getattr(service, "agents", {}).get(backend)
-        confirm = getattr(
-            backend_agent,
-            "confirm_restored_owner_retired",
-            None,
-        )
-        if callable(confirm):
-            receipt = await confirm(
-                session_id,
-                expected_logical_turn_id=expected_logical_turn_id,
-                expected_native_turn_id=expected_native_turn_id,
-            )
-            if isinstance(receipt, RestartOwnerRetireResult):
-                return receipt
-        return retire_result(
-            RestartOwnerRetireOutcome.NOT_ACTIVE,
-            reason="no_exact_restored_owner",
-        )
-    if len(targets) != 1:
-        return retire_result(
-            RestartOwnerRetireOutcome.NOT_ACTIVE,
-            reason="ambiguous_restored_owner",
-        )
-    retire = getattr(targets[0].agent, "retire_restored_owner", None)
-    if not callable(retire):
-        return retire_result(
-            RestartOwnerRetireOutcome.REFUSED,
-            reason="adapter_retirement_unsupported",
-        )
-    attempt = asyncio.create_task(
-        retire(
-            targets[0],
-            expected_native_turn_id=expected_native_turn_id,
-        )
-    )
-    try:
-        receipt = await asyncio.shield(attempt)
-    except asyncio.CancelledError:
-        while not attempt.done():
-            try:
-                await asyncio.shield(attempt)
-            except asyncio.CancelledError:
-                continue
-            except BaseException:
-                break
-        if attempt.done() and not attempt.cancelled():
-            try:
-                attempt.result()
-            except BaseException:
-                pass
-        raise
-    except Exception as exc:
-        return retire_result(
-            RestartOwnerRetireOutcome.UNKNOWN,
-            reason="adapter_retirement_error",
-            error_type=type(exc).__name__,
-        )
-    if not isinstance(receipt, RestartOwnerRetireResult):
-        return retire_result(
-            RestartOwnerRetireOutcome.UNKNOWN,
-            reason="invalid_adapter_retirement_receipt",
-        )
-    return receipt
 
 
 async def steer_active_turn(

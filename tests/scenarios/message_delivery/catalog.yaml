@@ -674,14 +674,12 @@ scenarios:
     test:
       - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[tool-result-committed]
   - id: MESSAGE-DELIVERY-351
-    name: If a restored OpenCode identity no longer matches its Turn and the exact native owner accepts interruption, recovery retires its poll before settling; a pending Stop ends quietly, otherwise the last observed step is named for inspection, and queued input runs afterward
+    name: If a restored OpenCode identity no longer matches its Turn, recovery never leaves the chat working; a pending Stop ends quietly, otherwise the Turn ends with the last observed step named for inspection, and queued input runs afterward
     status: covered
     kind: recovery
-    layer: integration
+    layer: contract
     test:
       - tests/test_turn_resume_checkpoints.py::test_refused_live_identity_settles_turn_and_releases_queued_input
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_restart_refusal_retires_exact_restored_owner_before_turn_settlement
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_restart_refusal_confirms_retirement_after_slow_poll_cleanup
   - id: MESSAGE-DELIVERY-352
     name: Restart checkpoints keep one restart budget and a bounded effect tail; hundreds of tool calls cannot grow the SQLite payload without limit, while aggregate counts and a digest retain the full projection shape
     status: covered
@@ -690,23 +688,5 @@ scenarios:
     test:
       - tests/test_turn_resume_checkpoints.py::test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write
       - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
-  - id: MESSAGE-DELIVERY-353
-    name: If exact OpenCode owner retirement is refused, the Turn and its queued input stay owned while recovery retries from the same no-progress restart budget; settlement happens only after retirement is confirmed
-    status: covered
-    kind: recovery
-    layer: contract
-    test:
-      - tests/test_turn_resume_checkpoints.py::test_refused_owner_retirement_retries_before_settling
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_restart_refusal_keeps_restored_owner_when_native_interrupt_is_refused
-  - id: MESSAGE-DELIVERY-354
-    name: If exact OpenCode owner retirement cannot be confirmed before the shared three-observation budget ends, automatic takeover stops, one actionable warning says background work may still be running, and the Turn keeps its queue blocked until a person Stops it or the owner ends
-    status: covered
-    kind: recovery
-    layer: contract
-    test:
-      - tests/test_turn_resume_checkpoints.py::test_unconfirmed_owner_retirement_exhausts_shared_budget_and_holds_queue
-      - tests/test_turn_resume_checkpoints.py::test_pending_stop_runs_immediately_when_retirement_budget_is_exhausted
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_restart_refusal_keeps_restored_owner_when_native_interrupt_times_out
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_restart_refusal_keeps_owner_when_native_interrupt_rpc_times_out
 next_priority:
   - MESSAGE-DELIVERY-342

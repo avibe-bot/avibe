@@ -1727,7 +1727,6 @@
       "backendDisabled": "⏹ This turn was stopped because {agent} was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.",
       "backendRemoved": "⏹ This turn was stopped because {agent} was removed. Start a new session with another assistant, then send the request again if the work still needs doing.",
       "resumeIdentityMismatch": "⚠️ Automatic continuation stopped at `{agent}` because the restored OpenCode session no longer matches this turn. That step may already have taken effect. Inspect its result before retrying to avoid repeating it.",
-      "resumeRetirementUnconfirmed": "⚠️ Avibe stopped taking over this interrupted turn because it could not confirm that the previous OpenCode work ended. `{agent}` may still be running in the background. Inspect it before retrying to avoid repeating an effect; press Stop to end the held turn.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
       "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",

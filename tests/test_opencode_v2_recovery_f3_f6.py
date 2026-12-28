@@ -15,10 +15,6 @@ from aiohttp import web
 from config.v2_sessions import ActivePollInfo
 from core.agent_output import ToolActivity, TurnEnd, TurnOutcome
 from core.processing_indicator import ProcessingIndicatorService
-from core.services.agent_steering import (
-    RestartOwnerRetireOutcome,
-    retire_restored_owner,
-)
 from modules.agents.base import AgentRequest
 from modules.agents.opencode import agent as agent_mod
 from modules.agents.opencode import poll_loop as poll_loop_mod
@@ -254,7 +250,6 @@ def _build_restore_harness(
     agent._steering_states = {}
     agent._restored_poll_servers = {}
     agent._settling_request_tasks = set()
-    agent._restart_owner_interrupts = {}
     agent._restore_lock = asyncio.Lock()
     agent._polls_awaiting_restore = set()
     agent._pending_poll_deletes = {}
@@ -302,19 +297,11 @@ def _build_restore_harness(
 class _FakeV1Server:
     protocol = PROTOCOL_V1
 
-    def __init__(
-        self,
-        generation_id: str,
-        messages: list[dict[str, Any]],
-        status: dict[str, Any] | None,
-        *,
-        abort_ok: bool = True,
-    ) -> None:
+    def __init__(self, generation_id: str, messages: list[dict[str, Any]], status: dict[str, Any] | None) -> None:
         self.generation_id = generation_id
         self.active_run_sessions: set[str] = set()
         self.messages = messages
         self.status = status
-        self.abort_ok = abort_ok
         self.aborted: list[str] = []
 
     async def list_messages(self, _sid: str, _dir: str) -> list[dict[str, Any]]:
@@ -325,291 +312,10 @@ class _FakeV1Server:
 
     async def abort_session(self, sid: str, _dir: str) -> bool:
         self.aborted.append(sid)
-        return self.abort_ok
+        return True
 
     def caller_context_binding_path(self) -> None:
         return None
-
-
-def test_restart_refusal_retires_exact_restored_owner_before_turn_settlement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MESSAGE-DELIVERY-351: confirmed abort retires the exact restored owner."""
-
-    async def _run() -> None:
-        poll = _make_poll()
-        server = _FakeV1Server(
-            "ocg_dead_original",
-            [],
-            {"type": "busy"},
-        )
-        h = _build_restore_harness(
-            {poll.opencode_session_id: poll},
-            server,
-            monkeypatch,
-        )
-
-        assert await h.agent.restore_active_polls() == 1
-        [target] = h.agent.additional_steer_targets(poll.base_session_id)
-        native_turn_id = h.agent.steering_native_turn_id(target)
-        assert native_turn_id
-
-        result = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-
-        assert result.outcome == RestartOwnerRetireOutcome.RETIRED
-        assert server.aborted == [poll.opencode_session_id]
-        assert h.removed == [poll.opencode_session_id]
-        assert h.sessions.get_active_poll(poll.opencode_session_id) is None
-        assert poll.base_session_id not in h.agent._active_requests
-        assert (server.generation_id, poll.opencode_session_id) in h.marked_inactive
-
-    asyncio.run(_run())
-
-
-def test_restart_refusal_confirms_retirement_after_slow_poll_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MESSAGE-DELIVERY-351: accepted interrupt survives a slow cleanup wait."""
-
-    async def _run() -> None:
-        poll = _make_poll()
-        server = _FakeV1Server(
-            "ocg_dead_original",
-            [],
-            {"type": "busy"},
-        )
-        h = _build_restore_harness(
-            {poll.opencode_session_id: poll},
-            server,
-            monkeypatch,
-        )
-        cleanup_entered = asyncio.Event()
-        release_cleanup = asyncio.Event()
-        retire_active_poll = h.agent._retire_active_poll
-
-        async def slow_retire(*args, **kwargs) -> bool:
-            cleanup_entered.set()
-            await release_cleanup.wait()
-            return await retire_active_poll(*args, **kwargs)
-
-        h.agent._retire_active_poll = slow_retire
-        monkeypatch.setattr(
-            agent_mod,
-            "_RESTART_OWNER_CLEANUP_TIMEOUT_SECONDS",
-            0.01,
-        )
-
-        assert await h.agent.restore_active_polls() == 1
-        [target] = h.agent.additional_steer_targets(poll.base_session_id)
-        native_turn_id = h.agent.steering_native_turn_id(target)
-        assert native_turn_id
-        restored_task = h.agent._active_requests[poll.base_session_id]
-
-        first = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-
-        assert first.outcome == RestartOwnerRetireOutcome.UNKNOWN
-        assert first.reason == "restored_owner_cleanup_timed_out"
-        await asyncio.wait_for(cleanup_entered.wait(), timeout=1)
-        release_cleanup.set()
-        await asyncio.gather(restored_task, return_exceptions=True)
-        assert h.sessions.get_active_poll(poll.opencode_session_id) is None
-        assert h.agent.additional_steer_targets(poll.base_session_id) == []
-
-        confirmed = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-        assert confirmed.outcome == RestartOwnerRetireOutcome.RETIRED
-        assert confirmed.reason == "accepted_interrupt_cleanup_confirmed"
-
-    asyncio.run(_run())
-
-
-def test_restart_refusal_keeps_restored_owner_when_native_interrupt_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MESSAGE-DELIVERY-353: refused abort keeps the restored owner intact."""
-
-    async def _run() -> None:
-        poll = _make_poll()
-        server = _FakeV1Server(
-            "ocg_dead_original",
-            [],
-            {"type": "busy"},
-            abort_ok=False,
-        )
-        h = _build_restore_harness(
-            {poll.opencode_session_id: poll},
-            server,
-            monkeypatch,
-        )
-
-        assert await h.agent.restore_active_polls() == 1
-        [target] = h.agent.additional_steer_targets(poll.base_session_id)
-        native_turn_id = h.agent.steering_native_turn_id(target)
-        assert native_turn_id
-
-        result = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-
-        assert result.outcome == RestartOwnerRetireOutcome.REFUSED
-        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
-        assert poll.base_session_id in h.agent._active_requests
-        assert h.removed == []
-
-        server.abort_ok = True
-        cleanup = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-        assert cleanup.outcome == RestartOwnerRetireOutcome.RETIRED
-
-    asyncio.run(_run())
-
-
-def test_restart_refusal_keeps_owner_when_native_interrupt_rpc_times_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MESSAGE-DELIVERY-354: a timed-out native abort keeps ownership."""
-
-    async def _run() -> None:
-        poll = _make_poll()
-        server = _FakeV1Server(
-            "ocg_dead_original",
-            [],
-            {"type": "busy"},
-        )
-        abort_gate = asyncio.Event()
-
-        async def slow_abort(sid: str, _dir: str) -> bool:
-            server.aborted.append(sid)
-            await abort_gate.wait()
-            return True
-
-        server.abort_session = slow_abort
-        h = _build_restore_harness(
-            {poll.opencode_session_id: poll},
-            server,
-            monkeypatch,
-        )
-        monkeypatch.setattr(
-            agent_mod,
-            "_RESTART_OWNER_ABORT_TIMEOUT_SECONDS",
-            0.01,
-        )
-
-        assert await h.agent.restore_active_polls() == 1
-        [target] = h.agent.additional_steer_targets(poll.base_session_id)
-        native_turn_id = h.agent.steering_native_turn_id(target)
-        assert native_turn_id
-
-        result = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-
-        assert result.outcome == RestartOwnerRetireOutcome.UNKNOWN
-        assert result.reason == "native_interrupt_timed_out"
-        assert server.aborted == [poll.opencode_session_id]
-        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
-        assert poll.base_session_id in h.agent._active_requests
-
-        server.abort_session = AsyncMock(return_value=True)
-        cleanup = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-        assert cleanup.outcome == RestartOwnerRetireOutcome.RETIRED
-
-    asyncio.run(_run())
-
-
-def test_restart_refusal_keeps_restored_owner_when_native_interrupt_times_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MESSAGE-DELIVERY-354: timeout keeps ownership for bounded recovery."""
-
-    async def _run() -> None:
-        poll = _make_poll()
-        server = _FakeV1Server(
-            "ocg_dead_original",
-            [],
-            {"type": "busy"},
-        )
-        h = _build_restore_harness(
-            {poll.opencode_session_id: poll},
-            server,
-            monkeypatch,
-        )
-        monkeypatch.setattr(
-            agent_mod,
-            "_RESTART_OWNER_ABORT_TIMEOUT_SECONDS",
-            0.01,
-        )
-
-        assert await h.agent.restore_active_polls() == 1
-        [target] = h.agent.additional_steer_targets(poll.base_session_id)
-        native_turn_id = h.agent.steering_native_turn_id(target)
-        assert native_turn_id
-        state = h.agent._steering_states[poll.base_session_id]
-        await state.lock.acquire()
-
-        try:
-            result = await retire_restored_owner(
-                h.agent.controller,
-                "opencode",
-                poll.base_session_id,
-                expected_logical_turn_id=target.logical_turn_id,
-                expected_native_turn_id=native_turn_id,
-            )
-        finally:
-            state.lock.release()
-
-        assert result.outcome == RestartOwnerRetireOutcome.UNKNOWN
-        assert result.reason == "native_interrupt_timed_out"
-        assert server.aborted == []
-        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
-        assert poll.base_session_id in h.agent._active_requests
-
-        cleanup = await retire_restored_owner(
-            h.agent.controller,
-            "opencode",
-            poll.base_session_id,
-            expected_logical_turn_id=target.logical_turn_id,
-            expected_native_turn_id=native_turn_id,
-        )
-        assert cleanup.outcome == RestartOwnerRetireOutcome.RETIRED
-
-    asyncio.run(_run())
 
 
 @asynccontextmanager
