@@ -116,7 +116,7 @@ class ClaudeSessionNotFoundError(RuntimeError):
         from modules.agents.codex.transport import codex_words
 
         said = "\n".join(line for line in self.stderr.splitlines() if not CLAUDE_NO_CONVERSATION_RE.search(line))
-        return codex_words(said.replace(self.session_id, "…")) if said.strip() else ""
+        return codex_words(said.replace(self.session_id, "…"))
 
 
 def _claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:

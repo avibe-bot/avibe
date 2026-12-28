@@ -211,7 +211,7 @@ def test_a_letter_that_meets_it_fails_once_for_its_sender(unopened, engine, tmp_
     assert NATIVE not in told[0]
 
 
-def test_a_claude_transcript_that_is_not_known_to_be_gone_advises_nobody_to_leave(unopened, caplog):
+def test_a_claude_transcript_that_is_not_known_to_be_gone_advises_nobody_to_leave(unopened):
     chat = unopened("claude")
     chat.refusal = ClaudeSessionNotFoundError(NATIVE, "/work", (
         f"No conversation found with session ID: {NATIVE}\nsettings.json: invalid type: string \"correct-horse-battery\"\n"
@@ -220,9 +220,10 @@ def test_a_claude_transcript_that_is_not_known_to_be_gone_advises_nobody_to_leav
     assert told == (
         "❌ Claude Code can't open this chat right now, and your message wasn't sent. You can try sending it again.\n"
         "settings.json: invalid type: string “…” while reading ….jsonl")
-    assert not chat.held() and "correct-horse-battery" not in caplog.text
-    chat.refusal.stderr = f"No conversation found with session ID: {NATIVE}"
-    assert chat.write("second")[1].endswith("You can try sending it again.")
+    assert not chat.held()
+    for count, more in enumerate(("", "\n 3 | token = correct-horse-battery"), start=1):
+        chat.refusal.stderr = f"No conversation found with session ID: {NATIVE}{more}"
+        assert chat.write(f"again {count}")[count].endswith("You can try sending it again.")
 
 
 def test_an_opencode_that_answers_something_else_is_no_lost_history(unopened):

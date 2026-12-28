@@ -99,6 +99,7 @@ from modules.agents.antigravity.models import (
     resolve_requested_model_and_effort,
 )
 from modules.agents.antigravity.rules import render_session_rules
+from modules.agents.codex.transport import codex_words
 from modules.agents.base import (
     AgentRequest,
 )
@@ -151,7 +152,7 @@ class AntigravityResumeUnavailableError(RuntimeError):
 
     def __init__(self, native_session_id: str, detail: str) -> None:
         self.native_session_id = native_session_id
-        super().__init__(detail.replace(native_session_id, "…"))
+        super().__init__(codex_words(detail.replace(native_session_id, "…")) or "session/resume refused")
 
 
 class AntigravityCapabilityError(RuntimeError):
@@ -757,8 +758,6 @@ class AntigravityAgent(AcpRuntimeBase):
                         if exc.code == ACP_AUTH_REQUIRED:
                             raise
                         raise AntigravityResumeUnavailableError(stored_native_id, exc.message) from exc
-                    except AcpTransportError as exc:
-                        raise AntigravityResumeUnavailableError(stored_native_id, str(exc)) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
                     if refresh is not None and native_session_id != stored_native_id:
                         raise AcpTransportError("Antigravity catalog refresh resumed a different session")
