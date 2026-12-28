@@ -302,7 +302,8 @@ async def test_a_word_is_said_there_once_and_stands_in_no_chat(send, engine):
     with engine.connect() as conn:
         [word] = spoken(conn, invoke.turn)
         assert (word.kind, word.ref, word.answers) == ("app", f"{room}/{said['number']}", number)
-        row = conn.exec_driver_sql("SELECT id, type, content_json, content_text FROM messages WHERE id=?", (word.message_id,)).one()
+        row = conn.exec_driver_sql("SELECT id, type, content_json, json_extract(metadata_json, '$.carried_ids') AS there FROM messages WHERE id=?", (word.message_id,)).one()
+        assert row.there == '["out"]'
         # The page shows the command as a step, and not the words a second time.
         assert row.id.startswith("topic:") and row.type == "assistant" and "kind" not in json.loads(row.content_json)
         from storage import messages_service

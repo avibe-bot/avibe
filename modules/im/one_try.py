@@ -34,8 +34,8 @@ class OneTry:
 
     #: Nothing more of it is sent: the app may have taken it, or a part of it is there already.
     silent: bool = False
-    #: A part of it, or one form, is there.
-    taken: bool = False
+    #: What is there of it, a part or one form, by the app's own ids.
+    sent: list[str] = field(default_factory=list)
     #: The app has refused a form of it, in its own words.
     refused: str | None = None
     #: Files of it that did not get there.
@@ -128,7 +128,7 @@ class Once:
             if not sent:  # Without an id it has said nothing.
                 self._word.silent = True
                 raise NotConfirmed("the app named no message")
-            self._word.taken = True
+            self._word.sent.append(str(sent))
             return sent
 
         return once

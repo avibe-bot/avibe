@@ -174,15 +174,17 @@ def _became_of(conn, row, word) -> dict:
                                "FROM messages WHERE id=?", (row['id'],)).scalar()
     if out:
         answer = {'ok': True, **({'app': app, **lost} if (lost := word.files_lost()) else {})}
-    elif word.refused and not word.silent and not word.taken:
+    elif word.refused and not word.silent and not word.sent:
         answer = {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused}
     else:
         answer = {'ok': False, 'code': 'room_not_confirmed', 'app': app}
-    return _became(conn, row, answer)
+    return _became(conn, row, answer, word)
 
 
-def _became(conn, row, answer) -> dict:
-    conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.carried',json(?)) WHERE id=?", (json.dumps(answer), row['id']))
+def _became(conn, row, answer, word) -> dict:
+    """Kept with the word, and beside it the app's own ids of what is there: the one proof of what became of it."""
+    conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.carried',json(?),'$.carried_ids',json(?)) WHERE id=?",
+                         (json.dumps(answer), json.dumps(word.sent), row['id']))
     return answer
 
 
@@ -275,7 +277,7 @@ async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:
 
     def settle():
         with engine.begin() as conn:
-            return _became(conn, row, _became_of_a_room(word, app, there, parts))
+            return _became(conn, row, _became_of_a_room(word, app, there, parts), word)
 
     return await asyncio.to_thread(settle)
 
