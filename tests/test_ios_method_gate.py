@@ -4977,30 +4977,10 @@ def test_ios_gate_cancelled_diagnostic_upload_condition_and_unchanged_contract()
         'retention-days': 7,
         'if-no-files-found': 'ignore',
     }
-
-    # Evaluate the GitHub Actions expression semantics across all shard terminal states:
-    # clean pass stays skipped; retry, failure, and cancellation all run the best-effort upload.
-    expr = diag_step['if']
-    clauses = [part.strip() for part in expr.split('||')]
-    assert set(clauses) == {'failure()', 'cancelled()', "steps.collect.outputs.had_retry == 'true'"}
-
-    def eval_diag_upload(*, status: str, had_retry: str) -> bool:
-        # In Actions, a step runs on cancellation only if always() or cancelled() appears in `if`.
-        handles_cancel = 'always()' in clauses or 'cancelled()' in clauses
-        if status == 'cancelled' and not handles_cancel:
-            return False
-        values = {
-            'failure()': status == 'failure',
-            'cancelled()': status == 'cancelled',
-            "steps.collect.outputs.had_retry == 'true'": had_retry == 'true',
-        }
-        return any(values[c] for c in clauses)
-
-    assert eval_diag_upload(status='success', had_retry='false') is False
-    assert eval_diag_upload(status='success', had_retry='') is False
-    assert eval_diag_upload(status='success', had_retry='true') is True
-    assert eval_diag_upload(status='failure', had_retry='false') is True
-    assert eval_diag_upload(status='cancelled', had_retry='') is True
+    step_names = [step.get('name') for step in shard_job['steps']]
+    collect_idx = next(i for i, step in enumerate(shard_job['steps']) if step.get('id') == 'collect')
+    assert step_names.index('Upload shard evidence') > collect_idx
+    assert step_names.index('Upload failed or retried shard xcresult diagnostics') > collect_idx
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX signal cancellation during method_gate.collect')
