@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -63,7 +63,8 @@ vi.mock('../useSessionActions', () => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: (key: string, opts?: Record<string, unknown>) =>
+      key === 'archived.entry' ? `Archived ${opts?.count}` : key,
   }),
 }));
 
@@ -699,5 +700,105 @@ describe('SidebarTopics (desktop sidebar)', () => {
     expect(failRow.querySelector('[data-topic-failed]')).toBeTruthy();
     expect(failRow.querySelector('[data-topic-failed] .animate-ping')).toBeNull();
     expect(within(failRow).getByText('workbench.sessionStatus.failed')).toBeTruthy();
+  });
+
+  it('keeps the confirmed archived count across empty-list transitions during hanging and 500 re-reads in the sidebar', async () => {
+    const actions = makeActions();
+    let resolvePending: ((value: { items: []; total: number; has_more: boolean }) => void) | null = null;
+    const pendingRead = new Promise<{ items: []; total: number; has_more: boolean }>((resolve) => {
+      resolvePending = resolve;
+    });
+    const listArchivedChats = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [], total: 3, has_more: false })
+      .mockReturnValueOnce(pendingRead)
+      .mockRejectedValueOnce(new Error('HTTP 500'));
+    let onProjectsChanged: (() => void) | undefined;
+    const api = {
+      listArchivedChats,
+      connectWorkbenchEvents: vi.fn((handlers?: { onProjectsChanged?: () => void }) => {
+        onProjectsChanged = handlers?.onProjectsChanged;
+        return () => {};
+      }),
+    } as unknown as ApiContextType;
+
+    const makeStore = (rows: TopicRowData[]): TopicListStore => ({
+      projects: [],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows, total: rows.length, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+    });
+
+    const unread = makeUnread({});
+    const tree = (rows: TopicRowData[]) => (
+      <ApiContext.Provider value={api}>
+        <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              remote: false,
+              instanceKind: null,
+              instanceRole: 'owner',
+              capabilities: OWNER_INSTANCE_CAPABILITIES,
+              topicList: true,
+            }}
+          >
+            <WorkbenchProjectsActionsContext.Provider value={actions}>
+              <TopicListContext.Provider value={makeStore(rows)}>
+                <TopicUnreadContext.Provider value={unread}>
+                  <MemoryRouter initialEntries={['/']}>
+                    <SidebarTopics />
+                  </MemoryRouter>
+                </TopicUnreadContext.Provider>
+              </TopicListContext.Provider>
+            </WorkbenchProjectsActionsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </UnsavedChangesContext.Provider>
+      </ApiContext.Provider>
+    );
+
+    const view = render(tree([makeTopic('only_1', null, 0)]));
+    await waitFor(() => {
+      expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    });
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    // Last root topic ends -> hasVisibleList becomes false with no extra mount read.
+    view.rerender(tree([]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
+
+    // Trigger SSE re-read while it hangs -> stays visible at 3, then updates to 4 when resolved.
+    onProjectsChanged?.();
+    expect(listArchivedChats).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 3');
+    resolvePending!({ items: [], total: 4, has_more: false });
+    await waitFor(() => {
+      expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    });
+
+    // First topic arrives into the empty list -> stays visible at 4 with no extra mount read.
+    view.rerender(tree([makeTopic('next_1', null, 0)]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    expect(listArchivedChats).toHaveBeenCalledTimes(2);
+
+    // Last topic ends again while the SSE re-read fails with 500 -> retains 4 instead of vanishing.
+    view.rerender(tree([]));
+    onProjectsChanged?.();
+    expect(listArchivedChats).toHaveBeenCalledTimes(3);
+    await Promise.resolve();
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+
+    // First topic arrives back -> still 4 with no extra mount read.
+    view.rerender(tree([makeTopic('next_2', null, 0)]));
+    expect(document.querySelector('[data-archived-entry]')?.textContent).toContain('Archived 4');
+    expect(listArchivedChats).toHaveBeenCalledTimes(3);
   });
 });
