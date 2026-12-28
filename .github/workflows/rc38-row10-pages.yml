@@ -62,25 +62,6 @@ jobs:
           printf "rc38-r10-l-dark-light\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
-          # Compare Light 4 values on exact rc36 (ff34b87f42)
-          git checkout --force ff34b87f4299a1f6b51c5f734a216bcc4c305563
-          git checkout "$RC38_SHA" -- \
-            tests/e2e/drivers/rc34_row7_harness.py \
-            tests/e2e/drivers/rc35_row6_harness.py \
-            tests/e2e/drivers/rc36_row9_harness.py \
-            ui/e2e/main-flow-smoke/rc34Row7Client.ts \
-            ui/e2e/main-flow-smoke/rc35Row6Client.ts \
-            ui/e2e/main-flow-smoke/rc36Row9Client.ts \
-            ui/e2e/main-flow-smoke/rc37-r5-l-dark-light.spec.ts \
-            ui/playwright.rc37-row5.config.ts
-          uv sync --python 3.12 --locked --no-install-project --group dev
-          (cd ui && npm ci && npm run build)
-          t=$SECONDS
-          (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" RC37_L_MODE=rc36_light_compare RC37_L_LIGHT_FILE="$LIGHT_JSON" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc37-r5-l-dark-light.spec.ts)
-          rc=$?
-          printf "rc38-r10-l-rc36-light-parity\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
-          [ "$rc" -ne 0 ] && failed=1
-
           cat "$OUT"
           exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

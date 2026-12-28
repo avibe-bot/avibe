@@ -398,17 +398,17 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       await ctxSeed.close().catch(() => {});
     }
 
-    const tenPages: Array<{ key: string; route: string }> = [
-      { key: '01-inbox', route: '/inbox' },
-      { key: '02-chat-rich', route: `/chat/${seed.top_rich_id}` },
-      { key: '03-topics', route: '/projects' },
-      { key: '04-project', route: `/projects/${seed.project_id}` },
-      { key: '05-contacts', route: '/contacts' },
-      { key: '06-intelligence', route: '/agents' },
-      { key: '07-waits', route: '/harness' },
-      { key: '08-skills', route: '/skills' },
-      { key: '09-vaults', route: '/vaults' },
-      { key: '10-settings-models', route: '/settings/models' },
+    const tenPages: Array<{ key: string; route: string; readyRe: RegExp }> = [
+      { key: '01-inbox', route: '/inbox', readyRe: /Dark theme urgent todo item|Project Theme Audit Chat/i },
+      { key: '02-chat-rich', route: `/chat/${seed.top_rich_id}`, readyRe: /dark_ladder/i },
+      { key: '03-topics', route: '/projects', readyRe: /Smoke Workspace|Theme Audit Rich Chat/i },
+      { key: '04-project', route: `/topics/${seed.project_id}`, readyRe: /Project Theme Audit Chat/i },
+      { key: '05-contacts', route: '/contacts', readyRe: /定时和等待|歪比/i },
+      { key: '06-intelligence', route: '/agents', readyRe: /Gemini/i },
+      { key: '07-waits', route: '/harness', readyRe: /Daily Theme Check 1/i },
+      { key: '08-skills', route: '/skills', readyRe: /askill|尚未安装|还没有技能|No skills/i },
+      { key: '09-vaults', route: '/vaults', readyRe: /DEMO_PROTECTED_TOKEN/i },
+      { key: '10-settings-models', route: '/settings/models', readyRe: /工具|模型网关|添加|Tools|Sources/i },
     ];
 
     // -------------------------------------------------------------------------
@@ -427,7 +427,11 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       const darkContrast: Record<string, unknown> = {};
       for (const item of tenPages) {
         await gotoWithRetry(dPage, `${origin}${item.route}`, 25_000, issues);
-        await dPage.waitForTimeout(550);
+        await expect(dPage.locator('body')).toContainText(item.readyRe, { timeout: 15_000 });
+        if (item.key === '02-chat-rich') {
+          await expect(dPage.locator('[data-end-topic-card]').last()).toBeVisible({ timeout: 10_000 });
+        }
+        await dPage.waitForTimeout(350);
         await waitAllVisibleImagesLoaded(dPage);
         shots.push(await saveShot(dPage, outDir, `dark-desk-${item.key}.png`));
         const c = await auditMutedContrast(dPage, `dark-desk-${item.key}`);
@@ -486,6 +490,7 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       await sideRow.hover();
       await sideRow.locator('[data-topic-ellipsis-slot] button, button[aria-haspopup]').first().click();
       await expect(dPage.locator('[data-topic-action]').first()).toBeVisible({ timeout: 8_000 });
+      await dPage.waitForTimeout(300);
       const popoverBgActual = await dPage.locator('[data-topic-action]').first().evaluate((el) => {
         let cur: Element | null = el;
         while (cur) {
@@ -537,7 +542,11 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
 
       for (const item of tenPages) {
         await gotoWithRetry(pPage, `${origin}${item.route}`, 25_000, issues);
-        await pPage.waitForTimeout(450);
+        await expect(pPage.locator('body')).toContainText(item.readyRe, { timeout: 15_000 });
+        if (item.key === '02-chat-rich') {
+          await expect(pPage.locator('[data-end-topic-card]').last()).toBeVisible({ timeout: 10_000 });
+        }
+        await pPage.waitForTimeout(350);
         await waitAllVisibleImagesLoaded(pPage);
         shots.push(await saveShot(pPage, outDir, `dark-phone-${item.key}.png`));
         const c = await auditMutedContrast(pPage, `dark-phone-${item.key}`);
@@ -591,6 +600,7 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       // Open long-press sheet on phone in Dark (contextmenu on TopicRow opens sheet on phone!)
       await pPage.locator(`a[data-topic="${seed.top_rich_id}"]`).first().dispatchEvent('contextmenu');
       await expect(pPage.locator('[data-topic-action]').first()).toBeVisible({ timeout: 8_000 });
+      await pPage.waitForTimeout(350);
       shots.push(await saveShot(pPage, outDir, 'dark-phone-long-press-sheet.png'));
 
       await pPage.close().catch(() => {});
