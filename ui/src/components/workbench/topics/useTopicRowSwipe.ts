@@ -47,6 +47,9 @@ export function useTopicRowSwipe({
     if (!swipe.isOpenNow()) return;
     swipe.close();
     if (action === 'end' || action === 'archive') {
+      // End takes the row away at once: let go of the focus on the covered button before it leaves.
+      // Archive opens a dialog that returns focus on Cancel (handled by `onCoveredFocus` -> `focusRow`).
+      if (action === 'end') event.currentTarget.blur();
       onLeave?.(topic);
       return;
     }

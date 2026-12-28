@@ -872,6 +872,36 @@ describe('ArchivedChatsRow via limit=0', () => {
     await waitFor(() => expect(screen.getByText('已归档 · 11')).toBeTruthy());
   });
 
+  it('keeps a stable zero-height FlipList slot when flipId is set, drawing nothing at 0 and populating in place at >0', () => {
+    const view = render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <ArchivedChatsRow variant="sidebar" count={0} flipId="archived" />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const slot = document.querySelector<HTMLElement>('[data-flip-id="archived"]');
+    expect(slot).toBeTruthy();
+    expect(slot?.getAttribute('aria-hidden')).toBe('true');
+    expect(slot?.className).toContain('h-0');
+    expect(document.querySelector('[data-archived-entry]')).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <ArchivedChatsRow variant="sidebar" count={2} flipId="archived" />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // Same DOM element stays mounted so an in-flight FlipList glide is never interrupted.
+    expect(document.querySelector('[data-flip-id="archived"]')).toBe(slot);
+    expect(slot?.getAttribute('aria-hidden')).toBeNull();
+    expect(slot?.className).not.toContain('h-0');
+    expect(screen.getByText('已归档 · 2')).toBeTruthy();
+  });
+
   it('Finding 11: keeps the last confirmed count when a later re-read fails, while clearing on authorization change', async () => {
     let handlers: WorkbenchEventHandlers | null = null;
     const listArchivedChats = vi

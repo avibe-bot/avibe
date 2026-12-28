@@ -1320,4 +1320,45 @@ describe('TopicRow swipe: marking to the left, end / archive to the right', () =
       expect(removeWinSpy).toHaveBeenCalledWith(type, handler, capture);
     }
   });
+
+  it.each(['phone', 'sidebar'] as const)('End releases focus off the covered button before the row leaves (%s)', (surface) => {
+    const onLeave = vi.fn();
+    const topic = makeTopic('t_end_blur', { agent_status: 'running' });
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          {surface === 'phone' ? (
+            <TopicRow topic={topic} unread={0} onLeave={onLeave} />
+          ) : (
+            <SidebarTopicRow
+              topic={topic}
+              inGroup={false}
+              unread={0}
+              canManageMetadata
+              onNavigate={vi.fn()}
+              onLeave={onLeave}
+            />
+          )}
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_end_blur');
+
+    if (surface === 'sidebar') {
+      const runningDot = rowOuter('t_end_blur').querySelector('[data-topic-running]');
+      expect(runningDot?.className).toContain('bg-[var(--sidebar-background)]');
+      expect(runningDot?.className).not.toContain('bg-sidebar');
+    }
+
+    const row = rowLink('t_end_blur');
+    pullRight(row, 60);
+    const endBtn = swipeButton('t_end_blur', 'end')!;
+    endBtn.focus();
+    expect(document.activeElement).toBe(endBtn);
+
+    fireEvent.click(endBtn, { detail: 1 });
+    expect(onLeave).toHaveBeenCalledTimes(1);
+    expect(rowOuter('t_end_blur').contains(document.activeElement)).toBe(false);
+  });
 });

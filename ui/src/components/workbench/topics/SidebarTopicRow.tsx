@@ -87,7 +87,7 @@ function SidebarTopicRenameEditor({
         inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
       )}
     >
-      <TopicFace topic={topic} size={18} dotWell="bg-sidebar" />
+      <TopicFace topic={topic} size={18} dotWell="bg-[var(--sidebar-background)]" />
       <Input
         ref={inputRef}
         value={draft}
@@ -328,7 +328,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           onClick={handleOpenClick}
           className="flex min-w-0 flex-1 select-none items-center gap-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none"
         >
-          <TopicFace topic={topic} size={18} dotWell="bg-sidebar" className="pointer-events-none" />
+          <TopicFace topic={topic} size={18} dotWell="bg-[var(--sidebar-background)]" className="pointer-events-none" />
           <span
             data-menu-open={fadeTitleUnderEllipsis && menuOpen ? 'true' : undefined}
             className={clsx(
