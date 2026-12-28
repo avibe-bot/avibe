@@ -97,7 +97,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261224_0139',  # Required mailbox address and friendship tables.
     '20261225_0140',  # Task edits and resume write the cron clock in the definition transaction.
     '20261225_0141',  # Head admission requires all three mail_outbox retry columns in model metadata even with mail off.
-    '20261228_0155',  # Pairing reset clears ordinary mail that is on its way even with mail off; its index is optional.
+    '20261228_0155_test_app',  # Pairing reset clears ordinary mail that is on its way even with mail off; its index is optional.
     '20261225_0142',  # Pairing reset clears private friend work even with mail off.
     '20261225_0143',  # Direct Agent Run admission requires the numbered message ledger.
     '20261225_0144',  # Reads must know which letters may arm notices.
