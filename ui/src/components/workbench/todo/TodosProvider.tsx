@@ -122,6 +122,13 @@ export function TodosProvider({ children }: { children: ReactNode }) {
           store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
         }
       },
+      onQueueUpdated: (data) => {
+        // Queued quoted replies (and removing a queued answer) update a to-do's answered state
+        // before message.new fires, emitting only queue.updated.
+        if (canManageRef.current && data.session_id && store.hasTodoRoom(data.session_id)) {
+          store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+        }
+      },
       onSessionActivity: (activity) => {
         const isArchive = activity.event === 'archived';
         const isRestore = activity.event === 'restored' || activity.restored === true;

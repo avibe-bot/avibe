@@ -682,12 +682,20 @@ describe('TodosProvider live SSE and Undo toast', () => {
     });
     expect(getTodos).toHaveBeenCalledTimes(2);
 
+    // queue.updated on a known room refreshes to-dos (queued answers and cancellations).
+    await act(async () => {
+      handlers?.onQueueUpdated?.({ session_id: 'top_known', items: [] });
+      vi.advanceTimersByTime(305);
+      await Promise.resolve();
+    });
+    expect(getTodos).toHaveBeenCalledTimes(3);
+
     // todos.changed refreshes immediately.
     await act(async () => {
       handlers?.onTodosChanged?.({ session_id: 'top_known' });
       await Promise.resolve();
     });
-    expect(getTodos).toHaveBeenCalledTimes(3);
+    expect(getTodos).toHaveBeenCalledTimes(4);
 
     // Reconnect (second onConnected) refreshes both lists.
     await act(async () => {
