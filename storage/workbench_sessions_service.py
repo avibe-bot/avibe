@@ -389,6 +389,9 @@ def list_sessions(
         query = query.where(agent_sessions.c.scope_id.in_(accessible_scope_ids))
     if scope_id is not None:
         query = query.where(agent_sessions.c.scope_id == scope_id)
+    from storage import empty_topic
+
+    query = query.where(empty_topic.sql_visible_to(context))
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
     if title_query:
@@ -488,12 +491,13 @@ def list_project_sessions_for_cli(
     project_id = project_access_service.project_id_from_scope_id(scope_id)
     if project_id is None or not project_access_service.can_read_project(conn, context, project_id):
         return []
-    from storage import topic_list
+    from storage import empty_topic, topic_list
 
     query = select(agent_sessions).where(
         agent_sessions.c.scope_id == scope_id,
         or_(agent_sessions.c.visibility != "topic", topic_list.listed_topics(conn, context)),
         _not_bot_session(conn),
+        empty_topic.sql_visible_to(context),
     )
     if status is not None and status != "all":
         query = query.where(agent_sessions.c.status == status)
@@ -522,6 +526,10 @@ def get_session(
         query = query.add_columns(message_revisions.setting_column())
     row = conn.execute(query).mappings().first()
     if row is None:
+        raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(row.get("metadata_json"), context):
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
     if bot and not context.can_manage_instance and not bot_conversation:
@@ -761,6 +769,8 @@ def list_sessions_page(
         if mine_session_id
         else agent_sessions.c.visibility == "foreground"
     )
+    from storage import empty_topic
+
     title = (title_query or "").strip()
     if not mine_session_id and (project_id or title):
         from storage import topic_list
@@ -769,6 +779,7 @@ def list_sessions_page(
     query = select(agent_sessions).where(
         agent_sessions.c.status == "active",
         visibility_filter,
+        empty_topic.sql_visible_to(context),
     )
     if title:
         query = query.where(agent_sessions.c.title.ilike(f"%{escape_sql_like(title)}%", escape="\\"))
@@ -828,9 +839,10 @@ TOPIC_AGENT_NAME = "/"
 
 
 def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project_id: str | None,
-                         opened_from: dict | None, title_source: str | None = None) -> str:
+                         opened_from: dict | None, title_source: str | None = None,
+                         opened_empty_by: str | None = None) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
-    from storage import topic_list
+    from storage import empty_topic, topic_list
 
     reserve_write_lock(conn)
     topic_list.require_enabled(conn)
@@ -843,7 +855,9 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
     sid = "top" + "".join(secrets.choice(TOPIC_ALPHABET) for _ in range(10))
     now = _utc_now_iso()
     metadata = {"partner": handle, "partner_agent_id": agent_id, "opened_from": opened_from,
-                **({"title_source": title_source} if title_source else {})}
+                **({"title_source": title_source} if title_source else {}),
+                **({empty_topic.OPENED_EMPTY_BY_KEY: opened_empty_by,
+                    empty_topic.OPENED_EMPTY_TOKEN_KEY: empty_topic.new_empty_token()} if opened_empty_by else {})}
     conn.execute(agent_sessions.insert().values(
         id=sid, scope_id=scope, session_anchor=sid, visibility="topic", status="active", agent_status="idle",
         agent_name=TOPIC_AGENT_NAME, agent_backend="topic", agent_variant="topic", native_session_id="null",
@@ -1664,6 +1678,10 @@ def update_session(
     ).first()
     if existing is None:
         raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, authorization):
+        raise LookupError(f"Session not found: {session_id}")
     # THIS READ IS A FAST PATH, NOT THE GUARD. It reserves nothing — pysqlite
     # opens no transaction for a bare SELECT, so SQLite only takes the write lock
     # at the UPDATE below — meaning an archive can commit after it and before the
@@ -1911,6 +1929,13 @@ def update_session(
         if not isinstance(pinned, bool):
             raise ValueError("pinned must be a boolean")
         values["pinned"] = int(pinned)
+    removed_empty_owner = existing_metadata.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+    removed_empty_token = existing_metadata.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None)
+    if removed_empty_owner is not None or removed_empty_token is not None:
+        values["metadata_json"] = _dumps_metadata(existing_metadata)
+        if isinstance(removed_empty_owner, str) and removed_empty_owner:
+            empty_topic.forget_candidate(conn, removed_empty_owner, session_id)
+        empty_topic.forget_private_index(conn, session_id)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None
         target_scope = None
@@ -2783,6 +2808,10 @@ def archive_session(
     ).one_or_none()
     if existing is None:
         raise LookupError(f"Session not found: {session_id}")
+    from storage import empty_topic
+
+    if not empty_topic.visible_to_context(existing.metadata_json, context):
+        raise LookupError(f"Session not found: {session_id}")
     if not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
             project_access_service.get_effective_session_role(conn, context, session_id),
@@ -2808,6 +2837,8 @@ def archive_session(
     metadata = _load_metadata(existing.metadata_json)
     if existing.status == "active":
         metadata["archive_anchor"] = existing.session_anchor
+    if (empty_owner := empty_topic.opened_empty_by(metadata)) is not None:
+        empty_topic.forget_candidate(conn, empty_owner, session_id)
     conn.execute(
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)

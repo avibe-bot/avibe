@@ -637,6 +637,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const detachedPriorsRef = useRef<Take[]>([]);
+  /** Hold takes set aside while creation was still pending (`target: 'home'`), so adoption
+   *  migrates their persisted recovery target onto the real session id too. */
+  const setAsideDictationsRef = useRef<Set<ShowPageVoiceDictation>>(new Set());
   const detachedSendMetadataRef = useRef<Record<string, unknown> | null>(null);
   const pendingPriorRef = useRef<{ promise: Promise<string | null>; token: symbol } | null>(null);
   const restoredSettleRef = useRef<symbol | null>(null);
@@ -704,6 +707,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   useEffect(() => {
     mounted.current = true;
     let alive = true;
+    const setAsideDictations = setAsideDictationsRef.current;
     const consentRead = beginVoiceConsentRead();
     apiFetch('/api/asr/status')
       .then((response) => (response.ok ? response.json() : null))
@@ -724,6 +728,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     return () => {
       alive = false;
       mounted.current = false;
+      setAsideDictations.clear();
     };
   }, []);
 
@@ -1826,10 +1831,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     end(null);
     // Said once the take (and any retained undo-prior takes) is judged, releasing them to
     // pending voice items if they held speech long enough.
-    void Promise.all([
-      ...(current ? [current.dictation.setAside()] : []),
-      ...priors.map((prior) => prior.dictation.setAside()),
-    ]).then((results) => {
+    const setAsideTargets = [
+      ...(current ? [current.dictation] : []),
+      ...priors.map((prior) => prior.dictation),
+    ];
+    const trackForAdoption = latest.current.keep?.()?.target === 'home';
+    if (trackForAdoption) {
+      for (const dictation of setAsideTargets) setAsideDictationsRef.current.add(dictation);
+    }
+    void Promise.all(setAsideTargets.map((dictation) => dictation.setAside())).then((results) => {
+      if (trackForAdoption) {
+        results.forEach((wasKept, index) => {
+          if (!wasKept) setAsideDictationsRef.current.delete(setAsideTargets[index]!);
+        });
+      }
       const kept = results.some(Boolean);
       reportHold(kept ? 'kept' : 'cancelled', current);
       if (mounted.current && !take.current && phaseRef.current === 'idle') setOutcome(kept ? 'kept' : 'cancelled');
@@ -2692,9 +2707,24 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setOutcome(null);
   }, [clearUndo]);
 
+  const retarget = useCallback((sessionId: string) => {
+    const moveTake = (entry: Take | null | undefined) => {
+      if (!entry) return;
+      entry.dictation.retarget(sessionId);
+      entry.priorTakes?.forEach((prior) => prior.dictation.retarget(sessionId));
+    };
+    moveTake(take.current);
+    for (const prior of detachedPriorsRef.current) moveTake(prior);
+    moveTake(undoRef.current?.interruptedTake);
+    undoRef.current?.priorTakes?.forEach((prior) => moveTake(prior));
+    for (const dictation of setAsideDictationsRef.current) dictation.retarget(sessionId);
+    setAsideDictationsRef.current.clear();
+  }, []);
+
   return {
     phase,
     over,
+    retarget,
     settleFor,
     interruptReason,
     text,
