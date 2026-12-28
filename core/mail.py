@@ -308,9 +308,12 @@ def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime, *
     sent = select(letters.c.date).where(_sent(sender)).order_by(letters.c.date.desc())
     pair = sent.where(letters.c.route == "outgoing", peer_match, letters.c.to_bot == recipient)
     retry, whole = 0, None
-    for query, window, cap, told in ((sent, hour, SENDER_HOURLY, None), (sent, day, SENDER_DAILY, None), (pair, hour, PAIR_HOURLY, None),
-                                     (pair, day, full := SENDER_DAILY if own else PAIR_DAILY, full)):
-        date = conn.scalar(query.where(letters.c.date > (now - window).isoformat()).limit(1).offset(cap - 1))
+    windows = [(sent, hour, SENDER_HOURLY, None), (sent, day, SENDER_DAILY, None)]
+    if recipient:  # Else the directory has still to say who that is, and it is asked again then.
+        full = SENDER_DAILY if own else PAIR_DAILY
+        windows += [(pair, hour, PAIR_HOURLY, None), (pair, day, full, full)]
+    for query, window, cap, told in windows:
+        date = conn.scalar(query.where(letters.c.date > (now - window).isoformat(), letters.c.date <= now.isoformat()).limit(1).offset(cap - 1))
         if date and (wait := math.ceil((datetime.fromisoformat(date) + window - now).total_seconds())) >= retry:
             retry, whole = wait, told
     if retry:

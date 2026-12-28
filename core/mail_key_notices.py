@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 from typing import NamedTuple
@@ -80,7 +80,7 @@ async def deliver(engine, row, translate) -> None:
     def prepare():
         said = dict(row.said)
         if "until" in said:  # In the time of this computer, which is his.
-            until, today = datetime.fromisoformat(said.pop("until")).astimezone(), mail._now().astimezone().date()
+            until, today = (datetime.fromisoformat(said.pop("until")) + timedelta(seconds=59)).astimezone(), mail._now().astimezone().date()
             said["time"] = until.strftime("%H:%M" if until.date() == today else "%m-%d %H:%M")
         return _workspace_session(translate("harness.notice.workspaceSession")), translate(said.pop("text"), **said)
 

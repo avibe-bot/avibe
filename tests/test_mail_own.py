@@ -1002,6 +1002,13 @@ def test_two_of_his_own_at_work_meet_neither_the_end_of_a_thread_nor_the_small_d
     with pytest.raises(mail.MailError) as full:
         his.use("One").send("ses_alice", Address("bob", "two"), "subject", "one more")
     assert full.value.code == "rate_limited" and full.value.details == {"day": 6} and "mail.notice.dayFull" in _notices(his, "One")
+    # Not named any more, nobody knows whose it is: then it is like all others, until it is back.
+    monkeypatch.setattr(mail, "SENDER_DAILY", 200)
+    his.relay.owned["Two"] = "nobody"
+    his.rounds(1, "One")
+    with pytest.raises(mail.MailError) as small:
+        his.use("One").send("ses_alice", Address("bob", "two"), "subject", "while it rests")
+    assert small.value.details == {"day": 2}
 
 
 def test_two_that_are_not_his_have_a_day_and_he_hears_once_that_it_is_full(homes, monkeypatch):  # noqa: F811
@@ -1057,3 +1064,60 @@ def test_two_that_are_not_his_have_a_day_and_he_hears_once_that_it_is_full(homes
     assert printed[0].startswith("Not sent: 3 letters to bob@two in one day is the limit. The next one can go at ") and printed[0].endswith("tell them.")
     for lang, words in (("zh", "\u6b6a\u6bd4\u4eca\u5929\u7ed9 bob@two \u5199\u6ee1\u4e86 3 \u5c01\u4fe1\uff0c\u8981\u5230 14:20 \u624d\u80fd\u518d\u5199\u3002"), ("en", "\u6b6a\u6bd4 has written 3 letters to bob@two today and can write again at 14:20.")):
         assert t("mail.notice.dayFull", lang, name="\u6b6a\u6bd4", address="bob@two", count=3, time="14:20").startswith(words)
+
+
+def test_no_hour_is_promised_for_somebody_he_cannot_write_to(homes, monkeypatch):  # noqa: F811
+    """The day of the two is full, and since then the other one is no friend any more."""
+    monkeypatch.setattr(mail, "PAIR_DAILY", 1)
+    homes.start()
+    assert homes.send().outcome == Outcome.ACCEPTED
+    homes.tick("Two")
+    letter, = _read_letters(homes.store("Two").store, "bob")
+    assert homes.use("Two").send("ses_bob", None, "subject", "back", reply_to=letter.id).outcome == Outcome.ACCEPTED
+    homes.tick("One")
+    back, = _read_letters(homes.store("One").store, "alice")
+    book = grants.Friends(homes.store("One"))
+    with homes.use("One").engine.connect() as conn:
+        request = grants._friend(conn, book.scope, "Two").request
+    book.remove("Two", request)
+    with pytest.raises(mail.MailError, match="not_a_friend"):
+        homes.use("One").send("ses_alice", None, "subject", "again", reply_to=back.id)
+    assert _notices(homes, "One") == []
+
+
+def test_a_notice_that_cannot_be_written_hides_no_refusal(homes, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mail, "PAIR_DAILY", 1)
+    homes.start()
+    homes.send()
+    monkeypatch.setattr(mail_key_notices, "tell", lambda *args, **more: 1 / 0)
+    for _ in range(2):
+        with pytest.raises(mail.MailError, match="rate_limited"):
+            homes.send()
+
+
+@pytest.mark.parametrize("now, wait, said", [
+    ("2026-11-01T07:30:00+00:00", 3 * 3600, "02:30"),  # The clock goes back that night.
+    ("2026-03-08T07:30:00+00:00", 24 * 3600, "on 2026-03-09"), ("2026-06-01T19:00:10+00:00", 20 * 60 + 5, "12:21"), ("2026-06-01T19:00:00+00:00", 20 * 60, "12:20"),
+    ("2026-06-01T19:00:00+00:00", 23 * 3600, "11:00 tomorrow")])
+def test_the_hour_is_the_one_on_the_clock_by_then(monkeypatch, now, wait, said):
+    import os
+    import time
+    from datetime import datetime
+    from vibe import cli_send
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(now).astimezone(tz)
+
+    printed, before = [], os.environ.get("TZ")
+    monkeypatch.setattr(cli_send, "datetime", Clock)
+    monkeypatch.setattr(cli_send, "_error", lambda text: printed.append(text) or 1)
+    try:
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+        cli_send._letter_refusal(dict(code="rate_limited", day=60, retry_after=wait), "qa@harbor")
+    finally:
+        os.environ.pop("TZ") if before is None else os.environ.update(TZ=before)
+        time.tzset()
+    assert f"{said}." in printed[0]
