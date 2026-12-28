@@ -267,6 +267,8 @@ async def test_an_earlier_version_passes_its_entries_by(talk, turn, clock):  # n
 
 async def test_a_change_from_a_worker_wakes_the_waiter(monkeypatch):
     """The route of the list runs in a thread. Set from there, an event of the loop wakes nobody until something else does."""
+    from threading import Thread
+
     from vibe.reaction_teller import ReactionTeller
 
     teller_, looks = ReactionTeller(lambda: None), []
@@ -280,14 +282,19 @@ async def test_a_change_from_a_worker_wakes_the_waiter(monkeypatch):
     teller_.wake()  # Before it has begun there is nobody to wake, and it looks by itself.
     await teller_.start()
     await asyncio.wait_for(looked.wait(), 5)
+    await asyncio.sleep(0)
     looked.clear()
-    asyncio.get_running_loop().set_debug(True)  # Here a wrong thread is an error, and not only late.
+    loop, handed = asyncio.get_running_loop(), []
+    really = loop.call_soon_threadsafe
+    monkeypatch.setattr(loop, "call_soon_threadsafe", lambda what, *args, **kw: (handed.append(what), really(what, *args, **kw))[1])
+    # Whether a sleeping loop wakes by luck, for a timer of somebody else, says nothing. That it was asked to does.
+    worker = Thread(target=teller_.wake)
+    worker.start()
+    worker.join()
+    assert handed == [teller_._changed.set]
     try:
-        await asyncio.sleep(0)
-        await asyncio.to_thread(teller_.wake)
         await asyncio.wait_for(looked.wait(), 5)
     finally:
-        asyncio.get_running_loop().set_debug(False)
         await teller_.stop()
     assert len(looks) == 2
 
