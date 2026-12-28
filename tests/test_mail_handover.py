@@ -1,0 +1,245 @@
+"""A new key pair after a change of owner: made by the Avibe itself, once, and only where the new owner paired it on this computer."""
+import json
+
+import pytest
+from sqlalchemy import func, select
+
+from config.v2_config import V2Config
+from core import mail_handover
+from core.mail import Address
+from core.mail_exchange import State
+from storage import models
+from storage.mobile_store import owner_unavailable
+from tests.mail_relay_double import uid
+from tests.test_mail_exchange import homes as homes
+from vibe import mail_identity as identity
+
+W, O = models.mail_friend_work, models.mail_outbox
+
+
+@pytest.fixture
+def two(homes, monkeypatch):  # noqa: F811
+    """Two has letters with One, and belongs to ``homes.owner``."""
+    homes.owner = "first"
+
+    def live_owner(config):
+        if homes.owner is None:
+            raise owner_unavailable("cloud_unavailable")
+        return {"owner_subject": homes.owner}
+
+    monkeypatch.setattr("core.handlers.mobile_health.live_owner", live_owner)
+    homes.start()
+    homes.tick("Two")
+    homes.made = lambda: homes.pipes.calls["provision"]
+    homes.first = homes.relay.keys["Two"]
+    return homes
+
+
+def _fact(homes):
+    with homes.use("Two").engine.connect() as conn:
+        raw = conn.scalar(select(W.c.payload_json).filter_by(kind=mail_handover.KIND))
+    return json.loads(raw) if raw else {}
+
+
+def _pair_again(homes):
+    homes.use("Two")
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = homes.relay.devices["Two"] = uid()
+    config.save()
+
+
+def _hand_over(homes, *, to="second", paired=True):
+    homes.relay.retire("Two", transfer=True)
+    homes.owner = to
+    if paired:
+        _pair_again(homes)
+
+
+def _until(homes, state=State.READY, rounds=4):
+    seen = []
+    for _ in range(rounds):
+        homes.relay.advance(1000)
+        seen.append(homes.tick("Two"))
+    assert seen[-1] == state, seen
+
+
+def _stands_still(homes, made):
+    _until(homes, State.OWNER)
+    assert homes.made() == made and "Two" not in homes.relay.registered
+    homes.use("Two")
+    saved = identity.read_snapshot()
+    assert saved.current.key_id == homes.first.key_id and saved.candidate is None
+
+
+def test_the_new_owner_has_a_new_pair_and_what_the_old_one_wrote_does_not_go_out_in_his_name(two):
+    fact = _fact(two)
+    assert fact["key_id"] == two.first.key_id and "first" not in json.dumps(fact)
+    two.relay.override["send"] = (503, {"error": "unavailable"})
+    waiting = two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner")
+    del two.relay.override["send"]
+    made = two.made()
+    _hand_over(two)
+    _until(two)
+    new = two.relay.keys["Two"]
+    assert new.key_id != two.first.key_id and two.relay.live("Two") and two.made() == made + 1
+    two.use("Two")
+    saved = identity.read_snapshot()
+    assert saved.current.key_id == new.key_id and saved.candidate is None
+    with two.use("Two").engine.connect() as conn:
+        assert conn.execute(select(O.c.state, O.c.reason).filter_by(letter_id=waiting.letter_id)).one()[0] == "failed"
+        said = [json.loads(raw) for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
+    assert [each["text"] for each in said] == ["mail.notice.newPair"]
+    after = _fact(two)
+    assert after["key_id"] == new.key_id and after["epoch"] != fact["epoch"] and after["owner"] != fact["owner"]
+    _until(two)
+    assert two.made() == made + 1
+    # And it goes on for the next one after him.
+    two.first = new
+    _hand_over(two, to="third")
+    _until(two)
+    assert two.relay.keys["Two"].key_id != new.key_id and two.made() == made + 2
+
+
+def test_who_pairs_his_own_avibe_again_keeps_the_pair(two):
+    made, before = two.made(), _fact(two)
+    _pair_again(two)
+    _until(two)
+    assert two.relay.keys["Two"] == two.first and two.made() == made
+    assert _fact(two)["epoch"] != before["epoch"] and _fact(two)["owner"] == before["owner"]
+
+
+@pytest.mark.parametrize("case", ["the same owner", "no fact", "another key", "a fact of another pair"])
+def test_it_stands_still_where_no_new_owner_has_paired_it(two, case):
+    made = two.made()
+    _hand_over(two, to="first" if case == "the same owner" else "second")
+    with two.use("Two").engine.begin() as conn:
+        if case == "no fact":
+            conn.execute(W.delete().filter_by(kind=mail_handover.KIND))
+        elif case == "a fact of another pair":
+            conn.execute(W.update().filter_by(kind=mail_handover.KIND).values(payload_json=json.dumps({**_fact(two), "key_id": "x"})))
+    if case == "another key":
+        two.relay.keys["Two"] = two.relay.keys["One"]
+    if case == "another key":
+        _until(two, State.OWNER)
+        assert two.made() == made
+    else:
+        _stands_still(two, made)
+
+
+def test_handed_over_and_not_paired_again_it_makes_nothing(two):
+    made = two.made()
+    _hand_over(two, paired=False)
+    _until(two, State.REBIND)
+    assert two.made() == made
+
+
+def test_whoever_cannot_be_asked_for_the_owner_changes_nothing_and_is_asked_again(two):
+    made = two.made()
+    _hand_over(two, to=None)
+    _until(two, State.RETRY)
+    assert two.made() == made
+    two.owner = "second"
+    _until(two)
+    assert two.made() == made + 1
+
+
+@pytest.mark.parametrize("cut", ["before the PUT", "after the PUT", "before it is installed", "before the old letters are ended"])
+def test_a_cut_anywhere_ends_with_one_new_pair(two, monkeypatch, cut):
+    made = two.made()
+    _hand_over(two)
+    puts, real = [], two.relay.apply
+
+    def apply(name, action, body):
+        if action == "put" and name == "Two":
+            puts.append(body)
+            if len(puts) == 2:  # The first one was the old pair, and was refused.
+                if cut == "before the PUT":
+                    raise OSError
+                if cut == "after the PUT":
+                    real(name, action, body)
+                    raise OSError
+        return real(name, action, body)
+
+    monkeypatch.setattr(two.relay, "apply", apply)
+    where = {"before it is installed": (identity, "install_candidate"), "before the old letters are ended": (mail_handover, "taken")}.get(cut)
+    if where:
+        whole, once = getattr(*where), []
+
+        def stops(*args, **kwargs):
+            if not once:
+                once.append(1)
+                raise RuntimeError("cut")
+            return whole(*args, **kwargs)
+        monkeypatch.setattr(*where, stops)
+    two.relay.advance(1000)
+    two.tick("Two")
+    two.use("Two")
+    between = json.loads(identity.mail_key_path().read_text())
+    for _ in range(4):
+        two.relay.advance(1000)
+        two.tick("Two", restart=True)
+    two.use("Two")
+    saved = identity.read_snapshot()
+    assert two.made() == made + 1 and two.relay.keys["Two"].key_id == saved.current.key_id != two.first.key_id and saved.candidate is None
+    # The version before reads the file in between: the same fields as always.
+    assert between.keys() == json.loads(identity.mail_key_path().read_text()).keys()
+
+
+def test_a_new_pair_that_is_refused_too_is_not_followed_by_another(two):
+    made = two.made()
+    _hand_over(two)
+    two.relay.override["put"] = 409, {"error": "new_key_required"}
+    for _ in range(5):
+        two.relay.advance(1000)
+        two.relay.state["Two"] = uid().replace("-", "")  # Whatever it says each time.
+        two.tick("Two", restart=True)
+    assert two.made() == made + 1
+    del two.relay.override["put"]
+    _until(two, State.OWNER)  # Not again before one of the two sides has changed.
+    two.relay.state["Two"] = uid().replace("-", "")
+    _until(two)
+    assert two.made() == made + 1
+
+
+def test_a_held_letter_is_not_thrown_away_and_after_its_days_the_new_pair_comes(two, monkeypatch):
+    made, held = two.made(), []
+    monkeypatch.setattr("core.mail_peer.PeerMailStore.has_held", lambda self, key_id: bool(held))
+    held.append(1)
+    _hand_over(two)
+    _stands_still(two, made)
+    held.clear()
+    _until(two)
+    assert two.made() == made + 1
+
+
+def test_letters_that_were_off_when_it_was_handed_over(two):
+    with two.use("Two").engine.begin() as conn:
+        generation = conn.scalar(select(models.mail_names.c.generation).filter_by(closed_at=None))
+        conn.execute(models.mail_names.update().values(closed_at="now"))
+    _until(two, State.OFF)
+    made = two.made()
+    _hand_over(two)
+    _until(two, State.OFF)
+    with two.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_names.update().filter_by(generation=generation).values(closed_at=None))
+        assert conn.scalar(select(func.count()).select_from(W).filter_by(kind=mail_handover.KIND)) == 1
+    _until(two)
+    assert two.made() == made + 1 and two.relay.keys["Two"].key_id != two.first.key_id
+
+
+def test_a_registration_does_not_wait_for_the_owners_name(homes, monkeypatch):  # noqa: F811
+    asked = []
+
+    def live_owner(config):
+        asked.append(1)
+        raise owner_unavailable("cloud_unavailable")
+
+    monkeypatch.setattr("core.handlers.mobile_health.live_owner", live_owner)
+    homes.start()
+    assert homes.relay.live("One") and homes.relay.live("Two") and asked
+    asked.clear()
+    homes.tick("One")
+    assert not asked  # Not with every round.
+    homes.relay.advance(1000)
+    homes.tick("One")
+    assert asked

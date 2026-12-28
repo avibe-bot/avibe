@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_files, mail_key_notices, mail_notice, mail_own, mail_pins
+from core import mail, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -390,12 +390,15 @@ class _Round:
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
         fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        if self.marker.rejected == fingerprint:
+        refused = self.marker.rejected == fingerprint
+        if refused and (not current or candidate or record.key_id or not mail_handover.owed(self, current)):
             raise _Pause(State.OWNER)
-        if self.marker.rejected:
+        if self.marker.rejected and not refused:
             self.marker.rejected = ""
             self.commit(self.marker.save, self.engine)
-        if current and record.key_id in (None, current.key_id):
+        if current and candidate and record.key_id in (None, candidate.key_id):
+            target, slot = "candidate", candidate  # Made below. Its answer was lost, or we stopped before it went out.
+        elif current and record.key_id in (None, current.key_id) and not refused:
             target, slot = "current", current
         elif record.key_id is None:
             if candidate is None:
@@ -417,9 +420,13 @@ class _Round:
                 self.marker.rejected = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
                 self.marker.withdraw = record.on
                 self.commit(self.marker.save, self.engine)
+                if target == "current" and record.key_id is None and mail_handover.owed(self, current):
+                    return self.register()
             raise
         self.check()
         if target == "candidate":
+            if current:
+                mail_handover.taken(self, current, candidate)
             self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
             self.check()
         service.active = self.snapshot.revision
@@ -864,6 +871,7 @@ class _Round:
         self.verify_address()
         if submit:
             return self.queue(*submit)
+        self.work("pair", mail_handover.remember, self)
         self.work("in hand", self.decide)
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
@@ -919,7 +927,7 @@ class MailExchange:
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
@@ -963,7 +971,7 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = 0
             self.strangers = None
             self.failures = 0
             self.delays.clear()

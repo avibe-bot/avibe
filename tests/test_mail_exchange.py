@@ -48,6 +48,7 @@ class Homes:
         else:
             monkeypatch.setattr(custody, "_call", self.pipes)
         monkeypatch.setattr(mail, "_now", lambda: self.relay.now)
+        monkeypatch.setattr("core.handlers.mobile_health.live_owner", lambda config: {"owner_subject": "owner"})
         self.elapsed = 0
         monkeypatch.setattr(mail_exchange, "suspend_elapsed", lambda: self.elapsed)
         self.services = {}
