@@ -13300,6 +13300,37 @@ def test_show_runtime_proxy_logs_entry_timing(monkeypatch, tmp_path, caplog, ent
     assert len(lines) == 1 and f'name={entry or "<entry>"} status=200' in lines[0] and 'via=local ms=' in lines[0]
 
 
+def test_show_opening_sec_purpose(caplog):
+    from vibe import ui_server
+
+    caplog.set_level('INFO')
+
+    async def answer(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    wrapped = ui_server._ShowOpeningLog(answer)
+
+    async def hit(sec_purpose: str | None):
+        hdrs = [(b'accept', b'text/html')]
+        if sec_purpose is not None:
+            hdrs.append((b'sec-purpose', sec_purpose.encode()))
+        scope = {'type': 'http', 'method': 'GET', 'path': '/p/purpose-page/', 'query_string': b'',
+                 'client': ('127.0.0.1', 1234), 'headers': hdrs}
+        await wrapped(scope, None, lambda _m: asyncio.sleep(0))
+
+    async def run():
+        await hit(None)
+        await hit('prefetch')
+        await hit('Prefetch;prerender')
+        await hit('secret-custom-purpose')
+
+    asyncio.run(run())
+    lines = _opening_lines(caplog)
+    assert [re.search(r'purpose=(\S+)', line)[1] for line in lines] == ['none', 'prefetch', 'prefetch', 'other']
+    assert 'secret-custom-purpose' not in ''.join(lines)
+
+
 def test_private_show_page_hmr_websocket_requires_private_page(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
