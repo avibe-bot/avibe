@@ -114,17 +114,32 @@ export function formatBalancePeriod(t: TFunction, period: string): string {
   }
 }
 
-export function formatStoppedCause(t: TFunction, cause: PartnerStoppedCause | null): string | null {
+/** Whether a source's own name is an email or a host. Hosts are written small; a provider that is
+ *  called like one ("Z.ai") keeps its name. */
+export function looksLikeAddress(name: string): boolean {
+  return /@|(^|[\s/(（])[a-z\d-]+(\.[a-z\d-]+)*\.[a-z]{2,}(?![\w])/.test(name);
+}
+
+/** With accounts hidden, a sentence uses its form without a name rather than naming an address. */
+const shownSourceName = (name: string | null, accountsHidden: boolean) =>
+  name && accountsHidden && looksLikeAddress(name) ? null : name;
+
+export function formatStoppedCause(
+  t: TFunction,
+  cause: PartnerStoppedCause | null,
+  accountsHidden = false,
+): string | null {
   if (!cause) return null;
+  const sourceName = 'sourceName' in cause ? shownSourceName(cause.sourceName, accountsHidden) : null;
   switch (cause.kind) {
     case 'credential_expired':
-      return cause.sourceName
-        ? t('intelligence.partner.cause.credentialExpiredNamed', { source: cause.sourceName })
+      return sourceName
+        ? t('intelligence.partner.cause.credentialExpiredNamed', { source: sourceName })
         : t('intelligence.partner.cause.credentialExpired');
     case 'balance_exhausted':
       if (cause.isRelay) return t('intelligence.partner.cause.balanceExhaustedRelay');
-      return cause.sourceName
-        ? t('intelligence.partner.cause.balanceExhaustedNamed', { source: cause.sourceName })
+      return sourceName
+        ? t('intelligence.partner.cause.balanceExhaustedNamed', { source: sourceName })
         : t('intelligence.partner.cause.balanceExhausted');
     case 'no_model':
       return t('intelligence.partner.cause.noModel');
@@ -143,6 +158,7 @@ export function formatPartnerStoppedLine(
   t: TFunction,
   locale: string,
   stopped: PartnerStopped,
+  accountsHidden = false,
 ): string {
   if (stopped.kind === 'waiting') {
     if (stopped.until) {
@@ -156,14 +172,18 @@ export function formatPartnerStoppedLine(
     }
     return t('intelligence.partner.stopped');
   }
-  const cause = formatStoppedCause(t, stopped.cause);
+  const cause = formatStoppedCause(t, stopped.cause, accountsHidden);
   if (cause) {
     return t('intelligence.partner.stoppedCause', { cause });
   }
   return t('intelligence.partner.stopped');
 }
 
-export function formatPartnerModelLine(t: TFunction, partner: IntelligencePartnerRow): string | null {
+export function formatPartnerModelLine(
+  t: TFunction,
+  partner: IntelligencePartnerRow,
+  accountsHidden = false,
+): string | null {
   if (!partner.modelKnown) return null;
   const effortText = partner.effort ? effortLabel(t, partner.effort) : null;
   const base = !partner.model
@@ -171,8 +191,9 @@ export function formatPartnerModelLine(t: TFunction, partner: IntelligencePartne
     : effortText
       ? t('intelligence.partner.modelEffort', { model: partner.model, effort: effortText })
       : partner.model;
-  return partner.otherSource
-    ? t('intelligence.partner.withVia', { base, source: partner.otherSource })
+  const source = shownSourceName(partner.otherSource, accountsHidden);
+  return source
+    ? t('intelligence.partner.withVia', { base, source })
     : base;
 }
 
@@ -205,6 +226,7 @@ export function formatSubtitleText(
   t: TFunction,
   locale: string,
   subtitle: IntelligenceSubtitle,
+  accountsHidden = false,
 ): string {
   switch (subtitle.kind) {
     case 'viewer_unread':
@@ -235,7 +257,7 @@ export function formatSubtitleText(
           time: formatClock(t, locale, subtitle.until),
         });
       }
-      const cause = formatStoppedCause(t, subtitle.cause);
+      const cause = formatStoppedCause(t, subtitle.cause, accountsHidden);
       if (cause) {
         return t('intelligence.subtitle.stoppedCause', { name, names, count, cause });
       }
@@ -258,7 +280,7 @@ export function formatSubtitleText(
       if (tail.kind === 'none') return head;
       let second: string;
       if (tail.kind === 'quota_one') {
-        const accountText = formatAccountTag(t, tail.account);
+        const accountText = accountsHidden && tail.account?.kind === 'text' ? null : formatAccountTag(t, tail.account);
         const quotaName = accountText
           ? t('intelligence.subtitle.quotaNamedAccount', { name: tail.name, account: accountText })
           : tail.name;

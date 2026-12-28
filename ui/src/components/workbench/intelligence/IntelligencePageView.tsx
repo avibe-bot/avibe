@@ -6,6 +6,8 @@ import clsx from 'clsx';
 import { ArrowLeftRight, Bot as BotIcon, ChevronRight, Plus } from 'lucide-react';
 
 import { formatMoney } from '@/components/settings/models/balanceProjection';
+import { SourcePrivacyToggle, SourcePrivateValue } from '@/components/settings/models/SourcePrivacy';
+import { useSourceDetailsHidden } from '@/components/settings/models/sourcePrivacyPreference';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { Badge } from '@/components/ui/badge';
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -24,6 +26,7 @@ import {
   formatPlan,
   formatShortQuotaWindow,
   formatSubtitleText,
+  looksLikeAddress,
 } from './intelligenceCopy';
 import {
   quotaTone,
@@ -53,6 +56,20 @@ const TONE_BAR = {
 } as const;
 
 export type IntelligenceSectionStatus = 'ready' | 'unread' | 'loading';
+
+/** An account or a host in a row's head: hidden and shown together with those in the Model Hub. */
+function PrivateTag({ value }: { value: string }) {
+  return <SourcePrivateValue value={value} className="font-sans text-xs text-muted" />;
+}
+
+/** The provider's name; a source of the user's own may be called after its address. */
+function RowTitle({ name }: { name: string }) {
+  return looksLikeAddress(name) ? (
+    <SourcePrivateValue value={name} className="font-sans text-base font-semibold text-foreground" />
+  ) : (
+    <span className="shrink-0 text-base font-semibold text-foreground">{name}</span>
+  );
+}
 
 function Arrow() {
   return <ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" />;
@@ -124,7 +141,8 @@ function PartnerRow({
   onSelect?: (partner: IntelligencePartnerRow) => void;
 }) {
   const { t, i18n } = useTranslation();
-  const modelLine = formatPartnerModelLine(t, partner);
+  const accountsHidden = useSourceDetailsHidden();
+  const modelLine = formatPartnerModelLine(t, partner, accountsHidden);
 
   return (
     <button
@@ -148,7 +166,7 @@ function PartnerRow({
         </span>
         {bare ? null : partner.stopped ? (
           <span data-stopped className="truncate text-xs text-destructive-ink">
-            {formatPartnerStoppedLine(t, i18n.language, partner.stopped)}
+            {formatPartnerStoppedLine(t, i18n.language, partner.stopped, accountsHidden)}
           </span>
         ) : modelLine !== null ? (
           <span className="truncate text-xs text-muted">{modelLine}</span>
@@ -175,9 +193,13 @@ export function QuotaRow({
 
   const head = (
     <span className="flex min-w-0 items-baseline gap-1.5">
-      <span className="shrink-0 text-base font-semibold text-foreground">{quota.name}</span>
+      <RowTitle name={quota.name} />
       {planText ? <span className="shrink-0 text-xs text-muted">{planText}</span> : null}
-      {accountText ? <span className="min-w-0 truncate text-xs text-muted">{accountText}</span> : null}
+      {quota.account?.kind === 'text' ? (
+        <PrivateTag value={quota.account.text} />
+      ) : accountText ? (
+        <span className="min-w-0 truncate text-xs text-muted">{accountText}</span>
+      ) : null}
     </span>
   );
 
@@ -281,8 +303,8 @@ export function BalanceRow({
 
   const head = (
     <span className="flex min-w-0 items-baseline gap-1.5">
-      <span className="shrink-0 text-base font-semibold text-foreground">{title}</span>
-      {balance.host ? <span className="min-w-0 truncate text-xs text-muted">{balance.host}</span> : null}
+      <RowTitle name={title} />
+      {balance.host ? <PrivateTag value={balance.host} /> : null}
     </span>
   );
 
@@ -447,12 +469,15 @@ export function QuotaRowsGroup({
   rows,
   now,
   status = 'ready',
+  action,
   onOpen,
   onPointerHoldChange,
 }: {
   rows: readonly IntelligenceQuotaRow[];
   now: number;
   status?: IntelligenceSectionStatus;
+  /** Stands at the right end of the title once there are rows. */
+  action?: ReactNode;
   onOpen?: (to: string, quota: IntelligenceQuotaRow) => void;
   onPointerHoldChange?: (held: boolean) => void;
 }) {
@@ -476,7 +501,7 @@ export function QuotaRowsGroup({
     : undefined;
   return (
     <section className="flex flex-col gap-1.5" {...holdHandlers}>
-      <PageSectionTitle title={title} />
+      <PageSectionTitle title={title} action={action} />
       <div className={GROUP_CLASS}>
         {rows.map((row) => (
           <QuotaRow key={row.id} quota={row} now={now} onOpen={onOpen} />
@@ -490,12 +515,15 @@ export function BalanceRowsGroup({
   rows,
   now,
   status = 'ready',
+  action,
   onOpen,
   onPointerHoldChange,
 }: {
   rows: readonly IntelligenceBalanceRow[];
   now: number;
   status?: IntelligenceSectionStatus;
+  /** Stands at the right end of the title once there are rows. */
+  action?: ReactNode;
   onOpen?: (to: string, balance: IntelligenceBalanceRow) => void;
   onPointerHoldChange?: (held: boolean) => void;
 }) {
@@ -519,7 +547,7 @@ export function BalanceRowsGroup({
     : undefined;
   return (
     <section className="flex flex-col gap-1.5" {...holdHandlers}>
-      <PageSectionTitle title={title} />
+      <PageSectionTitle title={title} action={action} />
       <div className={GROUP_CLASS}>
         {rows.map((row) => (
           <BalanceRow key={row.id} balance={row} now={now} onOpen={onOpen} />
@@ -681,12 +709,13 @@ export function IntelligencePageView({
   onPointerHoldChange,
 }: IntelligencePageViewProps) {
   const { t, i18n } = useTranslation();
+  const accountsHidden = useSourceDetailsHidden();
 
   if (loading) {
     return <IntelligenceSkeleton wide={wide} topSlot={topSlot} />;
   }
 
-  const stateText = formatSubtitleText(t, i18n.language, subtitle);
+  const stateText = formatSubtitleText(t, i18n.language, subtitle, accountsHidden);
   const isFirstUse = canReadModels && gateway.kind === 'empty';
 
   const holdHandlers = onPointerHoldChange
@@ -733,12 +762,22 @@ export function IntelligencePageView({
       </section>
     ) : null;
 
+  // One eye for the page, at the first list that stands; none where there is nothing to hide.
+  const canHide =
+    quota.some((row) => row.account?.kind === 'text' || looksLikeAddress(row.name)) ||
+    balance.some((row) => Boolean(row.host) || looksLikeAddress(row.name ?? ''));
+  // A finger gets 44 px; the drawn button keeps the size it has in the Model Hub.
+  const eye = canHide ? (
+    <SourcePrivacyToggle className="relative after:absolute after:-inset-2.5 after:content-['']" />
+  ) : undefined;
+
   const quotaSection =
     canReadModels && !isFirstUse ? (
       <QuotaRowsGroup
         rows={quota}
         now={now}
         status={quotaStatus}
+        action={eye}
         onOpen={onOpenQuota}
         onPointerHoldChange={onPointerHoldChange}
       />
@@ -750,6 +789,7 @@ export function IntelligencePageView({
         rows={balance}
         now={now}
         status={balanceStatus}
+        action={quota.length === 0 ? eye : undefined}
         onOpen={onOpenBalance}
         onPointerHoldChange={onPointerHoldChange}
       />

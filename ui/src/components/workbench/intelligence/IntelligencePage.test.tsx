@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { RouteSurfaceActivityBoundary } from '@/components/RouteSurfaceActivityBoundary';
 import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
+import { setSourceDetailsHidden } from '@/components/settings/models/sourcePrivacyPreference';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
@@ -891,5 +892,88 @@ describe('IntelligencePage container', () => {
     expect(quotaRow).toBeTruthy();
     expect(quotaRow.textContent).toContain('已重置，等待刷新');
     expect(quotaRow.textContent).not.toContain('100% 剩余');
+  });
+
+  describe('the eye that hides accounts and addresses', () => {
+    const EMAIL = 'lin@example.com';
+    /** Two subscriptions of one provider: only then a row says whose it is. */
+    const twoGemini = (labels: [string | null, string | null], used_pct = 40): QuotaSummary => ({
+      refresh_interval_seconds: 300,
+      sources: labels.map((account_label, index) => ({
+        source_id: `q_g${index}`,
+        vendor: 'gemini',
+        display_name: 'Gemini',
+        account_label,
+        plan: null,
+        fetched_at: new Date().toISOString(),
+        state: 'ok',
+        windows: [{
+          id: 'w', kind: 'weekly', label: 'w', used_pct: index === 0 ? used_pct : 10, window_seconds: 604800,
+          resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+        }],
+      })),
+    });
+    const eyes = () => screen.queryAllByRole('button', { name: /隐藏账号和 API 连接信息|显示账号和 API 连接信息/ });
+
+    afterEach(() => setSourceDetailsHidden(false));
+
+    it('stands once, at 额度, and one tap hides the accounts and hosts of both lists and shows them again', async () => {
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([EMAIL, null]));
+      const { view } = renderPage();
+      await screen.findByText(EMAIL);
+      expect(screen.getByText('relay.example.com')).toBeTruthy();
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('额度');
+
+      fireEvent.click(eyes()[0]);
+      expect(view.container.innerHTML).not.toContain(EMAIL);
+      expect(view.container.innerHTML).not.toContain('relay.example.com');
+      expect(screen.getAllByText('已隐藏')).toHaveLength(2);
+      expect(screen.getAllByText('Gemini')).toHaveLength(2);
+      expect(screen.getByText('账号 1')).toBeTruthy();
+      expect(screen.getByText('60% 剩余')).toBeTruthy();
+      expect(screen.getByTestId('location').textContent).toBe('/agents');
+
+      fireEvent.click(eyes()[0]);
+      expect(screen.getByText(EMAIL)).toBeTruthy();
+      expect(screen.getByText('relay.example.com')).toBeTruthy();
+    });
+
+    it('stands at 余额 where there is no quota, and nowhere where nothing can be hidden', async () => {
+      const first = renderPage();
+      await screen.findByText('relay.example.com');
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('余额');
+      first.view.unmount();
+
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([null, null]));
+      vi.mocked(modelsApi.getBalance).mockResolvedValue({ ...SAMPLE_BALANCE, accounts: [] });
+      renderPage();
+      await screen.findByText('60% 剩余');
+      expect(eyes()).toHaveLength(0);
+    });
+
+    it('is the switch of the Model Hub, and the sentences above name no address either', async () => {
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([EMAIL, null], 100));
+      const via = (display_name: string) => ({
+        available: true,
+        bots: [
+          { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name } },
+          SAMPLE_BOT_STATUSES[1],
+        ],
+      });
+      const { view } = renderPage({ api: { getModelBots: vi.fn().mockResolvedValue(via('relay.example.com')) } });
+      await screen.findByText(/现在走 relay\.example\.com/);
+      await screen.findByText(new RegExp(`Gemini（${EMAIL}） 订阅已用完`));
+      act(() => setSourceDetailsHidden(true));
+      expect(view.container.textContent).not.toContain('relay.example.com');
+      expect(view.container.textContent).not.toContain(EMAIL);
+      expect(view.container.textContent).not.toContain('现在走');
+      expect(view.container.textContent).toContain('Gemini 订阅已用完');
+      view.unmount();
+
+      renderPage({ api: { getModelBots: vi.fn().mockResolvedValue(via('Z.ai')) } });
+      expect(await screen.findByText(/现在走 Z\.ai/)).toBeTruthy();
+    });
   });
 });
