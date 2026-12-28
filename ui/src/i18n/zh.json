@@ -11253,5 +11253,38 @@
         "fetchUntil_other": "{{count}} 天后就取不到了。"
       }
     }
+  },
+  "todo": {
+    "tab": "待办",
+    "empty": "都办完了。",
+    "urgent": "急",
+    "later": "不急",
+    "plain": "平常",
+    "cross": "划掉",
+    "crossedToday": "今天划掉的",
+    "putBack": "放回来",
+    "byYou": "你划掉的",
+    "byOwner": "所有者划掉的",
+    "byOther": "别人划掉的",
+    "byPartner": "{{name}}划掉的",
+    "byEnding": "话题结束了",
+    "crossedWithReason": "{{who}}：{{why}}",
+    "answered": "你回过了",
+    "answeredByOwner": "所有者回过了",
+    "answeredByOther": "别人回过了",
+    "answeredByPerson": "{{name}}回过了",
+    "add": "待办",
+    "keep": "收藏",
+    "unkeep": "取消收藏",
+    "keptHeading": "收藏",
+    "unsaved": "已取消收藏",
+    "hurryTitle": "着急程度",
+    "more": "更多",
+    "mainChat": "主对话",
+    "loadError": "读不到待办。",
+    "keepLoadError": "读不到收藏。",
+    "saveFailed": "待办没有保存。",
+    "keepSaveFailed": "收藏没有保存。",
+    "topicEnded": "话题已经结束了。"
   }
 }

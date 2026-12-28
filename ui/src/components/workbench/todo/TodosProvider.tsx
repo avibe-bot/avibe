@@ -1,0 +1,251 @@
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import { ApiError, useApi, type KeepItem, type StruckTodoItem, type TodoHurry, type TodoItem } from '../../../context/ApiContext';
+import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
+import { useToast } from '../../../context/ToastContext';
+import { useLatestRef } from '../../../lib/useLatestRef';
+import { TodosContext, type TodosContextValue } from './TodosContext';
+import { TodoStore, type AddTodoInput, type SetKeepInput } from './todoStore';
+
+const COALESCED_REFRESH_MS = 300;
+
+export function TodosProvider({ children }: { children: ReactNode }) {
+  const api = useApi();
+  const { showToast } = useToast();
+  const { t } = useTranslation();
+  const { capabilities, provisional } = useInstanceAuthorization();
+
+  // Owner, admin, and member have can_manage_instance === true; Viewer has false.
+  // A 403 from GET /api/todos also marks the store forbidden so capability and server always agree.
+  const canManage = Boolean(capabilities.can_manage_instance);
+  const canRead = Boolean(capabilities.can_read_instance || capabilities.can_chat || capabilities.can_manage_instance);
+
+  const tRef = useLatestRef(t);
+  const showToastRef = useLatestRef(showToast);
+
+  const store = useMemo(
+    () =>
+      new TodoStore({
+        getTodos: () => api.getTodos(),
+        putMessageTodo: (sessionId, messageId, body) => api.putMessageTodo(sessionId, messageId, body),
+        getKeeps: () => api.getKeeps(),
+        putMessageKeep: (sessionId, messageId, body) => api.putMessageKeep(sessionId, messageId, body),
+      }),
+    [api],
+  );
+
+  useEffect(() => {
+    store.activate();
+    store.setHooks({
+      onTodoError: (error) => {
+        if (error instanceof ApiError && error.code === 'message_changed') {
+          showToastRef.current(tRef.current('chat.react.changed'));
+          return;
+        }
+        if (error instanceof ApiError && error.status === 409) {
+          showToastRef.current(tRef.current('todo.topicEnded'));
+          return;
+        }
+        showToastRef.current(tRef.current('todo.saveFailed'), 'error');
+      },
+      onKeepError: (_error, keepId) => {
+        showToastRef.current(
+          tRef.current('todo.keepSaveFailed'),
+          'error',
+          undefined,
+          keepId ? { replaceKey: `keep:${keepId}` } : undefined,
+        );
+      },
+    });
+    return () => store.dispose();
+  }, [showToastRef, store, tRef]);
+
+  const canManageRef = useLatestRef(canManage);
+  const canReadRef = useLatestRef(canRead);
+
+  // Initial load and capability changes (wait while authorization is provisional on cold start).
+  const initialLoadedRef = useRef(false);
+  useEffect(() => {
+    if (provisional) return;
+    initialLoadedRef.current = true;
+    if (canManage) {
+      void store.refreshTodos();
+    } else {
+      store.markTodosForbidden();
+    }
+    if (canRead) {
+      void store.refreshKeeps();
+    }
+  }, [canManage, canRead, provisional, store]);
+
+  // Live SSE updates: todos.changed, keeps.changed, message/room changes affecting known rooms, and reconnect.
+  useEffect(() => {
+    if (provisional) return undefined;
+    let sawFirstConnect = false;
+    return api.connectWorkbenchEvents({
+      onConnected: () => {
+        if (!sawFirstConnect) {
+          sawFirstConnect = true;
+          // Initial mount already triggered a read; only catch up if neither is still in flight.
+          if (canManageRef.current && !store.isTodosReadInFlight() && store.getSnapshot().todosLoadedOnce) {
+            void store.refreshTodos();
+          }
+          if (canReadRef.current && !store.isKeepsReadInFlight() && store.getSnapshot().keepsLoadedOnce) {
+            void store.refreshKeeps();
+          }
+          return;
+        }
+        if (canManageRef.current) void store.refreshTodos();
+        if (canReadRef.current) void store.refreshKeeps();
+      },
+      onTodosChanged: () => {
+        if (canManageRef.current) void store.refreshTodos();
+      },
+      onKeepsChanged: () => {
+        if (canReadRef.current) void store.refreshKeeps();
+      },
+      onMessageNew: (message) => {
+        if (canManageRef.current && message.session_id && store.hasTodoRoom(message.session_id)) {
+          store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+        }
+      },
+      onMessageUpdated: (message) => {
+        if (canManageRef.current && message.session_id && store.hasTodoRoom(message.session_id)) {
+          store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+        }
+        if (canReadRef.current && message.session_id && store.hasKeepRoom(message.session_id)) {
+          store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
+        }
+      },
+      onSessionActivity: (activity) => {
+        const isArchive = activity.event === 'archived';
+        const isRestore = activity.event === 'restored' || activity.restored === true;
+        if (isArchive) {
+          if (canManageRef.current && activity.session_id && store.hasTodoRoom(activity.session_id)) {
+            store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+          }
+          if (canReadRef.current && activity.session_id && store.hasKeepRoom(activity.session_id)) {
+            store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
+          }
+        } else if (isRestore) {
+          // A topic archived earlier may have no row currently visible, so always refresh on restore.
+          if (canManageRef.current) store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+          if (canReadRef.current) store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
+        }
+      },
+      onProjectsChanged: () => {
+        // Project archive/restore hides or brings back its topics' to-dos.
+        if (canManageRef.current) store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+      },
+      onBotsChanged: ({ order_only }) => {
+        // Bot removal/re-addition hides or restores its rooms in both lists.
+        if (order_only) return;
+        if (canManageRef.current) store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+        if (canReadRef.current) store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
+      },
+      onAuthorizationChanged: () => {
+        store.resetForAuthorizationChange();
+        if (canManageRef.current) void store.refreshTodos();
+        else store.markTodosForbidden();
+        if (canReadRef.current) void store.refreshKeeps();
+      },
+    });
+  }, [api, canManageRef, canReadRef, provisional, store]);
+
+  const addTodo = useCallback((input: AddTodoInput) => {
+    store.addTodo(input);
+  }, [store]);
+
+  const strikeTodo = useCallback((todo: TodoItem) => {
+    store.strikeTodo(todo);
+  }, [store]);
+
+  const putBackTodo = useCallback((crossed: StruckTodoItem) => {
+    store.putBackTodo(crossed);
+  }, [store]);
+
+  const setTodoHurry = useCallback((todo: TodoItem, hurry: TodoHurry) => {
+    store.setTodoHurry(todo, hurry);
+  }, [store]);
+
+  const setKeep = useCallback((input: SetKeepInput) => {
+    store.setKeep(input);
+  }, [store]);
+
+  const unkeepWithUndo = useCallback((keep: KeepItem) => {
+    const prevIndex = store.indexOfKeep(keep.id);
+    const words = keep.words ? { text: keep.words.text, nth: keep.words.nth } : null;
+    const optimistic = {
+      id: keep.id,
+      partner: keep.partner,
+      topic: keep.topic,
+      title: keep.title,
+      agent_backend: keep.agent_backend,
+      line: keep.line,
+      at: keep.at,
+    };
+    store.setKeep({
+      sessionId: keep.session_id,
+      messageId: keep.message_id,
+      words,
+      kept: false,
+      optimistic,
+    });
+    showToastRef.current(
+      tRef.current('todo.unsaved'),
+      'success',
+      {
+        label: tRef.current('common.undo'),
+        onClick: () => {
+          store.setKeep({
+            sessionId: keep.session_id,
+            messageId: keep.message_id,
+            words,
+            kept: true,
+            optimistic,
+            restoreAtIndex: prevIndex >= 0 ? prevIndex : 0,
+          });
+        },
+      },
+      { replaceKey: `keep:${keep.id}` },
+    );
+  }, [showToastRef, store, tRef]);
+
+  const refreshTodos = useCallback(() => {
+    void store.refreshTodos();
+  }, [store]);
+
+  const refreshKeeps = useCallback(() => {
+    void store.refreshKeeps();
+  }, [store]);
+
+  const value = useMemo<TodosContextValue>(
+    () => ({
+      store,
+      canManageTodos: canManage,
+      addTodo,
+      strikeTodo,
+      putBackTodo,
+      setTodoHurry,
+      setKeep,
+      unkeepWithUndo,
+      refreshTodos,
+      refreshKeeps,
+    }),
+    [
+      addTodo,
+      canManage,
+      putBackTodo,
+      refreshKeeps,
+      refreshTodos,
+      setKeep,
+      setTodoHurry,
+      store,
+      strikeTodo,
+      unkeepWithUndo,
+    ],
+  );
+
+  return <TodosContext.Provider value={value}>{children}</TodosContext.Provider>;
+}

@@ -1650,6 +1650,7 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     if content.get("quick_reply_chosen"):
         return False  # set-once: already answered
     content["quick_reply_chosen"] = choice
+    content["quick_reply_chosen_at"] = datetime.now(timezone.utc).isoformat()
     conn.execute(
         messages.update()
         .where(messages.c.id == message_id, messages.c.session_id == session_id)

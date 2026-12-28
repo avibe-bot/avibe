@@ -14,6 +14,8 @@ import { Switch } from '../../ui/switch';
 import { AppSearchResultSection } from './AppSearchResults';
 import { SearchResultGroup } from './SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './useAppSearch';
+import { KeptList } from '../todo/TodoTab';
+import { useTodos } from '../todo/TodosContext';
 
 type SearchPaletteProps = {
   open: boolean;
@@ -185,6 +187,8 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
     el?.scrollIntoView({ block: 'nearest' });
   }, [selectedTarget]);
 
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
+  const showKept = keeps.length > 0 || keepsRefreshFailed || (!keepsLoadedOnce && keepsStatus === 'failed');
   const trimmed = query.trim();
   const hasMessageResults = (results?.sessions.length ?? 0) > 0;
   const hasResults = appResults.length > 0 || hasMessageResults;
@@ -236,7 +240,8 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
 
           {/* Results / states. */}
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
-            {showHint && (
+            {showHint && showKept && <KeptList onOpen={onClose} />}
+            {showHint && !showKept && (
               <div className="px-2.5 py-10 text-center text-[13px] text-muted">
                 {t('workbench.search.hint')}
               </div>
