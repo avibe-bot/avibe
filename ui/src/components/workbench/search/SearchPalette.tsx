@@ -14,6 +14,10 @@ import { Switch } from '../../ui/switch';
 import { AppSearchResultSection } from './AppSearchResults';
 import { SearchResultGroup } from './SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './useAppSearch';
+import type { KeepItem } from '../../../context/ApiContext';
+import { lightWhenThere } from '../todo/lightWhenThere';
+import { KeptList } from '../todo/TodoTab';
+import { useTodos } from '../todo/TodosContext';
 
 type SearchPaletteProps = {
   open: boolean;
@@ -96,24 +100,35 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
   }, []);
   const { results, loading, error } = useMessageSearch(query, { includeArchived });
   const { results: appResults, loading: appsLoading } = useAppSearchResults(query);
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
   const openSearchApp = useOpenSearchApp();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  // One flat navigation order: Apps first, then the existing message groups.
+  const showKept = keeps.length > 0 || keepsRefreshFailed || (!keepsLoadedOnce && keepsStatus === 'failed');
+  const trimmed = query.trim();
+  const hasMessageResults = (results?.sessions.length ?? 0) > 0;
+  const hasResults = appResults.length > 0 || hasMessageResults;
+  const showError = trimmed.length > 0 && !loading && !!error;
+  const showEmpty = trimmed.length > 0 && !loading && !appsLoading && results !== null && !hasResults;
+  const showHint = trimmed.length === 0;
+
+  // One flat navigation order: saved items under an empty query, or Apps then message groups.
   const flatTargets = useMemo(
-    () => [
-      ...appResults.map((result) => ({ kind: 'app' as const, key: `app:${result.key}`, result })),
-      ...(results?.sessions ?? []).flatMap((session) =>
-        session.matches.map((match) => ({
-          kind: 'message' as const,
-          key: `message:${session.session_id}:${match.id}`,
-          sessionId: session.session_id,
-          messageId: match.id,
-        })),
-      ),
-    ],
-    [appResults, results],
+    () => (showHint
+      ? keeps.map((keep) => ({ kind: 'keep' as const, key: `keep:${keep.id}`, keep }))
+      : [
+          ...appResults.map((result) => ({ kind: 'app' as const, key: `app:${result.key}`, result })),
+          ...(results?.sessions ?? []).flatMap((session) =>
+            session.matches.map((match) => ({
+              kind: 'message' as const,
+              key: `message:${session.session_id}:${match.id}`,
+              sessionId: session.session_id,
+              messageId: match.id,
+            })),
+          ),
+        ]),
+    [appResults, keeps, results, showHint],
   );
 
   // A changed result set falls back to its first row without a state-sync
@@ -133,6 +148,15 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
   const handleSelect = (sessionId: string, messageId: string) => {
     if (!presented.current) return;
     navigate(`/chat/${encodeURIComponent(sessionId)}?msg=${encodeURIComponent(messageId)}`);
+    onClose();
+  };
+
+  const handleKeepSelect = (keep: KeepItem) => {
+    if (!presented.current) return;
+    if (keep.words && keep.words.stands !== false) {
+      lightWhenThere(keep.message_id, keep.words.text, { text: keep.words.text, nth: keep.words.nth });
+    }
+    navigate(`/chat/${encodeURIComponent(keep.session_id)}?msg=${encodeURIComponent(keep.message_id)}`);
     onClose();
   };
 
@@ -172,6 +196,7 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
       if (document.activeElement !== inputRef.current) return;
       e.preventDefault();
       if (selectedTarget?.kind === 'app') handleAppSelect(selectedTarget.result, e);
+      else if (selectedTarget?.kind === 'keep') handleKeepSelect(selectedTarget.keep);
       else if (selectedTarget) handleSelect(selectedTarget.sessionId, selectedTarget.messageId);
     }
   };
@@ -184,13 +209,6 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
     const el = listRef.current.querySelector<HTMLElement>('[aria-current="true"]');
     el?.scrollIntoView({ block: 'nearest' });
   }, [selectedTarget]);
-
-  const trimmed = query.trim();
-  const hasMessageResults = (results?.sessions.length ?? 0) > 0;
-  const hasResults = appResults.length > 0 || hasMessageResults;
-  const showError = trimmed.length > 0 && !loading && !!error;
-  const showEmpty = trimmed.length > 0 && !loading && !appsLoading && results !== null && !hasResults;
-  const showHint = trimmed.length === 0;
 
   return (
     <Dialog open onOpenChange={(next) => { if (!next && presented.current) onClose(); }}>
@@ -206,6 +224,18 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
             if (presented.current) inputRef.current?.focus();
           }}
           onCloseAutoFocus={onCloseAutoFocus}
+          onPointerDownOutside={(event) => {
+            const target = (event.detail?.originalEvent?.target ?? event.target);
+            if (target instanceof Element && target.closest('[data-toast-region]')) {
+              event.preventDefault();
+            }
+          }}
+          onInteractOutside={(event) => {
+            const target = (event.detail?.originalEvent?.target ?? event.target);
+            if (target instanceof Element && target.closest('[data-toast-region]')) {
+              event.preventDefault();
+            }
+          }}
           aria-describedby={undefined}
           className="fixed left-1/2 top-[120px] z-50 flex max-h-[min(640px,calc(100dvh-160px))] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-edge bg-popover shadow-elevation-3 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0 data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95"
         >
@@ -236,7 +266,14 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
 
           {/* Results / states. */}
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
-            {showHint && (
+            {showHint && showKept && (
+              <KeptList
+                selectedId={selectedTarget?.kind === 'keep' ? selectedTarget.keep.id : undefined}
+                onOpen={onClose}
+                onFocusSearch={() => inputRef.current?.focus()}
+              />
+            )}
+            {showHint && !showKept && (
               <div className="px-2.5 py-10 text-center text-[13px] text-muted">
                 {t('workbench.search.hint')}
               </div>

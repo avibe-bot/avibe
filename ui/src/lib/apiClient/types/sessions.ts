@@ -218,6 +218,10 @@ export type WorkbenchEventHandlers = {
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */
   onNotificationPreferencesChanged?: () => void;
+  /** Shared to-dos changed (put in, struck, put back, hurry or line updated): re-read GET /api/todos. */
+  onTodosChanged?: (data: { session_id?: string }) => void;
+  /** This person's own saved messages changed on any device: re-read GET /api/keeps. */
+  onKeepsChanged?: () => void;
   onConnectionState?: (state: WorkbenchEventConnectionState) => void;
   onEventBridgeStatus?: (data: { connected: boolean }) => void;
   onAuthorizationChanged?: (data: {

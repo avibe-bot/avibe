@@ -31,12 +31,19 @@ import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
+  AnswerEndTopicResult,
   ArchivePreview,
   ArchivedChatsPage,
   InboxFeedResult,
+  KeepsResult,
   MessageSearchResult,
   MessageVersions,
+  PutKeepRequest,
+  PutKeepResult,
+  PutTodoRequest,
+  PutTodoResult,
   SessionRuntimeState,
+  TodosResult,
   WorkbenchEventHandlers,
   WorkbenchMessage,
   WorkbenchSession,
@@ -589,6 +596,150 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       atHand.take(payloadJson?.at_hand, asked, epoch);
       if (!Array.isArray(payloadJson?.reactions)) throw new Error(payloadJson?.code === 'message_changed' ? 'message_changed' : 'reaction_not_saved');
       return payloadJson;
+    },
+    getTodos: async (): Promise<TodosResult> => {
+      const path = '/api/todos';
+      const res = await apiFetch(path);
+      let payload: unknown;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payload && typeof payload === 'object' ? selectApiErrorFields(payload, fallback) : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      const data = payload as Partial<TodosResult> | null;
+      if (!Array.isArray(data?.todos) || !Array.isArray(data?.struck_today)) {
+        throw new ApiError(`Invalid response: ${path}`, res.status, null);
+      }
+      return {
+        todos: data.todos,
+        struck_today: data.struck_today,
+        server_time: typeof data.server_time === 'string' ? data.server_time : new Date().toISOString(),
+      };
+    },
+    putMessageTodo: async (
+      sessionId: string,
+      messageId: string,
+      body: PutTodoRequest,
+    ): Promise<PutTodoResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/todo`;
+      const payload: Record<string, unknown> = {};
+      if (body.n !== undefined) payload.n = body.n;
+      if (body.words !== undefined) payload.words = body.words;
+      if (body.waits !== undefined) payload.waits = body.waits;
+      if ('hurry' in body) payload.hurry = body.hurry;
+      const { res, payloadJson } = await requestJson<PutTodoResult & { code?: string; error?: { code?: string; message?: string } | string }>(
+        path,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payloadJson && typeof payloadJson === 'object'
+          ? selectApiErrorFields(payloadJson, fallback)
+          : null;
+        const code = parsed?.code
+          ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null);
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, code);
+      }
+      return {
+        todo: payloadJson?.todo ?? null,
+        changed: Boolean(payloadJson?.changed),
+      };
+    },
+    getKeeps: async (): Promise<KeepsResult> => {
+      const path = '/api/keeps';
+      const res = await apiFetch(path);
+      let payload: unknown;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payload && typeof payload === 'object' ? selectApiErrorFields(payload, fallback) : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      const data = payload as Partial<KeepsResult> | null;
+      if (!Array.isArray(data?.keeps)) {
+        throw new ApiError(`Invalid response: ${path}`, res.status, null);
+      }
+      return { keeps: data.keeps };
+    },
+    putMessageKeep: async (
+      sessionId: string,
+      messageId: string,
+      body: PutKeepRequest,
+    ): Promise<PutKeepResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/keep`;
+      const payload: Record<string, unknown> = { kept: body.kept };
+      if (body.words !== undefined) payload.words = body.words;
+      const { res, payloadJson } = await requestJson<PutKeepResult>(
+        path,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PUT ${path}`,
+        { handleError: false },
+      );
+      if (!res.ok) {
+        const fallback = `Request failed: ${path} (${res.status})`;
+        const parsed = payloadJson && typeof payloadJson === 'object'
+          ? selectApiErrorFields(payloadJson, fallback)
+          : null;
+        throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+      }
+      return { kept: Boolean(payloadJson?.kept) };
+    },
+    /** Answer a partner's proposal to end a topic (`content.end_topic`).
+     *  200 returns `{ answer: { outcome: "accepted", choice } }` with no user bubble;
+     *  409 `already_handled` settles quietly without a failure toast. */
+    answerEndTopic: async (
+      sessionId: string,
+      messageId: string,
+      choice: string,
+    ): Promise<AnswerEndTopicResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
+      const { res, payloadJson } = await requestJson<{
+        answer?: { outcome?: string; choice?: string | null };
+        error?: { code?: string; message?: string } | string;
+        code?: string;
+      }>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: choice, metadata: { quick_reply_for: messageId } }),
+        },
+        `POST ${path}`,
+        { handleError: false },
+      );
+      const outcome = payloadJson?.answer?.outcome;
+      const returnedChoice = typeof payloadJson?.answer?.choice === 'string' ? payloadJson.answer.choice : null;
+      if (res.ok && (outcome === 'accepted' || outcome === 'already_handled')) {
+        return { outcome, choice: returnedChoice ?? (outcome === 'accepted' ? choice : null) };
+      }
+      if (res.status === 409 && (outcome === 'already_handled' || outcome === 'stale')) {
+        return { outcome, choice: returnedChoice };
+      }
+      const fallback = `Request failed: ${path} (${res.status})`;
+      const parsed = payloadJson && typeof payloadJson === 'object'
+        ? selectApiErrorFields(payloadJson, fallback)
+        : null;
+      const code = parsed?.code ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null);
+      throw new ApiError(parsed?.fallback ?? fallback, res.status, code);
     },
     getCachedSessionDraft: (sessionId: string): string | null => {
       const draft = drafts.persistence.peek(sessionId);
