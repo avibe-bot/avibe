@@ -34,9 +34,21 @@ effect.
 - Automatic recovery is visible through the existing running status. It does
   not send a recovery chat message.
 - Unsupported, corrupt, or unverified recovery evidence remains fail closed.
-  A rejected live identity settles the Turn instead of leaving it busy: an
-  existing Stop wins quietly; otherwise Avibe names the last observed step and
-  asks the person to inspect it before retrying.
+  A rejected live identity settles only after the adapter confirms that the
+  exact restored native owner accepted interruption and its poll retired. An
+  existing Stop then wins quietly; otherwise Avibe names the last observed step
+  and asks the person to inspect it before retrying.
+- Refused or unknown retirement keeps the Turn and its queue owned while core
+  retries from the same start-receipt budget used by the three-restart rule.
+  There is no second counter. At the shared limit, automatic takeover stops,
+  one durable manual notice says that background work may still be running,
+  and the Turn remains held until the person Stops it or the native owner ends.
+  An already-pending Stop is dispatched immediately instead of waiting for a
+  later recovery scan.
+- An accepted native interrupt remains exact durable-in-process evidence while
+  restored-task cleanup continues. If the first cleanup wait expires, the
+  adapter confirms that the task ended and the active poll disappeared before
+  core treats the owner as retired.
 
 ## Backend boundary
 
@@ -63,7 +75,15 @@ Behavior coverage must prove:
 - Recovery emits one final result and no recovery notification.
 - Terminal Turn settlement removes its checkpoint atomically.
 - A refused live identity settles the Turn, honors a pending Stop, and releases
-  queued input instead of leaving the chat working.
+  queued input only after exact native interruption and poll retirement are
+  confirmed.
+- A refused retirement leaves the Turn and queued input owned until a later
+  confirmation; an unconfirmed retirement exhausts the shared budget, emits one
+  actionable manual notice across later Runtime restarts, and keeps the queue
+  blocked until Stop or native completion releases it.
+- Slow cleanup after an accepted interrupt is confirmed on the next retry
+  without producing a false manual hold; an existing Stop runs immediately at
+  the shared limit.
 - A 400-effect projection writes a checkpoint smaller than 25 KB while its
   aggregate counts retain the full projection size.
 

@@ -131,6 +131,11 @@ def compact(checkpoint: dict[str, Any]) -> dict[str, Any]:
     for key in ("model_cursor", "progress_mark", "effects_digest"):
         if key in payload:
             payload[key] = _identity(payload.get(key))
+    for key in ("manual_reason",):
+        if key in payload:
+            payload[key] = _identity(payload.get(key))
+    if "manual_required" in payload:
+        payload["manual_required"] = bool(payload["manual_required"])
     for key in (
         "observed_effect_count",
         "observed_started_effect_count",

@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, update
 
-from core.restart_resume import restart_streak
+from core import restart_resume as restart_resume_mod
+from core.restart_resume import PROCESS_TOKEN, restart_streak
+from core.services.agent_steering import (
+    RestartOwnerRetireOutcome,
+    retire_result,
+)
 from core.session_turns import DeliveryRequest
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
 from storage import message_deliveries
@@ -279,14 +284,7 @@ def test_restart_budget_has_one_authoritative_record_after_upgrade(
         assert restart_streak(conn, turn)[0] == 3
 
 
-@pytest.mark.parametrize("pending_stop", [False, True])
-def test_refused_live_identity_settles_turn_and_releases_queued_input(
-    managers,
-    pending_stop,
-) -> None:
-    """MESSAGE-DELIVERY-351: failed reattachment settles or honors Stop."""
-
-    manager, _other, engine, _engine_b, starts = managers
+def _refused_opencode_identity_case(manager, engine):
     with engine.begin() as conn:
         conn.execute(
             update(agent_sessions)
@@ -355,6 +353,21 @@ def test_refused_live_identity_settles_turn_and_releases_queued_input(
         )
     )
     assert queued.state == "queued"
+    return turn_id, native_turn_id, queued
+
+
+@pytest.mark.parametrize("pending_stop", [False, True])
+def test_refused_live_identity_settles_turn_and_releases_queued_input(
+    managers,
+    pending_stop,
+) -> None:
+    """MESSAGE-DELIVERY-351: failed reattachment settles or honors Stop."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    turn_id, native_turn_id, queued = _refused_opencode_identity_case(
+        manager,
+        engine,
+    )
     if pending_stop:
         with engine.begin() as conn:
             turn = message_deliveries.get_turn(conn, turn_id)
@@ -372,6 +385,12 @@ def test_refused_live_identity_settles_turn_and_releases_queued_input(
                 },
             )
         manager._run_pending_interrupt = AsyncMock(return_value=False)
+    manager._retire_restart_owner = AsyncMock(
+        return_value=retire_result(
+            RestartOwnerRetireOutcome.RETIRED,
+            reason="test_owner_retired",
+        )
+    )
     manager._report_interrupted_turn = AsyncMock()
 
     assert asyncio.run(
@@ -399,3 +418,245 @@ def test_refused_live_identity_settles_turn_and_releases_queued_input(
         assert manager._report_interrupted_turn.await_args.kwargs["notice_name"].startswith(
             "write:"
         )
+    manager._retire_restart_owner.assert_awaited_once_with(
+        "opencode",
+        "ses_fsm",
+        turn_id,
+        native_turn_id,
+    )
+
+
+def test_refused_owner_retirement_retries_before_settling(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-353: a refused abort keeps ownership until a later confirmation."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    turn_id, native_turn_id, queued = _refused_opencode_identity_case(
+        manager,
+        engine,
+    )
+    manager.RESTART_OWNER_RETIRE_RETRY_DELAYS = ()
+    attempts = 0
+
+    async def retire(*_args):
+        nonlocal attempts
+        attempts += 1
+        with engine.connect() as conn:
+            turn = message_deliveries.get_turn(conn, turn_id)
+            queued_row = message_deliveries.get_delivery(
+                conn,
+                str(queued.delivery_id),
+            )
+        assert turn is not None and turn["state"] == "active"
+        assert queued_row is not None and queued_row["state"] == "queued"
+        if attempts == 1:
+            return retire_result(
+                RestartOwnerRetireOutcome.REFUSED,
+                reason="native_interrupt_refused",
+            )
+        return retire_result(
+            RestartOwnerRetireOutcome.RETIRED,
+            reason="native_interrupt_and_poll_retirement_confirmed",
+        )
+
+    manager._retire_restart_owner = AsyncMock(side_effect=retire)
+    manager._report_interrupted_turn = AsyncMock()
+
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+
+    with engine.connect() as conn:
+        terminal = message_deliveries.get_turn(conn, turn_id)
+    assert terminal is not None and terminal["state"] == "terminal"
+    receipt = json.loads(terminal["start_receipt_json"])
+    assert receipt["restart_streak"] == 2
+    assert receipt["restart_process"] == PROCESS_TOKEN
+    assert manager._retire_restart_owner.await_count == 2
+    assert starts[-1][1] == "queued after recovery"
+
+
+def test_unconfirmed_owner_retirement_exhausts_shared_budget_and_holds_queue(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-354: an unconfirmed owner becomes a bounded manual hold."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    turn_id, native_turn_id, queued = _refused_opencode_identity_case(
+        manager,
+        engine,
+    )
+    manager.RESTART_OWNER_RETIRE_RETRY_DELAYS = ()
+    manager._retire_restart_owner = AsyncMock(
+        return_value=retire_result(
+            RestartOwnerRetireOutcome.UNKNOWN,
+            reason="native_interrupt_timed_out",
+        )
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+
+    with engine.connect() as conn:
+        owned = message_deliveries.get_turn(conn, turn_id)
+        queued_row = message_deliveries.get_delivery(
+            conn,
+            str(queued.delivery_id),
+        )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert owned is not None and owned["state"] == "active"
+    assert queued_row is not None and queued_row["state"] == "queued"
+    assert checkpoint is not None and checkpoint["manual_required"] is True
+    assert checkpoint["manual_reason"] == "native_session_identity_changed"
+    receipt = json.loads(owned["start_receipt_json"])
+    assert receipt["restart_streak"] == 3
+    assert receipt["restart_process"] == PROCESS_TOKEN
+    assert manager._retire_restart_owner.await_count == 2
+    assert starts[-1][1] == "perform one effect"
+    assert (
+        manager._report_interrupted_turn.await_args.kwargs["message_key"]
+        == "turn.interrupted.resumeRetirementUnconfirmed"
+    )
+    assert manager._report_interrupted_turn.await_args.kwargs[
+        "notice_name"
+    ].startswith("write:")
+
+    manager._report_interrupted_turn.reset_mock()
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+    assert manager._retire_restart_owner.await_count == 2
+    manager._report_interrupted_turn.assert_not_awaited()
+
+    monkeypatch.setattr(restart_resume_mod, "PROCESS_TOKEN", "next-runtime")
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+    assert manager._retire_restart_owner.await_count == 2
+    manager._report_interrupted_turn.assert_not_awaited()
+
+    async def stop_held_turn(context) -> bool:
+        assert context.platform_specific["turn_token"] == turn_id
+        assert await manager.terminalize_turn(turn_id, outcome="canceled")
+        return True
+
+    manager.controller.command_handler.handle_stop = AsyncMock(
+        side_effect=stop_held_turn
+    )
+    async def stop_and_wait() -> dict:
+        stopped = await manager.cancel(
+            "ses_fsm",
+            person_stop=True,
+            wait_for_interrupt=True,
+        )
+        for _attempt in range(100):
+            with engine.connect() as conn:
+                current = message_deliveries.get_turn(conn, turn_id)
+            if current is not None and current["state"] == "terminal":
+                return stopped
+            await asyncio.sleep(0.01)
+        return stopped
+
+    stopped = asyncio.run(stop_and_wait())
+    assert stopped["ok"] is True
+    with engine.connect() as conn:
+        terminal = message_deliveries.get_turn(conn, turn_id)
+        released = message_deliveries.get_delivery(
+            conn,
+            str(queued.delivery_id),
+        )
+    assert terminal is not None and terminal["state"] == "terminal"
+    assert terminal["terminal_outcome"] == "canceled"
+    assert released is not None and released["state"] == "claimed"
+    assert starts[-1][1] == "queued after recovery"
+    assert native_turn_id == "opencode:oc-live:generation-live"
+
+
+def test_pending_stop_runs_immediately_when_retirement_budget_is_exhausted(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-354: an existing Stop runs at the retirement limit."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    turn_id, _native_turn_id, queued = _refused_opencode_identity_case(
+        manager,
+        engine,
+    )
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert turn is not None
+        assert message_deliveries.cas_turn(
+            conn,
+            turn_id,
+            expected_version=int(turn["version"]),
+            expected_states=("active",),
+            values={
+                "control_mode": "stop_only",
+                "control_state": "pending",
+                "control_attempt_id": message_deliveries.new_attempt_id(),
+            },
+        )
+    manager.RESTART_OWNER_RETIRE_RETRY_DELAYS = ()
+    manager._retire_restart_owner = AsyncMock(
+        return_value=retire_result(
+            RestartOwnerRetireOutcome.UNKNOWN,
+            reason="native_interrupt_timed_out",
+        )
+    )
+
+    async def accept_pending_stop(_session_id: str, pending_turn_id: str) -> bool:
+        with engine.begin() as conn:
+            current = message_deliveries.get_turn(conn, pending_turn_id)
+            assert current is not None
+            assert message_deliveries.cas_turn(
+                conn,
+                pending_turn_id,
+                expected_version=int(current["version"]),
+                expected_states=("active",),
+                values={
+                    "control_state": "waiting_terminal",
+                    "control_receipt_outcome": "accepted",
+                },
+            )
+        return True
+
+    manager._run_pending_interrupt = AsyncMock(side_effect=accept_pending_stop)
+    manager._report_interrupted_turn = AsyncMock()
+
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+
+    manager._run_pending_interrupt.assert_awaited_once_with("ses_fsm", turn_id)
+    manager._report_interrupted_turn.assert_not_awaited()
+    with engine.connect() as conn:
+        owned = message_deliveries.get_turn(conn, turn_id)
+        queued_row = message_deliveries.get_delivery(
+            conn,
+            str(queued.delivery_id),
+        )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert owned is not None and owned["state"] == "active"
+    assert queued_row is not None and queued_row["state"] == "queued"
+    assert checkpoint is not None and not checkpoint.get("manual_required")
+    assert manager._retire_restart_owner.await_count == 2
+    assert starts[-1][1] == "perform one effect"

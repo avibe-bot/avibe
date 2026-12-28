@@ -66,12 +66,15 @@ from core.services.dispatch import SOURCE_HUMAN, SOURCE_SCHEDULED, dispatch_turn
 from core.send_address import old_send_fact
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.services.agent_steering import (
+    RestartOwnerRetireOutcome,
+    RestartOwnerRetireResult,
     SteerOutcome,
     SteerReconcileRequest,
     SteerRequest,
     SteerResult,
     active_steer_identity,
     reconcile_steer_attempt,
+    retire_restored_owner,
     result as steer_result,
     steer_active_turn,
 )
@@ -998,6 +1001,7 @@ class SessionTurnManager:
     # period.
     RESTART_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
     RESTART_RECOVERY_RETRY_PERIOD: float = 600.0
+    RESTART_OWNER_RETIRE_RETRY_DELAYS: tuple[float, ...] = (0.25,)
     #: The start of a Turn is written again so long after a busy database refused it. Each attempt has waited for itself before.
     #: Nobody waits for these pauses (``_PendingNativeStart.awaited``).
     NATIVE_START_RECORD_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0, 5.0)
@@ -7067,10 +7071,19 @@ class SessionTurnManager:
                 if exact_owner
                 else None
             )
-            if identity == (
-                logical_turn_id,
-                str((durable_turn or {}).get("native_turn_id") or "").strip(),
-            ):
+            expected_native_turn_id = str(
+                (durable_turn or {}).get("native_turn_id") or ""
+            ).strip()
+            exact_live_owner = bool(
+                identity
+                and identity[0] == logical_turn_id
+                and (
+                    identity[1] == expected_native_turn_id
+                    or str((durable_turn or {}).get("backend") or "")
+                    == "opencode"
+                )
+            )
+            if exact_live_owner:
                 try:
                     stop_context = self._delivery_context(session_id)
                 except Exception:
@@ -13449,11 +13462,95 @@ class SessionTurnManager:
         turn_id: str,
         *,
         backend: str,
+        native_turn_id: str,
         reason: str,
         effect_step: str,
         pending_control: bool,
     ) -> bool:
-        """A refused live identity cannot leave the durable Turn looking busy."""
+        """Retire the exact live owner before a refused reattach settles its Turn."""
+
+        retry = False
+        failed_attempts = 0
+        while True:
+            attempt = await asyncio.to_thread(
+                self._claim_restart_owner_retirement_attempt,
+                turn_id,
+                backend,
+                retry,
+            )
+            if attempt is None:
+                return False
+            if not attempt.allowed:
+                if pending_control:
+                    try:
+                        pending_result = await self._run_pending_interrupt(
+                            session_id,
+                            turn_id,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Pending Stop failed at the restart retirement limit for Turn=%s",
+                            turn_id,
+                        )
+                    else:
+                        if pending_result is not False:
+                            with self._sqlite_engine().connect() as conn:
+                                stopped_turn = delivery_store.get_turn(
+                                    conn,
+                                    turn_id,
+                                )
+                            if (
+                                stopped_turn is None
+                                or stopped_turn["state"] == "terminal"
+                                or stopped_turn.get("control_receipt_outcome")
+                                == "accepted"
+                                or stopped_turn.get("control_state")
+                                == "waiting_terminal"
+                            ):
+                                return True
+                should_report = await asyncio.to_thread(
+                    self._mark_restart_owner_manual,
+                    turn_id,
+                    reason,
+                )
+                if should_report:
+                    await self._report_interrupted_turn(
+                        session_id,
+                        self._turn_origin_native_message_id(turn_id),
+                        turn_id,
+                        backend,
+                        message_key="turn.interrupted.resumeRetirementUnconfirmed",
+                        notice_name=effect_step,
+                    )
+                # The exact owner may still be executing. Keep this Turn owned
+                # and its queue blocked until the person Stops it or it ends.
+                return True
+
+            retirement = await self._retire_restart_owner(
+                backend,
+                session_id,
+                turn_id,
+                native_turn_id,
+            )
+            if retirement.outcome == RestartOwnerRetireOutcome.RETIRED:
+                break
+            logger.warning(
+                "Restart owner retirement did not complete for Turn=%s backend=%s: %s (%s)",
+                turn_id,
+                backend,
+                retirement.outcome.value,
+                retirement.reason,
+            )
+            delay_index = min(
+                failed_attempts,
+                len(self.RESTART_OWNER_RETIRE_RETRY_DELAYS) - 1,
+            )
+            if self.RESTART_OWNER_RETIRE_RETRY_DELAYS:
+                await asyncio.sleep(
+                    self.RESTART_OWNER_RETIRE_RETRY_DELAYS[delay_index]
+                )
+            failed_attempts += 1
+            retry = True
 
         if pending_control:
             try:
@@ -13502,6 +13599,86 @@ class SessionTurnManager:
             await self._start_persisted_turn(successor_turn_id)
         return bool(terminal.get("changed"))
 
+    def _claim_restart_owner_retirement_attempt(
+        self,
+        turn_id: str,
+        backend: str,
+        retry: bool,
+    ):
+        from core.restart_resume import PROCESS_TOKEN
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+                or str(turn.get("backend") or "") != backend
+            ):
+                return None
+            attempt = self._restart_resume_coordinator().retirement_attempt(
+                conn,
+                turn,
+                retry=retry,
+            )
+            recorded = delivery_store.record_restart_observation(
+                conn,
+                turn_id,
+                expected_version=int(turn["version"]),
+                streak=attempt.streak,
+                response_seq=attempt.response_seq,
+                process=PROCESS_TOKEN,
+            )
+            return attempt if recorded is not None else None
+
+    def _mark_restart_owner_manual(
+        self,
+        turn_id: str,
+        reason: str,
+    ) -> bool:
+        from core.restart_resume import PROCESS_TOKEN
+        from storage.turn_resume_checkpoints import (
+            get_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return False
+            checkpoint = get_in_connection(conn, turn_id)
+            if checkpoint is None:
+                return False
+            should_report = not checkpoint.get("manual_required")
+            upsert_in_connection(
+                conn,
+                {
+                    **checkpoint,
+                    "manual_required": True,
+                    "manual_reason": reason,
+                },
+            )
+            return should_report
+
+    async def _retire_restart_owner(
+        self,
+        backend: str,
+        session_id: str,
+        turn_id: str,
+        native_turn_id: str,
+    ) -> RestartOwnerRetireResult:
+        return await retire_restored_owner(
+            self.controller,
+            backend,
+            session_id,
+            expected_logical_turn_id=turn_id,
+            expected_native_turn_id=native_turn_id,
+        )
+
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -13527,7 +13704,7 @@ class SessionTurnManager:
         pending_interrupts: list[tuple[str, str]] = []
         pending_steers: list[tuple[str, str]] = []
         refused_live_identities: list[
-            tuple[str, str, str, str, str, bool]
+            tuple[str, str, str, str, str, str, bool]
         ] = []
         unresolved_starts: list[tuple[str, str, str]] = []
         lost_active_turns: list[tuple[str, str, str, str, bool]] = []
@@ -13611,6 +13788,7 @@ class SessionTurnManager:
                                 target_session,
                                 turn_id,
                                 str(latest.get("backend") or ""),
+                                identity[1],
                                 decision.reason,
                                 latest_effect_step(
                                     get_in_connection(conn, turn_id)
@@ -13731,6 +13909,7 @@ class SessionTurnManager:
             target_session,
             turn_id,
             backend,
+            native_turn_id,
             reason,
             effect_step,
             pending_control,
@@ -13739,6 +13918,7 @@ class SessionTurnManager:
                 target_session,
                 turn_id,
                 backend=backend,
+                native_turn_id=native_turn_id,
                 reason=reason,
                 effect_step=effect_step,
                 pending_control=pending_control,
