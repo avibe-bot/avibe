@@ -1,6 +1,7 @@
 package bot.avibe.android.direct
 
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -35,5 +36,16 @@ class IrohDirectTransportTest {
         )) {
             assertThrows(IOException::class.java) { connectAnswerPrefix(answer.toByteArray()) }
         }
+    }
+
+    @Test fun aNativeReadFailureClosesTheStreamAndRemainsAnErrorRatherThanEof() {
+        val closed = AtomicBoolean()
+        val failure = assertThrows(IOException::class.java) {
+            readDirectBytes({ closed.set(true) }) { throw IllegalStateException("native read failed") }
+        }
+        assertEquals("Direct stream read failed", failure.message)
+        assertEquals(true, closed.get())
+
+        assertArrayEquals(byteArrayOf(), readDirectBytes({ error("EOF must not close") }) { byteArrayOf() })
     }
 }

@@ -202,14 +202,8 @@ private class IrohStreamConnection(
 
         private fun readFromIroh(limit: Int): ByteArray {
             if (closed.get()) return byteArrayOf()
-            return try {
+            return readDirectBytes({ this@IrohStreamConnection.close() }) {
                 runOperation { receive.read(limit.toUInt()) }
-            } catch (_: Exception) {
-                this@IrohStreamConnection.close()
-                byteArrayOf()
-            } catch (_: LinkageError) {
-                this@IrohStreamConnection.close()
-                byteArrayOf()
             }
         }
     }
@@ -264,6 +258,16 @@ private class IrohStreamConnection(
             operations.remove(job)
         }
     }
+}
+
+internal fun readDirectBytes(close: () -> Unit, read: () -> ByteArray): ByteArray = try {
+    read()
+} catch (error: Exception) {
+    close()
+    throw IOException("Direct stream read failed", error)
+} catch (error: LinkageError) {
+    close()
+    throw IOException("Direct stream read failed", error)
 }
 
 private object IrohContext {

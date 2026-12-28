@@ -63,6 +63,18 @@ class NavigationPolicyTest {
     }
 
     @Test
+    fun `direct transport is limited to workbench documents and retires for login`() {
+        val origin = requireNotNull(WebOrigin.configured("https://instance.example"))
+        val policy = NavigationPolicy(origin)
+
+        assertTrue(policy.usesDirectTransport("https://instance.example/"))
+        assertTrue(policy.usesDirectTransport("https://instance.example/chat/1"))
+        assertFalse(policy.usesDirectTransport("https://instance.example/login"))
+        assertFalse(policy.usesDirectTransport("https://instance.example/login/?next=/chat"))
+        assertFalse(policy.usesDirectTransport("https://avibe.bot/login"))
+    }
+
+    @Test
     fun `recreation saves the same instance Workbench route without URL parameters`() {
         assertEquals("/chat/ses_1", policy.restorableRoute("${origin.url}/chat/ses_1?query=fixture#fragment"))
         assertEquals("/apps/editor", policy.restorableRoute("${origin.url}/apps/editor"))

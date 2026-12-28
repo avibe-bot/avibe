@@ -41,6 +41,7 @@ internal class InstanceWebView(
     instanceName: String? = null,
     private val loading: WorkbenchLoading? = null,
     private val onBrandHeader: (Boolean) -> Unit = {},
+    private val onDirectNavigation: (Boolean) -> Unit = {},
     private val compatibility: Boolean = false,
     onStatusBarColor: (Int) -> Unit = {},
 ) {
@@ -52,6 +53,8 @@ internal class InstanceWebView(
     private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
+    var directNavigationEligible = true
+        private set
     private var pendingBack: Any? = null
     private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
     val statusBarColor get() = statusBar.color
@@ -148,6 +151,7 @@ internal class InstanceWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
+                updateDirectNavigation(url)
                 statusBar.pageStarted()
                 loadingDocument++
                 updateBrandHeader(url)
@@ -188,6 +192,7 @@ internal class InstanceWebView(
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 documents.cancelGenerated(this@InstanceWebView)
+                updateDirectNavigation(url)
                 updateBrandHeader(url)
             }
 
@@ -207,6 +212,14 @@ internal class InstanceWebView(
                 return true
             }
         }
+    }
+
+    private fun updateDirectNavigation(url: String) {
+        if (destroyed || rendererGone) return
+        val eligible = policy.usesDirectTransport(url)
+        if (directNavigationEligible == eligible) return
+        directNavigationEligible = eligible
+        onDirectNavigation(eligible)
     }
 
     private fun updateBrandHeader(url: String) {

@@ -1,5 +1,6 @@
 package bot.avibe.android.direct
 
+import bot.avibe.android.direct.network.NetworkChange
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.DuplexConnection
 import bot.avibe.android.direct.proxy.SystemProxyStatus
@@ -89,6 +90,7 @@ internal class LanDirectController(
         initialOffer: ValidatedLanOffer,
         private val link: DirectLink,
         private val closed: () -> Unit,
+        private val failed: () -> Unit,
     ) {
         private val offer = AtomicReference(initialOffer)
         private val lock = Any()
@@ -132,6 +134,7 @@ internal class LanDirectController(
                 null
             }
             if (stream == null) {
+                fail()
                 releaseStream()
                 return null
             }
@@ -152,6 +155,19 @@ internal class LanDirectController(
                 markLinkClosed()
             }
             if (closeLink) closeLink()
+        }
+
+        private fun fail() {
+            var notify = false
+            val closeLink = synchronized(lock) {
+                if (!retired) {
+                    retired = true
+                    notify = true
+                }
+                activeStreams == 0 && markLinkClosed()
+            }
+            if (closeLink) closeLink()
+            if (notify) failed()
         }
 
         private fun releaseStream() {
@@ -226,8 +242,12 @@ internal class LanDirectController(
         foreground = true
     }
 
-    fun reprobe() {
+    fun reprobe(change: NetworkChange = NetworkChange.DESCRIPTION) {
         if (!foreground || closed || disabled) return
+        // A departed default network cannot be trusted to deliver a FIN. Close all of its
+        // direct links (including draining generations) so WebView can reconnect promptly.
+        // Keep the loopback listener installed for new streams and public fallback.
+        if (change == NetworkChange.HANDOVER) closeAllPaths()
         requestProbe(ProbeMode.REPLACE)
     }
 
@@ -238,14 +258,14 @@ internal class LanDirectController(
 
     private fun requestProbe(mode: ProbeMode) {
         generation++
-        if (mode == ProbeMode.REPLACE) {
-            failures = 0
-            retireDirectRoute()
-        }
         if (!routes.eligible(systemProxy)) {
             retireDirectRoute()
             loadDefault()
             return
+        }
+        if (mode == ProbeMode.REPLACE) {
+            failures = 0
+            suspendDirectPath()
         }
         ensureFallback()
         if (probing) {
@@ -368,7 +388,7 @@ internal class LanDirectController(
         val eligibleNow = routes.eligible(systemProxy)
         val accepted = !closed && !disabled && foreground && ticket == generation && eligibleNow &&
             result.offer != null && result.session === session &&
-            (result.reused != null || result.link != null)
+            (result.link != null || result.reused != null && activePath.get() === result.reused)
         if (accepted) {
             failures = 0
             fallback?.close()
@@ -378,7 +398,13 @@ internal class LanDirectController(
                 val activeOffer = checkNotNull(result.offer)
                 val activeLink = checkNotNull(result.link)
                 lateinit var replacement: ActivePath
-                replacement = ActivePath(activeSession, activeOffer, activeLink) { allPaths.remove(replacement) }
+                replacement = ActivePath(
+                    activeSession,
+                    activeOffer,
+                    activeLink,
+                    { allPaths.remove(replacement) },
+                    { main.post { pathFailed(replacement) } },
+                )
                 allPaths.add(replacement)
                 activePath.getAndSet(replacement)?.retireWhenIdle()
             }
@@ -391,6 +417,7 @@ internal class LanDirectController(
                     retireDirectRoute()
                     loadDefault()
                 } else {
+                    if (mode == ProbeMode.REFRESH) suspendDirectPath()
                     if (mode == ProbeMode.REPLACE) loadDefault()
                     scheduleRefresh(RETRY_MILLIS[minOf(failures++, RETRY_MILLIS.lastIndex)])
                 }
@@ -448,6 +475,19 @@ internal class LanDirectController(
         renewal = null
         closeRoute()
         closeAllPaths()
+    }
+
+    private fun suspendDirectPath() {
+        renewal?.close()
+        renewal = null
+        activePath.getAndSet(null)?.retireWhenIdle()
+    }
+
+    private fun pathFailed(path: ActivePath) {
+        if (!activePath.compareAndSet(path, null)) return
+        renewal?.close()
+        renewal = null
+        if (foreground && !closed && !disabled) scheduleRefresh(0)
     }
 
     private fun closeAllPaths() {

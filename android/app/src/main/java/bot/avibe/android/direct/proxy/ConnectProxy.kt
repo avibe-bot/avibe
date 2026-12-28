@@ -152,6 +152,13 @@ internal class ConnectProxy(
         }
     }
 
+    /** Keep accepting fallback connections while retiring the current tunnels. */
+    fun retireConnections() {
+        synchronized(tunnels) {
+            tunnels.forEach(Tunnel::close)
+        }
+    }
+
     private class Tunnel(val client: Socket) : Closeable {
         private var upstream: DuplexConnection? = null
 

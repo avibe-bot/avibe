@@ -59,6 +59,24 @@ class ConnectProxyTest {
         assertEquals(0, attempts.get())
     }
 
+    @Test fun publicFallbackCanUseAnAndroidVpnSyntheticAddress() {
+        upstream().use { server ->
+            val synthetic = InetAddress.getByName("198.18.0.1")
+            val fallback = PublicOriginDialer({ arrayOf(synthetic) }) { address, port, _ ->
+                assertEquals(synthetic, address)
+                assertEquals(443, port)
+                SocketConnection(client(server.localPort))
+            }
+            ConnectProxy(HOST, DirectCandidateDialer { _, _ -> null }, fallback).use { proxy ->
+                client(proxy.port).use { socket ->
+                    sendRequest(socket, "CONNECT $HOST:443")
+                    assertEquals(200, responseCode(socket.getInputStream()))
+                }
+                server.accept().close()
+            }
+        }
+    }
+
     @Test fun closingTheListenerDisposesAnActiveTunnel() {
         upstream().use { server ->
             ConnectProxy(HOST, DirectCandidateDialer { _, _ -> SocketConnection(client(server.localPort)) }).use { proxy ->

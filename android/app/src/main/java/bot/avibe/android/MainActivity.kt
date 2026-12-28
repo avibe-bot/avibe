@@ -168,7 +168,7 @@ open class MainActivity : Activity() {
         isForeground = true
         unreadNotifications.clear()
         if (onboarding == null) {
-            directRuntime?.foreground()
+            if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
             runtime?.foreground()
         }
         maybeRequestNotificationPermission()
@@ -445,7 +445,7 @@ open class MainActivity : Activity() {
                     runtimeContainer?.visibility = View.VISIBLE
                     setStatusBarBackdrop(runtime?.statusBarColor ?: initialPageColor)
                     if (isForeground) {
-                        directRuntime?.foreground()
+                        if (runtime?.directNavigationEligible == true) directRuntime?.foreground()
                         runtime?.foreground()
                     }
                     return@MobileOnboardingView
@@ -547,6 +547,10 @@ open class MainActivity : Activity() {
             instanceName = selected?.name,
             loading = loading,
             onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            onDirectNavigation = { eligible ->
+                if (eligible && isForeground && onboarding == null) directRuntime?.foreground()
+                else directRuntime?.background()
+            },
             compatibility = compatibilityChrome,
             onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },
         )

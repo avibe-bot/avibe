@@ -114,6 +114,9 @@ internal class NavigationPolicy(
 
 internal fun isExternalAppUrl(url: String): Boolean = WebOrigin.fromUrl(url) != null || isExternalContactUrl(url)
 
+internal fun NavigationPolicy.usesDirectTransport(url: String): Boolean =
+    destination(url) == Destination.INSTANCE && parseUri(url)?.path?.trimEnd('/') != "/login"
+
 internal fun isExternalContactUrl(url: String): Boolean {
     val uri = parseUri(url) ?: return false
     return uri.scheme?.lowercase(Locale.ROOT) in setOf("mailto", "tel") &&

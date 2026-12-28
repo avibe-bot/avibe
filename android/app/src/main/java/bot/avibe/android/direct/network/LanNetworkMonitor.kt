@@ -18,6 +18,8 @@ internal data class NetworkIdentity(
     val validated: Boolean,
 )
 
+internal enum class NetworkChange { INITIAL, DESCRIPTION, HANDOVER }
+
 internal interface NetworkChanges {
     fun current(): NetworkIdentity
 
@@ -33,7 +35,7 @@ internal fun interface ReprobeQueue {
 internal class LanNetworkMonitor(
     private val changes: NetworkChanges,
     private val queue: ReprobeQueue,
-    private val reprobe: () -> Unit,
+    private val reprobe: (NetworkChange) -> Unit,
 ) {
     private var active: Subscription? = null
 
@@ -43,7 +45,7 @@ internal class LanNetworkMonitor(
         val subscription = Subscription(changes.current())
         subscription.unregister = changes.register(subscription::changed)
         active = subscription
-        reprobe()
+        reprobe(NetworkChange.INITIAL)
     }
 
     @MainThread
@@ -57,24 +59,44 @@ internal class LanNetworkMonitor(
     private inner class Subscription(private var identity: NetworkIdentity) {
         lateinit var unregister: () -> Unit
         var cancelPending: (() -> Unit)? = null
+        private var pendingChange = NetworkChange.DESCRIPTION
 
         fun changed() {
             if (active !== this) return
-            val next = changes.current()
-            if (next == identity) return
+            val observed = changes.current()
+            // Capabilities can be temporarily unavailable while the same default network remains.
+            val next = if (observed.network == identity.network && observed.transports.isEmpty()) {
+                observed.copy(transports = identity.transports)
+            } else observed
+            if (next.sameLanRoute(identity)) {
+                identity = next
+                return
+            }
+            if (next.network != identity.network ||
+                (identity.transports.isNotEmpty() && next.transports != identity.transports)
+            ) pendingChange = NetworkChange.HANDOVER
             identity = next
             if (cancelPending != null) return
             // The first meaningful change fixes the deadline. A busy network cannot postpone it indefinitely.
             cancelPending = queue.schedule(250) {
                 cancelPending = null
-                if (active === this) reprobe()
+                val change = pendingChange
+                pendingChange = NetworkChange.DESCRIPTION
+                if (active === this) reprobe(change)
             }
         }
     }
 }
 
+private fun NetworkIdentity.sameLanRoute(other: NetworkIdentity): Boolean =
+    network == other.network &&
+        addresses == other.addresses &&
+        routes == other.routes &&
+        proxy == other.proxy &&
+        transports == other.transports
+
 /** Requires ACCESS_NETWORK_STATE in the integrating app. */
-internal fun androidNetworkMonitor(manager: ConnectivityManager, reprobe: () -> Unit): LanNetworkMonitor {
+internal fun androidNetworkMonitor(manager: ConnectivityManager, reprobe: (NetworkChange) -> Unit): LanNetworkMonitor {
     val handler = Handler(Looper.getMainLooper())
     val changes = object : NetworkChanges {
         override fun current(): NetworkIdentity = manager.networkIdentity()

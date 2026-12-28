@@ -1,5 +1,6 @@
 package bot.avibe.android.direct
 
+import bot.avibe.android.direct.network.NetworkChange
 import bot.avibe.android.direct.proxy.DirectCandidateDialer
 import bot.avibe.android.direct.proxy.DuplexConnection
 import bot.avibe.android.direct.proxy.SystemProxyStatus
@@ -163,19 +164,82 @@ class LanDirectControllerTest {
         controller.reprobe()
         controller.reprobe()
         assertEquals(1, work.size)
-
         work.runNext()
         main.runNext()
         assertTrue(links.first().closed)
         assertNull(route.dialer)
         assertEquals(1, work.size)
-
         rendezvous.enqueue(offer("boot:2"))
         work.runNext()
         main.runNext()
         assertEquals(2, links.size)
         assertFalse(links.last().closed)
         assertTrue(route.dialer != null)
+    }
+
+    @Test fun networkChangePreservesActiveStreamsWhileProbingAReplacement() {
+        val controller = controller()
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        val first = links.single()
+        val existing = route.dialer!!.open(host, 443)!!
+
+        controller.reprobe()
+        assertFalse(first.closed)
+        assertNull(route.dialer!!.open(host, 443))
+        assertEquals(1, work.size)
+
+        rendezvous.enqueue(offer("boot:2"))
+        work.runNext()
+        main.runNext()
+        assertEquals(2, links.size)
+        assertFalse(first.closed)
+        assertFalse(links.last().closed)
+        assertTrue(route.dialer != null)
+
+        existing.close()
+        assertTrue(first.closed)
+    }
+
+    @Test fun realHandoverClosesCurrentAndDrainingLinksBeforeProbingButKeepsTheFallbackRoute() {
+        val controller = controller()
+        controller.foreground()
+        controller.reprobe(NetworkChange.INITIAL)
+        work.runNext()
+        main.runNext()
+        route.complete()
+        val first = links.single()
+        val oldStream = route.dialer!!.open(host, 443)!!
+        val oldConnection = first.lastConnection!!
+
+        controller.reprobe(NetworkChange.DESCRIPTION)
+        work.runNext()
+        main.runNext()
+        val replacement = links.last()
+        val currentStream = route.dialer!!.open(host, 443)!!
+        val currentConnection = replacement.lastConnection!!
+        assertFalse(oldConnection.closed)
+        assertFalse(currentConnection.closed)
+
+        controller.reprobe(NetworkChange.HANDOVER)
+        assertTrue(first.closed)
+        assertTrue(replacement.closed)
+        assertTrue(oldConnection.closed)
+        assertTrue(currentConnection.closed)
+        assertFalse(route.closed)
+        assertNull(route.dialer!!.open(host, 443))
+        assertEquals(listOf(host), route.openedHosts)
+
+        work.runNext()
+        main.runNext()
+        assertTrue(route.dialer!!.open(host, 443) != null)
+        assertEquals(3, links.size)
+        assertEquals(listOf(host), route.openedHosts)
+        oldStream.close()
+        currentStream.close()
+        controller.close()
     }
 
     @Test fun backgroundRetiresTheRouteAndEveryActiveTunnelImmediately() {
@@ -219,7 +283,7 @@ class LanDirectControllerTest {
         assertFalse(first.closed)
     }
 
-    @Test fun failedSameGenerationRefreshKeepsTheWorkingPathWithTheRenewedAuthority() {
+    @Test fun failedSameGenerationRefreshStopsNewDirectDialsButLetsAnExistingTunnelDrain() {
         val controller = controller(connect = { admitted ->
             if (connectCount > 1) null else FakeLink(admitted.serverEndpointId).also(links::add)
         })
@@ -228,6 +292,7 @@ class LanDirectControllerTest {
         work.runNext()
         main.runNext()
         val first = links.single()
+        val existing = route.dialer!!.open(host, 443)!!
         first.failNextOpen = true
         rendezvous.enqueue(offer("boot:1", deadline = Long.MAX_VALUE - 1))
 
@@ -236,8 +301,27 @@ class LanDirectControllerTest {
         main.runNext()
 
         assertFalse(first.closed)
-        assertTrue(route.dialer!!.open(host, 443) != null)
+        assertNull(route.dialer!!.open(host, 443))
         assertEquals(1, route.openedHosts.size)
+        assertTrue(delays.activeCount > 0)
+
+        existing.close()
+        assertTrue(first.closed)
+    }
+
+    @Test fun aFailedDirectDialIsRetiredBeforeTheNextConnectionAndSchedulesRecovery() {
+        val controller = controller()
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        val first = links.single()
+        first.failNextOpen = true
+
+        assertNull(route.dialer!!.open(host, 443))
+        main.runNext()
+        assertNull(route.dialer!!.open(host, 443))
+        assertTrue(first.closed)
         assertTrue(delays.activeCount > 0)
     }
 

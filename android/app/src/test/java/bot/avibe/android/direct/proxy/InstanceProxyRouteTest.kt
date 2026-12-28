@@ -50,23 +50,24 @@ class InstanceProxyRouteTest {
         provider.complete()
         assertEquals(listOf("instance"), loads)
         lease.close()
-        assertListenerClosed(port)
+        assertListenerOpen(port)
         assertEquals(listOf("set instance.example", "clear"), provider.calls)
         provider.complete()
+        assertListenerClosed(port)
         assertEquals(listOf("instance"), loads)
     }
 
-    @Test fun failedSetClearsTheOverrideBeforeLoadingThroughTheDefaultRoute() {
+    @Test fun failedSetLoadsWhileTheListenerStaysAliveUntilClearIsAcknowledged() {
         val provider = FakeOverride()
         val loads = mutableListOf<String>()
         InstanceProxyRoute(provider).openForTest("instance.example") { loads.add("instance") }.use {
             val port = provider.port
             provider.complete(success = false)
-            assertListenerClosed(port)
             assertEquals(listOf("set instance.example", "clear"), provider.calls)
-            assertTrue(loads.isEmpty())
-            provider.complete()
             assertEquals(listOf("instance"), loads)
+            assertListenerOpen(port)
+            provider.complete()
+            assertListenerClosed(port)
         }
         assertEquals(listOf("set instance.example", "clear"), provider.calls)
     }
@@ -78,12 +79,13 @@ class InstanceProxyRouteTest {
         val old = route.openForTest("old.example") { loads.add("old") }
         val oldPort = provider.port
         val next = route.openForTest("new.example") { loads.add("new") }
-        assertListenerClosed(oldPort)
+        assertListenerOpen(oldPort)
         assertEquals(listOf("set old.example"), provider.calls)
         provider.complete()
         assertEquals(listOf("set old.example", "clear"), provider.calls)
         assertTrue(loads.isEmpty())
         provider.complete()
+        assertListenerClosed(oldPort)
         assertEquals(listOf("set old.example", "clear", "set new.example"), provider.calls)
         assertTrue(loads.isEmpty())
         provider.complete()
@@ -91,18 +93,20 @@ class InstanceProxyRouteTest {
         assertEquals(listOf("new"), loads)
         assertEquals(listOf("set old.example", "clear", "set new.example"), provider.calls)
         next.close()
-        assertListenerClosed(provider.port)
+        assertListenerOpen(provider.port)
         provider.complete()
+        assertListenerClosed(provider.port)
     }
 
     @Test fun closingDuringSetDiscardsTheLoadAndStillClearsTheOverride() {
         val provider = FakeOverride()
         val route = InstanceProxyRoute(provider)
         route.openForTest("instance.example") { error("Closed runtime must never load") }.close()
-        assertListenerClosed(provider.port)
+        assertListenerOpen(provider.port)
         provider.complete()
         assertEquals(listOf("set instance.example", "clear"), provider.calls)
         provider.complete()
+        assertListenerClosed(provider.port)
     }
 
     @Test fun failedClearRetriesBeforeLoadingOnTheDefaultRoute() {
@@ -112,35 +116,59 @@ class InstanceProxyRouteTest {
         provider.complete()
         val loads = mutableListOf<String>()
         val next = route.openForTest(null) { loads.add("default") }
-        assertListenerClosed(provider.port)
+        assertListenerOpen(provider.port)
 
         provider.complete(success = false)
         assertEquals(listOf("set old.example", "clear", "clear"), provider.calls)
         assertTrue(loads.isEmpty())
         provider.complete()
         assertEquals(listOf("default"), loads)
+        assertListenerClosed(provider.port)
         next.close()
     }
 
-    @Test fun unconfirmedClearBlocksLoadsAndLeaseCloseRetriesCleanup() {
+    @Test fun unconfirmedClearLoadsSafelyAndLeaseCloseRetriesCleanup() {
         val provider = FakeOverride()
         val route = InstanceProxyRoute(provider)
         route.openForTest("old.example") { }
         provider.complete()
+        val oldPort = provider.port
         val loads = mutableListOf<String>()
         val next = route.openForTest(null) { loads.add("retired") }
         provider.complete(success = false)
-        provider.complete(success = false)
-        assertEquals(listOf("set old.example", "clear", "clear"), provider.calls)
         assertTrue(loads.isEmpty())
+        assertListenerOpen(oldPort)
+        provider.complete(success = false)
+        assertEquals(listOf("retired"), loads)
+        assertListenerOpen(oldPort)
+        assertEquals(listOf("set old.example", "clear", "clear"), provider.calls)
 
         next.close()
         assertEquals(listOf("set old.example", "clear", "clear", "clear"), provider.calls)
         route.openForTest(null) { loads.add("replacement") }.use {
-            assertTrue(loads.isEmpty())
+            assertEquals(listOf("retired"), loads)
             provider.complete()
-            assertEquals(listOf("replacement"), loads)
+            assertListenerClosed(oldPort)
+            assertEquals(listOf("retired", "replacement"), loads)
         }
+    }
+
+    @Test fun replacementDuringUnconfirmedClearUnblocksTheLatestLoad() {
+        val provider = FakeOverride()
+        val route = InstanceProxyRoute(provider)
+        route.openForTest("old.example") { }
+        provider.complete()
+        val oldPort = provider.port
+        val loads = mutableListOf<String>()
+        route.openForTest(null) { loads.add("obsolete") }
+        provider.complete(success = false)
+        route.openForTest(null) { loads.add("latest") }.use {
+            provider.complete(success = false)
+            assertEquals(listOf("latest"), loads)
+            assertListenerOpen(oldPort)
+        }
+        provider.complete()
+        assertListenerClosed(oldPort)
     }
 
     private fun InstanceProxyRoute.openForTest(
@@ -180,4 +208,8 @@ class InstanceProxyRouteTest {
             callback(success)
         }
     }
+}
+
+private fun assertListenerOpen(port: Int) {
+    java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 1000) }
 }
