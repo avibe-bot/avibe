@@ -2,6 +2,8 @@
 // so a letter that came, went or moved to another box stands right at once.
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { useLatestRef } from '@/lib/useLatestRef';
+
 import type { MailLetter, MailThread, MailThreadRow } from '../contacts/threads/threadsModel';
 import { FriendsApiError, type FriendsRefusal } from './friendsApi';
 import { getThread, getThreads, seenThread, type ThreadsPage, type ThreadsQuery } from './threadsApi';
@@ -113,8 +115,7 @@ const inSight = (letterId: string) => {
 /** The newest letter that came is seen when he opens the thread. One that comes while it lies open is not seen by that: only
  *  once he does something here and has it before his eyes. A window left open on a desk tells his phone nothing. */
 function useSeen(loaded: boolean, last: string | null, seen: (letterId: string) => Promise<{ ok: boolean }>) {
-  const seenRef = useRef(seen);
-  seenRef.current = seen;
+  const seenRef = useLatestRef(seen);
   const told = useRef<string | null>(null);
   const opened = useRef(true);
   useEffect(() => {
@@ -136,7 +137,7 @@ function useSeen(loaded: boolean, last: string | null, seen: (letterId: string) 
     return () => {
       for (const event of HAND) window.removeEventListener(event, byHand, { capture: true });
     };
-  }, [last, loaded]);
+  }, [last, loaded, seenRef]);
 }
 
 type Opened = { available: boolean; thread: MailThread | null; pages: number };
