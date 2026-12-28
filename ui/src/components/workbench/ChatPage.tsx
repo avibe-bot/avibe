@@ -5898,9 +5898,8 @@ export const ChatPage: React.FC = () => {
   );
 
   // Leaving an untouched empty topic silently deletes it on the server; unsent text, attachments,
-  // voice capture, quotes, messages, or any edit keep it. Snapshots are stored per session id in
-  // a passive effect (never via a render-time ref) so navigating directly from an untouched empty
-  // chat to another /chat/__new_* route still reads the departing session's own metadata and token.
+  // voice capture, quotes, messages, or any edit keep it. Populated in a layout effect so a fast
+  // Back tap between paint and passive effects still sees the departing session's metadata/token.
   const leaveSnapshotBySessionRef = useRef<Map<string, {
     openedEmpty: boolean;
     token?: string;
@@ -5909,7 +5908,7 @@ export const ChatPage: React.FC = () => {
     pendingCount: number;
     hasDraftQuote: boolean;
   }>>(new Map());
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!sessionId) return;
     if (isPendingTopicId(sessionId)) {
       leaveSnapshotBySessionRef.current.set(sessionId, {
@@ -5921,17 +5920,20 @@ export const ChatPage: React.FC = () => {
       });
       return;
     }
-    if (session?.id !== sessionId) return;
-    const meta = session.metadata as Record<string, unknown> | undefined;
+    const row = session?.id === sessionId
+      ? session
+      : (adoptedOnRender?.id === sessionId ? adoptedOnRender : null);
+    if (!row) return;
+    const meta = row.metadata as Record<string, unknown> | undefined;
     leaveSnapshotBySessionRef.current.set(sessionId, {
       openedEmpty: typeof meta?.opened_empty_by === 'string' && meta.opened_empty_by.length > 0,
-      token: openedEmptyTokenOf(session),
+      token: openedEmptyTokenOf(row),
       messagesCount: messages.length,
       working,
       pendingCount: queueRows.length + undecidedSendRows.length + steerRows.length,
       hasDraftQuote: Boolean(sessionDraftQuotes.get(sessionId)),
     });
-  }, [messages.length, queueRows.length, session, sessionId, steerRows.length, undecidedSendRows.length, working]);
+  }, [adoptedOnRender, messages.length, queueRows.length, session, sessionId, steerRows.length, undecidedSendRows.length, working]);
 
   useEffect(() => {
     const leavingId = sessionId;
@@ -5949,16 +5951,64 @@ export const ChatPage: React.FC = () => {
       const hasUnsentComposer = unsentComposerBySessionRef.current.get(leavingId) === true;
       const editedHere = editedSessionIdRef.current === leavingId;
       const leavingPendingEntry = isPendingTopicId(leavingId) ? readPendingTopic(leavingId) : null;
+      const discardRealIfNoVoice = (targetId: string, token: string | undefined) => {
+        const leavingEpoch = pendingTopicReaderEpoch();
+        const discardGen = (emptyTopicDiscardGeneration.get(targetId) ?? 0) + 1;
+        emptyTopicDiscardGeneration.set(targetId, discardGen);
+        const stillCanceled = () => (
+          pendingTopicReaderEpoch() !== leavingEpoch
+          || emptyTopicDiscardGeneration.get(targetId) !== discardGen
+        );
+        void readVoiceTakes(targetId)
+          .then((keptTakes) => {
+            if (keptTakes.length > 0 || stillCanceled()) return;
+            emptyTopicDiscardGeneration.delete(targetId);
+            void api.discardEmptySession(targetId, { keepalive: true, token });
+          })
+          .catch(() => {
+            if (stillCanceled()) return;
+            emptyTopicDiscardGeneration.delete(targetId);
+            void api.discardEmptySession(targetId, { keepalive: true, token });
+          });
+      };
       const timer = window.setTimeout(() => {
         scheduledEmptyTopicDiscards.delete(leavingId);
         if (isPendingTopicId(leavingId)) {
           const current = readPendingTopic(leavingId);
-          if (current && current === leavingPendingEntry && !current.adopted && !current.sending) {
-            discardPendingTopic(leavingId, api, leavingPendingEntry, {
-              preserve: Boolean(
-                snapshot?.hasDraftQuote || hasUnsentComposer || hasPendingVoiceForSession(leavingId),
-              ),
-            });
+          if (current && current === leavingPendingEntry && !current.sending) {
+            if (!current.adopted) {
+              discardPendingTopic(leavingId, api, leavingPendingEntry, {
+                preserve: Boolean(
+                  snapshot?.hasDraftQuote || hasUnsentComposer || hasPendingVoiceForSession(leavingId),
+                ),
+              });
+            } else if (current.session && peekAdoptedSession(current.session.id) !== null) {
+              // Fast Back / interrupted navigation unmounted ChatPage after markPendingTopicAdopted
+              // before the adopted route committed its own passive mount effect: finish the handoff
+              // here so an untouched empty topic is never stranded.
+              const adoptedId = current.session.id;
+              const adoptedMeta = current.session.metadata as Record<string, unknown> | undefined;
+              const adoptedOpenedEmpty =
+                typeof adoptedMeta?.opened_empty_by === 'string' && adoptedMeta.opened_empty_by.length > 0;
+              const adoptedTouched = Boolean(
+                current.preserve
+                || current.draftText.trim().length > 0
+                || current.hasStagedFiles
+                || current.pendingMeta
+                || current.pendingRoute
+                || snapshot?.hasDraftQuote
+                || hasUnsentComposer
+                || editedHere
+                || editedSessionIdRef.current === adoptedId
+                || hasPendingVoiceForSession(leavingId)
+                || hasPendingVoiceForSession(adoptedId)
+                || (api.getCachedSessionDraft(adoptedId) ?? '').trim().length > 0,
+              );
+              clearAdoptedSession(adoptedId);
+              if (adoptedOpenedEmpty && !adoptedTouched) {
+                discardRealIfNoVoice(adoptedId, openedEmptyTokenOf(current.session));
+              }
+            }
           }
           return;
         }
@@ -5973,24 +6023,7 @@ export const ChatPage: React.FC = () => {
           && !hasPendingVoiceForSession(leavingId)
           && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
         ) {
-          const leavingEpoch = pendingTopicReaderEpoch();
-          const discardGen = (emptyTopicDiscardGeneration.get(leavingId) ?? 0) + 1;
-          emptyTopicDiscardGeneration.set(leavingId, discardGen);
-          const stillCanceled = () => (
-            pendingTopicReaderEpoch() !== leavingEpoch
-            || emptyTopicDiscardGeneration.get(leavingId) !== discardGen
-          );
-          void readVoiceTakes(leavingId)
-            .then((keptTakes) => {
-              if (keptTakes.length > 0 || stillCanceled()) return;
-              emptyTopicDiscardGeneration.delete(leavingId);
-              void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
-            })
-            .catch(() => {
-              if (stillCanceled()) return;
-              emptyTopicDiscardGeneration.delete(leavingId);
-              void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
-            });
+          discardRealIfNoVoice(leavingId, snapshot.token);
         }
       }, 0);
       scheduledEmptyTopicDiscards.set(leavingId, timer);

@@ -843,3 +843,15 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
     ]))
     assert len(promoted_frames) == 1 and priv_sid in promoted_frames[0]
     assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.activity", untagged_act, engine) is True
+
+    # Verify empty_topic.subscribe primes via covering PK index on state_meta with zero agent_sessions scan.
+    with engine.connect() as conn:
+        plan_lines = [
+            str(row[-1])
+            for row in conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT substr(key, 21) FROM state_meta "
+                "WHERE key >= 'empty_topic.private:' AND key < 'empty_topic.private;'"
+            ).fetchall()
+        ]
+    assert plan_lines and all("SCAN" not in line and "agent_sessions" not in line for line in plan_lines), plan_lines
+    assert any("COVERING INDEX" in line for line in plan_lines), plan_lines

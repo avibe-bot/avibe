@@ -33,7 +33,7 @@ async def _workbench_frames(monkeypatch, context, events):
     for event in events:
         queue.put_nowait(event)
     queue.put_nowait((SSE_BROKER_CLOSED_EVENT, ""))
-    monkeypatch.setattr(broker, "subscribe", lambda: (-1, queue))
+    monkeypatch.setattr(broker, "subscribe", lambda **_kw: (-1, queue))
     offloaded = []
     run = asyncio.to_thread
 

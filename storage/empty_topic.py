@@ -35,6 +35,7 @@ from storage.models import (
 OPENED_EMPTY_BY_KEY = "opened_empty_by"
 OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
 _CANDIDATES_KEY_PREFIX = "empty_topic.candidates:"
+_PRIVATE_KEY_PREFIX = "empty_topic.private:"
 _MAX_CANDIDATES = 50
 _UNSET: Any = object()
 _private_ids: WeakKeyDictionary[Engine, set[str]] = WeakKeyDictionary()
@@ -42,15 +43,32 @@ _primed_engines: WeakSet[Engine] = WeakSet()
 _private_lock = Lock()
 
 
+def _record_private_index(conn: Connection, session_id: str, owner: str, now_iso: str) -> None:
+    key = f"{_PRIVATE_KEY_PREFIX}{session_id}"
+    payload = json.dumps(owner, ensure_ascii=False)
+    conn.exec_driver_sql(
+        "INSERT INTO state_meta(key, value_json, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (key, payload, now_iso),
+    )
+
+
+def forget_private_index(conn: Connection, session_id: str) -> None:
+    """Remove ``session_id`` from the covering-indexed ``state_meta`` private-empty index."""
+    if not session_id:
+        return
+    conn.execute(delete(state_meta).where(state_meta.c.key == f"{_PRIVATE_KEY_PREFIX}{session_id}"))
+
+
 def subscribe(engine: Engine) -> None:
-    """Prime the in-process private-empty session set once per engine (worker thread only)."""
+    """Prime the in-process private-empty session set once per engine via covering PK range scan on ``state_meta``."""
     with _private_lock:
         if engine in _primed_engines:
             return
     with engine.connect() as conn:
         rows = conn.exec_driver_sql(
-            "SELECT id FROM agent_sessions "
-            "WHERE json_valid(metadata_json) AND json_extract(metadata_json, '$.opened_empty_by') IS NOT NULL"
+            "SELECT substr(key, 21) FROM state_meta "
+            "WHERE key >= 'empty_topic.private:' AND key < 'empty_topic.private;'"
         ).scalars().all()
     primed = {str(sid) for sid in rows if sid}
     with _private_lock:
@@ -330,6 +348,7 @@ def record_opened_empty(
     items = [item for item in _read_candidates(conn, owner) if item.get("id") != sid]
     items.insert(0, entry)
     _write_candidates(conn, owner, items, now)
+    _record_private_index(conn, sid, owner, now)
     note_private(conn, sid)
 
 
@@ -478,6 +497,7 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
         .values(metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     )
     forget_candidate(conn, owner, session_id)
+    forget_private_index(conn, session_id)
     return True
 
 
@@ -512,4 +532,5 @@ def discard_if_empty(
         conn.execute(delete(table).where(table.c.session_id == session_id))
     conn.execute(delete(agent_sessions).where(c.id == session_id))
     forget_candidate(conn, owner, session_id)
+    forget_private_index(conn, session_id)
     return True, row.scope_id, owner

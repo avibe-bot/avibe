@@ -1935,6 +1935,7 @@ def update_session(
         values["metadata_json"] = _dumps_metadata(existing_metadata)
         if isinstance(removed_empty_owner, str) and removed_empty_owner:
             empty_topic.forget_candidate(conn, removed_empty_owner, session_id)
+        empty_topic.forget_private_index(conn, session_id)
     if scope_id is not _UNSET:
         target_scope_id = str(scope_id) if scope_id is not None else None
         target_scope = None
