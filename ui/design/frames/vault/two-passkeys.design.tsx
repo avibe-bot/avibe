@@ -1,5 +1,5 @@
-// The Protected vault with two independent passkeys, on Avibe's pages (proposal; scope approved by the owner
-// 2026-12-28, 「先只做两把」). Each surface is where it is today: the shipped Vaults page with one line under
+// The Protected vault with two independent passkeys, on Avibe's pages (approved by the owner 2026-12-29,
+// 「照这页做」). Each surface is where it is today: the shipped Vaults page with one line under
 // its title, the shipped 保护档设置 with a list where its one passkey row was, and the shipped first-time
 // setup with new words (`copy`). What the buttons open is vault/two-passkeys-window.
 // Desktop and phone; zh. Synthetic data only.
@@ -30,6 +30,7 @@ import {
   PROTECTED_COUNT as N,
   replacement,
   second,
+  secondInApple,
   secondInUse,
   secondJustNow,
   secondUnplaced,
@@ -53,7 +54,7 @@ const page = (notice: ReactNode, overlay?: ReactNode) => (
 
 /** One state on a desktop and on a phone. */
 function both(name: string, title: string, fixtures: WorkbenchFixtures, content: ReactNode, extra: Partial<FrameSpec> = {}): FrameSpec[] {
-  const base = { status: 'proposed' as const, route: '/vaults', fixtures, ...extra };
+  const base = { status: 'approved' as const, route: '/vaults', fixtures, ...extra };
   return [
     { ...base, name, title, width: 1192, height: 820, render: consolePage(content) },
     { ...base, name: `phone-${name}`, title: `手机 · ${title}`, width: 390, height: 844, render: phoneShell('/vaults', content) },
@@ -116,7 +117,7 @@ const lostCopy: WorkbenchFixtures['copy'] = {
 };
 const setup = (name: string, title: string, click?: FrameSpec['click']): FrameSpec[] => {
   const base = {
-    status: 'proposed' as const,
+    status: 'approved' as const,
     fixtures: { ...quiet, copy: setupCopy },
     click,
     // The width of the dialog it stands in (vault/protected-unlock/setup).
@@ -141,7 +142,7 @@ const designFrames = frames([
   ...both('settings-one', '保护档设置 · 一把', quiet, page(null, settings(<VaultKeysSection keys={[first]} protectedCount={N} />))),
   {
     name: 'settings-one-old-desktop', title: '保护档设置 · 一把 · 旧版桌面 App：在浏览器中添加', width: 1192, height: 820,
-    status: 'proposed', route: '/vaults', fixtures: quiet,
+    status: 'approved', route: '/vaults', fixtures: quiet,
     render: consolePage(page(null, settings(<VaultKeysSection keys={[first]} protectedCount={N} addLabel="在浏览器中添加" />))),
   },
   ...both('settings-add-left', '保护档设置 · 添加到一半离开', quiet, page(null, settings(
@@ -168,6 +169,12 @@ const designFrames = frames([
       note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
     />,
   ))),
+  ...both('settings-added-unrecorded', '保护档设置 · 他说第一把不在苹果「密码」里，第二把就存在那里', quiet, page(null, settings(
+    <VaultKeysSection
+      keys={[first, secondInApple]} protectedCount={N} badge={{ keyId: 'second', text: '已添加' }}
+      note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
+    />,
+  )), { status: 'proposed' }),
   ...both('settings-same-day', '保护档设置 · 两把都只有日期、又是同一天建的：加上时间', quiet, page(null, settings(
     <VaultKeysSection keys={[firstSameDay, secondUnplaced]} protectedCount={N} />,
   ))),

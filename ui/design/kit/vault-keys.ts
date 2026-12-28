@@ -1,4 +1,4 @@
-// One of the vault's passkeys and what it is called (proposal; used by kit/vault-two-passkeys and
+// One of the vault's passkeys and what it is called (approved 2026-12-29, not shipped; used by kit/vault-two-passkeys and
 // kit/vault-key-window). One rule, and no name stored or written by hand: the place it is kept in when Avibe
 // knows it, else the day it was created, in the reader's language; and with the time as well when the other
 // passkey would carry the same day. That the place is unknown is said under the name, never as the name.

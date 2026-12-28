@@ -1,4 +1,4 @@
-// The Protected vault with two independent passkeys, on Avibe's side (proposal; ui/design:
+// The Protected vault with two independent passkeys, on Avibe's side (approved 2026-12-29, not shipped; ui/design:
 // vault/two-passkeys/*): the line at the top of the Vaults page, the list of passkeys in 保护档设置, and
 // the answer to 「通行密钥丢了？」. The security window they lead to is kit/vault-key-window.tsx.
 //

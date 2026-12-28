@@ -1,4 +1,5 @@
-// The security window (sandbox.avibe.bot) for two passkeys (proposal; scope approved by the owner 2026-12-28).
+// The security window (sandbox.avibe.bot) for two passkeys. Approved by the owner 2026-12-29 (「照这页做」);
+// the frames drawn after that are still `proposed`, at the end.
 // A desktop opens it as a 520 × 760 popup over the page (`openVaultAuthorizationWindow`), a phone as a full
 // screen; the page behind it is in vault/two-passkeys. vault-sandbox owns and builds these.
 //   add-*        添加第二把: confirm, create elsewhere (and what is refused), try it once
@@ -6,7 +7,7 @@
 //   other-key    one has changed: finish the same approval with the other; none-open when that fails too
 import type { ReactNode } from 'react';
 
-import { frames, type FrameSpec } from '../../frame';
+import { frames, type FrameSpec, type FrameStatus } from '../../frame';
 import {
   AddConfirmWindow,
   AddCreateWindow,
@@ -21,6 +22,7 @@ import {
   ReplaceTryWindow,
   RevokeWindow,
 } from '../../kit/vault-key-window';
+import { APPLE_PASSWORDS } from '../../kit/vault-keys';
 import {
   COMMAND,
   first,
@@ -33,9 +35,9 @@ import {
 } from './two-passkeys-keys';
 
 /** One step in the desktop's popup and on a phone. */
-const both = (name: string, title: string, render: (phone: boolean) => ReactNode): FrameSpec[] => [
-  { name, title, width: 520, height: 760, status: 'proposed', render: () => render(false) },
-  { name: `phone-${name}`, title: `手机 · ${title}`, width: 390, height: 844, status: 'proposed', render: () => render(true) },
+const both = (name: string, title: string, render: (phone: boolean) => ReactNode, status: FrameStatus = 'approved'): FrameSpec[] => [
+  { name, title, width: 520, height: 760, status, render: () => render(false) },
+  { name: `phone-${name}`, title: `手机 · ${title}`, width: 390, height: 844, status, render: () => render(true) },
 ];
 
 const designFrames = frames([
@@ -71,11 +73,27 @@ const designFrames = frames([
   )),
   ...both('replace-1-only', '更换 · 第 1 步：只有一把', () => <ReplaceConfirmWindow old={first} other={null} />),
   ...both('replace-2', '更换 · 第 2 步：创建新的，或先让旧的作废', (phone) => <ReplaceCreateWindow other={second} phone={phone} />),
-  ...both('replace-2-same-place', '更换 · 又存进了 1Password：不收', (phone) => <ReplaceCreateWindow other={second} phone={phone} refused />),
+  ...both('replace-2-same-place', '更换 · 又存进了 1Password：不收', (phone) => <ReplaceCreateWindow other={second} phone={phone} refused="same-place" />),
   ...both('replace-2-only', '更换 · 第 2 步：只有一把', (phone) => <ReplaceCreateWindow other={null} phone={phone} />),
   ...both('replace-2-revoke', '更换 · 先让旧的作废', () => <RevokeWindow old={first} other={second} />),
   ...both('replace-3', '更换 · 第 3 步：试开', () => <ReplaceTryWindow />),
   ...both('replace-working', '更换 · 正在重新加密', () => <ReencryptingWindow />),
+
+  // Drawn after his approval: the passkey that stays has no recorded place, and the new one went to Apple.
+  ...both('add-2-unrecorded', '添加第二把 · 第一把没有记录存在哪里，这把存进了苹果「密码」：停下，确认后可以继续', (phone) => (
+    <AddCreateWindow first={first} phone={phone} refused="unrecorded" />
+  ), 'proposed'),
+  ...both('add-2-unrecorded-same-day', '同上，而第一把也是今天建的：不叫他删', (phone) => (
+    <AddCreateWindow first={firstToday} phone={phone} refused="unrecorded" />
+  ), 'proposed'),
+  ...both('add-3-unrecorded', '同上，确认以后 · 第 3 步：试开', () => <AddTryWindow place={APPLE_PASSWORDS} />, 'proposed'),
+  ...both('replace-2-unrecorded', '更换 · 另一把没有记录存在哪里，新的存进了苹果「密码」：停下，确认后可以继续', (phone) => (
+    <ReplaceCreateWindow other={first} phone={phone} refused="unrecorded" />
+  ), 'proposed'),
+  ...both('add-2-has-first', '添加第二把 · 那个位置自己不肯再建：第一把就在那里', (phone) => (
+    <AddCreateWindow first={first} phone={phone} refused="has-first" />
+  ), 'proposed'),
+  ...both('replace-1-any-backup', '更换 · 第 1 步：备份那一句说全', () => <ReplaceConfirmWindow old={first} other={second} anyBackup />, 'proposed'),
 ]);
 
 export default designFrames;
