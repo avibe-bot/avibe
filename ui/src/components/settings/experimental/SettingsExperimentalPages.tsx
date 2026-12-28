@@ -26,7 +26,6 @@ import {
   onContextRewriteSettingChanged,
 } from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
-import { TopicListExperimentRow } from './SettingsTopicListPage';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
@@ -380,7 +379,6 @@ export const SettingsExperimentalPage: React.FC = () => {
           </div>
         )}
         {owner && <VoiceboxExperimentRow />}
-        {canManage && <TopicListExperimentRow />}
       </div>
       {canManage && restorePoints.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">

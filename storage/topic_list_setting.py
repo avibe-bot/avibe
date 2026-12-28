@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import json
 import uuid
 from threading import Lock
-from weakref import WeakKeyDictionary
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection, Engine
@@ -15,9 +14,10 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.models import agent_sessions
 
 KEY = "experimental.topic-list"
-# Only the UI process projects events and accepts a PUT. Prime at subscription,
-# update after commit. Never consulted for access decisions or writes.
-_event_flags = WeakKeyDictionary()
+# Step 1a retired the toggle: Topics are always ON for every instance and role,
+# together with speaking-by-send for every Vibey partner. We keep the state_meta
+# key stamped ``{"enabled": true, "migrated_always_on": true, ...}`` so rolling
+# back to an older version continues reading ``enabled: true`` cleanly.
 _writer = Lock()
 
 
@@ -26,18 +26,13 @@ class InvalidSetting(ValueError):
 
 
 def events_enabled(engine: Engine) -> bool:
-    return _event_flags.get(engine, False)
+    return True
 
 
 def subscribe(engine: Engine) -> None:
     from storage import empty_topic
 
     empty_topic.subscribe(engine)
-    if engine in _event_flags:
-        return
-    with engine.connect() as conn:
-        # A concurrent PUT can commit between this read and publication.
-        _event_flags.setdefault(engine, enabled(conn))
 
 
 def settings(conn: Connection) -> dict:
@@ -53,7 +48,7 @@ def decode(raw: str | None) -> dict:
 
 
 def enabled(conn: Connection) -> bool:
-    return settings(conn).get("enabled") is True
+    return True
 
 
 def record_move(conn: Connection, sid: str, old: str | None, new: str | None,
@@ -117,35 +112,62 @@ def _relocate(conn, *, turning_on, returned, binding, now):
     return moved
 
 
-def apply(engine: Engine, patch: dict) -> dict:
-    from vibe.network_position import position_snapshot
-
-    with _writer:
-        binding = position_snapshot()
-        with engine.begin() as conn:
-            reserve_write_lock(conn)
-            result = update_settings(conn, patch, binding=binding)
-        _event_flags[engine] = result["enabled"]
-    return result
-
-
-def update_settings(conn: Connection, patch: dict, *, binding=None) -> dict:
-    if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
-        raise InvalidSetting("invalid_payload")
+def _migrate_always_on_in_tx(conn: Connection, *, binding=None) -> dict:
     data = settings(conn)
+    if data.get("migrated_always_on") is True and data.get("enabled") is True and not data.get("returned"):
+        return data
     now = datetime.now(timezone.utc).isoformat()
-    if (data.get("enabled") is True) != patch["enabled"]:
-        if patch["enabled"]:
-            # Never revive a Bot reply head across a disabled interval, nor a word from before it.
-            data["generation"], data["since"] = uuid.uuid4().hex, now
-        returned = data.pop("returned", [])
-        moved = _relocate(conn, turning_on=patch["enabled"], returned=returned, binding=binding, now=now)
-        if moved:
-            data["returned"] = moved
-    data.update(patch)
+    if data.get("enabled") is not True:
+        # Never revive a Bot reply head across a previously disabled interval, nor a word from before it.
+        data["generation"], data["since"] = uuid.uuid4().hex, now
+    elif not data.get("generation") or not data.get("since"):
+        data.setdefault("generation", uuid.uuid4().hex)
+        data.setdefault("since", now)
+    returned = data.pop("returned", [])
+    if isinstance(returned, list) and returned:
+        _relocate(conn, turning_on=True, returned=returned, binding=binding, now=now)
+    data["enabled"] = True
+    data["migrated_always_on"] = True
     conn.exec_driver_sql(
         "INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
         (KEY, json.dumps(data), now),
     )
-    return patch
+    return data
+
+
+def ensure_migrated(engine: Engine, *, binding=None) -> dict:
+    """Idempotent one-time startup migration: restores returned root chats and stamps always-on state.
+
+    Fast-paths with a single read-only query once migrated; safe and re-entrant if interrupted mid-flight.
+    """
+    with engine.connect() as conn:
+        current = settings(conn)
+    if current.get("migrated_always_on") is True and current.get("enabled") is True and not current.get("returned"):
+        return current
+    with _writer:
+        if binding is None:
+            from vibe.network_position import position_snapshot
+
+            binding = position_snapshot()
+        with engine.begin() as conn:
+            reserve_write_lock(conn)
+            return _migrate_always_on_in_tx(conn, binding=binding)
+
+
+def apply(engine: Engine, patch: dict) -> dict:
+    if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
+        raise InvalidSetting("invalid_payload")
+    if not patch["enabled"]:
+        raise InvalidSetting("retired")
+    ensure_migrated(engine)
+    return {"enabled": True}
+
+
+def update_settings(conn: Connection, patch: dict, *, binding=None) -> dict:
+    if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
+        raise InvalidSetting("invalid_payload")
+    if not patch["enabled"]:
+        raise InvalidSetting("retired")
+    _migrate_always_on_in_tx(conn, binding=binding)
+    return {"enabled": True}

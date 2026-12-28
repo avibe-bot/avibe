@@ -16,10 +16,8 @@ from vibe.sse_broker import broker
 URL = '/api/archived-chats'
 
 
-@pytest.mark.parametrize('enabled', [True, False])
-def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path, enabled):
+def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path):
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': enabled})
         closed, private, shared = [_create(conn, tmp_path / name) for name in ('closed', 'private', 'shared')]
         _restrict(conn, private, ['someone'])
         _chat(conn, shared)  # still open
@@ -87,11 +85,6 @@ def test_who_manages_the_instance_lists_and_restores_an_archived_topic_while_top
         else:
             assert reader('POST', path + '/restore').status_code == 200
             assert reader('DELETE', path).get_json()['status'] == 'archived'
-    with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert owner('GET', URL + '?limit=0').get_json()['total'] == 1
-    assert [r['id'] for r in owner('GET', URL).get_json()['rows']] == [chat]
-    assert owner('POST', path + '/restore').status_code == 404
 
 
 def test_archived_topic_keeps_a_late_answer_after_partner_removal(management_http, topic, partner, monkeypatch):

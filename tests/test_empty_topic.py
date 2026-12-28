@@ -757,20 +757,17 @@ def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(manageme
 
 def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(management_http, monkeypatch, tmp_path):
     """Deputy #6117 interaction check (sesdsyh9bmz5f/17927):
-    When Topics are OFF so #6117's local-owner passthrough is active, a local owner listening on
-    /api/events must NOT receive session.activity frames for a private empty chat opened by a remote
-    manager (with or without only_user_key), and regains passthrough + delivery once promoted."""
+    On #6117's local-owner passthrough (context=None for session.activity; both context=None and
+    instance_owner_context() for session.turn_state), a local owner listening on /api/events must
+    NOT receive frames for a private empty chat opened by a remote manager (with or without
+    only_user_key), and regains passthrough + delivery once promoted."""
     import asyncio
     import vibe.ui_server as ui_server
     from vibe.authorization import instance_owner_context
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
 
     pid = _enable_topics_and_project(tmp_path)
-    # Turn Topics OFF explicitly via apply() so both SQLite and _event_flags are False
-    # and #6117's local-owner session.activity passthrough is active.
     engine = get_cached_sqlite_engine()
-    topic_list_setting.apply(engine, {"enabled": False})
-    assert topic_list_setting.events_enabled(engine) is False
 
     member = management_http("member")
     priv_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
@@ -781,6 +778,10 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
     untagged_act = json.dumps({
         "type": "session.activity",
         "data": {"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": "updated"},
+    })
+    turn_state_payload = json.dumps({
+        "type": "session.turn_state",
+        "data": {"session_id": priv_sid, "foreground": "running"},
     })
     tagged_created = json.dumps({
         "type": "session.activity",
@@ -842,7 +843,9 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
         ("session.activity", untagged_act),
     ]))
     assert len(promoted_frames) == 1 and priv_sid in promoted_frames[0]
-    assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.activity", untagged_act, engine) is True
+    assert ui_server._local_owner_event_passes_through(None, "session.activity", untagged_act, engine) is True
+    assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.turn_state", turn_state_payload, engine) is True
+    assert ui_server._local_owner_event_passes_through(None, "session.turn_state", turn_state_payload, engine) is True
 
     # Verify empty_topic.subscribe primes via covering PK index on state_meta with zero agent_sessions scan.
     with engine.connect() as conn:

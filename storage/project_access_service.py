@@ -390,36 +390,97 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
     return {sid: context.instance_role for sid in ids if sid in visible}
 
 
+def chat_visibility_role(
+    conn: Connection,
+    context: AuthorizationContext | None,
+    session_id: str,
+    *,
+    bot_conversation: bool = False,
+    for_archive_list: bool = False,
+) -> str | None:
+    """Single canonical rule for who sees which conversation (owner/管理者 vs 查看者).
+
+    - Untouched private empty chats (`metadata.opened_empty_by`) are visible to their creator alone.
+    - Owner & 管理者 (`manages(context)`) see every active/archived ordinary chat and partner topic
+      (including root chats/topics without a Project).
+    - 查看者 / non-managers see ONLY ordinary chats and active/linked partner topics inside active
+      Projects they can read (`can_read_project`), read-only (`"viewer"`) on partner topics — never
+      root chats/topics, never archived partner topics in `/api/archived-chats`, and never another
+      user's untouched empty chat.
+    - When `bot_conversation=True`, live visible partner main chats delegate to `bot_conversation_roles`
+      (read-only `"viewer"` for 查看者; `"owner"`/`"member"` for managers).
+    """
+    from storage import empty_topic
+
+    if not context or not context.can_read_instance or not session_id:
+        return None
+    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
+        return bot_conversation_roles(conn, context, [session_id]).get(session_id)
+
+    row = conn.execute(
+        select(
+            agent_sessions.c.scope_id,
+            agent_sessions.c.visibility,
+            agent_sessions.c.status,
+            agent_sessions.c.metadata_json,
+        ).where(agent_sessions.c.id == session_id)
+    ).first()
+    if row is None:
+        return None
+    if not empty_topic.visible_to_context(row.metadata_json, context):
+        return None
+
+    if is_partner_topic(session_id) or row.visibility == "topic":
+        if manages(context):
+            return context.instance_role
+        if for_archive_list and row.status == "archived":
+            return None
+        pid = project_id_from_scope_id(row.scope_id)
+        if pid and is_active_project(conn, pid) and can_read_project(conn, context, pid):
+            return "viewer"
+        return None
+
+    pid = project_id_from_scope_id(row.scope_id)
+    if pid is None:
+        return context.instance_role if manages(context) else None
+    return get_effective_project_role(conn, context, pid)
+
+
+def chat_visibility_sql(context: AuthorizationContext | None, *, archived: bool = False):
+    """Exact SQL batch mirror of ``chat_visibility_role`` inside a query already scoped to readable Projects."""
+    from storage import empty_topic
+
+    c = agent_sessions.c
+    if context is None:
+        kind_clause = c.visibility == "foreground"
+    elif manages(context):
+        kind_clause = c.visibility.in_(("foreground", "topic"))
+    elif archived:
+        # Project read access to a live topic does not expose archived partner topics in /api/archived-chats.
+        kind_clause = c.visibility == "foreground"
+    else:
+        kind_clause = (c.visibility == "foreground") | ((c.visibility == "topic") & c.scope_id.is_not(None))
+    return kind_clause & empty_topic.sql_visible_to(context)
+
+
 def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> bool:
     """Working in a topic: its writes, its cards and page, its notifications. Never granted from Project access."""
-    from storage import topic_list_setting
-
-    return manages(context) and topic_list_setting.enabled(conn)
+    return manages(context)
 
 
 def can_read_partner_history(conn: Connection, context: AuthorizationContext, sid: str) -> bool:
-    from storage import empty_topic, topic_list_setting
-
-    if not is_partner_topic(sid) or not context or not context.can_read_instance or not topic_list_setting.enabled(conn):
+    if not is_partner_topic(sid):
         return False
-    raw_meta = conn.scalar(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == sid))
-    if raw_meta is None and not session_exists(conn, sid):
-        return False
-    if not empty_topic.visible_to_context(raw_meta, context):
-        return False
-    if manages(context):
-        return True
-    pid = get_session_project_id(conn, sid)
-    return bool(pid and is_active_project(conn, pid) and can_read_project(conn, context, pid))
+    return chat_visibility_role(conn, context, sid) is not None
 
 
 def history_visibility(context):
-    """Batch form inside a switched-on query already restricted to readable active Projects."""
+    """Batch visibility clause for active lists already restricted to readable active Projects."""
     c = agent_sessions.c
     if context is None:
-        return c.visibility == 'foreground'
-    topic = c.visibility == 'topic'
-    return (c.visibility == 'foreground') | (topic if manages(context) else topic & c.scope_id.is_not(None))
+        return c.visibility == "foreground"
+    topic = c.visibility == "topic"
+    return (c.visibility == "foreground") | (topic if manages(context) else topic & c.scope_id.is_not(None))
 
 
 def get_effective_session_role(
@@ -429,16 +490,7 @@ def get_effective_session_role(
     *,
     bot_conversation: bool = False,
 ) -> str | None:
-    if is_partner_topic(session_id):  # Read access to its Project shows a topic, and never lets anybody write in it.
-        if not can_read_partner_history(conn, context, session_id):
-            return None
-        return context.instance_role if manages(context) else "viewer"
-    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
-        return bot_conversation_roles(conn, context, [session_id]).get(session_id)
-    project_id = get_session_project_id(conn, session_id)
-    if project_id is None:
-        return context.instance_role if manages(context) and session_exists(conn, session_id) else None
-    return get_effective_project_role(conn, context, project_id)
+    return chat_visibility_role(conn, context, session_id, bot_conversation=bot_conversation)
 
 
 def can_chat_session(
