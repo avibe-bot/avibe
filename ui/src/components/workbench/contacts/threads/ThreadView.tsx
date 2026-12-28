@@ -495,7 +495,8 @@ function OpenLetter({
           onSign={setSigned}
         />
       ) : null}
-      {/* What one does after reading a letter stands under it, and is about this one. */}
+      {/* What one does after reading a letter stands under it, and is about this one: also one of ours, once it
+          does not wait for his answer any more. */}
       {!waits && onTalk ? (
         <div data-letter-talk="" className="flex">
           <Explained on={finePointer} hint={t('contacts.mail.thread.talkHint', { partner: thread.partner.name })}>
@@ -631,9 +632,18 @@ export function ThreadView({
     hints.push(blockHint);
     // Alone in the row it has no ground of its own: its sign stands on the sheet's left edge, not a padding inside it.
     const alone = acts.length === 0;
+    // A page that warns pushes no answer: under a warning, adding and blocking are buttons of one weight.
+    const even = warned && !alone;
     acts.push(
       <Explained key="block" on={finePointer} hint={blockHint}>
-        <Button type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON, alone && '-ml-4 md:-ml-3')} data-thread-act="block" onClick={onBlock}>
+        <Button
+          type="button"
+          variant={even ? 'secondary' : 'ghost'}
+          size="sm"
+          className={clsx(!even && 'text-muted', CARD_BUTTON, alone && '-ml-4 md:-ml-3')}
+          data-thread-act="block"
+          onClick={onBlock}
+        >
           <Ban aria-hidden="true" />
           {t('contacts.mailFriends.strangers.block')}
         </Button>

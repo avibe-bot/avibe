@@ -117,4 +117,13 @@ describe('a mail thread, open', () => {
     fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
     expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', false);
   });
+
+  it('offers talking to the partner about a letter of ours too, but not about one that still waits for his answer', () => {
+    const onTalk = vi.fn();
+    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'sent' })], { box: 'all', reason: null, deleteOn: null }), { onTalk }));
+    expect(document.querySelectorAll('[data-letter-talk]')).toHaveLength(1);
+    cleanup();
+    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'asks' })], { box: 'all', reason: null, deleteOn: null }), { onTalk }));
+    expect(document.querySelectorAll('[data-letter-talk]')).toHaveLength(0);
+  });
 });
