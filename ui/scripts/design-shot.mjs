@@ -453,23 +453,72 @@ async function todoWalk() {
     await page.waitForTimeout(300);
     seen.afterChooser = await page.evaluate(() => document.querySelector('[data-todo] [data-hurry="urgent"]')?.className ?? null);
     await snap('1-chooser-chip');
-    // The private page hands its list in by the fragment; here a made-up one goes the same way.
-    const at = new Date(Date.now() - 40 * 60_000).toISOString();
+    // The private page hands its list in by the fragment; here a made-up one of the same shape goes the same
+    // way: two partners with names of their own, their main chats, his own messages, a card, a thing a partner
+    // crossed out in its main chat.
+    const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
     const handed = {
-      cast: [{ handle: 'main', name: '', avatar: { kind: 'mascot' } }],
-      chats: [{ id: 'topwalk000001', partner: 'main', title: '走查：地址里交来的清单', messages: [{ id: 'm_walk_1', by: 'agent', text: '**这一条是从地址里来的。** 回一句就行。', at, replies: ['👍 看到了', '没看到'] }] }],
-      todos: [{ id: 't_walk', what: '看看这一条在不在', chat: 'topwalk000001', message: 'm_walk_1', at, hurry: 'urgent' }],
-      crossed: [],
+      cast: [
+        { handle: 'main', name: '大福', role: '', avatar: { kind: 'mascot' } },
+        { handle: 'product', name: '阿产', role: '', avatar: { kind: 'emoji', emoji: '🤩', hue: 330 } },
+      ],
+      chats: [
+        { partner: 'main', title: null, messages: [{ id: 'm_w_main', by: 'agent', text: '**都检查好了，只等你回一条。**\n\n| 项 | 状态 |\n|---|---|\n| 余额 | 够 |\n\n```\nvibe send main\n```\n\n[一个链接](https://example.com)', at: ago(120) }] },
+        { partner: 'product', title: null, messages: [{ id: 'm_w_p1', by: 'agent', text: '要不要再买一台？', at: ago(200) }, { id: 'm_w_p2', by: 'agent', text: '不用买了，有一台空着。', at: ago(90) }] },
+        { id: 'topwalk000001', partner: 'product', title: '走查：地址里交来的清单', messages: [{ id: 'm_walk_1', by: 'agent', text: '**这一条是从地址里来的。** 回一句就行。', at: ago(40), replies: ['👍 看到了', '没看到'] }] },
+        { id: 'topwalk000002', partner: 'product', title: '走查：聊完的话题', messages: [
+          { id: 'm_w_u1', by: 'user', text: '那就收吧，排在最后。', at: ago(70) },
+          { id: 'm_w_a1', by: 'agent', text: '收了，已经谢过作者。', at: ago(69) },
+          { id: 'm_w_end', by: 'agent', text: '', at: ago(60), end: true },
+        ] },
+      ],
+      todos: [
+        { id: 't_w_a', what: '回一句能不能启动', chat: 'ses_main', message: 'm_w_main', at: ago(120), hurry: 'urgent' },
+        { id: 't_w_b', what: '看看这一条在不在', chat: 'topwalk000001', message: 'm_walk_1', at: ago(40) },
+        { id: 't_w_end', kind: 'ending', what: '结束这个话题？', chat: 'topwalk000002', message: 'm_w_end', at: ago(60), hurry: 'later' },
+      ],
+      crossed: [{ id: 't_w_x', what: '下单一台 8 核', chat: 'ses_product', message: 'm_w_p1', at: ago(200), crossedBy: 'partner', crossedAt: ago(90), why: '已经有一台空着的' }],
     };
     const packed = Buffer.from(JSON.stringify(handed), 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     await page.goto('about:blank');
     await open(`#real=${packed}`);
     seen.handed = await list();
     await snap('0-handed-in');
+    const inChat = () => page.evaluate(() => ({
+      bubbles: document.querySelectorAll('[data-message-bubble]').length,
+      marks: [...document.querySelectorAll('[data-todo-marks]')].map((each) => each.textContent),
+      card: Boolean(document.querySelector('[data-end-topic-card]')),
+      table: document.querySelectorAll('[data-message-bubble] table').length,
+      head: document.querySelector('header')?.textContent?.slice(0, 40) ?? null,
+    }));
+    const back = async () => {
+      await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
+      await page.waitForTimeout(800);
+    };
+    // The partner's main chat, the first row.
     await click('[data-todo] >> nth=0');
     await page.waitForTimeout(1200);
-    seen.handedChat = await page.evaluate(() => ({ bubbles: document.querySelectorAll('[data-message-bubble]').length, title: document.querySelector('header')?.textContent ?? null }));
+    seen.handedMain = await inChat();
+    await snap('0-handed-in-main-chat');
+    await back();
+    await click('[data-todo] >> nth=1');
+    await page.waitForTimeout(1200);
+    seen.handedChat = await inChat();
     await snap('0-handed-in-chat');
+    await back();
+    await click('[data-todo-kind="ending"] >> nth=0');
+    await page.waitForTimeout(1200);
+    seen.handedEnding = await inChat();
+    await snap('0-handed-in-ending');
+    await back();
+    await click('[data-folded="crossed"] button');
+    await page.waitForTimeout(400);
+    seen.handedCrossed = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
+    // What a partner crossed out in its main chat, put back, opens that chat.
+    await click('[data-put-back] >> nth=0');
+    await page.waitForTimeout(600);
+    seen.handedAfterPutBack = await list();
+    await snap('0-handed-in-put-back');
   });
   await page.close().catch(() => {});
   // The desk: a page of its own, with the pointer the machine has.
