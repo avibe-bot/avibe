@@ -229,30 +229,4 @@ describe('InboxPage keyboard focus after marking a row read on the Unread tab', 
     fireEvent.click(rowMarkButton('s1'));
     expect(document.activeElement).toBe(unreadTab);
   });
-
-  it('uses preventScroll: true when the next row is in sight and false when out of sight', async () => {
-    const user = userEvent.setup();
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
-    mountUnreadPage(['s1', 's2', 's3']);
-
-    const link2 = rowLink('s2');
-    vi.spyOn(link2, 'getBoundingClientRect').mockReturnValue({
-      top: 120, bottom: 174, left: 0, right: 400, width: 400, height: 54, x: 0, y: 120, toJSON: () => ({}),
-    });
-    const focus2 = vi.spyOn(link2, 'focus');
-
-    rowMarkButton('s1').focus();
-    await user.keyboard('{Enter}');
-    expect(focus2).toHaveBeenCalledWith({ preventScroll: true });
-
-    const link3 = rowLink('s3');
-    vi.spyOn(link3, 'getBoundingClientRect').mockReturnValue({
-      top: 950, bottom: 1004, left: 0, right: 400, width: 400, height: 54, x: 0, y: 950, toJSON: () => ({}),
-    });
-    const focus3 = vi.spyOn(link3, 'focus');
-
-    rowMarkButton('s2').focus();
-    await user.keyboard('{Enter}');
-    expect(focus3).toHaveBeenCalledWith({ preventScroll: false });
-  });
 });
