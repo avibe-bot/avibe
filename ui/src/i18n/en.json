@@ -10522,7 +10522,7 @@
     }
   },
   "domainField": {
-    "rules": "New names must be 3–46 characters long. Use lowercase letters, digits and hyphens, with at least 3 letters or digits. Hyphens can’t come first or last, or occupy both the 3rd and 4th positions.",
+    "rules": "3 to 46 characters: lowercase letters, digits or hyphens.",
     "free": "Available",
     "taken": "This name is already registered.",
     "reclaim": "Yours from before",
