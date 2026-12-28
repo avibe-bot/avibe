@@ -138,6 +138,19 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert ("gpt-reporting-prompt" in {i.id for i in blocks}) == (case == "gpt")
 
 
+@pytest.mark.parametrize("speaks", [False, True])
+@pytest.mark.parametrize("app_rooms", [False, True])
+def test_the_blocks_follow_the_way_a_session_speaks(monkeypatch, speaks, app_rooms):
+    """The saved rules say which ones they are: rendered in another way, the spans would not add up to the prompt."""
+    tools, files, sections = _shape(monkeypatch, "web")
+    prefix = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections, files, builtin_agent=True, rg=True,
+                              speaks_by_send=speaks, app_rooms=app_rooms)
+    blocks = split_system(prefix, "en")
+    assert "".join(block.text for block in blocks) == prefix.system
+    [rules] = [block.text for block in blocks if block.id == "coding-rules"]
+    assert ("a room of a chat app" in rules) == app_rooms and ("final reply" in rules) == (not speaks)
+
+
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
 # #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
 # wording in PRECEDENCE and bot-memory.md, and since a partner speaks in a room of a chat app with ``vibe send``.
