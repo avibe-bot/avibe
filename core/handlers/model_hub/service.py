@@ -9482,7 +9482,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise cancelled
 
         if (
-            cancelled is None and asked_pasts and outcome is not None
+            cancelled is None and asked_pasts and not (recovery_request and recovery_request.resending) and outcome is not None
             and outcome.rejection is not None and outcome.rejection.foreign_encrypted_content
         ):
             # Another account compacted this chat. Once more without that part, and without it from now on.

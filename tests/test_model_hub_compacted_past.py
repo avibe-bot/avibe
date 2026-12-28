@@ -12,6 +12,7 @@ import pytest
 from core.handlers.model_hub.adapter import RawOutcomeKind, UpstreamRejection
 from core.handlers.model_hub.opaque_provenance import DEFAULT_MAX_ENTRIES
 from core.handlers.model_hub.request import ModelHubRequest
+from core.handlers.model_hub.retry import RecoveryRequest
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_l3 import _canonicalize_fixed_test_routes, _outcome, _service, _source
@@ -65,6 +66,13 @@ def _send(service, times=1, block=BLOCK):
     return asyncio.run(scenario())
 
 
+def _invoke(service, model, **extra):
+    return service._invoke(
+        source=service.store.config.sources[0], model_id="shared-model", stream=False, backend="codex",
+        request=ModelHubRequest({"model": model, "input": [BEFORE, BLOCK, AFTER]}, protocol="openai_responses"),
+        requested_model_id=model, excluded_source_ids=set(), **extra)
+
+
 def _sent(service):
     """Per request the item between the two questions: the block, or the line in its place."""
     middles = []
@@ -116,17 +124,28 @@ def test_two_chats_refused_at_once_are_both_answered(tmp_path):
     service.adapter.invoke = together
     model = _canonicalize_fixed_test_routes(service)["codex"]
 
-    async def one():
-        return await service._invoke(
-            source=service.store.config.sources[0], model_id="shared-model", stream=False, backend="codex",
-            request=ModelHubRequest({"model": model, "input": [BEFORE, BLOCK, AFTER]}, protocol="openai_responses"),
-            requested_model_id=model, excluded_source_ids=set())
-
     async def scenario():
-        return await asyncio.wait_for(asyncio.gather(one(), one()), 10)
+        return await asyncio.wait_for(asyncio.gather(_invoke(service, model), _invoke(service, model)), 10)
 
     assert [outcome.http_status for _handle, outcome, _cancelled in asyncio.run(scenario())] == [200, 200]
     assert [middle == "block" for middle in _sent(service)] == [True, True, False, False]
+
+
+def test_an_exact_resend_is_never_sent_changed(tmp_path):
+    """It must be the same body again. Its refusal is said as it is, and the next message is answered."""
+    source = _subscription()
+    service = _service(tmp_path, sources=[source], outcomes=[_answer(source, "account")])
+    model = _canonicalize_fixed_test_routes(service)["codex"]
+    resend = RecoveryRequest(service.recovery)
+    resend.resending = True
+    _handle, outcome, _cancelled = asyncio.run(_invoke(service, model, recovery_request=resend))
+    assert outcome.http_status == 400 and _sent(service) == ["block"]
+
+
+def test_a_relay_that_refuses_with_the_same_code_is_not_asked_twice(tmp_path):
+    relay = _relay()
+    service = _service(tmp_path, sources=[relay], outcomes=[_answer(relay, "account")])
+    assert _send(service)[0] == 400 and len(service.adapter.requests) == 1
 
 
 def test_the_refused_history_itself_is_kept_nowhere(tmp_path):
