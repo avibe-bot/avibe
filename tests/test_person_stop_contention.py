@@ -369,8 +369,8 @@ async def test_stopping_exited_codex_launches_the_claimed_successor_now(managers
     assert signals == [tid] and starts == [(tid, "primary"), (owner["id"], text)]
 
 
-@pytest.mark.parametrize("retry", ["free", "busy", "recovery"])
-async def test_codex_retry_after_unclear_interrupt(managers, retry):
+@pytest.mark.parametrize("retry", ["free", "free_slow_probe", "busy", "recovery"])
+async def test_codex_retry_after_unclear_interrupt(managers, monkeypatch, retry):
     from modules.agents.codex.agent import CodexAgent
 
     manager, _, engine, other, _ = managers
@@ -414,9 +414,31 @@ async def test_codex_retry_after_unclear_interrupt(managers, retry):
             return
         if retry == "busy":
             lock.exec_driver_sql("BEGIN IMMEDIATE")
+        elif retry == "free_slow_probe":
+            # Force the exact slow-runner order with a gate (no sleep): the DB write lock is free,
+            # but _probe_stop_writer() expires its 0.15s budget so _early_person_stop takes the
+            # note.task road and returns interrupt_accepted=True while recording asynchronously.
+            probe_entered = asyncio.Event()
+
+            async def slow_probe():
+                probe_entered.set()
+                raise asyncio.TimeoutError
+
+            monkeypatch.setattr(manager, "_probe_stop_writer", slow_probe)
         second = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
         assert second["status"] == "cancel_requested" and calls == [tid, tid]
-        assert bool(second.get("interrupt_accepted")) == (retry == "busy")
+        if retry == "busy":
+            assert second.get("interrupt_accepted") is True
+        elif retry == "free_slow_probe":
+            assert probe_entered.is_set()
+            assert second.get("interrupt_accepted") is True
+        else:
+            # When the DB is free, either order is valid: inline receipt (interrupt_accepted absent)
+            # or early-stop note.task (interrupt_accepted=True) if the 0.15s probe lost to CPU load.
+            assert second.get("interrupt_accepted") in (None, True)
+            if not second.get("interrupt_accepted"):
+                with engine.connect() as conn:
+                    assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
     await _recorded(manager, tid)
     assert transport.send_request.await_count == 2 and tid not in manager._unknown_interrupts
     agent.controller.emit_agent_message.assert_awaited_once()

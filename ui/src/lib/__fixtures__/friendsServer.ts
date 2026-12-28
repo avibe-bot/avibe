@@ -46,6 +46,7 @@ export type FakeFriendsAction =
   | 'remove'
   | 'block'
   | 'unblock'
+  | 'letters'
   | 'quiet'
   | 'letter'
   | 'hand_over';
@@ -650,11 +651,29 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       first: target.first === true,
       subject: target.subject,
       text: target.text,
-      more: olderLetters.length,
+      more: senderSorted.length - 1,
       older: olderLetters[0]?.id ?? null,
       gone_at: target.gone_at ?? `${target.gone_on}T00:00:00Z`,
       gone_on: target.gone_on,
     };
+  };
+
+  /** 「邮件」 over the two boxes. Letters with friends are counted here and not kept, so none of them is listed. */
+  const getLettersPage = async (box: string, card: string | null, like: string | null) => {
+    rt.checkRefusal('letters', makeQuietError);
+    if (!state.available) return { available: false, reason: state.reason ?? 'not_paired' };
+    if (box === 'strangers' && !state.strangerLetters) return { available: false, reason: 'not_offered' };
+    const writer = like ? [...(state.quietLetters ?? []), ...(state.strangerLetters ?? [])].find((l) => l.id === like) : undefined;
+    if (like && !writer) throw makeQuietError(409, { error: 'changed' });
+    const of = (letters: FakeQuietLetter[] | undefined, at: 'strangers' | 'junk') =>
+      (letters ?? []).filter((l) => (!card || l.senderId === card) && (!writer || l.senderId === writer.senderId)).map((l) => ({
+        id: l.id, at: l.at, mine: false, box: at,
+        who: { kind: l.reason === undefined ? 'friend' : 'stranger', id: at === 'junk' ? l.senderId : null, name: l.name, address: l.address },
+        partner: { bot: l.to.bot || null, name: l.to.name }, title: l.subject, first: l.text.slice(0, 140), files: 0, read: false,
+        state: null, reason: l.reason ?? 'blocked', uncertain: false,
+      }));
+    const letters = box === 'junk' ? of(state.quietLetters, 'junk') : of(state.strangerLetters, 'strangers');
+    return { letters: letters.sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1)), next: null, ...(writer ? { of: writer.address } : {}) };
   };
 
   const handOverQuietLetter = async (id: string): Promise<void> => {
@@ -677,6 +696,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     }
     if (method === 'GET' && url.pathname === '/api/mail/friends') {
       return rt.execute('list', () => client.getFriends(), { holdAfterCompute: true });
+    }
+    if (method === 'GET' && url.pathname === '/api/mail/letters') {
+      return rt.execute('letters', () => getLettersPage(url.searchParams.get('box') ?? 'all', url.searchParams.get('card'), url.searchParams.get('like')), { holdAfterCompute: true });
     }
     if (method === 'GET' && url.pathname === '/api/mail/quiet') {
       if (Array.from(url.searchParams.keys()).length > 0) {

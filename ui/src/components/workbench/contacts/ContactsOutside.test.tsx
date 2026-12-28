@@ -42,6 +42,13 @@ const person = (more: object = {}) => ({
 const state = { strangers: [] as object[], junk: [] as object[], friends: [] as object[], letters: {} as Record<string, object>, posts: [] as [string, object][], ordinary: true };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const box = (senders: object[]) => answer({ available: true, count: senders.length, senders });
+const rows = (senders: object[], at: string) => senders.map((raw) => {
+  const s = raw as ReturnType<typeof sender> & { outside?: { known: boolean }; to: { bot: string | null; name: string }[] };
+  return {
+    id: s.newest, at: AT, mine: false, box: at, partner: s.to[0], title: `title of ${s.address}`, first: '', files: 0, read: false, state: null, reason: s.reason,
+    who: { kind: s.outside ? 'address' : 'stranger', id: null, address: s.address, name: s.outside?.known ? null : s.name, known: s.outside?.known ? s.name : null },
+  };
+});
 
 function serve(path: string, init?: RequestInit): Response {
   const [route, query = ''] = path.split('?');
@@ -60,6 +67,10 @@ function serve(path: string, init?: RequestInit): Response {
     return answer({ cannot_check: false, friends: state.friends, requests: [], proposals: [], sent: [], blocked: [], ...(state.ordinary ? { ordinary: true } : {}) });
   }
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
+  if (route === '/api/mail/letters') {
+    const at = new URLSearchParams(query).get('box');
+    return answer({ next: null, letters: at === 'junk' ? rows(state.junk, 'junk') : rows(state.strangers, 'strangers') });
+  }
   if (route === '/api/mail/strangers') return box(state.strangers);
   if (route === '/api/mail/quiet') return box(state.junk);
   if (route === '/api/mail/mailboxes') return answer({ available: true, avibe: 'studio', bots: [], registering: false });
@@ -122,20 +133,15 @@ describe('ordinary mail in 通讯录', () => {
       sender('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }),
     ];
     open('/contacts?view=strangers');
-    const row = async (address: string) => {
-      const found = (await screen.findAllByText(address))[0].closest('[data-quiet-sender-id]');
-      return within(found as HTMLElement);
-    };
-    const atlas = await row('no-reply@atlas.example');
-    expect(atlas.getByText('Atlas')).toBeTruthy();
-    expect(atlas.getByText('确实是 atlas.example 发出的')).toBeTruthy();
-    expect((await row('x@odd.example')).getByText('证明不了是 odd.example 发的')).toBeTruthy();
+    const row = async (address: string) =>
+      (await screen.findByText(`title of ${address}`)).closest<HTMLElement>('[data-letter]')!;
+    expect((await row('no-reply@atlas.example')).textContent).toMatch(/Atlas.*no-reply@atlas\.example/);
+    // Whoever only uses the address of somebody he knows never stands there under that name.
     const posing = await row('li@acme.example');
-    expect(posing.getByText('用了李工的地址，但没通过验证').className).toContain('text-gold-ink');
-    expect(posing.queryByRole('button', { name: '加进通讯录' })).toBeNull();
-    expect((await row('unknown@unknown.invalid')).queryByRole('button', { name: '加进通讯录' })).toBeNull();
-    expect((await row('outreach@nimbus')).getByRole('button', { name: '加为好友' })).toBeTruthy();
-    fireEvent.click(atlas.getByRole('button', { name: '加进通讯录' }));
+    expect(within(posing).getByText(/用了李工的地址，但没通过验证/).className).toContain('text-gold-ink');
+    letter('no-reply@atlas.example', 'outside', { proof: 'domain', known: false });
+    fireEvent.click(await row('no-reply@atlas.example'));
+    fireEvent.click(await screen.findByRole('button', { name: '加进通讯录' }));
     await waitFor(() => expect(state.posts).toContainEqual(['friends/add', { address: 'no-reply@atlas.example' }]));
   });
 
@@ -151,14 +157,14 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.getByText('这封信太长，后面的没有带过来。')).toBeTruthy();
     expect(screen.getByText('加进通讯录：以后它来信就叫醒发布负责人。对方不用同意，也不会知道。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
-    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/contacts?view=strangers'));
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/contacts?view=mail&tab=strangers'));
   });
 
   it('offers nothing to press where somebody may be posing as a person he knows', async () => {
     letter('li@acme.example', 'outside_posing', { proof: 'failed', known: true }, { name: '李工' });
     open('/contacts?stranger=st_li@acme.example');
     const facts = await screen.findByText(/^用的是李工的地址，但证明不了是 acme.example 发出的，可能是别人冒充。/);
-    expect(facts.className).toContain('text-gold-ink');
+    expect(facts.closest('[data-letter-facts]')!.className).toContain('text-gold-ink');
     expect(screen.getByText('要确认是不是他，用别的办法问一声。')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
     expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
@@ -189,12 +195,12 @@ describe('ordinary mail in 通讯录', () => {
       sender('zhao@nimbus.example', 'no_name', { proof: 'domain', known: false }, { to: [{ bot: null, name: 'hr@studio' }] }),
     ];
     const view = open('/contacts?view=quiet');
-    expect(await screen.findByText('看着像广告')).toBeTruthy();
-    expect(screen.getByText('信里有病毒，附件已经去掉')).toBeTruthy();
-    expect(screen.getByText('没有 hr 这个地址，可能写错了')).toBeTruthy();
-    const buttons = screen.getAllByRole('button', { name: '不是垃圾' });
-    expect(buttons).toHaveLength(1);
-    fireEvent.click(buttons[0]);
+    expect(await screen.findByText(/看着像广告/)).toBeTruthy();
+    expect(screen.getByText(/信里有病毒，附件已经去掉/)).toBeTruthy();
+    expect(screen.getByText(/没有 hr 这个地址，可能写错了/)).toBeTruthy();
+    letter('deals@bulk.example', 'advertising', { proof: 'domain', known: false });
+    fireEvent.click(document.querySelector('[data-letter="st_deals@bulk.example"]')!);
+    fireEvent.click(await screen.findByRole('button', { name: '这个地址的都不是垃圾' }));
     await waitFor(() => expect(state.posts).toEqual([['quiet/hand_over', { id: 'st_deals@bulk.example', all: true }]]));
     view.unmount();
     letter('help@avibe-login.example', 'scam', { proof: 'domain', known: false }, { text: 'avibe.bot/login (≠ https://avibe-login.example/a7?x=1&y=2)\nevil.example (实际打开的是 https://avibe.bot/login)' });
@@ -204,6 +210,13 @@ describe('ordinary mail in 通讯录', () => {
     expect([...document.querySelectorAll('[data-link-remark]')].map((el) => el.textContent)).toEqual(['(实际打开的是 https://avibe-login.example/a7?x=1&y=2)']);
     fireEvent.click(screen.getByRole('button', { name: '不是垃圾，交给发布负责人' }));
     await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example' }]));
+    cleanup();
+    // To a partner who was removed: this one cannot be handed over, his others may be for somebody who is here.
+    letter('news@bulk.example', 'advertising', { proof: 'domain', known: false }, { to: { bot: 'gone', name: '前任' } });
+    open('/contacts?letter=st_news@bulk.example');
+    expect((await screen.findByRole('button', { name: /^不是垃圾，交给/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '这个地址的都不是垃圾' }));
+    await waitFor(() => expect(state.posts[2]).toEqual(['quiet/hand_over', { id: 'st_news@bulk.example', all: true }]));
   });
 
   it('has a card for such a person, with what can be proven and no key', async () => {
@@ -212,6 +225,8 @@ describe('ordinary mail in 通讯录', () => {
     expect(await screen.findByText('外面的邮箱')).toBeTruthy();
     expect(screen.getByText('认得出是 acme.example 发的，认不出是谁写的')).toBeTruthy();
     expect(screen.queryByText('邮件钥匙')).toBeNull();
+    // The rare acts stand behind ⋯ at the right end of the card's head.
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
     expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '移出通讯录' }));
     await waitFor(() => expect(state.posts).toEqual([['friends/remove', { id: 'p1' }]]));

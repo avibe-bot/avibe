@@ -5270,6 +5270,7 @@
       "markAllRead": "全部已读",
       "allMarkedRead": "已全部标为已读",
       "markRead": "标记已读",
+      "markUnread": "标为未读",
       "swipeRead": "已读",
       "viewAll": "查看完整收件箱",
       "filterLabel": "显示",
@@ -7815,6 +7816,9 @@
         "status": "未确认送达",
         "unsent": "没有发出",
         "unsentReason": "没有发出：{{reason}}",
+        "reasons": {
+          "sender_access_lost": "发的人已经没有权限。"
+        },
         "sendAgain": "再发一次",
         "remove": "删除"
       },
@@ -10899,6 +10903,19 @@
       "dealingLine_one": "{{address}} · {{count}} 封信",
       "dealingLine_other": "{{address}} · {{count}} 封信"
     },
+    "mail": {
+      "title": "邮件",
+      "tabs": {
+        "all": "全部",
+        "strangers": "陌生人",
+        "junk": "垃圾箱"
+      },
+      "to": "写给",
+      "files_one": "{{count}} 个附件",
+      "files_other": "{{count}} 个附件",
+      "more": "加载更多",
+      "notJunkAll": "这个地址的都不是垃圾"
+    },
     "mailFriends": {
       "addButton": "添加",
       "requestsRow": "好友申请",
@@ -10917,6 +10934,7 @@
         "justBecameFriends": "成为好友 · {{time}}"
       },
       "card": {
+        "moreActions": "更多操作",
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
         "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
         "kindUnknown": "住在 {{avibe}}",

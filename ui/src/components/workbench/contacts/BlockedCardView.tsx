@@ -5,7 +5,7 @@
 //   when quiet letters are kept, reply-also-quiet sentence, and 「取消拉黑」 (restoring friend + kept letters).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft } from 'lucide-react';
+import { Ban, ChevronLeft, Undo2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
@@ -181,6 +181,7 @@ export function BlockedCardView({
             disabled={busy}
             onClick={() => void handleUnblock()}
           >
+            <Undo2 aria-hidden="true" />
             {isUnblocking
               ? t('contacts.mailFriends.blocked.unblocking')
               : t('contacts.mailFriends.blocked.unblock')}

@@ -2,10 +2,11 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import type {
   FriendsEditOutcome,
@@ -17,7 +18,7 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { CARD_BUTTON, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
+import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
 import {
   formatFriendsRefusal,
@@ -47,6 +48,8 @@ export interface FriendCardViewProps {
   botForHandle?: (handle: string) => Bot | undefined;
   /** Opens the letters between this friend and that partner. */
   onOpenLetters?: (bot: string) => void;
+  /** Opens 「邮件」 narrowed to this friend: every letter with it, whichever partner. */
+  onOpenAllLetters?: () => void;
   onEditFriend?: (input: {
     id: string;
     name?: string;
@@ -66,6 +69,7 @@ export function FriendCardView({
   resolveBotName,
   botForHandle,
   onOpenLetters,
+  onOpenAllLetters,
   onEditFriend,
   onRemoveFriend,
   onBlockFriend,
@@ -76,12 +80,14 @@ export function FriendCardView({
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const blockBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelBlockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusHandedOnRef = useRef(false);
   const mountedRef = useRef(true);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [blockingId, setBlockingId] = useState<string | null>(null);
   const [confirmBlockForId, setConfirmBlockForId] = useState<string | null>(null);
+  const [menuOpenForId, setMenuOpenForId] = useState<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -166,6 +172,10 @@ export function FriendCardView({
 
   const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
   const canBlockFriend = !isOwnOtherAvibe && Boolean(onBlockFriend);
+  // Where the key changed, the notice asks for 「不再是好友」: there it stands with the notice, at hand, and
+  // not behind ⋯. Everywhere else it is a rare act.
+  const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
+  const removeInMenu = Boolean(onRemoveFriend) && canRemoveFriend && !removeAtNotice;
   const isCopied = copyFeedback.copiedKey === friend.id;
   const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
   const editOpen = editOpenForId === friend.id;
@@ -243,7 +253,153 @@ export function FriendCardView({
           </h2>
           <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
         </div>
+        {removeInMenu || canBlockFriend ? (
+          // The rare acts: behind ⋯ at the right end of the head, the menu a chat's head has. Under the head
+          // stands only what one does often.
+          <Popover
+            open={menuOpenForId === friend.id}
+            onOpenChange={(next) => setMenuOpenForId(next ? friend.id : null)}
+          >
+            <PopoverTrigger asChild>
+              <Button
+                ref={blockBtnRef}
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-friend-menu=""
+                aria-label={t('contacts.mailFriends.card.moreActions')}
+                className="size-8 shrink-0 text-muted"
+                disabled={busy}
+              >
+                <Ellipsis aria-hidden="true" className="size-4" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="end"
+              className="w-[200px] p-1"
+              onCloseAutoFocus={(event) => {
+                // 拉黑 hands the focus to the question under the head: leave it there.
+                if (!focusHandedOnRef.current) return;
+                focusHandedOnRef.current = false;
+                event.preventDefault();
+              }}
+            >
+              <div role="group" aria-label={t('contacts.mailFriends.card.moreActions')} className="flex flex-col">
+                {removeInMenu ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className={cn(CARD_MENU_ITEM, 'text-foreground hover:bg-wash')}
+                    onClick={() => {
+                      setMenuOpenForId(null);
+                      void handleRemove();
+                    }}
+                  >
+                    <UserMinus aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
+                    {t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
+                  </Button>
+                ) : null}
+                {canBlockFriend ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className={cn(CARD_MENU_ITEM, 'text-pink-ink hover:bg-pink/[0.08] hover:text-pink-ink')}
+                    onClick={() => {
+                      focusHandedOnRef.current = true;
+                      setMenuOpenForId(null);
+                      setActionErrorState(null);
+                      setConfirmBlockForId(friend.id);
+                    }}
+                  >
+                    <Ban aria-hidden="true" className="size-3.5 shrink-0" />
+                    {t('contacts.mailFriends.card.block')}
+                  </Button>
+                ) : null}
+              </div>
+            </PopoverContent>
+          </Popover>
+        ) : null}
       </div>
+
+      {/* What can be done here stands in one place, under the head, as on a partner's card and on a letter. */}
+      {askingBlock ? (
+        <div
+          role="region"
+          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              setConfirmBlockForId(null);
+              requestAnimationFrame(() => blockBtnRef.current?.focus());
+            }
+          }}
+          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
+        >
+          <p className="text-xs leading-relaxed text-foreground">
+            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="xs"
+              disabled={busy}
+              onClick={() => void handleBlock()}
+            >
+              {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
+            </Button>
+            <Button
+              ref={cancelBlockBtnRef}
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={busy}
+              onClick={() => {
+                setConfirmBlockForId(null);
+                requestAnimationFrame(() => blockBtnRef.current?.focus());
+              }}
+            >
+              {t('common.cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : onOpenAllLetters || onEditFriend || (isRemoving && removeInMenu) ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenAllLetters ? (
+            <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} onClick={onOpenAllLetters}>
+              <Mail aria-hidden="true" />
+              {t('contacts.mail.title')}
+            </Button>
+          ) : null}
+          {onEditFriend ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className={CARD_BUTTON}
+              disabled={busy}
+              onClick={() => setEditOpenForId(friend.id)}
+            >
+              <Pencil aria-hidden="true" />
+              {t('contacts.mailFriends.card.edit')}
+            </Button>
+          ) : null}
+          {/* The menu has closed behind the tap: what it started says so here, at the row's end. */}
+          {isRemoving && removeInMenu ? (
+            <span role="status" className="px-1 text-xs text-muted">
+              {t('contacts.mailFriends.card.removing')}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+          {actionError}
+        </p>
+      ) : null}
 
       {friend.remark ? (
         <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
@@ -252,11 +408,23 @@ export function FriendCardView({
       ) : null}
 
       {friend.state === 'stopped' ? (
-        <div
-          role="alert"
-          className="rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-gold-ink shadow-elevation-0"
-        >
-          {t('contacts.mailFriends.card.stoppedNotice')}
+        <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 shadow-elevation-0">
+          <p role="alert" className="text-sm leading-relaxed text-gold-ink">
+            {t('contacts.mailFriends.card.stoppedNotice')}
+          </p>
+          {removeAtNotice ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className={CARD_BUTTON}
+              disabled={busy}
+              onClick={() => void handleRemove()}
+            >
+              <UserMinus aria-hidden="true" />
+              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -387,101 +555,6 @@ export function FriendCardView({
       {isOwnOtherAvibe ? (
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.card.ownUnknown')}
-        </p>
-      ) : null}
-
-      {askingBlock ? (
-        <div
-          role="region"
-          aria-label={t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              setConfirmBlockForId(null);
-              requestAnimationFrame(() => blockBtnRef.current?.focus());
-            }
-          }}
-          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-field px-3.5 py-3"
-        >
-          <p className="text-xs leading-relaxed text-foreground">
-            {t('contacts.mailFriends.card.blockConfirmPrompt', { target: blockConfirmTarget })}
-          </p>
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="destructive"
-              size="xs"
-              disabled={busy}
-              onClick={() => void handleBlock()}
-            >
-              {isBlocking ? t('contacts.mailFriends.card.blocking') : t('contacts.mailFriends.card.block')}
-            </Button>
-            <Button
-              ref={cancelBlockBtnRef}
-              type="button"
-              variant="secondary"
-              size="xs"
-              disabled={busy}
-              onClick={() => {
-                setConfirmBlockForId(null);
-                requestAnimationFrame(() => blockBtnRef.current?.focus());
-              }}
-            >
-              {t('common.cancel')}
-            </Button>
-          </div>
-        </div>
-      ) : onEditFriend || (onRemoveFriend && canRemoveFriend) || canBlockFriend ? (
-        <div className="flex flex-wrap items-center gap-2">
-          {onEditFriend ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => setEditOpenForId(friend.id)}
-            >
-              {t('contacts.mailFriends.card.edit')}
-            </Button>
-          ) : null}
-          {onRemoveFriend && canRemoveFriend ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => void handleRemove()}
-            >
-              {isRemoving
-                ? t('contacts.mailFriends.card.removing')
-                : t(outside ? 'contacts.mailFriends.card.removeOutside' : 'contacts.mailFriends.card.remove')}
-            </Button>
-          ) : null}
-          {canBlockFriend ? (
-            <Button
-              ref={blockBtnRef}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(CARD_BUTTON, 'text-destructive-ink')}
-              disabled={busy}
-              onClick={() => {
-                setActionErrorState(null);
-                setConfirmBlockForId(friend.id);
-              }}
-            >
-              <Ban aria-hidden="true" className="size-4" />
-              {t('contacts.mailFriends.card.block')}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {actionError ? (
-        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
-          {actionError}
         </p>
       ) : null}
 

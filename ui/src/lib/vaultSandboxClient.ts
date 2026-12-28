@@ -45,7 +45,14 @@ import {
 import { assertVaultEntryAvailable } from './vaultEntry';
 import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { canRunDesktopVaultPasskey } from './desktopShell';
-import { reportVaultPasskeyHandoff, reportVaultPasskeyUnlockFailure, type VaultPasskeyStage } from './vaultPasskeyDiagnostics';
+import {
+  parseVaultPasskeySandboxDiagnostics,
+  reportVaultPasskeyHandoff,
+  reportVaultPasskeyUnlockFailure,
+  type VaultPasskeyDiagnosticFlow,
+  type VaultPasskeySandboxDiagnostics,
+  type VaultPasskeyStage,
+} from './vaultPasskeyDiagnostics';
 import i18next from 'i18next';
 
 import { openLinkInNewContext } from './pwaNavigation';
@@ -166,6 +173,36 @@ const PASSKEY_OPS: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
   PASSKEY_ROTATE_VERIFY_OP,
   PROTECTED_HD_OP,
 ]);
+
+function diagnosticFlowForSandboxOp(op: VaultSandboxOp): VaultPasskeyDiagnosticFlow {
+  switch (op) {
+    case 'unlock':
+      return 'unlock';
+    case 'reveal':
+      return 'reveal';
+    case 'approveRelease':
+      return 'approve_release';
+    case 'sign':
+      return 'sign';
+    case 'seal':
+      return 'seal';
+    case PROTECTED_HD_OP:
+      return 'hd_wallet';
+    case POLICY_DOWNGRADE_OP:
+      return 'policy';
+    case STANDARD_REVEAL_OP:
+      return 'standard_reveal';
+    case STANDARD_UPGRADE_AUTHORIZE_OP:
+    case STANDARD_UPGRADE_KEY_AUTHORIZE_OP:
+    case STANDARD_UPGRADE_KEY_VERIFY_OP:
+      return 'standard_upgrade';
+    case PASSKEY_ROTATE_AUTHORIZE_OP:
+    case PASSKEY_ROTATE_VERIFY_OP:
+      return 'passkey_change';
+    default:
+      return 'unknown';
+  }
+}
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
 // passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
 // and a window this page reserved that the sandbox never loads into ends, at the frame's pairing
@@ -222,7 +259,13 @@ type ReadyMessage = {
 
 type TerminalMessage =
   | { channel: typeof CHANNEL; version: typeof VERSION; id: string; ok: true; result: unknown }
-  | { channel: typeof CHANNEL; version: typeof VERSION; id: string; ok: false; error: { code?: string; message?: string; retryable?: boolean } | string };
+  | {
+      channel: typeof CHANNEL;
+      version: typeof VERSION;
+      id: string;
+      ok: false;
+      error: { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown } | string;
+    };
 
 /** Sandbox→parent one-way notification (protocol v2 §6.4). */
 type EventMessage = {
@@ -287,12 +330,14 @@ export type VaultSandboxSigningContext = Record<string, unknown>;
 export class VaultSandboxError extends Error {
   readonly code: string;
   readonly retryable: boolean;
+  readonly diagnostics?: VaultPasskeySandboxDiagnostics;
 
-  constructor(code: string, message: string, retryable = false) {
+  constructor(code: string, message: string, retryable = false, diagnostics?: VaultPasskeySandboxDiagnostics) {
     super(message);
     this.name = 'VaultSandboxError';
     this.code = code;
     this.retryable = retryable;
+    if (diagnostics) this.diagnostics = diagnostics;
   }
 }
 
@@ -385,7 +430,9 @@ function showWindowLoading(popup: Window): void {
 /** Reserve user activation without loading protected code. Each popup is inert
  * until its own verification finishes. The RPC awaits that result by id, so a
  * failed/cancelled popup can never silently fall back to an unverified window. */
-export function openVaultAuthorizationWindow(): VaultAuthorizationWindow | null {
+export function openVaultAuthorizationWindow(
+  flow: VaultPasskeyDiagnosticFlow = 'approval',
+): VaultAuthorizationWindow | null {
   assertVaultEntryAvailable();
   const id = randomId();
   const generation = clientGeneration;
@@ -394,6 +441,7 @@ export function openVaultAuthorizationWindow(): VaultAuthorizationWindow | null 
   if (!popup) {
     // A desktop shell that hosts these windows refused one: its passkey steps can't run here.
     const error = new VaultSandboxError('authorization_popup_blocked', 'The app did not open the sandbox window');
+    reportVaultPasskeyUnlockFailure(error.code, { flow });
     if (recordVaultPasskeyOutcome(error)) reportVaultPasskeyHandoff('approval', 'window_open', error.code);
     return null;
   }
@@ -534,12 +582,15 @@ export async function verifyVaultSandboxIntegrity(signal?: AbortSignal): Promise
   }
 }
 
-function serializeSandboxError(error: { code?: string; message?: string; retryable?: boolean } | string): VaultSandboxError {
+function serializeSandboxError(
+  error: { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown } | string,
+): VaultSandboxError {
   if (typeof error === 'string') return new VaultSandboxError('sandbox_error', error);
   return new VaultSandboxError(
     typeof error?.code === 'string' ? error.code : 'sandbox_error',
     typeof error?.message === 'string' ? error.message : 'Sandbox request failed',
     Boolean(error?.retryable),
+    parseVaultPasskeySandboxDiagnostics(error?.diagnostics),
   );
 }
 
@@ -936,12 +987,11 @@ export class VaultSandboxClient {
       result = await this.send<T>(op, payload, options, () => { stage = 'reply'; });
     } catch (error) {
       const code = error instanceof VaultSandboxError ? error.code : undefined;
-      if (
-        op !== 'setup'
-        && op !== PASSKEY_ROTATE_CREATE_OP
-        && (code !== 'passkey_cancelled' || op === 'unlock')
-      ) {
-        reportVaultPasskeyUnlockFailure(code);
+      if (op !== 'setup' && op !== PASSKEY_ROTATE_CREATE_OP) {
+        reportVaultPasskeyUnlockFailure(code, {
+          flow: diagnosticFlowForSandboxOp(op),
+          diagnostics: error instanceof VaultSandboxError ? error.diagnostics : undefined,
+        });
       }
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);

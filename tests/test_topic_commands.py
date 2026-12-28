@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.agent_input import topic_title_hint
 from core.caller_context import CallerContext
 from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
@@ -108,6 +110,12 @@ async def test_the_directory_and_a_topic_read_back(talk, vibe, speaking):  # noq
     assert 'An answer' not in await vibe('topic', 'read', f'{speaking}/{asked}')
     assert await vibe('topic', 'read', f'{speaking}/999999') == f'There is no message 999999 in {speaking}.'
     assert (await vibe('topic')).splitlines() == listing  # Reading marks nothing as seen.
+    path = f'/api/sessions/{speaking}'
+    assert owner('POST', path + '/mark-read').get_json()['updated']
+    seen = await vibe('topic')
+    assert 'not seen yet' not in seen
+    assert owner('POST', path + '/mark-unread').get_json()['marked_unread'] == [speaking]
+    assert await vibe('topic') == seen
 
 
 @pytest.mark.asyncio
@@ -140,6 +148,8 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
     await vibe('topic', 'title', speaking, 'Mine')
     assert 'Mine' in await vibe('topic', 'title', speaking, 'Other', '--if-untitled')
+    # The very command it is given for a topic without a title: he can have named it meanwhile.
+    assert 'Mine' in await vibe(*shlex.split(topic_title_hint(speaking).partition(': ')[2])[1:])
     assert f'{speaking} "Mine" (named by the user)' in await vibe('topic')
     assert await vibe('topic', 'title', speaking, 'Other') == f'{speaking} is now "Other". The user had named it "Mine".'
     await vibe('topic', 'title', speaking, 'Voice cards')

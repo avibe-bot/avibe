@@ -134,6 +134,7 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert call(client, "GET", data["bots"][1]["avatar"]["url"]).status_code == 200
     for hidden in ("removed", "ops"):
         assert call(client, "GET", f"/api/bots/{hidden}/avatar").status_code == 404
+        assert call(client, "POST", f"/api/sessions/ses_{hidden}/mark-unread").status_code == 404
         for suffix in ("", "/bootstrap", "/messages", "/messages/find?q=bot", "/activity", "/turn-state"):
             assert call(client, "GET", f"/api/sessions/ses_{hidden}{suffix}").status_code == 404
     assert call(client, "GET", "/api/sessions/ses_main").status_code == 200
@@ -159,6 +160,8 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert [row["session_id"] for row in hits["sessions"]] == ["ses_visible"]
     assert call(client, "POST", base + "/mark-read", json={}).status_code == 200
     assert call(client, "GET", "/api/inbox").get_json()["unread_by_session"] == {}
+    assert call(client, "POST", base + "/mark-unread").get_json()["marked_unread"] == ["ses_visible"]
+    assert call(client, "POST", base + "/mark-read").get_json()["marked_unread"] == []
 
     uploaded = call(client, "POST", base + "/attachments", files={"file": ("sample.txt", b"shared attachment", "text/plain")})
     assert uploaded.status_code == (201 if can_chat else 403), uploaded.get_json()
@@ -830,7 +833,9 @@ def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypa
             assert conn.execute(update(table).where(subject).values(**values)).rowcount == 1
     with create_sqlite_engine().connect() as conn:
         expected = None if reason in {"legacy_editor", "legacy_scoped"} else "remote_chat_access_forbidden"
-        assert _bot_denial(conn, delivery) == expected
+        denial = _bot_denial(conn, delivery)
+        assert denial == expected
+        assert getattr(denial, "unsent_reason", None) == ("sender_access_lost" if reason in {"record_revoked", "downgraded"} else None)
 
 
 @pytest.mark.parametrize("not_written", [True, False])
@@ -1188,8 +1193,11 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
                 assert event["outcome"] == "canceled" and event["receipt"]["kind"] == "user_stop_before_native_write"
             else:
                 assert event["outcome"] == ("invalid_input" if path == "start" else "refused")
+            expected_unsent = "sender_access_lost" if change in {"removed", "lowered", "revoked"} else None
+            assert event.get("unsent_reason") == expected_unsent
             item = next(item for item in store.list_queued(conn, sid, include_steering=True) if item["id"] == key)
             assert item["unsent"] and item["unconfirmed"] and item["text"] == "wait for me"
+            assert item.get("unsent_reason") == expected_unsent
         elif change in {"raised", "org_gained"}:
             authority = store.execution_delivery_payload(conn, saved)["metadata"]["resource_user_context"]
             assert authority["vibe_instance_role"] == "member"
@@ -1553,3 +1561,156 @@ def test_remote_person_steer_into_an_ordinary_session_is_rechecked_only_when_the
         native_write.assert_not_awaited()
     else:
         native_write.assert_awaited_once()
+
+
+@pytest.mark.parametrize("room_kind", ["main", "topic"])
+def test_unsent_lost_access_reason_over_http_rooms_old_rows_and_resend(installed_state, monkeypatch, room_kind):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store
+    from storage.models import remote_access_authorizations as authorizations
+    from storage.rooms import shown_id
+    from tests.two_rooms import open_topic
+
+    config = _paired_config(installed_state, "personal")
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    room_id = "ses_visible" if room_kind == "main" else open_topic("ses_visible", title="Access room")
+
+    def queue_as(sender):
+        uploaded = call(sender, "POST", f"/api/sessions/{room_id}/attachments",
+                        files={"file": ("notes.txt", b"keep this file", "text/plain")})
+        assert uploaded.status_code == 201, uploaded.get_json()
+        media = uploaded.get_json()
+        payload = {"text": "keep my words and file", "content": {"attachments": [{"token": media["token"]}]}}
+        assert call(sender, "POST", f"/api/sessions/{room_id}/messages", json=payload).status_code == 202
+        key = dispatch.await_args.args[0]["user_message_id"]
+        with engine.begin() as conn:
+            row = store.get_delivery(conn, key)
+            return store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",),
+                                      values={"state": "queued"}), media
+
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager(build_context=_bot_context)
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    monkeypatch.setattr(manager, "_run", AsyncMock())
+
+    # 1. Same message given up for lost access (403 access_denied) gets structured unsent_reason.
+    lost_row, lost_media = queue_as(signed_client(config, "member"))
+    remote_access._replace_authorization_revision(config, 42)
+    monkeypatch.setattr(remote_access, "_device_json_request",
+                        Mock(side_effect=remote_access.BackendRequestError(403, {"error": "access_denied"})))
+    turn_lost = store.new_turn_id()
+    with engine.begin() as conn:
+        store.claim_start_batch(conn, turn_id=turn_lost, session_id="ses_visible", backend="vibey",
+                                deliveries=[lost_row], dispatch_text=lost_row["dispatch_text"])
+    asyncio.run(manager._start_persisted_turn(turn_lost))
+
+    # 2. Same message given up for another reason (browser signed out) stays plain "Not sent" with no unsent_reason.
+    other_row, other_media = queue_as(signed_client(config, "owner"))
+    assert remote_access.revoke_browser_session(store.web_bot_conversation_identity(other_row))
+    turn_other = store.new_turn_id()
+    with engine.begin() as conn:
+        store.claim_start_batch(conn, turn_id=turn_other, session_id="ses_visible", backend="vibey",
+                                deliveries=[other_row], dispatch_text=other_row["dispatch_text"])
+    asyncio.run(manager._start_persisted_turn(turn_other))
+
+    # 3. Pre-PR persisted row with remote_chat_access_forbidden and no unsent_reason stays plain (never guessed).
+    legacy_row, legacy_media = queue_as(signed_client(config, "owner"))
+    with engine.begin() as conn:
+        assert store.retire_not_written(conn, "ses_visible", legacy_row["id"], reason="remote_chat_access_forbidden")
+
+    owner = signed_client(config, "owner")
+    other_member = ui_server.app.test_client()
+    other_member.set_cookie(
+        remote_access.SESSION_COOKIE_NAME,
+        remote_session_cookie(config, "other@example.com", "other-member", role="member", access_source="email"),
+        domain="alex.avibe.bot",
+    )
+    viewer = signed_client(config, "viewer")
+
+    for reader in (owner, other_member):
+        queued = {row["id"]: row for row in call(reader, "GET", f"/api/sessions/{room_id}/queue").get_json()["queued"]}
+        boot = {row["id"]: row for row in call(reader, "GET", f"/api/sessions/{room_id}/bootstrap").get_json()["queued"]}
+        assert queued == boot
+        lost_item = queued[shown_id(lost_row["id"])]
+        assert lost_item["unsent"] is True and lost_item["unconfirmed"] is True
+        assert lost_item["unsent_reason"] == "sender_access_lost"
+        assert lost_item["text"] == "keep my words and file"
+        assert [att["token"] for att in lost_item["content"]["attachments"]] == [lost_media["token"]]
+        assert "resource_user_context" not in lost_item["metadata"]
+        for plain_row, plain_media in ((other_row, other_media), (legacy_row, legacy_media)):
+            plain_item = queued[shown_id(plain_row["id"])]
+            assert plain_item["unsent"] is True and "unsent_reason" not in plain_item
+            assert plain_item["text"] == "keep my words and file"
+            assert [att["token"] for att in plain_item["content"]["attachments"]] == [plain_media["token"]]
+
+    # Viewer cannot see unsent rows at all.
+    assert call(viewer, "GET", f"/api/sessions/{room_id}/queue").status_code in {403, 404}
+    if room_kind == "main":
+        assert call(viewer, "GET", f"/api/sessions/{room_id}/bootstrap").get_json()["queued"] == []
+
+    # Send again works with the kept words and attachment, then dismiss removes the unsent row.
+    resent = call(owner, "POST", f"/api/sessions/{room_id}/messages", json={
+        "text": "keep my words and file", "content": {"attachments": [{"token": lost_media["token"]}]},
+    })
+    assert resent.status_code == 202
+    assert call(owner, "DELETE", f"/api/sessions/{room_id}/queue/{shown_id(lost_row['id'])}").get_json() == {"removed": True}
+    after = {row["id"] for row in call(owner, "GET", f"/api/sessions/{room_id}/queue").get_json()["queued"]}
+    assert shown_id(lost_row["id"]) not in after
+
+    # Mid-flight DB flip between worker resolution and dispatch tx: revoked -> sender_access_lost, stale -> None.
+    monkeypatch.setattr(remote_access, "_device_json_request", Mock(return_value={
+        "sub": "other-member", "email": "other@example.com", "instance_kind": "personal",
+        "vibe_instance_id": config.remote_access.vibe_cloud.instance_id,
+        "vibe_instance_authorization_revision": 42, "vibe_instance_access_source": "email", "vibe_instance_role": "member",
+    }))
+    fresh_row, _ = queue_as(other_member)
+    grant = SessionTurnManager._resolve_web_bot_delivery(fresh_row)
+    assert grant and grant.resolution.current
+    for state, expected in (("stale", None), ("revoked", "sender_access_lost")):
+        with engine.begin() as conn:
+            conn.execute(update(authorizations).where(authorizations.c.subject == "other-member").values(authorization_state=state))
+        with engine.connect() as conn:
+            denial = SessionTurnManager._remote_delivery_execution_denial(conn, fresh_row, web_bot_grant=grant)
+            assert denial == "remote_chat_access_forbidden"
+            assert getattr(denial, "unsent_reason", None) == expected
+
+
+def test_project_session_lost_access_distinguishes_active_vs_archived_project(installed_state, monkeypatch, tmp_path):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store, project_access_service
+    from storage.background_turn_runs import _pop_deferred_queue_updated_session_ids_from_connection
+    from storage.models import scope_settings
+    from tests.test_ui_session_stream import _make_session
+
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    member = signed_client(installed_state, "member")
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    keys = []
+    for label in ("active", "archived"):
+        assert call(member, "POST", f"/api/sessions/{session_id}/messages", json={"text": f"proj-{label}"}).status_code == 202
+        keys.append(dispatch.await_args.args[0]["user_message_id"])
+
+    monkeypatch.setattr(project_access_service, "can_chat_session", lambda *_a, **_kw: False)
+    for key, archived, expected_reason in ((keys[0], False, "sender_access_lost"), (keys[1], True, None)):
+        with engine.begin() as conn:
+            if archived:
+                conn.execute(update(scope_settings).where(scope_settings.c.scope_id == _scope_id).values(enabled=0))
+            row = store.get_delivery(conn, key)
+            queued = store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"})
+            with manager._runtime_start_owner(session_id, "codex") as owner:
+                assert manager._claim_start_batch(
+                    conn, owner=owner, turn_id=store.new_turn_id(), session_id=session_id,
+                    backend="codex", deliveries=[queued], dispatch_text=queued["dispatch_text"],
+                ) is None
+            assert session_id in _pop_deferred_queue_updated_session_ids_from_connection(conn)
+            saved = store.get_delivery(conn, key)
+            assert store.last_history_event(saved).get("unsent_reason") == expected_reason
+            item = next(item for item in store.list_queued(conn, session_id, include_steering=True) if item["id"] == key)
+            assert item["unsent"] is True and item.get("unsent_reason") == expected_reason
