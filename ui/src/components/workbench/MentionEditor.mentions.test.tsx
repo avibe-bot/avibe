@@ -207,6 +207,7 @@ describe('MentionEditor typed mentions', () => {
       return items[0];
     });
     expect(item.textContent).toBe('#seslegacy0001');
+    expect(item.querySelector('span.truncate')?.className).not.toContain('max-w-80');
     act(() => {
       fireEvent.click(item);
     });
@@ -346,10 +347,12 @@ describe('MentionEditor typed mentions', () => {
     expect(photoImg?.getAttribute('src')).toBe('/avatars/photo.png');
     expect(items[0].querySelector('span.truncate')?.textContent).toBe('With photo');
 
-    // 2. Partner topic without a picture: initial disc (`bot-avatar-initial`) + single truncated title line.
+    // 2. Partner topic without a picture: initial disc (`bot-avatar-initial`) + single truncated title line capped to max-w-80.
     const initialFace = items[1].querySelector('.bot-avatar-initial');
     expect(initialFace?.textContent).toBe('P');
-    expect(items[1].querySelector('span.truncate')?.textContent).toBe(longTitle);
+    const longTitleSpan = items[1].querySelector('span.truncate');
+    expect(longTitleSpan?.textContent).toBe(longTitle);
+    expect(longTitleSpan?.className).toContain('max-w-80');
 
     // 3. Ordinary chat: quiet grey circle (`bg-wash`) with backend icon SVG, no bot avatar.
     expect(items[2].querySelector('.bot-avatar')).toBeNull();
@@ -367,5 +370,42 @@ describe('MentionEditor typed mentions', () => {
       expect(chip?.querySelector('img')).toBeNull();
       expect(chip?.querySelector('.bot-avatar')).toBeNull();
     });
+  });
+
+  it('keeps @ picker rows uncapped and unchanged when the topic list is on', async () => {
+    const ref = createRef<MentionEditorHandle>();
+    const longBotName = 'A very long partner display name that stays uncapped inside the @ picker';
+    render(
+      <InstanceAuthorizationContext.Provider value={authValue(true)}>
+        <I18nextProvider i18n={i18n}>
+          <MentionEditor
+            ref={ref}
+            placeholder="Message"
+            onChange={vi.fn()}
+            onSubmit={vi.fn()}
+            onSearchAgents={async () => [
+              { kind: 'bot', handle: 'long_partner', display_name: longBotName, avatar: null },
+            ]}
+            onSearchSessions={async () => []}
+          />
+        </I18nextProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    const editor = screen.getByLabelText('Message');
+    await waitFor(() => expect(ref.current).not.toBeNull());
+
+    act(() => {
+      ref.current?.focus();
+      fireEvent.focus(editor);
+      ref.current?.setText('@');
+    });
+    const item = await waitFor(() => {
+      const found = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
+      expect(found).toHaveLength(1);
+      return found[0];
+    });
+    const labelSpan = item.querySelector('span.truncate');
+    expect(labelSpan?.textContent).toBe(longBotName);
+    expect(labelSpan?.className).not.toContain('max-w-80');
   });
 });

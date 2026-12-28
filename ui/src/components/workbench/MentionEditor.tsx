@@ -975,7 +975,7 @@ const MentionMenu = forwardRef<HTMLUListElement, BeautifulMentionsMenuProps>(
       }}
       data-mention-picker
       // Never wider than the screen less its gaps, so the shift above can always fit it.
-      className="absolute left-0 z-50 mb-4 !bottom-full !top-auto max-h-64 min-w-[min(15rem,calc(100vw-1rem))] max-w-[min(24rem,calc(100vw-1rem))] list-none overflow-y-auto overflow-x-hidden rounded-md border border-edge bg-popover p-1 text-text shadow-elevation-2"
+      className="absolute left-0 z-50 mb-4 !bottom-full !top-auto max-h-64 min-w-[min(15rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] list-none overflow-y-auto overflow-x-hidden rounded-md border border-edge bg-popover p-1 text-text shadow-elevation-2"
       {...props}
     >
       {children}
@@ -1027,6 +1027,7 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
         ) : item.trigger === '@' && data.backend != null ? (
           <BackendAvatar backend={String(data.backend) as BackendId} size={16} className="size-4 shrink-0 text-muted" />
         ) : item.trigger === '#' && topicListEnabled ? (
+          // ui/design: chat/topic-mention-picker/desktop
           <TopicFace
             topic={{
               partner: typeof data.partner === 'string' && data.partner ? data.partner : null,
@@ -1037,7 +1038,9 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
         ) : (
           <span className="shrink-0 text-muted">{item.trigger}</span>
         )}
-        <span className="min-w-0 truncate">{item.value}</span>
+        <span className={cn('min-w-0 truncate', item.trigger === '#' && topicListEnabled && 'max-w-80')}>
+          {item.value}
+        </span>
         {isBot ? (
           <span className="ml-auto shrink-0 font-mono text-xs text-muted">{t('bots.handle', { handle: String(data.handle ?? '') })}</span>
         ) : secondary ? (
