@@ -165,7 +165,7 @@ function mountContacts({
               <div id={APP_SHELL_SCROLL_ID}>
                 <Routes>
                   <Route path="/contacts/:handle" element={<ContactsPage />} />
-                  <Route path="*" element={<LocationProbe />} />
+                  <Route path="*" element={null} />
                 </Routes>
                 <LocationProbe />
               </div>

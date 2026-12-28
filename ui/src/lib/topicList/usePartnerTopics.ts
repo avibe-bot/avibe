@@ -4,6 +4,7 @@ import { useApi } from '@/context/ApiContext';
 import { WorkbenchInboxStoreContext } from '@/context/WorkbenchInboxContext';
 import { TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
+import { invalidateInFlightGets } from '@/lib/inFlightGets';
 import { sessionActivityInboxAction } from '@/lib/inboxActivity';
 import { isPartnerTopicId } from '@/lib/partnerTopicId';
 
@@ -24,6 +25,18 @@ const isPageHidden = (): boolean =>
 
 const isTopicListDisabledError = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === TOPIC_LIST_DISABLED;
+
+/** Evict matching `/api/topic-list/page?partner=...` entries from `apiFetch`'s single-flight GET
+ *  map so event-triggered refreshes, retries, and auth-change reads cannot coalesce onto a slower
+ *  pre-event request. */
+function evictPartnerPageGets(target?: string): void {
+  if (target === undefined) {
+    invalidateInFlightGets((path) => path.startsWith('/api/topic-list/page?partner='));
+    return;
+  }
+  const prefix = `/api/topic-list/page?${new URLSearchParams({ partner: target })}`;
+  invalidateInFlightGets((path) => path === prefix || path.startsWith(`${prefix}&`));
+}
 
 /** Newest visible words first, breaking ties by id descending. Pins belong to places, not a partner's card. */
 export function comparePartnerTopicRows(
@@ -169,6 +182,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     loadingMoreRef.current.clear();
     liveOpsRef.current = [];
     dirtyWhenHiddenRef.current = false;
+    evictPartnerPageGets();
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = null;
@@ -206,8 +220,9 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
   const scheduleRefreshRef = useRef<(target: string) => void>(() => undefined);
 
   const readPage = useCallback(
-    async (target: string, options?: { preserveWindow?: boolean; retry?: boolean }) => {
+    async (target: string, options?: { preserveWindow?: boolean; retry?: boolean; fresh?: boolean }) => {
       if (!target || !topicsEnabled) return;
+      if (options?.fresh) evictPartnerPageGets(target);
       const existing = entriesRef.current[target];
       const wasLoadingMore = loadingMoreRef.current.has(target);
       const baseLen =
@@ -295,7 +310,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           dirtyWhenHiddenRef.current = true;
           return;
         }
-        void readPage(current, { preserveWindow: true });
+        void readPage(current, { preserveWindow: true, fresh: true });
       }, REFRESH_SETTLE_MS);
     },
     [readPage],
@@ -419,7 +434,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (isPageHidden()) {
           dirtyWhenHiddenRef.current = true;
         } else {
-          void readPage(current);
+          void readPage(current, { fresh: true });
         }
       },
       onBotsChanged: ({ handle: changed }) => {
@@ -502,7 +517,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       if (!current) return;
       if (dirtyWhenHiddenRef.current || !entriesRef.current[current]?.loaded) {
         dirtyWhenHiddenRef.current = false;
-        void readPage(current, { preserveWindow: true });
+        void readPage(current, { preserveWindow: true, fresh: true });
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -579,7 +594,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     const target = activeHandleRef.current;
     if (!target) return;
     if (entriesRef.current[target]?.retrying) return;
-    void readPage(target, { retry: true });
+    void readPage(target, { retry: true, fresh: true });
   }, [readPage]);
 
   const activeEntry = activeHandle ? (entries[activeHandle] ?? EMPTY_ENTRY) : null;

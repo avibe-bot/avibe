@@ -15,6 +15,7 @@ import {
 import type { WorkbenchEventHandlers } from '@/lib/apiClient/types';
 import { TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
 import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
+import { buildInFlightGetKey, inFlightGetSince, invalidateInFlightGets, runSingleFlightGet } from '@/lib/inFlightGets';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { usePartnerTopics } from './usePartnerTopics';
@@ -582,5 +583,77 @@ describe('usePartnerTopics', () => {
       'top5555555555',
     ]));
     expect(result.current?.loadingMore).toBe(false);
+  });
+
+  it('evicts matching in-flight GETs on event-triggered refresh so a slow pre-event request is never rejoined', async () => {
+    const staleTopic = makeRow('top2222222222', 'main', 'Before create', '2026-12-28T02:00:00Z');
+    const createdTopic = makeRow('top3333333333', 'main', 'Created elsewhere', '2026-12-28T03:00:00Z');
+    const slowPreEvent = deferred<Response>();
+    const path = '/api/topic-list/page?partner=main&limit=3';
+    let handlers: WorkbenchEventHandlers | null = null;
+    let fetches = 0;
+
+    const readPartnerTopicsPage = vi.fn(async (): Promise<PartnerTopicsPageAnswer> => {
+      const key = buildInFlightGetKey(path, {}, new Headers());
+      const res = await runSingleFlightGet(key, path, undefined, () => {
+        fetches += 1;
+        if (fetches === 1) return slowPreEvent.promise;
+        return Promise.resolve(
+          new Response(JSON.stringify({ rows: [createdTopic, staleTopic], next: null, total: 2 }), { status: 200 }),
+        );
+      });
+      return (await res.json()) as PartnerTopicsPageAnswer;
+    });
+
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    try {
+      const { result } = renderHook(() => usePartnerTopics('main'), { wrapper });
+      await waitFor(() => expect(fetches).toBe(1));
+      expect(inFlightGetSince(path)).not.toBeNull();
+
+      // Another browser creates a topic while the initial GET is still pending.
+      act(() => {
+        handlers?.onSessionActivity?.({
+          session_id: 'top3333333333',
+          scope_id: null,
+          event: 'created',
+          project_id: null,
+          partner: 'main',
+        });
+      });
+
+      // The scheduled refresh must evict the pre-event single-flight entry and issue fetch #2.
+      await waitFor(() => expect(fetches).toBe(2));
+      await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333', 'top2222222222']));
+
+      // When the slow pre-event response eventually settles, it must not overwrite the newer rows.
+      await act(async () => {
+        slowPreEvent.resolve(new Response(JSON.stringify({ rows: [staleTopic], next: null, total: 1 }), { status: 200 }));
+      });
+      expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333', 'top2222222222']);
+    } finally {
+      invalidateInFlightGets();
+    }
   });
 });
