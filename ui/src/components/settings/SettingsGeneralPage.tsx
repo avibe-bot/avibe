@@ -26,10 +26,11 @@ import { VoiceInputSetting } from '../voice/VoiceConsent';
 
 // The 88px miniature is a drawing OF a theme, not a preview rendered IN one:
 // the Light card has to look light while the app is dark. Source Q8zxF1 builds
-// these from literal hex rather than tokens, so these are those exact values.
+// these from literal hex rather than tokens, so these are those exact values; each
+// `chrome` is its theme's `--card`.
 const PALETTE = {
   light: { shell: '#f4f6fb', chrome: '#ffffff', bar: '#5c6079' },
-  dark: { shell: '#080812', chrome: '#11111c', bar: '#9ba3b8' },
+  dark: { shell: '#080812', chrome: '#141c25', bar: '#9ba3b8' },
 } as const;
 
 const MiniatureBody: React.FC<{ tone: keyof typeof PALETTE }> = ({ tone }) => {
