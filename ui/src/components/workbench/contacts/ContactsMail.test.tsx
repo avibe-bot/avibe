@@ -360,6 +360,21 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
   });
 
+  it('stays with one address when a search there finds nothing, also while the words are taken away again', async () => {
+    const strange = row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.pages['box=strangers&like=s'] = { letters: [strange], next: null, of: 'li@acme' };
+    state.pages['box=strangers&like=s&q=nothere'] = { letters: [], next: null, of: 'li@acme' };
+    open('/contacts?view=mail&tab=strangers&like=s');
+    await letterRow('s');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: 'nothere' } });
+    expect(await screen.findByText('没有匹配的信。')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: '' } });
+    expect(screen.queryByText('没有匹配的信。')).toBeNull();
+    await letterRow('s');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+  });
+
   it('leads from a junk letter to the card of its Avibe, whichever partner there wrote it', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
     state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } })], next: null };

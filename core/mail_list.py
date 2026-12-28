@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import and_, func, or_, select, tuple_
+from sqlalchemy import case, func, or_, select, tuple_
 
 from config.v2_config import V2Config
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
@@ -128,24 +128,49 @@ def _like(conn, scope, box, uid, strangers):
     return conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).one()
 
 
-def _saying(c, scope, names, words, partners):
-    """Every word somewhere in it: in its title or text, in an address, in the name of a file, or in a name as the row shows it."""
-    person, files = work.alias("said"), func.json_each(c.outside, "$.files").table_valued("value", name="files")
-    later = func.json_each(c.outside, "$.later.files").table_valued("value", name="later")
-    for word in words:
-        has = lambda column: column.contains(word, autoescape=True)  # noqa: E731
-        called = [bot for bot, name in names.items() if word.lower() in (name or bot).lower()]
-        there = [(instance, name) for instance, name, display in partners if word.lower() in display.lower()]
-        yield or_(has(c.subject), has(c.from_addr), has(c.to_addr), c.to_bot.in_(called), c.from_bot.in_(called), has(func.json_extract(c.outside, "$.name")),
-                  select(friends.c.entry_id).where(*_of(friends, scope), friends.c.instance_id == c.peer_instance_id, _live(friends.c),
-                                                   friends.c.added_by.is_distinct_from(mail_own.OWN),  # They stand under the names they have there.
-                                                   has(friends.c.nickname) | has(friends.c.display_name)).correlate_except(friends).exists(),
-                  select(person.c.id).where(*_of(person, scope), person.c.kind == mail_people.KIND, person.c.slot == func.lower(c.from_addr),
-                                            has(func.json_extract(person.c.payload_json, "$.nickname"))
-                                            | has(func.json_extract(person.c.payload_json, "$.name"))).correlate_except(person).exists(),
-                  *(select(1).select_from(each).where(has(func.json_extract(each.c.value, "$.name"))).correlate(c.id.table).exists() for each in (files, later)),
-                  *(and_(c.peer_instance_id == instance, or_(at.startswith(name + "@", autoescape=True) for at in (c.from_addr, c.to_addr))) for instance, name in there),
-                  has(c.body))
+def _names_shown(conn, scope, names):
+    """Everything that a row can be called by, and for whom it stands there. As `_row` says it: what no row shows finds nothing."""
+    theirs = [(row.instance_id, row.nickname or row.display_name, row.added_by == mail_own.OWN) for row in conn.execute(
+        select(friends).where(*_of(friends, scope), _live(friends.c)))]
+    people = [(row.slot, data.get("nickname") or data.get("name")) for row in conn.execute(select(work).where(*_of(work, scope), work.c.kind == mail_people.KIND))
+              if (data := json.loads(row.payload_json))]
+    return dict(friends=theirs, people=people, partners=mail_own.partners(conn, scope), bots=[(bot, name or bot) for bot, name in names.items()])
+
+
+def _saying(c, word, shown):
+    """This word somewhere in the letter or in its row: title, text, the other side's address, a name, or the name of a file."""
+    # SQLite takes capitals for small letters in ASCII alone.
+    forms = {word} if word.isascii() else {word, word.lower(), word.upper(), word.capitalize()}
+    low = word.lower()
+
+    def has(column):
+        return or_(*(column.contains(form, autoescape=True) for form in forms))
+
+    def among(column, found):
+        return column.in_(select(func.json_each(json.dumps(list(found))).table_valued("value").c.value))
+
+    mine, facts = c.route == "outgoing", case((func.json_valid(c.outside), c.outside))
+    other = case((mine, c.to_addr), else_=c.from_addr)
+    abroad = c.outside.is_(None) & case((mine, select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.stranger.is_(True)).correlate_except(outbox).exists()),
+                                        else_=c.stranger.is_(None) & c.quiet.is_(None) & select(refs.c.row_id).where(
+                                            refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).correlate_except(refs).exists())
+    called = [(instance, own) for instance, name, own in shown["friends"] if low in (name or "").lower()]
+    there = [(instance, name) for instance, name, display in shown["partners"] if low in display.lower()]
+    person, sound = func.lower(c.from_addr), func.coalesce(func.json_extract(facts, "$.proof"), "").in_(mail_people.SOUND)
+    said = [has(c.subject), has(c.body), has(func.replace(other, mail._SUFFIX, "")),
+            among(case((mine, c.from_bot), else_=c.to_bot), [bot for bot, name in shown["bots"] if low in name.lower()]),
+            # A partner on his other Avibe stands under the name it has there, not under what he once called that Avibe.
+            ~abroad & among(c.peer_instance_id, [instance for instance, own in called if not own]),
+            ~abroad & c.stranger.is_not(None) & among(c.peer_instance_id, [instance for instance, own in called if own]),
+            *(~abroad & c.stranger.is_(None) & (c.peer_instance_id == instance) & other.startswith(name + "@", autoescape=True) for instance, name in there),
+            # His own name for somebody, before what the writer calls himself; neither where the mail only uses the address.
+            c.outside.is_not(None) & sound & among(person, [slot for slot, name in shown["people"] if low in (name or "").lower()]),
+            has(func.json_extract(facts, "$.name")) & ~among(person, [slot for slot, name in shown["people"] if name])
+            & (sound | ~among(person, [slot for slot, _ in shown["people"]]))]
+    for at, name in (("$.files", "files"), ("$.later.files", "later")):
+        each = func.json_each(facts, at).table_valued("value", "type", name=name)
+        said.append(select(1).select_from(each).where(has(case((each.c.type == "object", func.json_extract(each.c.value, "$.name"))))).correlate(c.id.table).exists())
+    return or_(*said)
 
 
 def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, q="", strangers=True) -> dict:
@@ -155,9 +180,9 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     words = q.split()[:WORDS]
-    partners = mail_own.partners(conn, scope) if words else ()
+    shown = _names_shown(conn, scope, names) if words else None
     found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers, name)), who, bot, tuple(before.split("|", 1)) if before else None,
-                   lambda at: _saying(at, scope, names, words, partners))
+                   lambda at: [_saying(at, word, shown) for word in words])
     return dict(letters=_rows(conn, scope, names, [uid for _, uid in found[:PAGE]]), next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
                 **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
 

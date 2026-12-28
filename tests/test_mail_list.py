@@ -296,11 +296,66 @@ def test_every_word_is_looked_for_where_the_row_and_the_letter_say_it(homes, pos
     assert found("desk") == {(alice, False), (alice, True)}  # What he calls a friend, in either case.
     assert found("ALICE@one") == found("Desk") and found("carol") == {(alice, False)}
     assert found("second line") == {(alice, True)} and found("line nothere") == set()
-    assert found("Lee") == {(li, False)} and found("Claimed") == {(li, False), (someone, False)} and found("claimed someone") == {(someone, False)}
+    assert found("Lee") == {(li, False)} and found("Claimed") == {(someone, False)} and found("claimed someone") == {(someone, False)}
     assert found("%") == found("_") == set() and found("  ") == found("e")
     assert found("desk", card="entry", bot="bob") == {(alice, False), (alice, True)} and found("else", box="strangers") == {(someone, False)}
     box_free = True
     assert found("junk", box="junk") == {("junk@else.example", False)} and found("desk", box="junk") == set()
+
+
+def _found_by_eye(row, letter, words):
+    """What somebody finds who reads every row and every letter."""
+    said = [row["title"], letter["text"], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "", *(file["name"] for file in letter.get("files") or ())]
+    return all(any(word.lower() in text.lower() for text in said) for word in words)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  # noqa: F811
+    """A name that a row does not show finds nothing: not one behind his own name for somebody, nor of a writer who only uses an address."""
+    draw = random.Random(seed)
+    _mixed(homes, post)
+    _contact(homes, "nameless@else.example")
+    for address, name, proof in (("li@acme.example", "Lee", "failed"), ("li@acme.example", "Lee", "no_rule"), ("nameless@else.example", "\u00c9lodie", "domain"),
+                                 ("nameless@else.example", "\u00c9lodie", "failed"), ("else@third.example", "Desk", "domain")):
+        post(**{"from": address, "from_name": name, "proof": proof})
+        homes.relay.advance(1)
+    with homes.use("Two").engine.begin() as conn:
+        people = conn.execute(select(work).filter_by(kind="person")).all()
+        for row in people:
+            data = json.loads(row.payload_json)
+            data.update(nickname=draw.choice([None, "Bob from Acme", "\u041e\u0442\u0447\u0451\u0442"]), name=draw.choice([None, data.get("name")]))
+            conn.execute(work.update().filter_by(id=row.id).values(payload_json=json.dumps(data)))
+        conn.execute(models.mail_friends.update().values(nickname=draw.choice(["Desk", None]), display_name=draw.choice(["Alice", "\u00dcber uns", None])))
+        for uid in conn.scalars(select(c.id)).all():
+            values = dict(subject=draw.choice(["subject", "\u00c9t\u00e9 50%", "avibe_mail"]))
+            if draw.random() < 0.2:
+                values["stranger"] = draw.choice([None, "new_key"])
+            conn.execute(models.mail_letters.update().where(c.id == uid).values(**values))
+            if draw.random() < 0.3:  # Written with that Avibe when it was no friend. An ordinary mail has neither.
+                conn.execute(refs.update().where(refs.c.row_id == uid, refs.c.peer_instance_id == "One").values(peer_instance_id="One#k"))
+                conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.row_id == uid).values(stranger=True))
+    rows = [row for box in ("all", "junk") for row in _all(homes, box=box)]
+    letters = {row["id"]: _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"]) for row in rows}
+    assert all(letters.values()) and len(rows) > 8
+    texts = " ".join(" ".join((row["title"], letters[row["id"]]["text"][:60], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "")) for row in rows).split()
+    words = {*texts, *(word.upper() for word in texts), *(word.lower() for word in texts), "email", "avibe", "Alice", "Desk", "Lee", "Claimed", "\u00fcber", "\u00c9LODIE",
+             "acme", "bob", "two", "%", "_", "'", '"', "\\", "e", "x" * 200}
+    queries = [[word] for word in sorted(words)] + [draw.sample(sorted(words), 2) for _ in range(20)]
+    for asked in queries:
+        for box in ("all", "junk"):
+            got = {row["id"] for row in _all(homes, box=box, q=" ".join(asked))}
+            assert got == {row["id"] for row in _all(homes, box=box) if _found_by_eye(row, letters[row["id"]], asked)}, (box, asked)
+
+
+def test_a_row_that_holds_no_facts_breaks_no_search(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    for broken in ('{"files": "none", "proof": "domain"}', '{"files": ["text", 1, null, {"name": 5}], "later": [], "proof": "domain"}'):
+        with homes.use("Two").engine.begin() as conn:
+            conn.execute(models.mail_letters.update().where(c.from_addr == "li@acme.example").values(outside=broken))
+        from core.mail_list import _found, _names_shown, _saying, _sources
+        with homes.use("Two").engine.connect() as conn:
+            shown = _names_shown(conn, SCOPE, {})
+            assert _found(conn, SCOPE, list(_sources(SCOPE, "all", None, None, True)), None, None, None, lambda at: [_saying(at, "nothere", shown)]) == []
 
 
 def test_a_letter_is_found_by_the_name_of_a_file(homes, post):  # noqa: F811

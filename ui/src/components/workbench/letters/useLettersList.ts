@@ -13,12 +13,13 @@ const AGAIN_MS = 15_000;
 export const LETTERS_SEARCH_MAX = 256;
 const TYPING_MS = 250;
 
-/** What was read: `pages` of them, unless the list ended before. */
-type Shown = LettersPage & { pages: number; cardGone?: boolean };
+/** What was read: `pages` of them, unless the list ended before, and for which words. */
+type Shown = LettersPage & { pages: number; words: string; cardGone?: boolean };
 
 /** Mount one per tab and card (`key`), not per search: what one card or tab shows is never drawn under another. */
 export function useLettersList({ tab, card, name, bot, like, q = '' }: LettersQuery) {
-  const search = q.trim().slice(0, LETTERS_SEARCH_MAX);
+  // A pasted tab or line break is a space between two words.
+  const search = q.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, LETTERS_SEARCH_MAX);
   const searchRef = useRef(search);
   const [wanted, setWanted] = useState(1);
   const wantedRef = useRef(wanted);
@@ -29,20 +30,21 @@ export function useLettersList({ tab, card, name, bot, like, q = '' }: LettersQu
       let next: string | null = null;
       let pages = 0;
       let of: string | null;
+      const words = searchRef.current;
       reading.current += 1;
       try {
         do {
-          const answer: LettersPage = await getLetters({ tab, card, name, bot, like, q: searchRef.current }, next, signal);
-          if (!answer.available) return { ...answer, pages };
+          const answer: LettersPage = await getLetters({ tab, card, name, bot, like, q: words }, next, signal);
+          if (!answer.available) return { ...answer, pages, words };
           letters.push(...answer.letters);
           next = answer.next;
           of = answer.of ?? null;
           pages += 1;
         } while (next && pages < wantedRef.current);
-        return { available: true, letters, next, pages, of };
+        return { available: true, letters, next, pages, words, of };
       } catch (err) {
         if ((card || like) && err instanceof FriendsApiError && err.refusal.error === 'changed') {
-          return { available: true, letters: [], next: null, pages, cardGone: true };
+          return { available: true, letters: [], next: null, pages, words, cardGone: true };
         }
         throw err;
       } finally {
@@ -54,13 +56,13 @@ export function useLettersList({ tab, card, name, bot, like, q = '' }: LettersQu
   const resource = useLettersResource<Shown, FriendsRefusal>({ read, event: 'friends' });
   const { refresh, refreshError, snapshot } = resource;
   useEffect(() => {
+    if (search) return; // No search by itself: one that finds nothing reads every letter there is.
     const timer = window.setInterval(() => {
       // Never into a read that is under way: a long list on a slow line would begin again and again.
-      // And no search by itself: one that finds nothing reads every letter there is.
-      if (document.visibilityState === 'visible' && reading.current === 0 && !searchRef.current) void refresh();
+      if (document.visibilityState === 'visible' && reading.current === 0) void refresh();
     }, AGAIN_MS);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, search]);
   useEffect(() => {
     if (searchRef.current === search) return;
     // Another search begins at its own first page. What is shown stays until its answer is there; a read under way is given up.
@@ -80,13 +82,17 @@ export function useLettersList({ tab, card, name, bot, like, q = '' }: LettersQu
     void refresh();
   }, [refresh, shown]);
   const hasMore = Boolean(snapshot?.next);
+  const searched = snapshot?.words ?? '';
 
   return {
     rows: snapshot?.letters ?? NONE,
     hasMore,
     loadingMore: hasMore && wanted > shown && !refreshError,
     more,
-    loading: resource.loading,
+    /** From a keystroke until the answer for these words is in, or has failed. */
+    loading: resource.loading || (snapshot !== null && searched !== search && !refreshError),
+    /** The words that `rows` were read for. */
+    searched,
     loadError: resource.loadError,
     refreshError,
     refresh,

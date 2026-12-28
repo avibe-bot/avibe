@@ -80,3 +80,35 @@ it('never lets the answer to an older search stand over a newer one', async () =
   await settle();
   expect(result.current.rows[0].id).toBe('quick');
 });
+
+it('is loading from the first key until the answer for these words is in, so nobody reads "nothing found" too early', async () => {
+  let answer: (value: Response) => void = () => {};
+  const none = () => Response.json({ letters: [], next: null });
+  apiFetchMock.mockImplementation((path) => (path.includes('q=slow') ? new Promise((resolve) => { answer = resolve; }) : Promise.resolve(none())));
+  const { result, rerender } = mount();
+  await settle();
+  expect([result.current.loading, result.current.searched]).toEqual([false, '']);
+  rerender({ q: 'slow' });
+  expect(result.current.loading).toBe(true);
+  await settle(250);
+  expect(result.current.loading).toBe(true);
+  answer(none());
+  await settle();
+  expect([result.current.loading, result.current.searched]).toEqual([false, 'slow']);
+  apiFetchMock.mockImplementation(async () => Response.json({ error: 'unavailable' }, { status: 503 }));
+  rerender({ q: 'other' });
+  await settle(250);
+  expect(result.current.loading).toBe(false); // It failed, and the page says that.
+});
+
+it('asks nothing by itself while he types, and takes a pasted tab for a space', async () => {
+  apiFetchMock.mockImplementation(async () => page('all'));
+  const { rerender } = mount();
+  await settle(14_900);
+  apiFetchMock.mockClear();
+  rerender({ q: 'wang\t\u0007 acme\n' });
+  await settle(200);
+  expect(asked()).toEqual([]);
+  await settle(100);
+  expect(asked()).toEqual(['wang acme']);
+});

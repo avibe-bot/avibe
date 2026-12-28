@@ -84,7 +84,8 @@ export function ContactsMail({
 
   // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
   // Of one address nothing is left there, or its letter is gone: the whole box, and the letter he reads stays open.
-  const nothingLeft = list.of !== null && list.rows.length === 0 && !open;
+  // A search that finds nothing says so and stays where it is.
+  const nothingLeft = list.of !== null && list.rows.length === 0 && !open && !list.searched;
   const elsewhere = like && (list.cardGone || nothingLeft)
     ? { ...selection, like: null }
     : list.cardGone
