@@ -16,6 +16,7 @@ from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer
 from vibe import api, remote_access, ui_server
 
 BASE_URL = "https://alex.avibe.bot"
+AUTH_FLAGS = {"up": True, "uv": False, "be": True, "bs": False}
 
 
 def _valid_payload(**overrides):
@@ -151,6 +152,20 @@ def _audit_rows():
             os_version="unknown",
             browser_version="unknown",
         ),
+        _valid_payload(flow="unlock", os_version="26", auth_flags=AUTH_FLAGS, factor_match="matched", copy_index=0),
+        _valid_payload(flow="reveal", outcome_code="reveal_failed", os_version="18.3.1", factor_match="unmatched"),
+        _valid_payload(flow="approve_release", outcome_code="approve_release_failed", factor_match="matched", copy_index=15),
+        _valid_payload(flow="sign", outcome_code="sign_failed", factor_match="unknown"),
+        _valid_payload(flow="seal", outcome_code="seal_failed", auth_flags=AUTH_FLAGS),
+        _valid_payload(flow="passkey_change", outcome_code="passkey_rotate_failed", factor_match="matched"),
+        _valid_payload(flow="policy", outcome_code="policy_authorization_failed"),
+        _valid_payload(flow="standard_reveal", outcome_code="standard_reveal_authorization_failed"),
+        _valid_payload(flow="standard_upgrade", outcome_code="standard_upgrade_authorization_failed"),
+        _valid_payload(flow="hd_wallet", outcome_code="authorization_failed"),
+        _valid_payload(flow="delete_authz", outcome_code="authorization_cancelled"),
+        _valid_payload(flow="approval", outcome_code="authorization_popup_blocked"),
+        _valid_payload(flow="unknown", outcome_code="authorization_window_closed"),
+        _valid_payload(flow="approval", outcome_code="authorization_window_timeout"),
     ],
 )
 def test_passkey_diagnostics_persists_closed_vault_audit_row(diagnostics_http, payload):
@@ -168,7 +183,8 @@ def test_passkey_diagnostics_persists_closed_vault_audit_row(diagnostics_http, p
     assert row["requester"] is None
     assert row["request_id"] is None
     assert row["grant_id"] is None
-    assert json.loads(row["delivery"]) == payload
+    # Already-open tabs omit flow; all other absent optional fields must stay absent.
+    assert json.loads(row["delivery"]) == {"flow": "unknown", **payload}
 
 
 @pytest.mark.parametrize(
@@ -179,8 +195,10 @@ def test_passkey_diagnostics_persists_closed_vault_audit_row(diagnostics_http, p
         {**_valid_payload(), "raw_ua": "Mozilla/5.0"},
         {**_valid_payload(), "prf_output": "deadbeef"},
         {**_valid_payload(), "salt": "somesalt"},
-        # Missing required key
-        {k: v for k, v in _valid_payload().items() if k != "browser_version"},
+        _valid_payload(probe_fp="abc"),
+        _valid_payload(fingerprint="abc"),
+        # Missing required key even with an optional key present
+        {k: v for k, v in _valid_payload(flow="sign").items() if k != "browser_version"},
         # Free text or unknown enum values
         _valid_payload(outcome_code="NotAllowedError: user cancelled"),
         _valid_payload(device_class="iphone16pro"),
@@ -188,9 +206,24 @@ def test_passkey_diagnostics_persists_closed_vault_audit_row(diagnostics_http, p
         _valid_payload(browser_family="webkit"),
         _valid_payload(os_version="iOS 26.1", source_surface="ios_app"),
         _valid_payload(browser_version="Mozilla/5.0"),
-        # Web must enforce os_version == "unknown"
-        _valid_payload(source_surface="web", os_version="18.3.1"),
-        _valid_payload(source_surface="web", os_version="26"),
+        _valid_payload(source_surface="web", os_version="OS 18.3.1"),
+        _valid_payload(source_surface="web", os_version="18.3.1.0"),
+        _valid_payload(flow="approveRelease"),
+        _valid_payload(flow=None),
+        _valid_payload(flow=[]),
+        _valid_payload(factor_match="true"),
+        _valid_payload(factor_match=None),
+        _valid_payload(factor_match={}),
+        _valid_payload(auth_flags=None),
+        _valid_payload(auth_flags={"up": True, "uv": True, "be": False}),
+        _valid_payload(auth_flags={**AUTH_FLAGS, "credential_id": "abc"}),
+        _valid_payload(auth_flags={**AUTH_FLAGS, "up": 1}),
+        _valid_payload(auth_flags={**AUTH_FLAGS, "bs": "false"}),
+        _valid_payload(auth_flags={**AUTH_FLAGS, "uv": None}),
+        _valid_payload(copy_index=0),
+        _valid_payload(factor_match="unmatched", copy_index=1),
+        _valid_payload(factor_match="unknown", copy_index=1),
+        *[_valid_payload(factor_match="matched", copy_index=i) for i in (-1, 16, True, 1.0, "1", None)],
         # Non-ASCII digits must be rejected
         _valid_payload(source_surface="ios_app", os_version="١٨.٣"),
         _valid_payload(source_surface="ios_app", os_version="１８.３"),
@@ -263,19 +296,31 @@ def test_passkey_diagnostics_rate_limits_per_owner(diagnostics_http):
 
 
 @pytest.mark.parametrize(
-    "code",
-    ["passkey_wrong_credential", "passkey_uv_missing", "passkey_prf_mismatch"],
+    "operation,code",
+    [
+        ("unlock", "passkey_wrong_credential"),
+        ("unlock", "passkey_uv_missing"),
+        ("unlock", "passkey_prf_mismatch"),
+        ("approval", "authorization_failed"),
+        ("approval", "approve_release_failed"),
+        ("approval", "reveal_failed"),
+        ("approval", "sign_failed"),
+        ("approval", "policy_authorization_failed"),
+        ("approval", "standard_reveal_authorization_failed"),
+        ("approval", "standard_upgrade_authorization_failed"),
+        ("approval", "passkey_rotate_failed"),
+    ],
 )
-def test_desktop_passkey_handoff_allowlists_new_unlock_codes(diagnostics_http, caplog, code):
+def test_desktop_passkey_handoff_allowlists_failure_codes(diagnostics_http, caplog, operation, code):
     owner = diagnostics_http("owner")
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         resp = owner(
             route="/api/vault/desktop-passkey-handoff",
-            payload={"operation": "unlock", "stage": "reply", "code": code},
+            payload={"operation": operation, "stage": "reply", "code": code},
         )
     assert resp.status_code == 204
     assert any(
-        f"vault_desktop_passkey_handoff operation=unlock stage=reply code={code}" in rec.getMessage()
+        f"vault_desktop_passkey_handoff operation={operation} stage=reply code={code}" in rec.getMessage()
         for rec in caplog.records
     )
 

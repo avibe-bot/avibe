@@ -178,7 +178,7 @@ export function useProtectedHdCreate() {
 
   /** Must be called from the click itself: the window is opened before anything is awaited. */
   const start = useCallback((input: ProtectedHdStart) => {
-    const authorization = openVaultAuthorizationWindow();
+    const authorization = openVaultAuthorizationWindow('hd_wallet');
     if (!authorization) {
       // A desktop app that refused the window moved this page to the browser, whose hand-off now
       // says so; the browser's pop-up advice would be wrong there.

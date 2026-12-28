@@ -236,6 +236,7 @@ describe('vaultPasskeyChange Step 1 orchestrator', () => {
     // Synchronous preopen MUST happen before /begin resolves.
     expect(events[0]).toBe('openAuthWindow');
     expect(openAuthWindow).toHaveBeenCalledTimes(1);
+    expect(openAuthWindow).toHaveBeenCalledWith('passkey_change');
 
     resolveBegin({
       ok: true,
@@ -410,18 +411,20 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
       return { ok: true, changed: true, wrap_meta: NEW_WRAP_META, passkey: PASSKEY_AFTER };
     });
 
+    const openAuthWindow = vi.fn(() => {
+      events.push('openAuthWindow');
+      return { id: 'win-step2', close };
+    });
     const outcome = await runPasskeyChangeStep2(
       {
         api,
         getSandbox: async () => sandbox2,
-        openAuthWindow: () => {
-          events.push('openAuthWindow');
-          return { id: 'win-step2', close };
-        },
+        openAuthWindow,
       },
       STAGED,
       { onConfirming },
     );
+    expect(openAuthWindow).toHaveBeenCalledWith('passkey_change');
 
     expect(outcome).toEqual({
       ok: true,
