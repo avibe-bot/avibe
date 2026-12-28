@@ -515,6 +515,9 @@ def test_a_full_day_of_all_friends_together_stops_the_loud_ones_only(client, mon
     assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=1))
     _at(monkeypatch, hours=23)
     assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 5)
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 8)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))  # The end of the day, whatever each has brought.
     _at(monkeypatch, hours=24, seconds=1)
     assert _receive(client).action == "stored" and _receive(client, OTHER).action == "stored"
 

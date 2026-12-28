@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2004,3 +2005,31 @@ def test_unexpected_failure_reports_only_type_and_place(homes, monkeypatch, capl
     assert homes.tick("One") == State.RETRY
     assert "holds: TypeError" in caplog.text and "do not log" not in caplog.text
     assert homes.relay.calls["pull"] == 3
+
+
+def test_ten_loud_friends_do_not_hold_up_the_letter_of_a_quiet_one(homes, monkeypatch):
+    """Theirs lie at avibe.bot before it, more than can be opened in many minutes. None of them costs an opening."""
+    from core import mail_peer
+
+    homes.start()
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    quiet, = homes.relay.rows.values()
+    homes.relay.rows.clear()
+    now, loud = homes.relay.now, [f"Loud{n}" for n in range(10)]
+    for name in loud:
+        for _ in range(30):
+            key = uid()
+            homes.relay.rows[key] = SimpleNamespace(**{**vars(quiet), "sender": name, "account": name, "row": dict(
+                quiet.row, id=key, letter_id=uid(), sender=dict(instance_id=name, key_id=quiet.row["sender"]["key_id"]))})
+    homes.relay.rows[quiet.row["id"]] = quiet
+    with homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_decisions.insert(), [dict(
+            backend_origin="https://backend.test", local_instance_id="Two", recipient_key_id="k", kind=1, sender_id=name, letter_id=uid(),
+            sender_key_id="k", action="refused", charged_at=now.isoformat(), head_time=int(now.timestamp())) for name in loud for _ in range(mail_peer.THEN_DAILY)])
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 10 * mail_peer.THEN_DAILY)
+    opened = homes.pipes.calls["open"]
+    for _ in range(301 // homes.relay.pull_cap + 1):  # One page after the other, without a pause: no minute goes by.
+        assert homes.tick("Two") == State.READY
+    assert [letter.body for letter in homes.received()] == ["private message"] and homes.pipes.calls["open"] == opened + 1
+    assert len(homes.relay.rows) == 300  # They wait. Nothing is refused, nothing is lost.

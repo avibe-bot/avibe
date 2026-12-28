@@ -33,6 +33,7 @@ from storage.models import (
 PEER_HOURLY = 30
 PEER_DAILY = 200
 WHOLE_DAILY, THEN_DAILY = 2000, 20  # Of all friends together, and from then on of each.
+LAST_DAILY = 10_000  # And then nobody. However many friends there are, a day has an end.
 OPENS_PER_MINUTE = 60
 _RETRY_WINDOW = timedelta(days=1)
 _SEND_WINDOW = timedelta(days=14)
@@ -119,16 +120,18 @@ def _rests(row) -> bool:
     return timedelta(0) <= mail._now() - latest < max(timedelta(minutes=15), latest - first)
 
 
-def _arrival_limit(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> Wait | None:
+def _arrival_limit(conn: Connection, binding: Binding, sender: str, now: datetime) -> Wait | None:
     # Count only verified arrivals. The index range excludes unverified
     # senders (NULL), regardless of how often a peer's identity was claimed.
     date = decisions.c.charged_at
-    sent = select(date).filter_by(**asdict(binding), sender_id=peer.instance_id)
+    sent = select(date).filter_by(**asdict(binding), sender_id=sender)
     hour, day, clock = timedelta(hours=1), timedelta(days=1), decisions.c.head_time
     retry, caps = now, [(hour, PEER_HOURLY), (day, PEER_DAILY)]
     # Every decision leaves a row for good, a refusal too. The loud ones pay for a full day, not whoever writes once.
-    if conn.scalar(select(clock).filter_by(**asdict(binding)).where(clock > (now - day).timestamp(), clock <= now.timestamp())
-                   .order_by(clock.desc()).limit(1).offset(WHOLE_DAILY - 1)):
+    today = select(clock).filter_by(**asdict(binding)).where(clock > (now - day).timestamp(), clock <= now.timestamp()).order_by(clock.desc()).limit(1)
+    if conn.scalar(today.offset(WHOLE_DAILY - 1)):
+        if conn.scalar(today.offset(LAST_DAILY - 1)):
+            return Wait(now + hour)
         caps.append((day, THEN_DAILY))
     for window, cap in caps:
         oldest = conn.scalar(sent.where(date > (now - window).isoformat(), date <= now.isoformat())
@@ -174,8 +177,11 @@ class PeerMailStore:
         with self.store._connection() as conn:
             return self._open_budget(conn, mail._now())
 
-    def reserve_open(self, relay_row_id: str) -> Wait | None:
-        """Before every helper call, even for malformed rows. No refund on failure."""
+    def reserve_open(self, relay_row_id: str, sender: str | None = None) -> Wait | None:
+        """Before every helper call, even for malformed rows. No refund on failure.
+
+        ``sender`` is avibe.bot's word. It decides nothing but whether an opening is spent: many letters of somebody
+        who has to wait would use up the minutes of everybody else."""
         scope = asdict(self.binding)
         with self.store._connection(write=True) as conn:
             now = mail._now()
@@ -187,7 +193,7 @@ class PeerMailStore:
             blocked = conn.scalar(select(expiry).filter_by(**scope, kind="wait", entry_id=relay_row_id))
             if blocked:
                 return Wait(datetime.fromisoformat(blocked))
-            if wait := self._open_budget(conn, now):
+            if wait := sender and _arrival_limit(conn, self.binding, sender, now) or self._open_budget(conn, now):
                 return wait
             conn.execute(limits.insert().values(**scope, kind="open", entry_id=str(uuid4()),
                                                 expires_at=(now + timedelta(minutes=1)).isoformat()))
@@ -223,7 +229,7 @@ class PeerMailStore:
             now = mail._now()
             if friend.added_by == mail_own.OWN and mail_own.missing(conn, asdict(self.binding), friend.instance_id):
                 return Wait(now + timedelta(minutes=5))  # Is it still his? It waits at avibe.bot until that is known.
-            if wait := _arrival_limit(conn, self.binding, peer, now):
+            if wait := _arrival_limit(conn, self.binding, peer.instance_id, now):
                 until = wait.retry_at.isoformat()
                 conn.execute(insert(limits).values(**asdict(self.binding), kind="wait", entry_id=relay_row_id,
                              expires_at=until).on_conflict_do_update(set_={"expires_at": until}, where=limits.c.expires_at < until))
