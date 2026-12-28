@@ -67,18 +67,18 @@ def set_clock(monkeypatch):
 
 def test_every_product_string_matches_literally():
     """Every Agent line template and every en/zh i18n catalog entry matches Product's approved strings."""
-    assert AGENT_MISSED_ONE == "Scheduled for {due}. It did not run then; this run replaces it, {elapsed} late."
+    assert AGENT_MISSED_ONE == "Scheduled for {due}. It did not run then and Avibe told nobody; this run replaces it, {elapsed} late"
     assert AGENT_MISSED_SEVERAL == (
-        "{count} scheduled runs did not happen, from {first_due} to {latest_due}. "
-        "This one run replaces all of them."
+        "{count} scheduled runs did not happen, from {first_due} to {latest_due}, and Avibe told nobody. "
+        "This one run replaces all of them"
     )
     assert AGENT_ON_TIME_ONE == (
         "This run is on time. The run scheduled for {first_due} before it did not happen. "
-        "No other run will replace it."
+        "No other run will replace it"
     )
     assert AGENT_ON_TIME_SEVERAL == (
         "This run is on time. Before it, {count} scheduled runs did not happen, "
-        "from {first_due} to {latest_due}. No other run will replace them."
+        "from {first_due} to {latest_due}. No other run will replace them"
     )
 
     i18n_dir = Path(__file__).resolve().parents[1] / "vibe" / "i18n"
@@ -206,18 +206,18 @@ def test_four_agent_cases_in_the_input_header(engine, set_clock):
         on_time_one, = list(harness_delivery.late_facts(conn, ["r-on-time-one"]).values())
         on_time_several, = list(harness_delivery.late_facts(conn, ["r-on-time-several"]).values())
 
-    assert one == "Scheduled for 2026-12-23T09:20:00+08:00. It did not run then; this run replaces it, 71 minutes late."
+    assert one == "Scheduled for 2026-12-23T09:20:00+08:00. It did not run then and Avibe told nobody; this run replaces it, 71 minutes late"
     assert several == (
-        "4 scheduled runs did not happen, from 2026-12-23T09:05:00+08:00 to 2026-12-23T09:20:00+08:00. "
-        "This one run replaces all of them."
+        "4 scheduled runs did not happen, from 2026-12-23T09:05:00+08:00 to 2026-12-23T09:20:00+08:00, and Avibe told nobody. "
+        "This one run replaces all of them"
     )
     assert on_time_one == (
         "This run is on time. The run scheduled for 2026-12-23T01:00:00+00:00 before it did not happen. "
-        "No other run will replace it."
+        "No other run will replace it"
     )
     assert on_time_several == (
         "This run is on time. Before it, 3 scheduled runs did not happen, "
-        "from 2026-12-23T09:05:00+08:00 to 2026-12-23T09:15:00+08:00. No other run will replace them."
+        "from 2026-12-23T09:05:00+08:00 to 2026-12-23T09:15:00+08:00. No other run will replace them"
     )
 
     for line in (one, several, on_time_one, on_time_several):
@@ -265,35 +265,35 @@ def test_absorbing_live_due_five_minute_boundary_and_restart_hold(engine, set_cl
     with engine.connect() as conn:
         assert list(harness_delivery.late_facts(conn, ["one"]).values()) == [
             "This run is on time. The run scheduled for 2026-12-23T08:00:00+00:00 before it did not happen. "
-            "No other run will replace it."
+            "No other run will replace it"
         ]
         assert list(harness_delivery.late_facts(conn, ["several"]).values()) == [
             "This run is on time. Before it, 3 scheduled runs did not happen, "
-            "from 2026-12-23T08:00:00+00:00 to 2026-12-23T08:30:00+00:00. No other run will replace them."
+            "from 2026-12-23T08:00:00+00:00 to 2026-12-23T08:30:00+00:00. No other run will replace them"
         ]
 
     # 5 minutes + 1 second after live_due: no longer on time -> several with count+1 and latest_due=live_due, one line.
     set_clock(live_due + timedelta(minutes=5, seconds=1))
     with engine.connect() as conn:
         assert list(harness_delivery.late_facts(conn, ["one"]).values()) == [
-            "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
-            "This one run replaces all of them."
+            "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00, and Avibe told nobody. "
+            "This one run replaces all of them"
         ]
         assert list(harness_delivery.late_facts(conn, ["several"]).values()) == [
-            "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
-            "This one run replaces all of them."
+            "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00, and Avibe told nobody. "
+            "This one run replaces all of them"
         ]
 
     # Held for restart even for 3 seconds: not on time -> several with count+1 through live_due, no second late line.
     set_clock(live_due + timedelta(seconds=3))
     with engine.connect() as conn:
         assert list(harness_delivery.late_facts(conn, ["held-one"]).values()) == [
-            "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
-            "This one run replaces all of them."
+            "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00, and Avibe told nobody. "
+            "This one run replaces all of them"
         ]
         assert list(harness_delivery.late_facts(conn, ["held-several"]).values()) == [
-            "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
-            "This one run replaces all of them."
+            "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00, and Avibe told nobody. "
+            "This one run replaces all of them"
         ]
 
 
@@ -312,7 +312,7 @@ def test_earlier_or_equal_live_due_is_not_absorbing():
     }
     assert (
         render_agent_missed_line(facts_one, now=now, on_time_limit=harness_delivery.TASK_IDLE_LIMIT)
-        == "Scheduled for 2026-12-23T03:00:00+00:00. It did not run then; this run replaces it, 9 h 5 min late."
+        == "Scheduled for 2026-12-23T03:00:00+00:00. It did not run then and Avibe told nobody; this run replaces it, 9 h 5 min late"
     )
 
     facts_several = {
@@ -327,8 +327,8 @@ def test_earlier_or_equal_live_due_is_not_absorbing():
     }
     assert (
         render_agent_missed_line(facts_several, now=now, on_time_limit=harness_delivery.TASK_IDLE_LIMIT)
-        == "2 scheduled runs did not happen, from 2026-12-23T09:10:00+00:00 to 2026-12-23T09:20:00+00:00. "
-        "This one run replaces all of them."
+        == "2 scheduled runs did not happen, from 2026-12-23T09:10:00+00:00 to 2026-12-23T09:20:00+00:00, and Avibe told nobody. "
+        "This one run replaces all of them"
     )
 
 
@@ -356,8 +356,8 @@ def test_dst_transitions_half_hour_zone_unknown_zone_and_multi_day_elapsed():
             now=datetime(2026, 3, 8, 9, 0, 0, tzinfo=timezone.utc),
             on_time_limit=harness_delivery.TASK_IDLE_LIMIT,
         )
-        == "2 scheduled runs did not happen, from 2026-03-08T01:30:00-05:00 to 2026-03-08T03:30:00-04:00. "
-        "This one run replaces all of them."
+        == "2 scheduled runs did not happen, from 2026-03-08T01:30:00-05:00 to 2026-03-08T03:30:00-04:00, and Avibe told nobody. "
+        "This one run replaces all of them"
     )
 
     # DST fall-back fold in America/New_York: 2026-11-01 05:30Z (-04:00) -> 06:30Z (-05:00)
@@ -377,8 +377,8 @@ def test_dst_transitions_half_hour_zone_unknown_zone_and_multi_day_elapsed():
             now=datetime(2026, 11, 1, 9, 0, 0, tzinfo=timezone.utc),
             on_time_limit=harness_delivery.TASK_IDLE_LIMIT,
         )
-        == "2 scheduled runs did not happen, from 2026-11-01T01:30:00-04:00 to 2026-11-01T01:30:00-05:00. "
-        "This one run replaces all of them."
+        == "2 scheduled runs did not happen, from 2026-11-01T01:30:00-04:00 to 2026-11-01T01:30:00-05:00, and Avibe told nobody. "
+        "This one run replaces all of them"
     )
 
     # Half-hour timezone (Asia/Kolkata, +05:30) with multi-day elapsed (51 h 5 min)
@@ -398,7 +398,7 @@ def test_dst_transitions_half_hour_zone_unknown_zone_and_multi_day_elapsed():
             now=datetime(2026, 12, 22, 9, 5, 0, tzinfo=timezone.utc),
             on_time_limit=harness_delivery.TASK_IDLE_LIMIT,
         )
-        == "Scheduled for 2026-12-20T11:30:00+05:30. It did not run then; this run replaces it, 51 h 5 min late."
+        == "Scheduled for 2026-12-20T11:30:00+05:30. It did not run then and Avibe told nobody; this run replaces it, 51 h 5 min late"
     )
 
     # Unknown timezone falls back to UTC (+00:00), exact 3 days -> 72 h
@@ -418,7 +418,7 @@ def test_dst_transitions_half_hour_zone_unknown_zone_and_multi_day_elapsed():
             now=datetime(2026, 12, 23, 6, 0, 0, tzinfo=timezone.utc),
             on_time_limit=harness_delivery.TASK_IDLE_LIMIT,
         )
-        == "Scheduled for 2026-12-20T06:00:00+00:00. It did not run then; this run replaces it, 72 h late."
+        == "Scheduled for 2026-12-20T06:00:00+00:00. It did not run then and Avibe told nobody; this run replaces it, 72 h late"
     )
 
 
@@ -627,11 +627,11 @@ def test_old_run_without_cron_fire_and_merged_input_keep_one_line_each_in_order(
     assert set(hints) == {"r1-old", "r2-one", "r3-on-time"}
     assert hints["r1-old"].endswith(", 15 minutes late")
     assert hints["r2-one"] == (
-        "Scheduled for 2026-12-23T01:01:00+00:00. It did not run then; this run replaces it, 119 minutes late."
+        "Scheduled for 2026-12-23T01:01:00+00:00. It did not run then and Avibe told nobody; this run replaces it, 119 minutes late"
     )
     assert hints["r3-on-time"] == (
         "This run is on time. Before it, 2 scheduled runs did not happen, "
-        "from 2026-12-23T09:00:00+08:00 to 2026-12-23T10:00:00+08:00. No other run will replace them."
+        "from 2026-12-23T09:00:00+08:00 to 2026-12-23T10:00:00+08:00. No other run will replace them"
     )
     rendered = AgentInputMetadata(
         harness_source="Task", harness_members=tuple((key, "", hints.get(key, "")) for key in ids),

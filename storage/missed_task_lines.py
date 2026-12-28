@@ -8,16 +8,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Product-owned Agent lines (CU/strings.json), stored without outer brackets because
 # ``core/agent_input.py`` wraps each hint line in ``[...]``.
-AGENT_MISSED_ONE = "Scheduled for {due}. It did not run then; this run replaces it, {elapsed} late."
+AGENT_MISSED_ONE = "Scheduled for {due}. It did not run then and Avibe told nobody; this run replaces it, {elapsed} late"
 AGENT_MISSED_SEVERAL = (
-    "{count} scheduled runs did not happen, from {first_due} to {latest_due}. This one run replaces all of them."
+    "{count} scheduled runs did not happen, from {first_due} to {latest_due}, and Avibe told nobody. This one run replaces all of them"
 )
 AGENT_ON_TIME_ONE = (
-    "This run is on time. The run scheduled for {first_due} before it did not happen. No other run will replace it."
+    "This run is on time. The run scheduled for {first_due} before it did not happen. No other run will replace it"
 )
 AGENT_ON_TIME_SEVERAL = (
     "This run is on time. Before it, {count} scheduled runs did not happen, from {first_due} to {latest_due}. "
-    "No other run will replace them."
+    "No other run will replace them"
 )
 
 COMMAND_MISSED_ONE_KEY = "harness.task.missedCommandOne"

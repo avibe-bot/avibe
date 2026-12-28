@@ -806,6 +806,7 @@ class AgentInputMetadata:
     harness_hints: tuple[str, ...] = ()
     #: Each Delivery of it: label, hint, how late (``harness_members``).
     harness_members: tuple[tuple[str, str, str], ...] = ()
+    harness_late_warning: bool = False
     #: The header lines the model still sees of its last 100 steps, oldest first (``storage.in_sight``). A sentence or a
     #: title that stands there is not said again. Empty where nobody knows: then everything is said.
     in_sight: tuple[str, ...] = ()
@@ -915,7 +916,7 @@ class AgentInputMetadata:
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
             how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
-            if any(one.endswith(" late") for _, _, one in members):
+            if self.harness_late_warning:
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
             if self.harness_source == RETRY_HARNESS_SOURCE:
