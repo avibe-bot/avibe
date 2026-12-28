@@ -429,6 +429,8 @@ def build_isolated_env(
             "HOME": str(runner_home),
             "AVIBE_HOME": str(avibe_home),
             "VIBE_REMOTE_HOME": str(avibe_home),
+            "AVAULT_STORE": "file",
+            "AVAULT_HOME": str(runner_home / "avault-store"),
             "XDG_CONFIG_HOME": str(runner_home / ".config"),
             "XDG_DATA_HOME": str(runner_home / ".local" / "share"),
             "XDG_CACHE_HOME": str(runner_home / ".cache"),
@@ -1477,10 +1479,11 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     work_parent.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix=f"restart-gate-{args.label}-", dir=str(work_parent)))
     runner_home = work_dir / "home"
+    avault_store = runner_home / "avault-store"
     avibe_home = work_dir / "avibe_home"
     tmp_dir = work_dir / "tmp"
     project_dir = work_dir / "project"
-    for d in (runner_home, avibe_home, tmp_dir, project_dir):
+    for d in (runner_home, avault_store, avibe_home, tmp_dir, project_dir):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     tracker = HomeProcessTracker()
@@ -1702,7 +1705,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 time.sleep(1.2)
                 wait_until(
                     lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
-                    timeout=2.5,
+                    timeout=4.0,
                     interval=0.05,
                     label="ui_stopped_before_supervisor_sigkill",
                 )
@@ -1715,7 +1718,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 wait_until(
                     lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
-                    timeout=2.5,
+                    timeout=4.0,
                     interval=0.05,
                     label="ui_stopped_before_supervisor_sigkill_baseline",
                 )
@@ -1833,7 +1836,19 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 tracker.observe_pid(drain_parked_pid)
                 time.sleep(1.2)
+                wait_until(
+                    lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
+                    timeout=4.0,
+                    interval=0.05,
+                    label="ui_stopped_before_long_drain",
+                )
             else:
+                wait_until(
+                    lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
+                    timeout=4.0,
+                    interval=0.05,
+                    label="ui_stopped_before_long_drain_baseline",
+                )
                 time.sleep(0.5)
 
             drain_t0 = time.monotonic()

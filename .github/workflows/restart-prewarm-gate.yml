@@ -98,8 +98,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           stage="$RUNNER_TEMP/avault-stage"
-          mkdir -p "$stage/.avibe"
-          HOME="$stage" AVIBE_HOME="$stage/.avibe" PYTHONPATH="$PWD/candidate" \
+          mkdir -p "$stage/home" "$stage/avibe-home" "$stage/avault-store"
+          HOME="$stage/home" AVIBE_HOME="$stage/avibe-home" \
+            AVAULT_STORE="file" AVAULT_HOME="$stage/avault-store" \
+            PYTHONPATH="$PWD/candidate" \
             candidate/.venv/bin/python - <<'EOF'
           import os, pathlib, sys
           from vibe.api import install_avault
