@@ -280,13 +280,13 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
-    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"}:
-        return None
     reason = item.get("reason")
-    if reason == "unconfirmed":
-        return _UNCONFIRMED_REASON
-    from vibe.mail_cli import outcome_sentence
+    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"} and reason != "complained":
+        return None
+    from vibe.mail_cli import WAITING_UNCONFIRMED_ORDINARY, outcome_sentence
 
+    if reason == "unconfirmed":
+        return WAITING_UNCONFIRMED_ORDINARY if "." in str(item["address"]).rpartition("@")[2] else _UNCONFIRMED_REASON
     if isinstance(reason, str) and reason:
         return outcome_sentence(reason, str(item["address"]), stranger=item.get("stranger") is True)
     if item["state"] == "not_certain":
