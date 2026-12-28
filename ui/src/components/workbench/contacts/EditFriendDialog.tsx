@@ -3,6 +3,7 @@
 // On any refusal (including `changed`), the sheet stays open with the user's draft intact.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Check } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -175,6 +176,7 @@ export function EditFriendDialog({
             className="w-full"
             disabled={!dirty || saving}
           >
+            <Check aria-hidden="true" />
             {t('contacts.mailFriends.edit.save')}
           </Button>
 

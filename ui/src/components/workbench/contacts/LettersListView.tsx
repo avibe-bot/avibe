@@ -379,7 +379,7 @@ export function LettersListView({
             </div>
           ) : error ? null : (
             <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-              {t('contacts.mailFriends.strangers.empty')}
+              {t(search.trim() ? 'contacts.mail.searchEmpty' : 'contacts.mailFriends.strangers.empty')}
             </div>
           )}
         </div>

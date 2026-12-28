@@ -4,6 +4,7 @@
 // `confirm` round-trip so a late answer can never confirm or close a different draft.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Check, Info, TriangleAlert, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -297,18 +298,20 @@ export function AddFriendDialog({
   };
 
   // Compute live lookup status line under the address field.
-  let findLine: { text: string; tone: 'ok' | 'plain'; canRetry?: boolean } | null = null;
+  // What the look-up found, in the form of a letter's line of facts: a sign, then the words. Mint for a place
+  // that is there, gold for a warning; `sign: false` for what is no finding (still looking, or how to write it).
+  let findLine: { text: string; tone: 'ok' | 'plain' | 'warning'; sign?: false; canRetry?: boolean } | null = null;
   if (isChecking) {
-    findLine = { text: t('contacts.mailFriends.add.findChecking'), tone: 'plain' };
+    findLine = { text: t('contacts.mailFriends.add.findChecking'), tone: 'plain', sign: false };
   } else if (findState.status === 'incomplete' && findState.query === trimmedAddress) {
-    findLine = { text: t('contacts.mailFriends.add.findNeedBothHalves'), tone: 'plain' };
+    findLine = { text: t('contacts.mailFriends.add.findNeedBothHalves'), tone: 'plain', sign: false };
   } else if (findState.status === 'email' && findState.query === trimmedAddress) {
     findLine = { text: t('contacts.mailFriends.add.findEmailUnsupported'), tone: 'plain' };
   } else if (currentFind?.result === 'found') {
     if (currentFind.former) {
       findLine = {
         text: t('contacts.mailFriends.requests.warningFormerAvibe', { avibe: currentFind.avibe }),
-        tone: 'plain',
+        tone: 'warning',
       };
     } else if (currentFind.same_owner === true) {
       // Scene add-own: plain text (not green).
@@ -353,6 +356,9 @@ export function AddFriendDialog({
       canRetry,
     };
   }
+
+  const FindSign =
+    !findLine || findLine.sign === false ? null : findLine.tone === 'ok' ? Check : findLine.tone === 'warning' ? TriangleAlert : Info;
 
   const isConfirm = refusal?.error === 'confirm';
   const activePairRefusal =
@@ -401,10 +407,11 @@ export function AddFriendDialog({
                 <p
                   role="status"
                   className={cn(
-                    'text-xs leading-relaxed',
-                    findLine.tone === 'ok' ? 'text-mint-ink' : 'text-muted',
+                    'flex min-w-0 items-start gap-1.5 text-xs leading-relaxed',
+                    findLine.tone === 'ok' ? 'text-mint-ink' : findLine.tone === 'warning' ? 'text-gold-ink' : 'text-muted',
                   )}
                 >
+                  {FindSign ? <FindSign aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /> : null}
                   {findLine.text}
                 </p>
                 {findLine.canRetry ? (
@@ -521,6 +528,7 @@ export function AddFriendDialog({
               className="w-full"
               disabled={isKnownWithOpener ? false : !canSubmitAdd}
             >
+              {isKnownWithOpener ? null : <UserPlus aria-hidden="true" />}
               {isKnownWithOpener
                 ? t('contacts.mailFriends.add.openExisting')
                 : submitting
