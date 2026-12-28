@@ -36,6 +36,8 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "room.rewrite": ("room", "rewrite"),
     "room.withdraw": ("room", "withdraw"),
     "room.react": ("room", "react"),
+    "room.strike": ("room", "strike"),
+    "room.line": ("room", "line"),
     **{f"topic.{verb}": ("topic", verb) for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
     "mail.log": ("mail", "log"),
     "mail.purge": ("mail", "purge"),

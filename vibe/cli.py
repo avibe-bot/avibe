@@ -19761,6 +19761,10 @@ def _room_operation(args, invocation: _ServiceInvocation):
         from core.handlers.room_reactions import room_reaction
 
         return room_reaction(args, invocation)
+    if args.room_command in ("strike", "line"):
+        from core.todos import operation
+
+        return operation(args, invocation)
     from core.handlers.room_revisions import room_operation
 
     return room_operation(args, invocation)
@@ -19808,6 +19812,8 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "room.rewrite": _room_operation,
     "room.withdraw": _room_operation,
     "room.react": _room_operation,
+    "room.strike": _room_operation,
+    "room.line": _room_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),

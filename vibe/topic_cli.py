@@ -154,6 +154,13 @@ def _archived(topic: dict, *, own: bool) -> str:
     return f"ended by {who} on {_local_dt(fact['at']).strftime('%m-%d %H:%M')}"
 
 
+def _todo(todo: dict) -> str:
+    """One that is still on the user's to-do list, below its topic."""
+    facts = [todo["ref"], "the user's own" if todo["theirs"] else "", {"urgent": "urgent", "later": "no rush"}.get(todo["hurry"] or "", ""),
+             f"answered {_time(todo['answered_at'])}" if todo.get("answered_at") else ""]
+    return f'  to-do {", ".join(filter(None, facts))}: "{_safe(todo["line"] or "")}"'
+
+
 def _list(payload: dict, args: Any) -> str:
     own, bot = payload["own"], "" if payload["own"] else f" --bot {payload['handle']}"
     lines = []
@@ -166,6 +173,7 @@ def _list(payload: dict, args: Any) -> str:
         if topic.get("archived"):
             line += f"; {_archived(topic, own=own)}"
         lines.append(line)
+        lines += [_todo(todo) for todo in topic.get("todos") or ()]
     if not lines:
         return "No ended topics."
     if payload["older"]:

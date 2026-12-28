@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import logging
@@ -26,6 +26,8 @@ from vibe.i18n import t
 SPOKEN = 'spoken_words'
 #: On a row that is committed and still has to go where it is said.
 TO_CARRY = 'to_carry'
+#: On a row that went on the user's to-do list with its words.
+ON_THE_LIST = 'on_the_list'
 
 
 #: On its row: the room of a chat app a partner has said it in.
@@ -43,6 +45,8 @@ class Spoken:
     number: int
     answers: int | None
     ref: str
+    #: The to-do of its own whose place this one takes.
+    instead: int | None = None
 
 
 def _word(sid, mid, number, answers, app_room=None):
@@ -294,7 +298,7 @@ def publish(engine, row) -> None:
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
-    sid = row['session_id']
+    sid, on_the_list = row['session_id'], row.pop(ON_THE_LIST, False)
     message_mirror._publish_session_message(row)
     if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
         # The line about a new topic. The topic's row in the list comes before its words.
@@ -306,6 +310,10 @@ def publish(engine, row) -> None:
         with engine.connect() as conn:
             inbox = messages_service.get_inbox_session(conn, sid)
         message_mirror.publish_inbox_answer(row, inbox)
+        if on_the_list:
+            from storage import message_todos
+
+            message_todos.publish(engine, sid)
     except Exception:
         logging.getLogger(__name__).exception('Could not announce a committed word')
 
@@ -412,11 +420,13 @@ def speak_in_app(conn: Connection, caller: CallInstance, room, number: int | Non
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
-          key: str, *, prepared=None, quick_replies=True, reopen=False, there: tuple[str, str] | None = None) -> Spoken:
+          key: str, *, prepared=None, quick_replies=True, reopen=False, there: tuple[str, str] | None = None,
+          todo: dict | None = None) -> Spoken:
     """Say something in a room of the Session itself. Use run_update_event_transaction.
 
     An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
     ``there``: the Turn a Session of a chat app is at work in, and the platform it came from. A word goes there or nowhere.
+    ``todo``: the message goes on the user's to-do list with this line (``core.todos``), or neither is there.
     """
     from storage import turn_speech
 
@@ -441,6 +451,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             raise RoomRefused('room_not_found', address=address)
     if not key or SPOKEN not in conn.info:
         raise RoomRefused('room_unavailable')
+    if todo and (app or not is_bot_session_id(source)):
+        raise RoomRefused('todo_elsewhere')
     fingerprint = _fingerprint(caller, address, number, text)
     _live(conn, turn, caller)
     if not main:
@@ -468,4 +480,9 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
-    return _word(sid, row['id'], assigned, answers)
+    word = _word(sid, row['id'], assigned, answers)
+    if todo:
+        from core.todos import put_with
+
+        row[ON_THE_LIST], word = True, replace(word, instead=put_with(conn, sid, row['id'], parent, todo))
+    return word
