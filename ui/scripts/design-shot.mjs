@@ -239,7 +239,7 @@ async function mailWalk(base) {
       return { matches: coarse && !fine, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false };
     };
   });
-  const open = async (extra = '', size = { width: 390, height: 844 }, frame = 'mail/lab/try') => {
+  const open = async (extra = '', size = { width: 390, height: 844 }, frame = 'threads/lab/try') => {
     await page.setViewportSize(size);
     await page.goto(`${base}design.html?frame=${encodeURIComponent(frame)}&theme=${walkTheme}&lang=zh${extra}`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
@@ -390,7 +390,7 @@ async function mailWalk(base) {
     await page.waitForTimeout(500);
     seen.outreach = await thread();
     await snap('7-outreach');
-    await page.goto(`${base}design.html?frame=${encodeURIComponent('mail/lab/phone-card')}&theme=${walkTheme}&lang=zh`);
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('threads/lab/phone-card')}&theme=${walkTheme}&lang=zh`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
     await page.waitForTimeout(900);
     seen.cards = await page.evaluate(() => [...document.querySelectorAll('[data-send-card]')].map((card) => ({
@@ -413,7 +413,7 @@ async function mailWalk(base) {
   page = await context.newPage();
   watch(page);
   await step('desktop', async () => {
-    await open('', { width: 1440, height: 900 }, 'mail/lab/try-desk');
+    await open('', { width: 1440, height: 900 }, 'threads/lab/try-desk');
     const column = () => page.evaluate(() => {
       const first = document.querySelector('[data-thread]');
       const box = first?.getBoundingClientRect();
@@ -476,8 +476,8 @@ try {
   if (completedCount !== selectedCount) throw new Error(`completed ${completedCount} of ${selectedCount} selected shots`);
   // SCRATCH (the 待办 lab): the page to hold as a small static app beside the pictures, then the prototype
   // walked by a finger, with pictures and what was measured. The walk has its time and never holds the run.
-  if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('mail/lab'))) {
-    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-lab.scratch.mjs'), join(out, '_mail'), 'mail/lab'], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+  if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('threads/lab'))) {
+    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-lab.scratch.mjs'), join(out, '_mail'), 'threads/lab'], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
     if (built.status !== 0) failed = true;
     // Over the built page, not the canvas's: he gets the built one.
     const page = await serveBuilt(join(out, '_mail'));
