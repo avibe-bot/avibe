@@ -5,7 +5,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Check, Copy, WrapText } from 'lucide-react';
+import { Check, Copy, Quote, WrapText } from 'lucide-react';
 
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
@@ -19,6 +19,9 @@ import {
   type TextEdit,
 } from '@/lib/citations';
 import { inAppChatPath } from '@/lib/applicationRoutes';
+import { closeQuotes } from '@/lib/messageQuotes';
+import { rehypePassages, type MarkedPassage, type markedPassages } from '@/lib/passages';
+import type { QuotedSentence } from '@/lib/apiClient/types/sessions';
 import { isProxyMediaUrl, readMediaDims } from '@/lib/mediaProxy';
 import { isAbsoluteWindowsFileHref, resolveLocalFileLink, type LocalFileLinkTarget } from '@/lib/localFileLinks';
 import {
@@ -580,7 +583,15 @@ const MarkdownImage = React.memo<{
 const EMPTY_SESSION_REF_MAP = new Map<string, SessionReference>();
 const EMPTY_AGENT_REF_MAP = new Map<string, AgentReference>();
 
+type MarkedPassages = NonNullable<ReturnType<typeof markedPassages>>;
+
 type MarkdownRenderContextValue = {
+  /** Words of other messages in his own text, each a way to its message. */
+  passages?: MarkedPassages;
+  onOpenPassage?: (passage: MarkedPassage) => void;
+  /** The quotes that can be tapped, by the line they begin on. */
+  sentences?: Map<number, QuotedSentence>;
+  onOpenSentence?: (sentence: QuotedSentence) => void;
   interactive: boolean;
   secretRequests: boolean;
   binding: CitationBinding | null;
@@ -755,10 +766,72 @@ const MarkdownStaticPreNode: NonNullable<Components['pre']> = ({ children, node 
 };
 
 const MarkdownStaticInputNode: NonNullable<Components['input']> = ({ checked }) => (
-  <span aria-hidden="true">{checked ? '☑ ' : '☐ '}</span>
+  <span aria-hidden="true" data-task-box={checked ? 'checked' : ''}>{checked ? '☑ ' : '☐ '}</span>
 );
 
+// A sentence of a message in this chat goes there on a tap (ui/design: chat/quote). Any other quote is only text.
+function MarkdownBlockquoteNode({ node, children }: { node?: unknown; children?: React.ReactNode }) {
+  const { sentences, onOpenSentence } = React.useContext(MarkdownRenderContext);
+  const line = (node as { position?: { start?: { line?: number } } } | undefined)?.position?.start?.line;
+  const sentence = line === undefined ? undefined : sentences?.get(line);
+  if (!sentence) return <blockquote {...sourceSpanProps(node)}>{children}</blockquote>;
+  const open = () => {
+    // Words selected in it are for copying.
+    if (window.getSelection()?.isCollapsed !== false) onOpenSentence?.(sentence);
+  };
+  return (
+    <blockquote
+      {...sourceSpanProps(node)}
+      data-message-quote=""
+      role="button"
+      tabIndex={0}
+      onClick={(event) => {
+        // A link or a mention in it keeps its own tap.
+        if (event.target instanceof Element && event.target.closest('a, button, [role="button"]') === event.currentTarget) open();
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        open();
+      }}
+      className="vr-quoted-sentence"
+    >
+      <Quote className="mt-1 size-3 shrink-0" aria-hidden="true" />
+      <div className="line-clamp-2 min-w-0 break-words">{children}</div>
+    </blockquote>
+  );
+}
+
+// Words he quoted within his own text go to their message on a tap (ui/design: chat/quote).
+function MarkdownPassageNode({ node, children }: { node?: { properties?: Record<string, unknown> }; children?: React.ReactNode }) {
+  const { passages, onOpenPassage } = React.useContext(MarkdownRenderContext);
+  const passage = passages?.found[Number(node?.properties?.passage)];
+  if (!passage || !onOpenPassage) return <>{children}</>;
+  const open = () => {
+    if (window.getSelection()?.isCollapsed !== false) onOpenPassage(passage);
+  };
+  return (
+    <span
+      data-passage=""
+      role="button"
+      // Over several lines it is drawn in pieces: one stop for the keyboard.
+      tabIndex={node?.properties?.first ? 0 : -1}
+      onClick={open}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        open();
+      }}
+      className="vr-passage"
+    >
+      {children}
+    </span>
+  );
+}
+
 const INTERACTIVE_COMPONENTS: Components = {
+  ...({ 'quoted-passage': MarkdownPassageNode } as Components),
+  blockquote: MarkdownBlockquoteNode,
   img: MarkdownImgNode,
   a: MarkdownAnchorNode,
   table: MarkdownTableNode,
@@ -776,6 +849,222 @@ const STATIC_COMPONENTS: Components = {
 // Memoized so stepping `findActiveOccurrence` updates `<mark>` classes in-place
 // via `useLayoutEffect` without triggering a full ReactMarkdown AST re-parse.
 const MemoReactMarkdown = React.memo(ReactMarkdown);
+
+/**
+ * Assign stable React keys to top-level Markdown blocks across content rewrites
+ * so unchanged blocks at the START and at the END keep their exact keys and DOM
+ * nodes (preserving e.g. a typed SecretRequestCard inside an unchanged end
+ * paragraph), while changed middle blocks receive fresh keys.
+ */
+function reconcileBlockKeys(
+  prevKeys: readonly string[],
+  prevSigs: readonly string[],
+  nextSigs: readonly string[],
+  nextIdStart: number,
+): { keys: string[]; nextId: number } {
+  let prefix = 0;
+  while (prefix < prevSigs.length && prefix < nextSigs.length && prevSigs[prefix] === nextSigs[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    prevSigs.length - 1 - suffix >= prefix &&
+    nextSigs.length - 1 - suffix >= prefix &&
+    prevSigs[prevSigs.length - 1 - suffix] === nextSigs[nextSigs.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  let nextId = nextIdStart;
+  const keys: string[] = new Array(nextSigs.length);
+  for (let i = 0; i < prefix; i += 1) {
+    keys[i] = prevKeys[i];
+  }
+  for (let i = prefix; i < nextSigs.length - suffix; i += 1) {
+    keys[i] = `rb-${nextId}`;
+    nextId += 1;
+  }
+  for (let j = 0; j < suffix; j += 1) {
+    keys[nextSigs.length - 1 - j] = prevKeys[prevKeys.length - 1 - j];
+  }
+  return { keys, nextId };
+}
+
+function signatureOfReactNode(node: React.ReactNode): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return JSON.stringify(String(node));
+  if (Array.isArray(node)) {
+    const parts: string[] = [];
+    let text: string | null = null;
+    const flush = () => {
+      if (text !== null) parts.push(JSON.stringify(text));
+      text = null;
+    };
+    const visit = (child: React.ReactNode): void => {
+      if (child == null || typeof child === 'boolean') return;
+      if (typeof child === 'string' || typeof child === 'number') {
+        text = (text ?? '') + String(child);
+        return;
+      }
+      if (Array.isArray(child)) {
+        child.forEach(visit);
+        return;
+      }
+      if (
+        React.isValidElement(child) &&
+        child.type === 'mark' &&
+        (child.props as Record<string, unknown>)['data-chat-find-mark'] !== undefined
+      ) {
+        visit((child.props as { children?: React.ReactNode }).children);
+        return;
+      }
+      flush();
+      parts.push(signatureOfReactNode(child));
+    };
+    node.forEach(visit);
+    flush();
+    return parts.join(',');
+  }
+  if (React.isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    // Unwrap find-in-chat `<mark>` wrappers transparently so a rewrite during
+    // an active find query still matches unchanged start/end blocks identically.
+    if (node.type === 'mark' && props['data-chat-find-mark'] !== undefined) {
+      return signatureOfReactNode(props.children as React.ReactNode);
+    }
+    const typeName =
+      typeof node.type === 'string'
+        ? node.type
+        : (node.type as { displayName?: string; name?: string }).displayName ||
+          (node.type as { name?: string }).name ||
+          'Component';
+    const propParts: string[] = [];
+    for (const k of Object.keys(props).sort()) {
+      if (
+        k === 'children' ||
+        k === 'node' ||
+        k === 'data-md-start' ||
+        k === 'data-md-end' ||
+        k === 'data-md-def-start' ||
+        k === 'data-md-def-end' ||
+        k === 'dataCitationStart' ||
+        k === 'dataCitationEnd' ||
+        k === 'data-citation-start' ||
+        k === 'data-citation-end' ||
+        k === 'dataFindRanges' ||
+        k === 'data-find-ranges'
+      ) {
+        continue;
+      }
+      const v = props[k];
+      if (v === undefined || typeof v === 'function') continue;
+      propParts.push(`${k}=${typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}`);
+    }
+    return `<${typeName}${propParts.length ? ` ${propParts.join(' ')}` : ''}>${signatureOfReactNode(props.children as React.ReactNode)}</${typeName}>`;
+  }
+  return '';
+}
+
+function extractTopLevelNodes(rendered: React.ReactNode): React.ReactNode[] {
+  if (rendered == null || typeof rendered === 'boolean') return [];
+  if (!React.isValidElement(rendered)) return [rendered];
+  if (rendered.type === React.Fragment) {
+    const out: React.ReactNode[] = [];
+    const children = (rendered.props as { children?: React.ReactNode }).children;
+    React.Children.forEach(children, (child) => {
+      if (child != null && typeof child !== 'boolean') out.push(child);
+    });
+    return out;
+  }
+  return [rendered];
+}
+
+const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
+  text,
+  remarkPlugins,
+  rehypePlugins: plugins,
+  components,
+  urlTransform,
+  keysRef,
+}: {
+  text: string;
+  remarkPlugins: React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'];
+  rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'];
+  components: Components;
+  urlTransform: NonNullable<React.ComponentProps<typeof ReactMarkdown>['urlTransform']>;
+  keysRef: React.MutableRefObject<readonly string[] | null>;
+}) {
+  const nodes = React.useMemo(() => {
+    const rendered = ReactMarkdown({
+      remarkPlugins,
+      rehypePlugins: plugins,
+      components,
+      urlTransform,
+      children: text,
+    });
+    return extractTopLevelNodes(rendered);
+  }, [remarkPlugins, plugins, components, urlTransform, text]);
+
+  const elements = React.useMemo(
+    () => nodes.filter((node): node is React.ReactElement => React.isValidElement(node)),
+    [nodes],
+  );
+
+  // First render assigns positional keys with ZERO tree-signature work (most
+  // Bot messages are never rewritten). Signatures are computed lazily ONLY when
+  // `text` itself changes — never when find-in-chat highlights toggle `<mark>`
+  // nodes inside the same content.
+  const [blockState, setBlockState] = React.useState<{
+    text: string;
+    elements: readonly React.ReactElement[];
+    sigs: readonly string[] | null;
+    keys: readonly string[];
+    nextId: number;
+  }>(() => ({
+    text,
+    elements,
+    sigs: null,
+    keys: elements.map((_, i) => `rb-${i}`),
+    nextId: elements.length,
+  }));
+
+  let activeKeys = blockState.keys;
+  if (blockState.text !== text) {
+    const prevSigs = blockState.sigs ?? blockState.elements.map(signatureOfReactNode);
+    const nextSigs = elements.map(signatureOfReactNode);
+    const next = reconcileBlockKeys(blockState.keys, prevSigs, nextSigs, blockState.nextId);
+    setBlockState({
+      text,
+      elements,
+      sigs: nextSigs,
+      keys: next.keys,
+      nextId: next.nextId,
+    });
+    activeKeys = next.keys;
+  }
+
+  // Publish active block keys to parent Markdown before its layout effect stamps
+  // `data-rev-block-key` on each direct child of `.vr-markdown` (after `sourceRef`
+  // attaches `rootElRef` and before `ChatTranscript`'s `afterCommit` runs).
+  React.useLayoutEffect(() => {
+    keysRef.current = activeKeys;
+  }, [activeKeys, keysRef]);
+
+  const keyedNodes: React.ReactNode[] = [];
+  let elementIndex = 0;
+  for (const node of nodes) {
+    if (React.isValidElement(node)) {
+      keyedNodes.push(
+        React.cloneElement(node, {
+          key: activeKeys[elementIndex] ?? `rb-fallback-${elementIndex}`,
+        }),
+      );
+      elementIndex += 1;
+    } else {
+      keyedNodes.push(node);
+    }
+  }
+  return <>{keyedNodes}</>;
+});
 
 export type MarkdownProps = {
   content: string;
@@ -816,6 +1105,15 @@ export type MarkdownProps = {
   findQuery?: string;
   /** Zero-based match index inside this message to emphasize as the current match. */
   findActiveOccurrence?: number | null;
+  /** Opt-in for revise-latest Bot rows: preserve stable keys and DOM nodes for unchanged
+   *  start/end top-level blocks across rewrites and tag each with `data-rev-block-key`. */
+  stableBlocks?: boolean;
+  /** Which `> ` lines are words of a message in this chat (`MessageQuote.sentences`), and what a tap on one does. */
+  sentences?: readonly QuotedSentence[];
+  onOpenSentence?: (sentence: QuotedSentence) => void;
+  /** Which marked words of his own text come from a message (`markedPassages`), and what a tap on them does. */
+  passages?: MarkedPassages;
+  onOpenPassage?: (passage: MarkedPassage) => void;
 };
 
 export const Markdown = React.memo(function Markdown({
@@ -832,6 +1130,11 @@ export const Markdown = React.memo(function Markdown({
   readOnly = false,
   findQuery,
   findActiveOccurrence = null,
+  stableBlocks = false,
+  sentences,
+  onOpenSentence,
+  passages,
+  onOpenPassage,
 }: MarkdownProps) {
   const sessionRefMap = React.useMemo(() => {
     if (!references?.length) return EMPTY_SESSION_REF_MAP;
@@ -857,6 +1160,14 @@ export const Markdown = React.memo(function Markdown({
     let text = content;
     let binding = citations ?? null;
     const passes: TextEdit[][] = [];
+    let quoted: Map<number, QuotedSentence> | undefined;
+    if (sentences?.length) {
+      const pass = closeQuotes(text, sentences);
+      text = pass.text;
+      quoted = pass.at;
+      binding = remapCitations(binding, pass.edits);
+      passes.push(pass.edits);
+    }
     // Run secret-request detection BEFORE mention rewriting so user-editable
     // Session or Bot titles (e.g. a Session titled `$<API_KEY>`) inserted by
     // `linkifyMentions` can never manufacture a SecretRequestCard.
@@ -866,19 +1177,21 @@ export const Markdown = React.memo(function Markdown({
       binding = remapCitations(binding, pass.edits);
       passes.push(pass.edits);
     }
-    if (agentMentions || (references && references.length)) {
+    const useAgentMentions = agentMentions || (!(references && references.length) && text.includes('#<top'));
+    if (useAgentMentions || (references && references.length)) {
       const pass = linkifyMentions(
         text,
         references,
-        agentMentions ? { agentReply: true } : undefined,
+        useAgentMentions ? { agentReply: true } : undefined,
       );
       text = pass.text;
       binding = remapCitations(binding, pass.edits);
       passes.push(pass.edits);
     }
-    return { text, binding, passes };
-  }, [content, references, agentMentions, secretRequests, citations]);
+    return { text, binding, passes, quoted };
+  }, [content, references, agentMentions, secretRequests, citations, sentences]);
   const rootElRef = React.useRef<HTMLDivElement | null>(null);
+  const stableBlockKeysRef = React.useRef<readonly string[] | null>(null);
   const activeMarksRef = React.useRef<HTMLElement[]>([]);
   const sourceRef = React.useCallback(
     (root: HTMLDivElement | null) => {
@@ -902,6 +1215,8 @@ export const Markdown = React.memo(function Markdown({
     () =>
       interactive &&
       !secretRequests &&
+      !prepared.quoted &&
+      !passages &&
       !prepared.binding &&
       !readOnly &&
       localFileWorkdir === undefined &&
@@ -911,6 +1226,10 @@ export const Markdown = React.memo(function Markdown({
         ? DEFAULT_MARKDOWN_RENDER_CONTEXT
         : {
             interactive,
+            sentences: prepared.quoted,
+            onOpenSentence,
+            passages,
+            onOpenPassage,
             secretRequests,
             binding: prepared.binding,
             readOnly,
@@ -919,7 +1238,7 @@ export const Markdown = React.memo(function Markdown({
             sessionRefMap,
             agentRefMap,
           },
-    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
+    [interactive, prepared.quoted, onOpenSentence, passages, onOpenPassage, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
   );
   const components = interactive ? INTERACTIVE_COMPONENTS : STATIC_COMPONENTS;
 
@@ -930,10 +1249,14 @@ export const Markdown = React.memo(function Markdown({
   const trimmedFindQuery = findQuery?.trim() ?? '';
   const effectiveRehypePlugins = React.useMemo(
     () =>
-      trimmedFindQuery
-        ? [...rehypePlugins, rehypeFindHighlights(findQuery!, null, interactive ? prepared.binding : null)]
+      trimmedFindQuery || (interactive && passages)
+        ? [
+            ...rehypePlugins,
+            ...(interactive && passages ? [rehypePassages(passages)] : []),
+            ...(trimmedFindQuery ? [rehypeFindHighlights(findQuery!, null, interactive ? prepared.binding : null)] : []),
+          ]
         : rehypePlugins,
-    [trimmedFindQuery, findQuery, interactive, prepared.binding],
+    [trimmedFindQuery, findQuery, interactive, prepared.binding, passages],
   );
 
   const urlTransform = onOpenLocalFile ? URL_TRANSFORM_LOCAL_FILES : URL_TRANSFORM_DEFAULT;
@@ -958,17 +1281,42 @@ export const Markdown = React.memo(function Markdown({
     activeMarksRef.current = nextActive;
   }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
+  React.useLayoutEffect(() => {
+    if (!stableBlocks) return;
+    const root = rootElRef.current;
+    const keys = stableBlockKeysRef.current;
+    if (!root || !keys) return;
+    const children = root.children;
+    for (let i = 0; i < children.length && i < keys.length; i += 1) {
+      const child = children[i];
+      if (child instanceof HTMLElement) {
+        child.dataset.revBlockKey = keys[i];
+      }
+    }
+  }, [stableBlocks, prepared.text, effectiveRehypePlugins]);
+
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <MarkdownRenderContext.Provider value={renderContextValue}>
-        <MemoReactMarkdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={effectiveRehypePlugins}
-          components={components}
-          urlTransform={urlTransform}
-        >
-          {prepared.text}
-        </MemoReactMarkdown>
+        {stableBlocks ? (
+          <StableBlocksMarkdown
+            text={prepared.text}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={effectiveRehypePlugins}
+            components={components}
+            urlTransform={urlTransform}
+            keysRef={stableBlockKeysRef}
+          />
+        ) : (
+          <MemoReactMarkdown
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={effectiveRehypePlugins}
+            components={components}
+            urlTransform={urlTransform}
+          >
+            {prepared.text}
+          </MemoReactMarkdown>
+        )}
       </MarkdownRenderContext.Provider>
     </div>
   );

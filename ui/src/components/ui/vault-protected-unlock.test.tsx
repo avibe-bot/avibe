@@ -75,7 +75,7 @@ const locales = [
     title: '当前浏览器环境无法使用受保护的 Vault',
     setup: '添加 passkey',
     unlock: '用 passkey 解锁',
-    guidance: '请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开 Vaults；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。',
+    guidance: '请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开保险库；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。',
   },
 ] as const;
 
@@ -368,5 +368,39 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
 
     expect((await screen.findByRole('alert')).textContent).toBe('settings unavailable');
     expect(screen.queryByText('2 Protected items can only be opened or changed with this passkey.')).toBeNull();
+  });
+});
+
+describe('plain-language passkey unlock failure copy', () => {
+  it.each([
+    ['en', en, 'passkey_wrong_credential', "That isn't this vault's passkey. Try again with another one."],
+    ['zh', zh, 'passkey_wrong_credential', '这不是这个保险库的通行密钥。再试一次，换一把。'],
+    ['en', en, 'passkey_uv_missing', "Verification didn't finish. Try again."],
+    ['zh', zh, 'passkey_uv_missing', '验证没有完成，再试一次。'],
+    ['en', en, 'passkey_prf_mismatch', "This device can't open the vault: verification worked, but the passkey gave a different result. Use another of your devices for now."],
+    ['zh', zh, 'passkey_prf_mismatch', '这台设备打不开保险库：验证成功了，但通行密钥算出的结果变了。先用你的其他设备打开。'],
+  ] as const)('(%s, %s) renders verbatim copy in the existing error slot with no new buttons', async (lng, translation, code, expected) => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng, resources: { [lng]: { translation } } });
+    const baseVault = lockedVault('locked');
+    const baseline = render(<I18nextProvider i18n={i18n}><VaultProtectedUnlock vault={baseVault} /></I18nextProvider>);
+    const baselineButtons = screen.getAllByRole('button').length;
+    baseline.unmount();
+
+    const setError = vi.fn();
+    const unlockPasskey = vi.fn().mockRejectedValue(Object.assign(new Error('sandbox raw message'), { code }));
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...baseVault, unlockPasskey, setError, error: code }} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(expected)).toBeTruthy();
+    expect(screen.getAllByRole('button')).toHaveLength(baselineButtons);
+
+    fireEvent.click(screen.getByRole('button', { name: translation.vaults.protectedUnlock.unlockWithPasskey }));
+    await waitFor(() => expect(setError).toHaveBeenLastCalledWith(expected));
   });
 });

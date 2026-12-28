@@ -1365,7 +1365,7 @@ async fn start_driver_once(
         return HealthResult::Unhealthy("assets_invalid".to_owned());
     }
     let desktop_policy =
-        (profile == ToolProfile::MacDesktopControlV1).then(|| paths.state_dir.join("desktop-control-policy.json"));
+        (profile == ToolProfile::MacDesktopControlV2).then(|| paths.state_dir.join("desktop-control-policy.json"));
     *daemon = match spawn_daemon(
         &paths.driver,
         &paths.socket,
@@ -1622,7 +1622,7 @@ async fn probe_capabilities(origin: &LoopbackOrigin, version: &UnmarkedVersion) 
             .and_then(Value::as_str)
             == Some(COMPUTER_USE_DESKTOP_PROFILE_MARKER)
     {
-        verdict = CapabilityVerdict::SupportedMacDesktopControlV1;
+        verdict = CapabilityVerdict::SupportedMacDesktopControlV2;
     }
     if verdict != CapabilityVerdict::Supported {
         return CapabilityProbe { controller_id, verdict };

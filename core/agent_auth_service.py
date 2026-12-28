@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Optional
 from urllib.parse import unquote_plus
 from config.workdirs import ensure_workdir
 from modules.agents.catalog import (
-    AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
     default_cli_for_backend,
     display_name_for_backend,
@@ -626,11 +625,11 @@ class AgentAuthService:
             clients.append(flow.claude_client)
         return clients
 
-    def _acquire_native_lease(
+    async def _acquire_native_lease(
         self, backend: str, *, source_id: str | None = None, new_source: bool = False
     ) -> NativeCredentialLease:
         try:
-            lease = NativeCredentialLease((backend,)).acquire()
+            lease = await NativeCredentialLease((backend,)).claim()
         except NativeMigrationBlockedError as error:
             if error.reason != "native_auth_in_progress":
                 raise
@@ -1599,7 +1598,7 @@ class AgentAuthService:
                     provider=provider,
                     owner_ref=owner_ref,
                 )
-            lease = self._acquire_native_lease(backend, source_id=owner_ref, new_source=new_source)
+            lease = await self._acquire_native_lease(backend, source_id=owner_ref, new_source=new_source)
 
             flow_id = uuid.uuid4().hex[:12]
             if context is None:
@@ -2570,18 +2569,12 @@ class AgentAuthService:
 
     def _load_saved_enabled_backends(self) -> list[str] | None:
         try:
-            from config.v2_config import V2Config
+            from config.v2_config import V2Config, enabled_agent_backends
 
-            agent_config = V2Config.load().agents
+            return enabled_agent_backends(V2Config.load())
         except Exception as err:  # noqa: BLE001
             logger.warning("Failed to load saved enabled backends during runtime refresh: %s", err)
             return None
-
-        return [
-            backend
-            for backend in AGENT_BACKENDS
-            if bool(getattr(getattr(agent_config, backend, None), "enabled", False))
-        ]
 
     def _sync_builtin_default_agents(self) -> None:
         store = getattr(self.controller, "vibe_agent_store", None)
@@ -2590,7 +2583,7 @@ class AgentAuthService:
             return
         enabled_backends = self._load_saved_enabled_backends()
         if enabled_backends is None:
-            enabled_backends = list(getattr(getattr(self.controller, "agent_service", None), "agents", {}).keys())
+            return
         try:
             ensure(enabled_backends)
         except Exception as err:  # noqa: BLE001
@@ -3243,7 +3236,7 @@ class AgentAuthService:
     async def remove_web_auth(self, backend: str) -> dict[str, Any]:
         if backend not in {"claude", "codex", "antigravity"}:
             return {"ok": False, "error": "unsupported_backend"}
-        lease = self._acquire_native_lease(backend)
+        lease = await self._acquire_native_lease(backend)
         try:
             return await finish_native_operation(self._remove_web_auth_owned(backend))
         finally:
@@ -3346,7 +3339,7 @@ class AgentAuthService:
     async def test_web_auth(self, backend: str, **kwargs: Any) -> dict[str, Any]:
         if backend not in NATIVE_CLI_BACKENDS:
             return {"ok": False, "error": "unsupported_backend"}
-        lease = self._acquire_native_lease(backend)
+        lease = await self._acquire_native_lease(backend)
         try:
             return await finish_native_operation(self._test_web_auth_owned(backend, **kwargs))
         finally:
@@ -3669,7 +3662,8 @@ class AgentAuthService:
             and str(getattr(live_config, "auth_mode", "oauth") or "oauth")
             == runtime_config.auth_mode
         )
-        direct_runtime = not callable(can_reuse) or bool(can_reuse(cwd))
+        from core.folder_health import read_folder
+        direct_runtime = not callable(can_reuse) or bool(await read_folder(cwd, lambda: can_reuse(cwd)))
         if callable(probe) and live_matches and direct_runtime:
             try:
                 return await probe(
@@ -3716,7 +3710,7 @@ class AgentAuthService:
     ) -> dict[str, Any]:
         # A native connectivity probe can refresh subscription credentials.
         # Hold the same ownership as login until its session cleanup settles.
-        lease = self._acquire_native_lease("opencode")
+        lease = await self._acquire_native_lease("opencode")
         try:
             return await finish_native_operation(
                 self._test_opencode_provider_owned(provider_id, model=model, timeout=timeout)
@@ -4896,7 +4890,7 @@ class AgentAuthService:
         self, *, lease: NativeCredentialLease | None = None
     ) -> dict[str, Any]:
         owned = lease is None
-        lease = self._acquire_native_lease("claude") if owned else lease
+        lease = await self._acquire_native_lease("claude") if owned else lease
         async def cleanup_and_reconcile() -> dict[str, Any]:
             result = await self._clear_claude_oauth_credentials_owned()
             # Standalone cleanup owns its runtime reconciliation. API-key saves

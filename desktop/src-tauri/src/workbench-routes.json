@@ -6,10 +6,13 @@
     "/inbox",
     "/search",
     "/agents",
+    "/contacts",
     "/skills",
     "/harness",
     "/vaults",
     "/projects",
+    "/archived",
+    "/topics/new",
     "/more",
     "/pet",
     "/apps",
@@ -81,15 +84,19 @@
     "/settings/experimental/source-filter/log",
     "/settings/experimental/source-filter/context",
     "/settings/experimental/voicebox",
+    "/settings/experimental/topics",
     "/remote-access",
     "/doctor",
     "/doctor/logs"
   ],
   "dynamic": [
     "/apps/show/:sessionId",
+    "/balance/:id",
     "/chat/:sessionId",
+    "/contacts/:handle",
     "/mobile/health/:requestId",
     "/settings/experimental/source-filter/log/:entryId",
-    "/settings/experimental/source-filter/context/:sessionId"
+    "/settings/experimental/source-filter/context/:sessionId",
+    "/topics/:place"
   ]
 }

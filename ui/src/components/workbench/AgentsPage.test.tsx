@@ -12,13 +12,18 @@ import type { VibeAgentBrief, WorkbenchEventHandlers, WorkbenchProject } from '.
 import type { InstanceCapabilities, InstanceRole } from '../../lib/sessionInfo';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
+import { invalidateEffortMenus } from '../../lib/modelLabelMemory';
 import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { modelsApi } from '../settings/models/modelsApi';
 import type { AgentSupply } from '../settings/models/types';
-import { AgentsPage } from './AgentsPage';
+import { AgentsPage, PartnerAgentDetail } from './AgentsPage';
 
 // The Add model dialog loads on demand (lib/useAddModelDialog); have its code here before a case opens it.
-beforeAll(async () => { await import('../settings/models/AddModelsDialog'); });
+// cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
+beforeAll(async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  await import('../settings/models/AddModelsDialog');
+});
 
 type FakeApi = {
   listVibeAgents: ReturnType<typeof vi.fn>;
@@ -33,6 +38,7 @@ type FakeApi = {
   connectWorkbenchEvents: ReturnType<typeof vi.fn>;
   readModelHubAgentCatalogForModelPicker: ReturnType<typeof vi.fn>;
   removeBot: ReturnType<typeof vi.fn>;
+  getBotRemovalCounts: ReturnType<typeof vi.fn>;
 };
 
 const apiRef = vi.hoisted(() => ({ current: null as FakeApi | null }));
@@ -139,6 +145,19 @@ function shown(text: string): HTMLElement {
 
 const findShown = (text: string) => waitFor(() => shown(text));
 
+// AgentDetailPanel loads its backend model catalog in a passive useEffect;
+// until that read settles, `[data-effort-field]` renders the disabled fallback
+// ladder and `modelCatalogReads` is still 0. Wait for the read and its commit
+// before asserting catalog-derived effort/model UI or counting subsequent reads.
+const waitForModelCatalogReady = () => waitFor(() => {
+  expect(modelCatalogReads).toBeGreaterThan(0);
+  const effortField = document.querySelector('[data-effort-field]');
+  if (effortField) {
+    const buttons = within(effortField as HTMLElement).queryAllByRole('button') as HTMLButtonElement[];
+    expect(buttons.every((button) => !button.disabled)).toBe(true);
+  }
+});
+
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -174,6 +193,7 @@ function makeApi(
     // No Model Hub record: the model field offers no Add model exit.
     readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(null),
     removeBot: vi.fn().mockResolvedValue(undefined),
+    getBotRemovalCounts: vi.fn().mockResolvedValue({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 }),
   };
 }
 
@@ -200,6 +220,7 @@ function renderPage(
     capabilities,
     entry = '/agents',
     bots,
+    element = <AgentsPage />,
   }: {
     remote?: boolean;
     instanceKind?: 'organization' | 'personal' | null;
@@ -209,6 +230,7 @@ function renderPage(
     entry?: string;
     /** The Owner's live Bot list; absent, the page has no Bots (as for anyone but the Owner). */
     bots?: BotsState;
+    element?: React.ReactNode;
   } = {},
 ) {
   apiRef.current = api;
@@ -218,7 +240,7 @@ function renderPage(
       value={{ remote, instanceKind, instanceRole, capabilities: effectiveCapabilities }}
     >
       <MemoryRouter initialEntries={[entry]}>
-        <AgentsPage />
+        {element}
       </MemoryRouter>
     </InstanceAuthorizationContext.Provider>
   );
@@ -232,6 +254,7 @@ afterEach(() => {
   handlers = null;
   showToast.mockReset();
   modelCatalog = { models: [] };
+  invalidateEffortMenus();
   modelCatalogReads = 0;
   deferModelReads = false;
   pendingModelReads.length = 0;
@@ -293,43 +316,6 @@ describe('AgentsPage contextual selection', () => {
       within(row('vibey')).getByText('settings.models.gateway.agentIssues.modelMissing'),
     ).toBeTruthy());
     expect(within(row('codex')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
-  });
-
-  // A Bot is not an Agent row, but its next turn fails just the same: its card says so.
-  it('marks a Bot whose Agent the gateway reports without a model', async () => {
-    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([
-      {
-        backend: 'vibey', cli_present: false, mode: 'hub', menu_kind: 'fixed',
-        named_agents: [
-          { name: 'cso', effective_model_id: null, supply_status: null },
-          { name: 'vibey', effective_model_id: 'gpt-6', supply_status: 'ok' },
-        ],
-      },
-    ] as AgentSupply[]);
-    const cso: Bot = { handle: 'cso', display_name: 'Security lead', avatar: null, role: 'audits', agent_name: 'cso', session_id: 'ses_cso', builtin: false };
-    const api = makeApi(vi.fn().mockResolvedValue(listResult([
-      { ...brief('vibey', 'Default Agent'), backend: 'vibey' },
-      { ...brief('cso', 'audits'), backend: 'vibey', bot: { handle: 'cso', display_name: 'Security lead', builtin: false } },
-    ])));
-    renderPage(api, {
-      bots: {
-        enabled: true, bots: [cso], loaded: true, listed: true, mainBot: null, statusBySession: {},
-        botForSession: () => undefined, botForAgent: (name) => (name === 'cso' ? cso : undefined), botForHandle: () => cso,
-        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(), canManage: true,
-        profileRequest: null, closeProfile: vi.fn(),
-      },
-    });
-    const card = (name: string) => screen.getAllByText(name).find((node) => node.closest('button') && !node.closest('aside'))!.closest('button')!;
-
-    await waitFor(() => expect(
-      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing'),
-    ).toBeTruthy());
-    expect(within(card('Security lead')).getByText('Security lead').getAttribute('title')).toBe('Security lead');
-    expect(within(card('Security lead')).getByText('audits').getAttribute('title')).toBe('audits');
-    expect(
-      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing').getAttribute('title'),
-    ).toBe('settings.models.gateway.agentIssues.modelMissing');
-    expect(within(card('vibey')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
   });
 
   it('lists, selects and edits a Vibey Agent without a native import option or CLI detail', async () => {
@@ -398,6 +384,32 @@ describe('AgentsPage contextual selection', () => {
     view.unmount();
   });
 
+  it('stays among the templates when another one is chosen after ?agent= opened the page', async () => {
+    const agentA = brief('agent-a', 'A');
+    const agentB = brief('agent-b', 'B');
+    apiRef.current = makeApi(
+      vi.fn().mockResolvedValue(listResult([agentA, agentB])),
+      vi.fn().mockImplementation((name: string) => Promise.resolve(fullAgent(name === 'agent-b' ? agentB : agentA, `${name} loaded`))),
+    );
+    const LocationProbe = () => <output data-testid="search">{useLocation().search}</output>;
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <MemoryRouter initialEntries={['/agents?agent=agent-b']}>
+          <AgentsPage />
+          <LocationProbe />
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(shown('B')).toBeTruthy());
+
+    fireEvent.click(screen.getAllByText('agent-a').find((node) => node.closest('button'))!.closest('button')!);
+    await waitFor(() => expect(shown('A')).toBeTruthy());
+    // A bare `/agents` would be 智能 (`AgentsRoute`), and the chosen template gone with this page.
+    expect(screen.getByTestId('search').textContent).toBe('?tab=definitions');
+  });
+
   it('leaves the default selection alone when ?agent= names an Agent the list does not have', async () => {
     const agentA = brief('agent-a', 'A');
     const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(agentA, 'A loaded'));
@@ -455,8 +467,8 @@ describe('AgentsPage reconnect reconciliation', () => {
     act(() => handlers?.onConnected?.());
     await waitFor(() => expect(screen.getByText('fresh-agent')).toBeTruthy());
 
-    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false });
-    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false, quiet: true });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
 
     act(() => {
@@ -571,7 +583,7 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(screen.getByText('fresh-agent')).toBeTruthy();
     expect(screen.queryByText('stale-agent')).toBeNull();
-    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
   });
 
@@ -1634,6 +1646,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).toContain('bg-mint-soft');
 
     fireEvent.click(screen.getByRole('combobox'));
@@ -1677,6 +1690,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     const view = render(page(true));
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     const reads = modelCatalogReads;
 
     // Settings covers the page and uncovers it: the Model Hub may have edited the
@@ -1686,8 +1700,6 @@ describe('AgentsPage reconnect reconciliation', () => {
     view.rerender(page(true));
     expect(modelCatalogReads).toBe(reads + 1);
 
-    // cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
-    Element.prototype.scrollIntoView = vi.fn();
     // Neither a model nor an effort read before the visit can be picked meanwhile.
     expect((screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('combobox'));
@@ -1728,6 +1740,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.queryByText('agents.detail.effort')).toBeNull();
 
     fireEvent.click(screen.getByRole('combobox'));
@@ -1754,6 +1767,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     // Named as the page names it anywhere else, not as the raw token.
     expect(screen.getByText('chat.picker.effortOptions.none').getAttribute('title')).toBe('chat.picker.effortRefused');
     expect(screen.queryByText('none', { exact: true })).toBeNull();
@@ -1776,6 +1790,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     fireEvent.click(screen.getByRole('combobox'));
     fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'reasoning-model' } });
     fireEvent.click(screen.getByText('Use "reasoning-model"'));
@@ -1804,6 +1819,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('initial note')).toBeTruthy());
+    await waitForModelCatalogReady();
     // Both detail segmented control and list row summary display canonical `high`; no duplicate or refusal.
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft');
     expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
@@ -1835,6 +1851,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('refused note')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
     expect(screen.getByText('chat.picker.effortOptions.xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
@@ -1878,6 +1895,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('round-trip note')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft');
     expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
 
@@ -1918,6 +1936,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // Another session's turn records that every hop refuses `xhigh`.
     modelCatalog = {
@@ -1948,6 +1967,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       );
       renderPage(api, { canManageAgents: true });
       const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+      await waitForModelCatalogReady();
       const reads = modelCatalogReads;
       deferModelReads = true;
 
@@ -1990,6 +2010,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     await user.click(high);
     await user.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }));
@@ -2013,6 +2034,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // Another session's turn records that every hop refuses `xhigh`; the re-read is still out.
     modelCatalog = {
@@ -2047,6 +2069,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
     const field = () => document.querySelector('[data-effort-field]') as HTMLElement;
 
     // A refresh whose Hub read failed answers with the native ladder, which offers `xhigh`.
@@ -2086,6 +2109,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
     deferModelReads = true;
     modelCatalog = {
@@ -2134,6 +2158,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     // The native fallback does not know about high, but an unread Hub cannot
     // revoke what its last accepted answer offered.
     modelCatalog = {
@@ -2162,6 +2187,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
     const medium = screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true });
     const high = screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
@@ -2193,6 +2219,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2231,6 +2258,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2262,6 +2290,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     const view = render(page(true));
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // A refresh goes out with the old menu, then Settings covers the page while a
     // turn elsewhere records that every hop refuses `xhigh`.
@@ -2312,6 +2341,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('combobox').textContent).toContain('gemini-3.8-flash-high'));
+    await waitForModelCatalogReady();
 
     // The engine drops gemini-3.8-flash-high (routeable=false) while the page stays open.
     modelCatalog = {
@@ -2348,6 +2378,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     fireEvent.click(screen.getByRole('combobox'));
     fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'reasoning-model' } });
     fireEvent.click(screen.getByText('Use "reasoning-model"'));
@@ -2374,6 +2405,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     ), { canManageAgents: true });
 
     const description = await findShown('description');
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.none' }).className).toContain('bg-mint-soft');
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
     expect(updateVibeAgent).not.toHaveBeenCalled();
@@ -2401,6 +2433,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     if (field === 'model') {
       fireEvent.click(screen.getByRole('combobox'));
       fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'new-model' } });
@@ -3537,21 +3570,35 @@ describe('AgentsPage Bots and Agents', () => {
       .map((node) => (node.closest('aside') ? null : node.closest('button')))
       .find(Boolean) ?? null;
   const agentRow = listItem;
-  const botCard = listItem;
   const panel = () => document.querySelector('aside') as HTMLElement;
 
-  it('shows a Bot once, as a Bot, and its Agent among the Agents only once it is no longer a Bot', async () => {
+  it('leads back to 智能, or to the card of the partner 运行中 was opened from, and has the global prompts on the templates alone', async () => {
+    const back = () => document.querySelector<HTMLAnchorElement>('[data-page-back]')!;
+    const opened = async (entry: string) => {
+      cleanup();
+      renderPage(agentsApi([vibey, csoAgent, reviewer]), { canManageAgents: true, bots: botsState([mainBot, cso]), entry });
+      await waitFor(() => expect(back()).toBeTruthy());
+      return [back().textContent, back().getAttribute('href'), Boolean(screen.queryByRole('button', { name: 'globalPrompts.button' }))];
+    };
+    expect(await opened('/agents?tab=definitions')).toEqual(['intelligence.title', '/agents', true]);
+    expect(await opened('/agents?tab=running')).toEqual(['intelligence.title', '/agents', false]);
+    expect(await opened('/agents?tab=running&from=cso')).toEqual(['Security lead', '/contacts/cso', false]);
+    // A partner that is gone has no card to lead to.
+    expect(await opened('/agents?tab=running&from=gone')).toEqual(['intelligence.title', '/agents', false]);
+  });
+
+  it('draws no partner although the roster has some, and lists a Bot\'s Agent only once it is no longer a Bot', async () => {
     const api = agentsApi([vibey, mainAgent, csoAgent, reviewer]);
     const view = renderPage(api, { canManageAgents: true, bots: botsState([mainBot, cso]) });
 
     await waitFor(() => expect(agentRow('reviewer')).toBeTruthy());
-    expect(botCard('bots.mainDefaultName')!).toBeTruthy();
-    expect(botCard('Security lead')!).toBeTruthy();
     expect(agentRow('vibey')).toBeTruthy();
-    // Neither Bot's Agent is an Agent here, the main Bot's included.
+    // Neither Bot's card nor its Agent is drawn on the templates page.
+    expect(screen.queryByText('bots.sectionLabel')).toBeNull();
+    expect(screen.queryByText('Security lead')).toBeNull();
     expect(agentRow('main')).toBeNull();
     expect(agentRow('cso')).toBeNull();
-    expect(screen.getByText('agents.subtitleWithBots:{"bots":2,"agents":2}')).toBeTruthy();
+    expect(screen.getByText('agents.subtitle:{"count":2}')).toBeTruthy();
 
     // The live list has dropped the Bot before the Agent rows are read again.
     view.rerender(
@@ -3566,7 +3613,7 @@ describe('AgentsPage Bots and Agents', () => {
       </BotsContext.Provider>,
     );
     await waitFor(() => expect(agentRow('cso')).toBeTruthy());
-    expect(botCard('Security lead')).toBeNull();
+    expect(screen.queryByText('Security lead')).toBeNull();
   });
 
   it('has no Bots section for a reader without Bots, and never lists a Bot\'s Agent', async () => {
@@ -3582,10 +3629,12 @@ describe('AgentsPage Bots and Agents', () => {
   it('opens a Bot as itself: its conversation and removal, and none of the Agent controls', async () => {
     const api = agentsApi([vibey, mainAgent, csoAgent]);
     const bots = botsState([mainBot, cso]);
-    renderPage(api, { canManageAgents: true, bots });
-    await waitFor(() => expect(botCard('Security lead')!).toBeTruthy());
+    renderPage(api, {
+      canManageAgents: true,
+      bots,
+      element: <PartnerAgentDetail agentName="cso" onClose={vi.fn()} />,
+    });
 
-    fireEvent.click(botCard('Security lead')!);
     await waitFor(() => expect(within(panel()).getByText('bots.agents.openConversation')).toBeTruthy());
     expect(within(panel()).getByText('audits dependencies')).toBeTruthy();
     expect(within(panel()).getByText('bots.handle:{"handle":"cso"}')).toBeTruthy();
@@ -3602,17 +3651,21 @@ describe('AgentsPage Bots and Agents', () => {
     expect(within(dialog).getByText('bots.removeConfirm.title:{"name":"Security lead"}')).toBeTruthy();
     expect(within(dialog).getByText('bots.removeConfirm.body')).toBeTruthy();
     expect(api.removeBot).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'bots.menu.remove' }));
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
     expect(bots.afterWrite).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('gives the main Bot no footer: it is never removed, and its handle is never typed', async () => {
-    renderPage(agentsApi([vibey, mainAgent]), { canManageAgents: true, bots: botsState([mainBot]) });
-    await waitFor(() => expect(botCard('bots.mainDefaultName')!).toBeTruthy());
+    renderPage(agentsApi([vibey, mainAgent]), {
+      canManageAgents: true,
+      bots: botsState([mainBot]),
+      element: <PartnerAgentDetail agentName="main" onClose={vi.fn()} />,
+    });
 
-    fireEvent.click(botCard('bots.mainDefaultName')!);
     await waitFor(() => expect(within(panel()).getByText('bots.agents.openConversation')).toBeTruthy());
     // The built-in description is English; the main Bot reads in the reader's language.
     expect(within(panel()).getByText('bots.mainRole')).toBeTruthy();
@@ -3641,9 +3694,9 @@ describe('AgentsPage Bots and Agents', () => {
     expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create', tab: 'agent', agentName: 'helper' });
   });
 
-  // docs/plans/bots.md D12; ui/design: agents/bots-redesign/at-limit. The page is where adding
-  // is explained: both ways to add stay in place, disabled, with the reason and the count.
-  it('keeps Add and Set as Bot in place once every place is taken, disabled and saying why', async () => {
+  // docs/plans/bots.md D12; ui/design: agents/bots-redesign/phone-agent-at-limit. Once every place is
+  // taken, Set as Bot stays in place on the template panel, disabled, with the reason and the count.
+  it('keeps Set as Bot in place once every place is taken, disabled and saying why', async () => {
     const bots = botsState([mainBot, cso], { limit: { count: 8, max: 8 }, atLimit: true });
     renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
@@ -3651,9 +3704,6 @@ describe('AgentsPage Bots and Agents', () => {
     // The main Bot is in the list but not in the count, so the reason names it, beside the count.
     const reason = 'bots.limit.reached:{"max":8,"main":"bots.mainDefaultName"}';
     const places = 'bots.limit.places:{"taken":8,"max":8}';
-    const add = screen.getByText('bots.addLabel').closest('button')!;
-    expect(add.disabled).toBe(true);
-    expect(within(add).getByText(places).parentElement).toBe(within(add).getByText(reason));
 
     fireEvent.click(agentRow('helper')!);
     await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
@@ -3666,26 +3716,37 @@ describe('AgentsPage Bots and Agents', () => {
     expect(bots.openProfile).not.toHaveBeenCalled();
   });
 
-  it('adds from the page while a place is free', async () => {
-    const bots = botsState([mainBot, cso], { limit: { count: 7, max: 8 }, atLimit: false });
-    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
+  it('hides counts and empty state on initial failure, keeps rows on transient refresh error, and clears them on 403 refusal', async () => {
+    const api = agentsApi([vibey, helper]);
+    api.listVibeAgents
+      .mockRejectedValueOnce(Object.assign(new Error('raw backend stack'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, agents: [vibey, helper], default_agent_name: 'vibey' })
+      .mockRejectedValueOnce(Object.assign(new Error('transient timeout'), { status: 503 }))
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    api.getRunningAgents
+      .mockRejectedValueOnce(Object.assign(new Error('unreachable'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, counts: { total: 3 } })
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+
+    renderPage(api, { canManageAgents: true, bots: botsState([]) });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('waits.loadErrorInitial');
+    expect(alert.textContent).not.toContain('raw backend stack');
+    expect(screen.queryByText('agents.empty')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
+    expect(screen.getByText('agents.subtitle:{"count":2}')).toBeTruthy();
 
-    const add = screen.getByText('bots.addLabel').closest('button')!;
-    expect(add.disabled).toBe(false);
-    expect(screen.queryByText(/^bots\.limit\./)).toBeNull();
-    fireEvent.click(add);
-    expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create' });
-  });
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadError'));
+    expect(agentRow('helper')).toBeTruthy();
 
-  it('hides Bots management and Set as Bot for non-owners even when they can manage Agents', async () => {
-    const bots = botsState([mainBot, cso], { enabled: true, canManage: false, limit: null, atLimit: false });
-    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
-    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
-
-    expect(screen.queryByText('bots.addLabel')).toBeNull();
-    fireEvent.click(agentRow('helper')!);
-    await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
-    expect(within(panel()).queryByText('bots.agents.setAsBot')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadErrorInitial'));
+    expect(agentRow('helper')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
   });
 });

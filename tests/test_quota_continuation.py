@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -11,21 +11,12 @@ from sqlalchemy import event
 from core.agent_input import AgentInputMetadata, harness_label
 from storage import message_deliveries as store
 from storage import quota_continuations as quota
-from storage.models import session_turns, state_meta
-from storage.state_switches import quota_auto_continue_enabled
+from storage.models import session_turns
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
 from tests.test_session_delivery_fsm import _activate, _fsm_schema_template, _seed_session, managers  # noqa: F401
 
 SID = "ses_fsm"
 ROUTE = ("codex", "fixture-model")
-
-
-@pytest.fixture(autouse=True)
-def enabled_for_test(managers):
-    _, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
 
 
 def _evidence(**facts):
@@ -40,38 +31,6 @@ def _cut(manager, turn_id, **facts):
     return manager._terminalize_durable_turn(
         turn_id, "failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence(**facts),
     )
-
-
-def test_switch_is_live_and_a_parked_row_cannot_start_while_disabled(managers, monkeypatch):
-    gate, _, engine, _, starts = managers
-    with engine.begin() as conn:
-        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-        assert quota_auto_continue_enabled(conn)
-    seen = _observe(gate)
-    with engine.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
-            value_json='{"enabled":false}',
-        ))
-    assert not quota_auto_continue_enabled(engine)
-    with monkeypatch.context() as disabled:
-        disabled.setattr(quota, "render", lambda *_: pytest.fail("disabled marker rendered"))
-        assert not asyncio.run(gate.has_quota_wait(SID))
-        assert not asyncio.run(gate.cancel(SID))["ok"]
-        assert not _claim(gate, seen)
-        with engine.begin() as conn:
-            from core.backend_failure_retry import existing_retry
-
-            assert existing_retry(conn, SID, notice["id"]) is None
-            store.release_parked_inputs(conn, SID, turn_id="unrelated")
-            assert not store.outage_holds(conn, ROUTE)
-            assert not store.claimable_fifo_head(conn, SID)
-            assert store.get_delivery(conn, seen.delivery_id)["version"] == seen.delivery_version
-        assert not starts
-    with engine.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
-            value_json='{"enabled":true}',
-        ))
-    assert quota_auto_continue_enabled(engine) and _claim(gate, _observe(gate))
 
 
 def test_only_winning_cut_reserves_one_inert_delivery(managers):
@@ -101,7 +60,10 @@ def _observe(gate):
 
 def _claim(gate, observation):
     generation, _ = gate._outage_candidates(observation.outage_route)
-    return gate._claim_outage_head(observation, generation)
+    # These ownership tests start at an eligible instant. The route-clock
+    # suite exercises the real gate, including its locked recheck.
+    with patch.object(store, "quota_trial_deferred", return_value=False):
+        return gate._claim_outage_head(observation, generation)
 
 
 def test_claim_never_admits_a_transcript_resume_or_a_downgraded_empty_marker(managers):
@@ -153,26 +115,40 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
     with engine.connect() as conn:
         cut = quota.current_cut(conn, quota.pending(conn, SID))
         value = quota.fact(cut, datetime.fromisoformat(cut["at"].replace("Z", "+00:00")), ("ses_caller",))
-        assert "written output and completed 1 tool call." in value.model_text
+        assert "had completed 1 tool call and started 1 more whose result is not known." in value.model_text
         assert value.model_text.endswith("#<ses_caller> is still waiting for the result of this work.")
         assert "private arguments" not in value.model_text
 
 
-def test_disabled_between_lookup_and_settlement_rechecks_reserve_and_wake(managers, monkeypatch):
-    gate, _, engine, _, _ = managers
+@pytest.mark.parametrize("reply,calls,results,possible,activity", [
+    (True, 2, 2, True, "had written output and completed 2 tool calls"),
+    (True, 0, 0, True, "had written output"),
+    (False, 1, 1, True, "had completed 1 tool call"),
+    (False, 0, 0, True, "may have begun to write"),
+    (False, 0, 0, False, "had written nothing"),
+    (True, 2, 1, True, "had written output, completed 1 tool call and started 1 more whose result is not known"),
+    (False, 1, 0, False, "had started 1 tool call whose result is not known"),
+    (True, 2, 0, False, "had written output and started 2 tool calls whose results are not known"),
+])
+def test_cut_note_reports_only_recorded_work(reply, calls, results, possible, activity):
+    from datetime import datetime, timezone
+
+    cut = {"at": "2026-12-25T00:00:00Z", "source_label": "Fixture", "reply": reply,
+           "tool_calls": calls, "tool_results": results, "model_output_possible": possible}
+    first, second = quota.fact(cut, datetime.now(timezone.utc)).model_text.splitlines()
+    assert first.endswith(f"Before the cut it {activity}. If that work is done by now, output only `<silent>reason</silent>`.")
+    assert second.startswith("The route is available again since ")
+
+
+def test_quota_cut_hints_at_a_fresh_delivery_scan(managers):
+    from core.runtime_work import RuntimeWorkLane
+
+    gate, _, _, _, _ = managers
     turn, _ = asyncio.run(_activate(gate))
-    facts = _evidence()
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    monkeypatch.setattr(quota, "reserve", lambda *_: pytest.fail("reserved after disable"))
-    supervisor = Mock()
-    gate.controller.runtime_work_supervisor = supervisor
-    gate._terminalize_durable_turn(turn, "failed", settled_by="result", evidence_kind="terminal_result", evidence=facts)
-    quota.wake(gate.controller, engine)
-    supervisor.notify.assert_not_called()
-    with engine.connect() as conn:
-        assert "ending" not in json.loads(store.get_turn(conn, turn)["terminal_evidence_json"])
-        assert not store.get_delivery_by_dedupe(conn, f"quota:{SID}")
+    supervisor = gate.controller.runtime_work_supervisor = Mock()
+    _cut(gate, turn)
+    # The regular delivery scan still finds the wait if this hint is missed.
+    supervisor.notify.assert_called_once_with(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
 
 def test_failed_wake_preserves_all_terminal_effects_and_stop(managers, monkeypatch, caplog):
@@ -250,11 +226,6 @@ def test_selection_hint_and_internal_dispatch_are_optional(managers, monkeypatch
     monkeypatch.setattr(quota, "wake", wake)
     assert asyncio.run(_dispatch_round_trip(payload)).status_code == 202
     wake.assert_called_once()
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    monkeypatch.setattr(quota, "pending", lambda *_: pytest.fail("disabled lookup"))
-    asyncio.run(ui_server._wake_quota_after_selection(SID))
-    assert dispatch.await_count == 1
 
 
 async def test_im_stop_reaches_the_same_idle_owner(managers):
@@ -350,8 +321,9 @@ async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fau
         ok = await handler.handle_im_stop(incoming)
     if fault == "lookup_claim":
         assert failed and accepted == [incoming] and not ok and send.await_count == 1
-    elif fault in {"both", "exception"}:
-        assert attempts[-1] is incoming
+    elif fault in {"both", "exception", "unknown"}:
+        # An unknown outcome (also a fault inside the backend) never gets a second interrupt.
+        assert attempts[-1] is incoming if fault == "both" else len(attempts) == 1
         assert not ok and not accepted and send.await_count == 1
         assert "error.stopFailed" in send.await_args.args[1] and "private fault" not in send.await_args.args[1]
     else:
@@ -359,6 +331,10 @@ async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fau
         if fault == "receipt":
             with engine.connect() as conn:
                 assert store.get_turn(conn, turn)["control_state"] == "interrupting"
+        elif fault == "busy":
+            assert accepted[0] is not incoming  # early call on the restored runtime, no room fallback
+            if note := gate._early_stops.get(turn):
+                await note.task
         else:
             assert accepted[0] is incoming
 
@@ -449,6 +425,9 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         @event.listens_for(engine, "handle_error")
         def release(error):
             if error.statement == "BEGIN IMMEDIATE" and "locked" in str(error.original_exception):
+                # The zero-timeout Stop probe isn't a retirement attempt.
+                if error.connection.connection.driver_connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+                    return
                 busy.append(error.statement)
                 if not persistent:
                     lock.rollback()
@@ -463,7 +442,7 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         assert quota.pending(conn, SID) is None
 
 
-@pytest.mark.parametrize("phase", ["exact", "after_write", "after_commit"])
+@pytest.mark.parametrize("phase", ["exact", "pinned_session", "after_write", "after_commit"])
 def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
     import sqlite3
 
@@ -485,8 +464,11 @@ def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
         if phase == "after_commit" and writes and sql.startswith("SELECT") and f"quota:{SID}" in params:
             pytest.fail("a post-commit fault retried the wait lookup")
 
-    if phase == "after_write":
-        assert quota.cancel_queued(engine, SID)
+    if phase in {"after_write", "pinned_session"}:
+        if phase == "pinned_session":
+            assert quota.cancel_queued(engine, SID, matches=lambda row: row["id"] == wait)
+        else:
+            assert quota.cancel_queued(engine, SID)
         assert len(writes) == 2
     elif phase == "exact":
         from sqlalchemy.exc import OperationalError
@@ -538,18 +520,13 @@ async def test_wait_stop_does_not_retry_commit_or_non_busy_errors(managers, monk
         assert store.get_delivery(conn, wait)["state"] == "queued"
 
 
-async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fails(managers, monkeypatch):
+def _web_stop(gate, engine, monkeypatch):
     from types import SimpleNamespace
     import httpx
     from core import internal_server
     from tests.test_session_delivery_fsm import _context
     from vibe import internal_client, ui_server
 
-    gate, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-        wait = quota.pending(conn, SID)["id"]
-    turn, _ = await _activate(gate)
     gate.controller.session_turns = gate
     app = internal_server.create_app(gate.controller)
     gate.bind_context(_context)
@@ -557,15 +534,62 @@ async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fail
     monkeypatch.setattr(internal_client, "_resolve_endpoint_async", AsyncMock(return_value=endpoint))
     monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app, raise_app_exceptions=False))
     monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
+    return ui_server.sessions_cancel
+
+
+@pytest.mark.parametrize("entry", ["web", "slash", "inline"])
+@pytest.mark.parametrize("active", [False, True])
+async def test_stop_cannot_skip_a_wait_on_failed_switch_read(managers, monkeypatch, entry, active):
+    from tests.test_im_stop_response import invoke_im_stop
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    if active:
+        turn, _ = await _activate(gate)
+    gate.controller.agent_service.handle_stop = AsyncMock(return_value=True)
+    reads = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail_switch_read(conn, cursor, sql, params, *rest):
+        if sql.startswith("SELECT") and "FROM state_meta" in sql and any(
+            isinstance(key, str) and key.startswith("experimental.") for key in params
+        ):
+            reads.append(sql)
+            raise RuntimeError("switch lookup failed")
+
+    if entry == "web":
+        cancel = _web_stop(gate, engine, monkeypatch)
+        response, status = await cancel(SID)
+    else:
+        await invoke_im_stop(gate, SID, inline=entry == "inline")
+    with engine.connect() as conn:
+        # Inspect the exact Delivery, not a lookup that could hide it on error.
+        assert store.get_delivery(conn, wait)["state"] == "retired"
+        if active:
+            assert store.get_turn(conn, turn)["control_receipt_outcome"] == "accepted"
+    if entry == "web":
+        assert status == 200 and json.loads(response.body)["ok"]
+    assert not reads
+
+
+async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fails(managers, monkeypatch):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    turn, _ = await _activate(gate)
+    cancel = _web_stop(gate, engine, monkeypatch)
     attempts = []
 
     @event.listens_for(engine, "before_cursor_execute")
     def fail_writers(conn, cursor, sql, params, *rest):
-        if sql == "BEGIN IMMEDIATE":
+        if sql == "BEGIN IMMEDIATE" and cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0] != 0:
             attempts.append(sql)
             raise RuntimeError("writer fault")
 
-    response, status = await ui_server.sessions_cancel(SID)
+    response, status = await cancel(SID)
     assert len(attempts) == 2  # wait retirement, then the live Turn's Stop control
     assert status == 409
     body = json.loads(response.body)
@@ -575,7 +599,7 @@ async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fail
         assert store.get_turn(conn, turn)["state"] == "active"
 
 
-@pytest.mark.parametrize("case", ["room", "thread", "missing", "off"])
+@pytest.mark.parametrize("case", ["room", "thread", "missing"])
 def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypatch, case):
     import core.services.agent_run_target as target_mod
     from core.handlers.command_handlers import CommandHandlers
@@ -594,8 +618,6 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypat
                 .where(agent_sessions.c.id == SID)
                 .values(scope_id=scope_id, session_anchor="slack_T1" if case == "thread" else "slack_C1")
             )
-        if case == "off":
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     context = MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trigger",
                              thread_id="T1" if case == "thread" else None,
                              platform_specific={"command": "/stop", "trigger_id": "trigger", "is_dm": False})
@@ -619,12 +641,9 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypat
     assert send.await_count == int(canceled)
     if canceled:
         assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
-    if case == "off":
-        find_spy.assert_not_called()
-    else:
-        find_spy.assert_called_once()
-        assert find_spy.call_args.args[0].message_id is None
-        assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")
+    find_spy.assert_called_once()
+    assert find_spy.call_args.args[0].message_id is None
+    assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")
     assert context.message_id == "trigger" and "agent_session_id" not in context.platform_specific
     assert handler.handle_stop.await_count == int(not canceled)
     with engine.connect() as conn:
@@ -648,8 +667,8 @@ def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, 
         spec = store.scheduled_delivery_provenance(payload)["platform_specific"]
         label = harness_label(spec)
         rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
-        assert rendered.splitlines()[0] == "[Harness: continuation after a quota stop]"
-        assert "written output and completed 0 tool calls." in row["dispatch_text"]
+        assert rendered.startswith("[Harness: continuation after a quota stop, 20")
+        assert "may have begun to write." in row["dispatch_text"]
         assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
     other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")
     with engine.connect() as conn:
@@ -687,16 +706,16 @@ def test_session_stop_beats_stale_recovery_before_native_write(managers, claim_f
         assert not store.active_turn(conn, SID)
 
 
-@pytest.mark.parametrize("change", ["served", "reclassified", "later_success", "later_failure"])
+@pytest.mark.parametrize("change", ["served", "reclassified", "later_stop"])
 def test_claim_rechecks_actual_ending_before_render(managers, change):
     gate, other, engine, _, starts = managers
     source, _ = asyncio.run(_activate(gate))
     _cut(gate, source)
     observation = _observe(other)
-    if change.startswith("later_"):
+    if change == "later_stop":
         later, _ = asyncio.run(_activate(other, text="separate work"))
-        outcome = "completed" if change == "later_success" else "failed"
-        other._terminalize_durable_turn(later, outcome, settled_by="result", evidence_kind="terminal_result")
+        other._terminalize_durable_turn(later, "canceled", settled_by="stopped", evidence_kind="runtime_gone",
+                                        evidence={"origin": "person_stop"})
     else:
         with engine.begin() as conn:
             values = {"terminal_outcome": "completed"} if change == "served" else {"terminal_evidence_json": "{}"}
@@ -758,7 +777,7 @@ def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, con
 
 @pytest.mark.parametrize("case", [
     "same", "claimed", "consumed", "other", "consumed_other", "role", "no_authority", "wrong_session", "wrong_turn",
-    "stopped", "superseded", "run_owned", "late_run", "batch_run", "claimed_run", "consumed_run", "disabled",
+    "stopped", "superseded", "run_owned", "late_run", "batch_run", "claimed_run", "consumed_run",
 ])
 def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, case):
     from tests.test_turn_input_handoff import _complete, _run, _run_delivery
@@ -773,7 +792,7 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
     def insert(conn, key, source, authority):
         snapshot = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author=source,
                                           source=source, message_type=source, text=key,
-                                          metadata={"resource_user_context": authority})
+                                          metadata={"resource_user_context": authority} if authority else {})
         return store.insert_delivery(conn, delivery_id=key, session_id=SID, priority="p3", state="queued",
                                      snapshot=snapshot, dispatch_text=key)
 
@@ -810,8 +829,6 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
                 _complete(conn, "trial")
         if case == "superseded":
             assert store.retire_not_written(conn, SID, owner["id"], reason="quota_ending_superseded")
-        if case == "disabled":
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     if case == "stopped":
         assert quota.cancel_queued(engine, SID)
     with engine.begin() as conn:
@@ -854,8 +871,174 @@ def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     with engine.connect() as conn:
         row = quota.pending(conn, SID)
         assert [item["cut_turn_id"] for item in quota.cuts(row)] == [first, second]
-        assert "the quota of Replacement ran out" in row["dispatch_text"]
+        assert row["dispatch_text"].startswith("Your earlier Turn was cut at ")
+        assert "the quota of Fixture ran out" in row["dispatch_text"]
+        assert "Messages that came after it were cut too and are not answered yet." in row["dispatch_text"]
         assert "written nothing." in row["dispatch_text"]
+
+
+@pytest.mark.parametrize('case', ['plain', 'earlier_clock_ahead', 'later', 'later_clock_behind'])
+def test_cut_order_is_shared_by_notice_and_admission(managers, case):
+    gate, _, engine, _, _ = managers
+    if case == 'earlier_clock_ahead':
+        earlier, _ = asyncio.run(_activate(gate))
+        gate._terminalize_durable_turn(earlier, 'completed', settled_by='result', evidence_kind='terminal_result')
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == earlier).values(
+                created_at='2099-01-01T00:00:00.000000Z'))
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)
+        if case.startswith('later'):
+            _, later, _ = seed_failed_notice(conn, session_id=SID)
+            stamp = '2001' if case == 'later_clock_behind' else '2099'
+            conn.execute(session_turns.update().where(session_turns.c.id == later['id']).values(
+                created_at=f'{stamp}-01-01T00:00:00.000000Z'))
+        assert quota.current_ending(conn, wait, for_notice=True)
+        assert quota.current_cut(conn, wait)
+    trial = _claim(gate, _observe(gate))
+    with engine.connect() as conn:
+        position = "earlier" if case.startswith("later") else "last"
+        assert store.get_turn(conn, trial)["dispatch_text"].startswith(f"Your {position} Turn was cut at ")
+
+
+@pytest.mark.parametrize("cause", ["backend_refresh", "backend_disabled", "agent_run_canceled", "stopped", "replaced", "restart"])
+async def test_non_person_interruption_of_other_work_keeps_the_wait(managers, cause):
+    gate, restarted, engine, _, _ = managers
+    first, _ = await _activate(gate)
+    _cut(gate, first)
+    other, _ = await _activate(gate, text="other question")
+    if cause == "restart":
+        restarted._active_identity = lambda *_: None
+        await restarted.recover_durable_delivery_state(SID, service_restart=True)
+        gate = restarted
+    else:
+        gate._terminalize_durable_turn(other, "canceled", settled_by=cause, evidence_kind="terminal_result")
+    with engine.connect() as conn:
+        assert store.get_turn(conn, other)["terminal_outcome"] in {"failed", "canceled"}
+        assert quota.current_ending(conn, quota.pending(conn, SID), for_notice=True)
+    seen = _observe(gate)
+    trial = _claim(gate, seen)
+    assert trial and not _claim(gate, seen)
+    with engine.connect() as conn:
+        assert store.get_turn(conn, trial)["dispatch_text"].startswith("Your earlier Turn was cut at ")
+
+
+@pytest.mark.parametrize("path", ["network", "twice", "restart", "completed", "stop"])
+async def test_intervening_failures_keep_the_original_wait_until_recovery_or_explicit_end(managers, path):
+    from storage import messages_service
+    from tests.test_quota_retry_completion import _accept
+    from tests.test_turn_input_handoff import _end, _notice
+
+    gate, restarted, engine, _, starts = managers
+    first, _ = await _activate(gate)
+    with engine.begin() as conn:
+        notice = _notice(conn, first)
+    _cut(gate, first)
+    seen = _observe(gate)
+    for i in range(2 if path == "twice" else 1):
+        other, _ = await _activate(gate, text=f"other question {i}")
+        assert not _claim(gate, seen)
+        with engine.begin() as conn:
+            failure = _notice(conn, other)
+            _end(conn, other, kind="network", notice=False)
+            content = messages_service.get_message(conn, notice["id"])["content"]
+            assert content["quota_continuation"]["id"] == seen.delivery_id
+            assert content["quota_notice"]["waiting"]
+            assert "quota_continuation" not in messages_service.get_message(conn, failure["id"])["content"]
+            with conn.begin_nested() as attempt:
+                assert reserve_failure_retry(conn, failure)["id"] != seen.delivery_id
+                attempt.rollback()
+    if path == "restart":
+        gate = restarted
+        await gate.recover_durable_delivery_state()
+        seen = _observe(gate)
+    elif path == "completed":
+        done, _ = await _activate(gate, text="finish")
+        gate._terminalize_durable_turn(done, "completed", settled_by="result", evidence_kind="terminal_result")
+    elif path == "stop":
+        assert (await gate.cancel(SID, person_stop=True))["ok"]
+    before = len(starts)
+    trial = _claim(gate, seen)
+    assert not _claim(gate, seen)
+    if path == "stop":
+        assert not trial
+    else:
+        assert trial
+        with engine.begin() as conn:
+            accepted = store.get_turn(conn, trial)
+            assert accepted["initial_delivery_id"] == seen.delivery_id
+            assert accepted["dispatch_text"].startswith("Your earlier Turn was cut at ")
+            _accept(conn, trial)
+            store.terminalize_turn(conn, trial, outcome="completed", settled_by="result", evidence_kind="terminal_result")
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID) and not store.active_turn(conn, SID)
+        assert "quota_continuation" not in messages_service.get_message(conn, notice["id"])["content"]
+    assert len(starts) == before
+
+
+async def test_clock_step_during_previous_turn_does_not_retire_due_wait(managers):
+    gate, _, engine, _, starts = managers
+    prior, _ = await _activate(gate)
+    gate._terminalize_durable_turn(prior, 'completed', settled_by='result', evidence_kind='terminal_result')
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == prior).values(
+            created_at='2099-01-01T00:00:00.000000Z'))
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    starts.clear()
+    seen = _observe(gate)
+    trial = _claim(gate, seen)
+    with engine.connect() as conn:
+        owner = store.get_delivery(conn, seen.delivery_id)
+        assert 'quota_ending_superseded' not in owner['delivery_history_json']
+        assert trial and owner['turn_id'] == trial and owner['state'] == 'claimed'
+    gate._outage_binding_matches = AsyncMock(return_value=True)
+    gate.controller.model_hub_service = Mock(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    await gate._start_persisted_turn(trial, read_owner_off_loop=True)
+    assert [tid for tid, _ in starts] == [trial]
+
+
+def test_unrelated_turn_growth_does_not_add_work_to_a_wait(managers):
+    from storage import quota_episode
+
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, "ses_other")
+    with engine.begin() as conn:
+        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        owner = quota.pending(conn, SID)
+        _, _, inputs = seed_failed_notice(conn, session_id="ses_other")
+        params = {"sid": SID, "anchor": notice["id"], "current": ""}
+        db = conn.connection.driver_connection
+
+        def count_steps():
+            steps = 0
+
+            def step():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            db.set_progress_handler(step, 1)
+            try:
+                assert quota.current_cut(conn, owner)
+                assert quota.current_ending(conn, owner, for_notice=True)
+                assert conn.exec_driver_sql(quota_episode._COMPLETED_SINCE, params).scalar() == 0
+            finally:
+                db.set_progress_handler(None, 0)
+            return steps
+
+        before = count_steps()
+        conn.exec_driver_sql("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+            INSERT INTO session_turns(id, session_id, initial_delivery_id, backend, state, terminal_outcome,
+                                      start_receipt_outcome, created_at, updated_at, terminal_at)
+            SELECT 'other_'||i, 'ses_other', ?, 'codex', 'terminal', 'not_written', 'not_written', ?, ?, ? FROM n
+        """, (inputs[0]["id"], *([store.turn_now_iso()] * 3)))
+        assert count_steps() <= before + 10
+    assert _claim(gate, _observe(gate))
+    with engine.connect() as conn:
+        assert quota.current_ending(conn, owner, for_notice=True)
+        assert quota.current_cut(conn, owner) is None  # A live trial prevents a second claim.
 
 
 def test_scoped_read_plans_and_remote_authority_loss(managers):
@@ -865,7 +1048,8 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
     @event.listens_for(engine, "before_cursor_execute")
     def capture(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("SELECT") and any(term in statement for term in (
-            "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "session_turns.created_at >=",
+            "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "later.rowid > cut.rowid",
+            "min(message_deliveries.submitted_at)",
         )):
             plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
 
@@ -887,7 +1071,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
         retired = store.get_delivery(conn, seen.delivery_id)
         assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
     assert all("SEARCH" in plan for plan in plans), plans
-    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>"):
+    for key in ("dedupe_key=?", "turn_id=?", "ix_session_turns_session_outcome (session_id=?)", "session_id=? AND state=?"):
         assert any(key in plan for plan in plans), plans
 
 
@@ -905,7 +1089,37 @@ def test_retry_and_queue_controls_cannot_bypass_recovery(managers):
         assert not store.claimable_fifo_head(conn, SID)
 
 
-def test_thirty_sessions_share_one_trial_until_verified(managers):
+async def test_fenced_oldest_wait_does_not_block_another_session_on_the_route(managers, monkeypatch):
+    from types import SimpleNamespace
+    from core.session_turns import _EarlyStop
+
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, "second")
+    with engine.begin() as conn:
+        for sid in (SID, "second"):
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    indexed = {row.delivery_id: row for row in observed}
+    # Drive both reads after the route distance has elapsed: only the
+    # accepted Stop should keep the older head from starting.
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    generation, (older, younger) = gate._outage_candidates(ROUTE)
+    # The older Turn cut during its interrupt. Acceptance is waiting for
+    # retirement; the younger Session must still be able to try this route.
+    tid = quota.cuts(older)[-1]["cut_turn_id"]
+    gate._early_stops[tid] = _EarlyStop(tid, None, None)
+    assert not gate._claim_outage_head(indexed[older["id"]], generation)
+    gate.controller.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_outage_binding_matches", AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_start_persisted_turn", AsyncMock(return_value=True))
+    assert await gate.recover_outage_head(indexed[younger["id"]])
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, older["id"])["state"] == "queued"
+        assert store.active_turn(conn, younger["session_id"])["initial_delivery_id"] == younger["id"]
+
+
+def test_thirty_sessions_share_one_trial_until_verified(managers, monkeypatch):
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     gate, other, engine, _, _ = managers
     for number in range(30):
         sid = f"held-{number:02d}"

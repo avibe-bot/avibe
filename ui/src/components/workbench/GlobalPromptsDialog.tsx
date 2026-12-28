@@ -75,6 +75,7 @@ export const GlobalPromptsDialog: React.FC<{ open: boolean; onClose: () => void 
     );
     return () => {
       cancelled = true;
+      setLoading(true);
     };
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
   }, [open]);

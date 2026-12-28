@@ -35,7 +35,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe import remote_access
 from vibe.connection_settings import suspend_elapsed
 from vibe.direct_ingress import _load_certificate_context, normalize_ingress_hostname
@@ -97,6 +98,14 @@ class CertificateResult:
     certificate_not_after: str | None = None
     next_poll_at: float | None = None
     last_error_code: str | None = None
+    order_id: str | None = None
+
+    def failure_fields(self) -> dict[str, str]:
+        code = self.last_error_code
+        fields = {"direct_error_code": code if code in _ERROR_CODES else "unknown"}
+        if isinstance(self.order_id, str) and re.fullmatch(r"certord_[0-9a-f]{32}", self.order_id):
+            fields["direct_order_id"] = self.order_id
+        return fields
 
 
 @dataclass
@@ -109,6 +118,8 @@ class _State:
     csr_pem: str
     purpose: str = "first_issuance"
     order_id: str | None = None
+    # Reporting only. A replacement can wait across restarts without a live order.
+    failed_order_id: str | None = None
     status: str = "new"
     next_poll_at: float = 0.0
     order_not_before: float = 0.0
@@ -470,6 +481,7 @@ def _result(state: _State, now: float, *, changed: bool = False) -> CertificateR
         public_key_fingerprint=state.active_fingerprint or state.public_key_fingerprint,
         certificate_not_after=state.certificate_not_after,
         next_poll_at=_next_work(state)[1], last_error_code=state.last_error_code,
+        order_id=state.order_id or state.conflict_order_id or state.failed_order_id,
     )
 
 
@@ -614,11 +626,13 @@ class DirectCertificateClient:
                     budget.record_failure(state.hostname, now)
                 state.order_not_before = max(state.order_not_before, budget.deadline())
             if retry and state.status in _TERMINAL_FAILURE - {'failed_cleanup_pending'}:
+                state.failed_order_id = state.order_id
                 state.status, state.order_id = "new", None
                 state.start_charge = None
                 command = True
             if rotate_key and state.active_fingerprint == state.public_key_fingerprint and state.status in _ISSUED:
                 _new_key(state)
+                state.failed_order_id = state.order_id if state.last_error_code else None
                 state.purpose, state.status, state.order_id = "key_rotation", "new", None
                 if state.last_error_code is None:
                     state.next_poll_at = now
@@ -729,6 +743,8 @@ class DirectCertificateClient:
             else:
                 state.next_poll_at = max(state.next_poll_at, state.request_not_before)
             changed = False
+            # A new outcome replaces the previous failure, even on a lost start.
+            state.failed_order_id = None
             if error is not None:
                 self._error(state, error, http_status, now, current=fetch_current)
             else:

@@ -46,7 +46,7 @@ def test_cold_computer_use_handshake_positive_and_negative_cases():
         "controller_id": "ctrl-case-a",
         "computer_use_schema": 1,
         "computer_use_tool_profile": "session-display-v1",
-        "computer_use_desktop_profile": "mac-desktop-control-v1",
+        "computer_use_desktop_profile": "mac-desktop-control-v2",
     }
     res = matrix.assert_cold_computer_use_handshake(
         page_status=200,
@@ -59,7 +59,7 @@ def test_cold_computer_use_handshake_positive_and_negative_cases():
     assert res["supported"] is True
     assert res["status"] == "off"
     assert res["reason"] == "never_enabled"
-    assert res["capabilities_desktop_profile"] == "mac-desktop-control-v1"
+    assert res["capabilities_desktop_profile"] == "mac-desktop-control-v2"
 
     # supported=false / unsupported_host proves no lock handshake -> fail.
     with pytest.raises(attach.AttachAssertionError) as no_hs:
@@ -109,7 +109,7 @@ def test_cold_computer_use_handshake_positive_and_negative_cases():
         )
     assert missing_profile.value.reason == "desktop_capabilities_profile_missing"
 
-    # Case A requires mac-desktop-control-v1; Case C accepts schema>=1 + session-display-v1 without desktop profile.
+    # Case A requires mac-desktop-control-v2; Case C accepts schema>=1 + session-display-v1 without desktop profile.
     caps_without_desktop_profile = {
         "computer_use_schema": 1,
         "controller_id": "ctrl-1",
@@ -175,7 +175,7 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
         require_desktop_control_snapshot=True,
     )
     assert res_a["state_shell_pid_matches"] is True
-    assert res_a["negotiated_profile"] == "mac-desktop-control-v1"
+    assert res_a["negotiated_profile"] == "mac-desktop-control-v2"
 
     # screen_recording is also valid.
     res_sr = matrix.assert_preseeded_computer_use_handshake(
@@ -202,7 +202,7 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
     )
     assert res_ready["status"] == "ready"
     assert res_ready["reason"] is None
-    assert res_ready["negotiated_profile"] == "mac-desktop-control-v1"
+    assert res_ready["negotiated_profile"] == "mac-desktop-control-v2"
 
     # Negative: status="ready" with a non-null reason fails closed.
     with pytest.raises(attach.AttachAssertionError) as bad_ready:
@@ -239,7 +239,7 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
         )
     assert pid_exc.value.reason == "cu_state_shell_pid_mismatch"
 
-    # Case A requires mac-desktop-control-v1; Case C accepts older approved session-display-v1 profile.
+    # Case A requires mac-desktop-control-v2; Case C accepts older approved session-display-v1 profile.
     older_state = {
         **state_ok,
         "tool_snapshot": {
@@ -254,7 +254,7 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
             expected_shell_pid=54321,
             require_desktop_control_snapshot=True,
         )
-    assert snap_exc.value.reason == "cu_snapshot_not_mac_desktop_control_v1"
+    assert snap_exc.value.reason == "cu_snapshot_not_mac_desktop_control_v2"
 
     res_c = matrix.assert_preseeded_computer_use_handshake(
         cu_status=cu_ok,

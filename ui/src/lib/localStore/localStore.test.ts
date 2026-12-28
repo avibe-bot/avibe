@@ -12,16 +12,20 @@ import { SIGN_OUT_GENERATION_KEY, bumpSignOutGeneration } from '../signOutGenera
 import {
   beginLocalStoreRead,
   forgetLocalStoreSession,
+  applyLocalStoreBotsChanged,
   applyLocalStoreSessionActivity,
   noteLocalStoreStreamGap,
   noteLocalStoreStreamState,
   readLocalStoreMediaMeta,
   readLocalStoreAround,
+  readLocalStoreChat,
   readLocalStoreOlder,
   readLocalStoreWindow,
   recordLocalStoreMediaMeta,
   recordLocalStorePage,
+  recordLocalStoreSession,
   recordLocalStoreStreamRow,
+  patchLocalStoreSessionRoute,
   wipeLocalStore,
 } from '.';
 
@@ -59,6 +63,7 @@ const session = (id = 'ses_a', extra: Partial<WorkbenchSession> = {}) =>
 
 const ids = async (sessionId = 'ses_a') =>
   ((await readLocalStoreWindow(sessionId, { limit: 500 }))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+const chrome = (details_hidden: boolean) => ({ agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null, details_hidden });
 const texts = async (sessionId = 'ses_a') =>
   ((await readLocalStoreWindow(sessionId, { limit: 500 }))?.messages ?? []).map((message) => message.text);
 const tail = (messages: WorkbenchMessage[], next_before_id: string | null = 'cursor', observedAt = Date.now(), sessionId = 'ses_a') =>
@@ -292,6 +297,16 @@ describe('P1: last observed wins, per row', () => {
     await recordLocalStorePage(older, { kind: 'tail' }, { messages: rows(1, 6), next_before_id: null });
     expect(await ids()).toEqual([1, 2, 3, 4, 5]);
     expect(await ids('ses_b')).toEqual([6]);
+  });
+
+  it('forgets a row that was taken away, and no older answer brings it back', async () => {
+    await tail(rows(1, 5), null, Date.now() - 3000);
+    const older = beginLocalStoreRead('ses_a', Date.now() - 2000);
+    // The event names the row; it need not carry it.
+    await recordLocalStoreStreamRow({ id: 'msg_003', session_id: 'ses_a', removed: true } as WorkbenchMessage);
+    expect(await ids()).toEqual([1, 2, 4, 5]);
+    await recordLocalStorePage(older, { kind: 'tail' }, { messages: rows(1, 5), next_before_id: null });
+    expect(await ids()).toEqual([1, 2, 4, 5]);
   });
 
   it('does not let a streamed row land after a newer page that left it out', async () => {
@@ -649,6 +664,69 @@ describe('session rows', () => {
     expect(stored?.pinned).toBe(true);
     expect(stored?.title).toBe('renamed');
   });
+
+  it('patches model, effort, and speed when an updated event carries them, and clears stale Bot route fields when omitted', async () => {
+    await tail(rows(1, 2, 'ses_cso'), null, Date.now(), 'ses_cso');
+    patchLocalStoreSessionRoute('ses_cso', {
+      agent_name: 'cso',
+      model: 'claude-opus-5-5',
+      reasoning_effort: 'medium',
+      speed: 'fast',
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBe('claude-opus-5-5'), SETTLE);
+
+    applyLocalStoreSessionActivity({
+      session_id: 'ses_cso',
+      event: 'updated',
+      model: 'gpt-6-astra',
+      reasoning_effort: 'high',
+      speed: null,
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBe('gpt-6-astra'), SETTLE);
+    const patched = (await readLocalStoreWindow('ses_cso'))?.session;
+    expect(patched?.reasoning_effort).toBe('high');
+    expect(patched?.speed).toBeNull();
+
+    // A server updated event for a Bot without route fields drops stale cached route fields.
+    applyLocalStoreSessionActivity({ session_id: 'ses_cso', event: 'updated', title: 'CSO', pinned: false });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBeNull(), SETTLE);
+    const cleared = (await readLocalStoreWindow('ses_cso'))?.session;
+    expect(cleared?.agent_name).toBeNull();
+    expect(cleared?.reasoning_effort).toBeNull();
+    expect(cleared?.speed).toBeNull();
+  });
+
+  it('propagates partner route patches and bots.changed clears to cached topics of that partner', async () => {
+    const now = Date.now();
+    await tail(rows(1, 2, 'ses_cso'), null, now, 'ses_cso');
+    await recordLocalStorePage(
+      beginLocalStoreRead('top_cso_1', now),
+      { kind: 'tail' },
+      { messages: rows(1, 2, 'top_cso_1'), next_before_id: null },
+      session('top_cso_1', { visibility: 'topic', partner: 'cso', person_id: 'ses_cso', model: 'old-model' }),
+    );
+    await recordLocalStorePage(
+      beginLocalStoreRead('top_pm_1', now),
+      { kind: 'tail' },
+      { messages: rows(1, 2, 'top_pm_1'), next_before_id: null },
+      session('top_pm_1', { visibility: 'topic', partner: 'pm', person_id: 'ses_pm', model: 'pm-model' }),
+    );
+
+    patchLocalStoreSessionRoute('ses_cso', {
+      agent_name: 'cso',
+      model: 'claude-opus-5-6',
+      reasoning_effort: 'high',
+      speed: 'fast',
+    });
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('top_cso_1'))?.session?.model).toBe('claude-opus-5-6'), SETTLE);
+    expect((await readLocalStoreWindow('top_cso_1'))?.session?.reasoning_effort).toBe('high');
+    expect((await readLocalStoreWindow('top_pm_1'))?.session?.model).toBe('pm-model');
+
+    applyLocalStoreBotsChanged('cso');
+    await vi.waitFor(async () => expect((await readLocalStoreWindow('top_cso_1'))?.session?.model).toBeNull(), SETTLE);
+    expect((await readLocalStoreWindow('ses_cso'))?.session?.model).toBeNull();
+    expect((await readLocalStoreWindow('top_pm_1'))?.session?.model).toBe('pm-model');
+  });
 });
 
 describe('attachment metadata', () => {
@@ -733,5 +811,63 @@ describe('revision fence in local store', () => {
     const afterEqual = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
     expect(afterEqual?.revision).toBe(3);
     expect((afterEqual?.content as { quick_reply_chosen?: string })?.quick_reply_chosen).toBe('Light');
+  });
+
+  it('counts a chat that leaves out what woke the partner in the rows it draws', async () => {
+    // Forty words, then sixty reports, stored while the chat still drew them.
+    const reports = rows(41, 100).map((one) => ({ ...one, author: 'harness', source: 'harness', type: 'harness' }) as WorkbenchMessage);
+    const held = [...rows(1, 40), ...reports];
+    const record = (hidden: boolean) =>
+      recordLocalStorePage(beginLocalStoreRead('ses_a'), { kind: 'tail' }, { messages: held, next_before_id: null }, session(), chrome(hidden));
+    const painted = async () => ((await readLocalStoreChat('ses_a'))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+
+    await record(false);
+    expect(await painted()).toEqual(Array.from({ length: 50 }, (_, i) => 51 + i));
+
+    await record(true);
+    const words = Array.from({ length: 40 }, (_, i) => 1 + i);
+    expect(await painted()).toEqual(words);
+    expect((await readLocalStoreChat('ses_a'))?.next_before_id).toBeNull();
+    // One that comes over the stream takes no place either.
+    await recordLocalStoreStreamRow({ ...reports[0], id: 'msg_101', created_at: at(101), updated_at: at(101) });
+    await recordLocalStoreStreamRow(row(102));
+    expect(await painted()).toEqual([...words, 102]);
+    expect((await readLocalStoreOlder('ses_a', row(102), 5))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([36, 37, 38, 39, 40]);
+    expect((await readLocalStoreAround('ses_a', 'msg_040', 3))?.messages.map((message) => Number(message.id.slice(-3)))).toEqual([37, 38, 39, 40, 102]);
+  });
+
+  it('paints as the last page was counted when "Hide details" was turned', async () => {
+    const report = (n: number) => row(n, { author: 'harness', source: 'harness', type: 'harness' });
+    const painted = async () => ((await readLocalStoreChat('ses_a'))?.messages ?? []).map((message) => Number(message.id.slice(-3)));
+    const page = (ticket: ReturnType<typeof beginLocalStoreRead>, messages: WorkbenchMessage[], details_hidden: boolean, next: string | null = null) =>
+      recordLocalStorePage(ticket, { kind: 'tail' }, { messages, next_before_id: next, details_hidden });
+    const said = rows(1, 40);
+    const numbers = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const reports = numbers(51, 100).map(report);
+    const start = Date.now() - 1000;
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a', start), { kind: 'tail' }, { messages: said, next_before_id: null, details_hidden: true }, session(), chrome(true),
+    );
+    expect(await painted()).toEqual(numbers(1, 40));
+
+    // Shown: the page read again brings the reports, and what is older has to be asked of the server.
+    const late = beginLocalStoreRead('ses_a', start + 1);
+    await page(beginLocalStoreRead('ses_a', start + 2), reports, false, 'msg_051');
+    expect(await painted()).toEqual(numbers(51, 100));
+    expect((await readLocalStoreChat('ses_a'))?.next_before_id).toBe('msg_051');
+    expect(await readLocalStoreOlder('ses_a', reports[0])).toEqual({ messages: [], moreStored: false, startReached: false });
+    // An answer from before it was turned changes nothing any more, a bootstrap as little as a page.
+    await page(late, said, true);
+    expect(await painted()).toEqual(numbers(51, 100));
+    await recordLocalStorePage(late, { kind: 'tail' }, { messages: said, next_before_id: null, details_hidden: true }, session(), chrome(true));
+    expect(await painted()).toEqual(numbers(51, 100));
+
+    await page(beginLocalStoreRead('ses_a', start + 5), said, true);
+    expect(await painted()).toEqual(numbers(1, 40));
+    // Nor does one that is older than the last answer of the same kind.
+    await page(beginLocalStoreRead('ses_a', start + 9), said, true);
+    await recordLocalStoreSession(beginLocalStoreRead('ses_a', start + 10), session()); // A session read says nothing of it.
+    await page(beginLocalStoreRead('ses_a', start + 7), reports, false, 'msg_051');
+    expect(await painted()).toEqual(numbers(1, 40));
   });
 });

@@ -30,6 +30,7 @@ from .base import (
 )
 from .connected_account import account_fact
 from .formatters import TelegramFormatter
+from .one_try import may_try_again
 from .message_facts import (
     is_original_human_telegram_attachment,
     is_original_human_telegram_text,
@@ -414,6 +415,7 @@ class TelegramBot(BaseIMClient):
     async def _drain_background_tasks(self) -> None:
         await self._drain_task_set(self._update_tasks)
         await self._drain_task_set(self._message_callback_tasks)
+        await self._drain_task_set(self._stop_tasks)
 
     def _extract_update_scope_key(self, update: dict[str, Any]) -> Optional[str]:
         callback_query = update.get("callback_query") or {}
@@ -510,8 +512,14 @@ class TelegramBot(BaseIMClient):
             is_dm=bool(context.platform_specific.get("is_dm")),
             settings_manager=self.settings_manager,
         )
+        scope_key = self._interaction_scope_key(context)
+        parsed = self.parse_text_command(text, allow_plain_bind=allow_plain_bind)
+        if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
+            self._spawn_scoped_stop(scope_key, context, handler, parsed[1], notice=self._t("error.stopFailedShort"))
+            return
         if await self.dispatch_text_command(context, text, allow_plain_bind=allow_plain_bind):
             return
+        await self._wait_scoped_stops(scope_key)
 
         original_thread_id = resolve_context_thread_id(context)
         context = await self._maybe_route_to_forum_topic(context, message, text)
@@ -752,6 +760,8 @@ class TelegramBot(BaseIMClient):
                     show_alert=bool(denial_text),
                 )
                 return
+            if callback_data.startswith("quick_reply:"):
+                await self._wait_scoped_stops(self._interaction_scope_key(context))
             await self.on_callback_query_callback(context, callback_data)
         await self.answer_callback(callback_id)
 
@@ -1336,6 +1346,8 @@ class TelegramBot(BaseIMClient):
         try:
             message_id = await self._send_rich_markdown_payload(context, text, keyboard=keyboard, reply_to=reply_to)
         except Exception as err:
+            if not may_try_again(err):
+                raise
             if self._is_rich_message_method_unavailable(err):
                 self._rich_markdown_supported = False
             elif self._is_rich_message_remote_media_error(err):
@@ -1348,7 +1360,9 @@ class TelegramBot(BaseIMClient):
                             keyboard=keyboard,
                             reply_to=reply_to,
                         )
-                    except Exception:
+                    except Exception as again:
+                        if not may_try_again(again):
+                            raise
                         logger.warning("Telegram sendRichMessage retry without remote image media failed", exc_info=True)
                     else:
                         self._rich_markdown_supported = True

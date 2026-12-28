@@ -34,7 +34,7 @@ import { isTextField } from './softKeyboard';
 // layout, so the correction is gated to the mobile breakpoint — and re-evaluated
 // live (the chat page stays mounted across orientation changes, so a rotate into
 // the desktop/`md` layout must release the listeners AND clear any stale inline
-// height that would otherwise override `md:h-[var(--app-vvh)]`).
+// height that would otherwise override the desktop height).
 export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | null>): void {
   useEffect(() => {
     if (hasNativeCapability('keyboardResizesViewport')) return;

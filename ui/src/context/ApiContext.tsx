@@ -22,6 +22,7 @@ import { createSessionsApi, type SessionsApi } from '../lib/apiClient/domains/se
 import type { SettingsApi } from '../lib/apiClient/domains/settingsApi';
 import type { ShowPagesApi } from '../lib/apiClient/domains/showPagesApi';
 import type { SystemApi } from '../lib/apiClient/domains/systemApi';
+import { createTopicListApi, type TopicListApi } from '../lib/apiClient/domains/topicListApi';
 import type { VaultApi } from '../lib/apiClient/domains/vaultApi';
 import { createLazyApiDomain, type LazyApiDomainOptions } from '../lib/apiClient/lazyDomain';
 import { createApiTransport, type ApiTransport } from '../lib/apiClient/transport';
@@ -77,6 +78,7 @@ export type ApiContextType =
   & ModelsApi
   & ProjectsApi
   & SessionsApi
+  & TopicListApi
   & BotsAgentsApi
   & VaultApi
   & HarnessApi
@@ -199,12 +201,15 @@ const MODELS_DEFERRED_METHODS: Record<keyof Omit<ModelsApi, keyof InitialModelsA
   codexModels: true,
   antigravityModels: true,
   readModelHubAgentCatalogForModelPicker: true,
+  getModelBots: true,
 };
 
 const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>, true> = {
+  getBotCard: true,
   createBot: true,
   setBot: true,
   updateBot: true,
+  getBotRemovalCounts: true,
   removeBot: true,
   uploadBotAvatar: true,
   suggestBotHandle: true,
@@ -303,6 +308,7 @@ const VAULT_DEFERRED_METHODS: Record<keyof Omit<VaultApi, keyof InitialVaultApi>
 
 const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   getHarnessCounts: true,
+  getHarnessWaitsCounts: true,
   getHarnessBootstrap: true,
   listHarnessTasks: true,
   getHarnessTask: true,
@@ -314,6 +320,8 @@ const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   deleteHarnessWatch: true,
   listHarnessRuns: true,
   getHarnessRun: true,
+  listHarnessWaits: true,
+  runHarnessTaskNow: true,
 };
 
 export const useApi = () => {
@@ -397,6 +405,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...createInitialModelsApi(transport),
       ...createProjectsApi(transport),
       ...sessions.api,
+      ...createTopicListApi(transport),
       ...createLazyApiDomain<Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>>(
         () => import('../lib/apiClient/domains/botsAgentsApi').then((m) => m.createBotsAgentsApi(transport)),
         BOTS_AGENTS_DEFERRED_METHODS,

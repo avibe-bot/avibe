@@ -179,7 +179,7 @@ async def test_creation_sites_do_not_recreate_an_uncorrected_former_cwd(stopped,
     assert not old.exists()
 
 
-def test_link_selected_copy_serves_its_own_image_and_preserves_revocation(stopped, monkeypatch):
+async def test_link_selected_copy_serves_its_own_image_and_preserves_revocation(stopped, monkeypatch):
     from vibe import ui_server
 
     old, cfg = stopped
@@ -218,10 +218,10 @@ def test_link_selected_copy_serves_its_own_image_and_preserves_revocation(stoppe
             sent.append(Path(path).read_bytes())
             from unittest.mock import Mock
             return Mock(headers={})
-        monkeypatch.setattr(ui_server, 'send_file', send)
+        monkeypatch.setattr(ui_server, 'MediaFileResponse', send)
         with ui_server.app.test_request_context('/'):
-            ui_server._registered_media_response(files[0].token)
+            await ui_server._registered_media_response(files[0].token)
             assert sent == [destination.read_bytes()] and sent != [original.read_bytes()]
-            assert ui_server._registered_media_response(files[1].token)[1] == 404
+            assert (await ui_server._registered_media_response(files[1].token))[1] == 404
     finally:
         engine.dispose()

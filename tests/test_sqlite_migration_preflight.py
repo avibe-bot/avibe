@@ -221,3 +221,49 @@ def test_forward_graph_paths_keep_fresh_backup_and_same_head_skips_it(
     before_same_head = {name: data for name, data in _snapshot(db_path).items() if name.startswith("backups/")}
     migrations.run_migrations(db_path)
     assert {name: data for name, data in _snapshot(db_path).items() if name.startswith("backups/")} == before_same_head
+
+
+def test_desktop_rollback_db_preflight_script_read_only_against_real_sqlite(tmp_path: Path) -> None:
+    import ast
+    import os
+    import re
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    launcher_rs = (repo_root / "desktop/runtime-host/src/launcher.rs").read_text(encoding="utf-8")
+    match = re.search(
+        r"pub const ROLLBACK_DB_PREFLIGHT_SCRIPT:\s*&str\s*=\s*concat!\((.*?)\);",
+        launcher_rs,
+        re.DOTALL,
+    )
+    assert match is not None
+    script = "".join(ast.literal_eval(part) for part in re.findall(r'"(?:\\.|[^"\\])*"', match.group(1)))
+    assert "read_only=True" in script
+
+    avibe_home = tmp_path / "avibe-home"
+    db = avibe_home / "state" / "vibe.sqlite"
+    db.parent.mkdir(parents=True)
+    migrations.run_migrations(db)
+    with closing(sqlite3.connect(db)) as conn:
+        current_epoch = migrations.read_compatibility_epoch(conn)
+    assert current_epoch is not None
+
+    env = {**os.environ, "AVIBE_HOME": str(avibe_home), "PYTHONPATH": str(repo_root)}
+
+    # Same-epoch future additive revision opens read-only with exit 0 and zero DB changes.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE alembic_version SET version_num = ?", ("20990101_0001",))
+    before = _snapshot(db)
+    ok_res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert _snapshot(db) == before
+
+    # Incompatible higher epoch exits 3 (RefusedDatabaseIncompatible) with zero DB changes.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE alembic_version SET version_num = ?", ("20990101_0002",))
+        conn.execute("UPDATE state_meta SET value_json = ? WHERE key = 'compatibility_epoch'", (str(current_epoch + 10),))
+    before = _snapshot(db)
+    ahead_res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert ahead_res.returncode == 3, ahead_res.stderr
+    assert _snapshot(db) == before

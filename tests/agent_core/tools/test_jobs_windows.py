@@ -105,8 +105,29 @@ def _wrapper_pid(host, job_id):
 
 
 def _pid_written(path):
-    assert _wait_until(lambda: path.exists() and path.read_text().strip())
-    return int(path.read_text())
+    parsed = None
+
+    def _ready():
+        nonlocal parsed
+        try:
+            text = path.read_text().strip()
+            if text:
+                parsed = int(text)
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    assert _wait_until(_ready)
+    return parsed
+
+
+def _atomic_write_snippet(path, expr):
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    return (
+        f"with open(r'{tmp}', 'w', encoding='utf-8') as _f: _f.write({expr})\n"
+        f"os.replace(r'{tmp}', r'{path}')\n"
+    )
 
 
 def _tree(tmp_path, *, then="import time; time.sleep(60)"):
@@ -114,12 +135,19 @@ def _tree(tmp_path, *, then="import time; time.sleep(60)"):
 
     ``DETACHED_PROCESS`` is how ``Start-Process`` and services leave a console; it does not leave a job.
     """
-    grandchild = f"import os, time; open(r'{tmp_path / 'grandchild.pid'}', 'w').write(str(os.getpid())); time.sleep(60)"
+    grandchild_pid = tmp_path / "grandchild.pid"
+    grandchild_tmp = grandchild_pid.with_suffix(".pid.tmp")
+    grandchild = (
+        "import os, time; "
+        f"f = open(r'{grandchild_tmp}', 'w', encoding='utf-8'); f.write(str(os.getpid())); f.close(); "
+        f"os.replace(r'{grandchild_tmp}', r'{grandchild_pid}'); "
+        "time.sleep(60)"
+    )
     return (
         "import os, subprocess, sys\n"
-        f"open(r'{tmp_path / 'shell.pid'}', 'w').write(str(os.getpid()))\n"
-        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], creationflags=subprocess.DETACHED_PROCESS)\n"
-        f"{then}\n"
+        + _atomic_write_snippet(tmp_path / "shell.pid", "str(os.getpid())")
+        + f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], creationflags=subprocess.DETACHED_PROCESS)\n"
+        + f"{then}\n"
     )
 
 
@@ -207,7 +235,19 @@ async def test_a_crash_at_any_launch_step_runs_the_command_at_most_once(tmp_path
     may_have_started = recovery.started(job_id)
     if crash_point != "after_meta_before_spawn":
         pid_file = Path(recovery.job_dir(job_id)) / "pid"
-        assert _wait_until(lambda: not pid_file.exists() or _gone(int(pid_file.read_text())))
+
+        def _pid_absent_or_gone():
+            if not pid_file.exists():
+                return True
+            try:
+                text = pid_file.read_text().strip()
+                if not text:
+                    return False
+                return _gone(int(text))
+            except (OSError, ValueError):
+                return False
+
+        assert _wait_until(_pid_absent_or_gone)
 
     assert may_have_started is (crash_point == "after_go")
     assert _counter(tmp_path) == (1 if may_have_started else 0)
@@ -260,12 +300,15 @@ async def test_a_recorded_pid_outside_the_job_is_neither_reported_nor_killed(tmp
 
 async def test_kill_ends_the_whole_tree_and_no_process_can_leave_the_job(tmp_path):
     host = _host(tmp_path)
+    breakaway_path = tmp_path / "breakaway"
+    breakaway_tmp = tmp_path / "breakaway.tmp"
     breakaway = (
         "try:\n"
         "    subprocess.Popen([sys.executable, '-c', 'pass'], creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB)\n"
-        f"    open(r'{tmp_path / 'breakaway'}', 'w').write('escaped')\n"
+        f"    with open(r'{breakaway_tmp}', 'w', encoding='utf-8') as _f: _f.write('escaped')\n"
         "except OSError:\n"
-        f"    open(r'{tmp_path / 'breakaway'}', 'w').write('refused')\n"
+        f"    with open(r'{breakaway_tmp}', 'w', encoding='utf-8') as _f: _f.write('refused')\n"
+        f"os.replace(r'{breakaway_tmp}', r'{breakaway_path}')\n"
         "import time; time.sleep(60)"
     )
     job_id = await _start(host, tmp_path, _tree(tmp_path, then=breakaway))
@@ -304,9 +347,18 @@ async def test_the_wrapper_enforces_the_deadline_while_no_host_runs(tmp_path):
             details.append(f"{name}: {detail}")
         return "; ".join(details)
 
-    assert _wait_until(
-        lambda: all(path.exists() and path.read_text().strip() for path in pid_files), timeout_s=deadline - time.time()
-    ), f"Command tree did not publish both PIDs before the deadline; {diagnostics()}"
+    def _both_pids_ready():
+        for path in pid_files:
+            try:
+                if not path.read_text().strip():
+                    return False
+            except OSError:
+                return False
+        return True
+
+    assert _wait_until(_both_pids_ready, timeout_s=deadline - time.time()), (
+        f"Command tree did not publish both PIDs before the deadline; {diagnostics()}"
+    )
     shell, grandchild = (int(path.read_text()) for path in pid_files)
 
     assert _wait_until(lambda: _gone(wrapper), timeout_s=deadline + 3 - time.time()), (

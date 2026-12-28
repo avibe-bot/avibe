@@ -901,6 +901,15 @@ def test_resuming_a_one_shot_watch_clears_the_cycle_that_ended_it(store) -> None
     assert _state(store, "w") == "paused"
 
 
+def test_done_is_a_healthy_finish_and_resume_clears_retirement(store) -> None:
+    _watch(store, "w", mode="forever", enabled=False, last_finished_at=NOW, retired_at=NOW, last_exit_code=65)
+    row = store.get_watch("w")
+    assert (row["lifecycle_state"], row["lifecycle_detail"], row["health"]) == ("finished", "normal", "healthy")
+    store.set_definition_enabled("w", True, definition_type="watch")
+    resumed = store.get_watch("w")
+    assert resumed["lifecycle_state"] == "waiting" and resumed["last_exit_code"] is None
+
+
 def test_resuming_keeps_the_history_a_forever_watch_exists_to_show(store) -> None:
     """Continuous history survives resume; a stale retirement does not."""
     _watch(

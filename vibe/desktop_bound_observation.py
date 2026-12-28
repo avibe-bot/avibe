@@ -14,6 +14,7 @@ from uuid import UUID
 from config import paths
 from config.atomic_io import open_snapshot
 from config.v2_config import V2Config, config_file_lock
+from vibe.system_secrets import remote_config_lock, resolve_remote_access
 from core.private_fs import is_private
 from vibe import desktop_legacy_observation as legacy, desktop_local_instance as local, remote_access
 from vibe.personal_claim_client import ClaimError, text
@@ -64,6 +65,9 @@ def _bound_receipt(cloud, pins):
     if len(data) > 4096:
         raise ClaimError("local_binding_unavailable")
     saved = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    cloud, status = resolve_remote_access(cloud)
+    if status.error:
+        raise ClaimError(status.error)
     generation = _binding_stamp(remote_access._pairing_identity_from_cloud(cloud))
     if (
         not isinstance(saved, dict)
@@ -125,7 +129,7 @@ def _pending_code(root, root_id, dirs, lock_id):
 
 
 @contextmanager
-def _snapshot(root, root_id, pins, *, inspect_pending=False):
+def _snapshot(root, root_id, pins, *, inspect_pending=False, receipt=False):
     try:
         dirs = _directories(root, root_id)
         path = paths.get_config_path()
@@ -135,7 +139,7 @@ def _snapshot(root, root_id, pins, *, inspect_pending=False):
         if inspect_pending and lock is None and os.path.lexists(remote_access._pending_pairing_path()):
             # Do not bootstrap a missing lock in order to diagnose an orphaned journal.
             raise ClaimError(legacy.PRESERVE)
-        with config_file_lock(path):
+        with remote_config_lock(path) if receipt or inspect_pending else config_file_lock(path):
             if dirs != _directories(root, root_id):
                 raise ClaimError("local_binding_changed")
             # A journal is never a published binding. Only the initial read-only
@@ -171,8 +175,10 @@ def _snapshot(root, root_id, pins, *, inspect_pending=False):
                 raise ClaimError("local_binding_changed")
             fields = remote_access._PAIRING_REQUIRED_FIELDS
             instance = None
-            if cloud.enabled or any(getattr(cloud, field) for field in (*fields, "session_secret", "instance_kind")):
-                if not all(getattr(cloud, field).strip() for field in (*fields, "session_secret")):
+            secrets = ('tunnel_token', 'session_secret', 'instance_secret')
+            if cloud.enabled or cloud.has_any_credential() or any(getattr(cloud, field) for field in (*fields, 'instance_kind')):
+                if not all(cloud.has_credential(field) if field in secrets else getattr(cloud, field).strip()
+                           for field in (*fields, 'session_secret')):
                     raise ClaimError("local_binding_unavailable")
                 if cloud_data.get("backend_url") not in ("https://avibe.bot", "https://avibe.bot/"):
                     raise ClaimError("invalid_backend")
@@ -197,7 +203,8 @@ def _snapshot(root, root_id, pins, *, inspect_pending=False):
 
 def sample(root, root_id, pins: ExitStack, *, publication: DesktopPublication | None = None, inspect_pending=False) -> BindingSample:
     """Pin the helper's exact files across classification, including unrelated config saves."""
-    with _snapshot(root, root_id, pins, inspect_pending=inspect_pending and publication is None) as (instance, installation, cloud, stamp):
+    with _snapshot(root, root_id, pins, receipt=publication is not None,
+                   inspect_pending=inspect_pending and publication is None) as (instance, installation, cloud, stamp):
         receipt = None
         if publication:
             if (instance != publication.instance_id or installation != publication.installation
@@ -216,7 +223,7 @@ def service_generation(root, root_id) -> bytes | None:
     _directories(root, root_id)
     if _node(_marker(), stat.S_ISREG, optional=True) is None:
         return None
-    with ExitStack() as pins, _snapshot(root, root_id, pins) as (instance, installation, cloud, _):
+    with ExitStack() as pins, _snapshot(root, root_id, pins, receipt=True) as (instance, installation, cloud, _):
         if not instance or not installation:
             return None
         bound, _receipt = _bound_receipt(cloud, pins)

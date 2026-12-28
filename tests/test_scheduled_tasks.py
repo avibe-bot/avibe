@@ -1778,9 +1778,13 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
     db = _binding_env(tmp_path, monkeypatch)
     supervisor = RuntimeWorkSupervisor()
     service = ScheduledTaskService(SimpleNamespace(runtime_work_supervisor=supervisor))
+    # An arbitrary next_run_time on a yearly trigger is not a cron firing.
+    # Submit a real minute inside grace, after the generation was armed.
+    due = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    monkeypatch.setattr('storage.task_clock.utc_now_iso', lambda: (due - timedelta(seconds=1)).isoformat())
     tasks = [service.store.add_task(
         session_key="slack::channel::C123" if policy == "existing" else "", session_policy=policy,
-        prompt="digest", schedule_type="cron", cron="0 0 1 1 *", timezone_name="UTC",
+        prompt="digest", schedule_type="cron", cron=f"{due.minute} * * * *", timezone_name="UTC",
     ) for policy in ("existing", "create_per_run")]
     service.reconcile_jobs()
     scheduler = service.scheduler
@@ -1828,7 +1832,6 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
         try:
             with closing(sqlite3.connect(db)) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
-                due = datetime.now(timezone.utc)
                 for task in tasks:
                     scheduler.modify_job(task.id, next_run_time=due)
                 scheduler.resume()
@@ -1857,7 +1860,7 @@ def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, 
 @pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale", "two_restarts", "token_retry", "writer_busy"])
 def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
     """HFR-513: a shutdown-only fence misses the supervisor's delay, before the service stops."""
-    from storage.harness_delivery import late_task_hints
+    from storage.harness_delivery import late_facts
     from vibe import runtime
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -1947,12 +1950,142 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
         service.recover_processing_requests()
     asyncio.run(_drain_requests_settled(service))
     with service.request_store.sqlite_backend.engine.connect() as conn:
-        hint, = late_task_hints(conn, [held.id])
-    assert "check that it still applies before acting" in hint
+        assert late_facts(conn, [held.id])[held.id].endswith(" late")
     restarted = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
     asyncio.run(_drain_requests_settled(restarted))
     assert len(sent) == 1
     assert restarted.request_store.get_run(held.id)["status"] == "succeeded"
+
+
+@pytest.fixture
+def switched_launcher(tmp_path, monkeypatch):
+    """Two managed installs and the absolute link published by POSIX activation."""
+    from functools import cache
+    from core import scheduled_restart
+    from vibe import upgrade
+
+    if os.name == "nt":
+        pytest.skip("Windows does not publish this launcher")
+    _command_task_env(tmp_path, monkeypatch)
+    old, new = (upgrade.atomic_uv_install_root() / name for name in ("old", "new"))
+    for generation in (old, new):
+        export = generation / "bin" / "vibe"
+        export.parent.mkdir(parents=True)
+        export.touch(mode=0o755)
+        os.utime(export, (1, 1))  # Only the switch is recent, not the package.
+    link = tmp_path / "vibe"
+    link.symlink_to(new / "bin" / "vibe")
+    monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(link))
+    # Prime a process-local cache from an actual managed interpreter layout.
+    generation = cache(upgrade.current_generation)
+    with monkeypatch.context() as proc:
+        proc.setattr(sys, "prefix", str(old / "uv" / "tools" / "avibe-os"))
+        assert generation() == old
+    monkeypatch.setattr(scheduled_restart, "_running_generation", generation, raising=False)
+    return link, new
+
+
+@pytest.mark.parametrize("release", ["new_service", "published", "expired"])
+def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_launcher, release):
+    """HFR-513: a restart-only fence lets both kinds start against the old service before publication."""
+    from core import scheduled_restart
+    from storage.harness_delivery import late_facts
+    from vibe import runtime
+
+    link, new = switched_launcher
+    sent = []
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+    command = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    agent = service.store.add_task(
+        session_key="slack::channel::C123", prompt="send digest", schedule_type="cron", cron="* * * * *", timezone_name="UTC",
+    )
+    evidence = tmp_path / "evidence"
+    for task in (command, agent):
+        asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert not sent and not evidence.exists()
+    ids = [r.id for r in service.request_store.list_pending()]
+    assert len(ids) == 2
+    for task in (command, agent):
+        asyncio.run(service._run_task(task.id))
+    asyncio.run(_drain_requests_settled(service))
+    held = service.request_store.list_pending()
+    assert [r.id for r in held] == ids
+    assert all("held_for_restart" not in r.metadata for r in held)
+    if release == "published":
+        path = runtime.get_restart_status_path()
+        runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+        os.utime(link, (1, 1), follow_symlinks=False)
+        asyncio.run(_drain_requests_settled(service))
+        assert [r.id for r in service.request_store.list_pending()] == ids
+        runtime.write_json(path, {"state": "succeeded"})
+    if release == "expired":
+        os.utime(link, (1, 1), follow_symlinks=False)
+    else:
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+        service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+        service.recover_processing_requests()
+    asyncio.run(_drain_requests_settled(service))
+    asyncio.run(_drain_requests_settled(service))
+    assert len(sent) == 1 and evidence.read_text().splitlines() == ["fired"]
+    store = service.request_store
+    assert {r["id"]: r["status"] for r in store.list_runs()} == dict.fromkeys(ids, "succeeded")
+    assert all(store.sqlite_backend.owed_failure_notice(key) is None for key in ids)
+    with store.sqlite_backend.engine.connect() as conn:
+        assert len(late_facts(conn, ids)) == (2 if release == "published" else 0)
+
+
+@pytest.mark.parametrize("case", ["old", "same", "missing", "unreadable", "dangling", "unmanaged", "desktop"])
+def test_hfr_513_no_hold_without_a_fresh_managed_switch(tmp_path, monkeypatch, switched_launcher, case):
+    """HFR-513: a timestamp, broken launcher or unrelated installation alone must not stop clock work."""
+    from core import scheduled_restart
+
+    link, new = switched_launcher
+    if case == "old":
+        stamp = time.time() - 301
+        os.utime(link, (stamp, stamp), follow_symlinks=False)
+    elif case == "same":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+    elif case == "missing":
+        link.unlink()
+    elif case == "unreadable":
+        readlink = Path.readlink
+
+        def denied(path):
+            if path == link:
+                raise PermissionError
+            return readlink(path)
+
+        monkeypatch.setattr(Path, "readlink", denied)
+    elif case == "dangling":
+        link.readlink().unlink()
+    elif case == "unmanaged":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: None)
+    elif case == "desktop":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
+def test_hfr_513_switch_after_claim_only_requeues_the_clock_run(tmp_path, switched_launcher):
+    """HFR-513: a check at scan alone misses activation before the final start, and manual work must pass."""
+    link, new = switched_launcher
+    link.unlink()
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    store = service.request_store
+    queued = store.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+    claimed = store.claim(queued.id)
+    link.symlink_to(new / "bin" / "vibe")
+    asyncio.run(service._execute_claimed_request(claimed))
+    held, = store.list_pending()
+    assert held.id == queued.id and "held_for_restart" not in held.metadata
+    manual = store.enqueue_task_run(task.id, task=task)
+    asyncio.run(_drain_requests_settled(service))
+    assert store.get_run(manual.id)["status"] == "succeeded"
+    assert store.get_run(queued.id)["status"] == "queued"
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
 
 
 def test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
@@ -1985,10 +2118,10 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
 ) -> None:
     """HFR-161: scheduled work admits one queued successor through one request owner."""
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    session_id = _make_avibe_session(monkeypatch, tmp_path, agent_backend="codex")
     store = ScheduledTaskStore()
     task = store.add_task(
-        session_key="slack::channel::C123",
+        session_key="", session_id=session_id, session_policy="existing",
         prompt="send digest",
         schedule_type="cron",
         cron="0 * * * *",
@@ -2019,6 +2152,29 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
         assert request_store.list_pending() == []
 
         assert request_store.mark_execution_started(claimed.id)
+        # A worker PID is not Turn acceptance and does not release the cron slot.
+        await service._run_task(task.id)
+        assert request_store.list_pending() == []
+        with request_store.sqlite_backend.engine.begin() as conn:
+            delivery = message_deliveries.enqueue_queued(
+                conn, scope_id=None, session_id=session_id, text=task.prompt,
+                author="harness", source="harness", message_type="harness",
+                native_message_id=f"agent_run:{claimed.id}",
+            )
+            assert background.attach_agent_run_delivery_in_connection(
+                conn, claimed.id, session_id=session_id, delivery_id=delivery["id"],
+            )
+            tid = message_deliveries.new_turn_id()
+            message_deliveries.claim_start_batch(
+                conn, turn_id=tid, session_id=session_id, backend="codex", deliveries=[delivery], dispatch_text=task.prompt,
+            )
+            assert message_deliveries.bind_native_start(
+                conn, tid, expected_version=message_deliveries.get_turn(conn, tid)["version"],
+                runtime_key="worker", runtime_turn_id="runtime", native_turn_id="native",
+            )
+            assert message_deliveries.materialize_start_acceptance(
+                conn, turn_id=tid, evidence={"kind": "native_acceptance"},
+            )
 
         await asyncio.gather(
             service._run_task(task.id),
@@ -2447,7 +2603,7 @@ def test_reconcile_jobs_stops_after_service_lease_loss(tmp_path: Path, monkeypat
     service.scheduler = _StubScheduler()
     service._running = True
     service._requires_service_lease = True
-    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda: False)
+    monkeypatch.setattr("core.scheduled_tasks.runtime.current_process_owns_service_instance", lambda *, cached=False: False)
 
     service.reconcile_jobs()
 
@@ -3472,7 +3628,7 @@ def test_task_definition_projection_follows_the_exact_terminal_cas_winner(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             teardown = service._service_teardown_task
@@ -3741,7 +3897,7 @@ def test_service_teardown_terminalizes_transferred_turn_without_starting_queued_
         service._requires_service_lease = True
         monkeypatch.setattr(
             "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-            lambda: False,
+            lambda *, cached=False: False,
         )
         assert service._owns_service_instance() is False
         assert shutdown_reasons == ["service lease lost"]
@@ -4471,7 +4627,7 @@ def test_service_lease_loss_cancels_inflight_execution(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -4699,7 +4855,7 @@ def test_run_task_uses_tracked_execution_for_lease_loss(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(
         "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-        lambda: owner_state["owns"],
+        lambda *, cached=False: owner_state["owns"],
     )
     service._execute_claimed_request = fake_execute  # type: ignore[assignment]
 
@@ -6985,18 +7141,52 @@ def test_recovery_preserves_delivery_owned_agent_run_batch(
     assert retained[0]["turn_id"] == claimed["turn"]["id"]
 
 
+@pytest.mark.parametrize('cut', ['old', 'cancel', 'archived', 'read', 'withdrawn', 'answered', 'retargeted'])
+def test_sent_run_requires_an_intact_unanswered_letter_at_restart(tmp_path, monkeypatch, cut):
+    target = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller')
+    store = TaskExecutionStore()
+    request = store.enqueue_agent_run(session_id=target, message='work', source_kind='agent',
+                                      source_actor=sender, callback_session_id=sender)
+    claimed = store.claim(request.id)
+    if cut == 'old':
+        assert store.mark_execution_started(request.id)
+    else:
+        service = _callback_service(tmp_path=tmp_path, request_store=store)
+        assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    if cut == 'cancel':
+        assert store.cancel_run(request.id)
+    elif cut == 'answered':
+        store.enqueue_agent_run(session_id=sender, source_kind='agent', source_actor=target,
+                                message='done', metadata={'answers': request.metadata['message_number']})
+    else:
+        with store.sqlite_backend.engine.begin() as conn:
+            if cut == 'archived':
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == target).values(status='archived'))
+            elif cut == 'retargeted':
+                conn.execute(agent_runs.update().where(agent_runs.c.id == request.id).values(session_id=sender))
+            elif cut in ('read', 'withdrawn'):
+                conn.exec_driver_sql('UPDATE agent_messages SET held_state=? WHERE run_id=?', (cut, request.id))
+    store.recover_processing()
+    assert store.get_run(request.id)['status'] == ('canceled' if cut == 'cancel' else 'failed')
+
+
+@pytest.mark.parametrize('source', ['agent', 'cli'])
 def test_recovered_agent_run_resubmits_through_real_session_gate(
     tmp_path: Path,
     monkeypatch,
+    source,
 ) -> None:
     from core import internal_server, session_turns
 
     session_id = _make_avibe_session(monkeypatch, tmp_path)
+    sender = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='caller') if source == 'agent' else None
     request_store = TaskExecutionStore()
     request = request_store.enqueue_agent_run(
         session_id=session_id,
         message="recover through the durable gate",
         agent_name="codex",
+        source_kind=source, source_actor=sender, callback_session_id=sender,
     )
     engine = create_sqlite_engine()
 
@@ -7082,6 +7272,12 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
         if turn is not None:
             await asyncio.wait_for(asyncio.shield(turn.task), timeout=3)
 
+    # Cut after the PID commit, before Session admission. The original numbered input must survive.
+    claimed = request_store.claim(request.id)
+    assert asyncio.run(service._mark_execution_started_for_claimed_request(claimed))[1]
+    request_store.recover_processing()
+    assert [r.id for r in request_store.list_pending()] == [request.id]
+    assert request_store.sqlite_backend.owed_failure_notice(request.id) is None
     asyncio.run(_exercise())
 
     assert dispatched == ["recover through the durable gate"]
@@ -7096,6 +7292,13 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
     assert owner is not None
     assert owner["state"] == "accepted"
     assert owner["id"] == accepted_message["id"] == stored_run["delivery_id"]
+    assert request_store.get_run(request.id)['metadata']['message_number'] == request.metadata['message_number']
+    if sender:
+        request_store.complete(claimed, ok=False, error='provider unavailable')
+        for _ in range(2):
+            asyncio.run(service._drain_callbacks())
+        notice, = [r for r in request_store.list_runs() if r['parent_run_id'] == request.id]
+        assert notice['session_id'] == sender and notice['source_actor'] == f'{request.id}:notice:failed'
 
 
 def test_agent_run_early_failure_settles_only_the_exact_run(tmp_path: Path, monkeypatch) -> None:
@@ -7269,14 +7472,7 @@ def test_a_settled_runs_callback_drain_never_runs_store_work_on_the_loop(tmp_pat
         agent_name="codex",
         callback_session_id=caller_session_id,
     )
-    request_store.complete(request, ok=True, session_id="target-session")
-    store = SQLiteBackgroundTaskStore()
-    try:
-        store.record_run_message(
-            request.id, text="delegated result", message_id=f"suppressed:{request.id}", terminal_status="succeeded",
-        )
-    finally:
-        store.close()
+    request_store.complete(request, ok=False, error="it broke off", session_id="target-session")
 
     async def _handle_scheduled_message(context, message, parsed_session_key=None):
         return None
@@ -7310,57 +7506,6 @@ def test_a_settled_runs_callback_drain_never_runs_store_work_on_the_loop(tmp_pat
     assert request_store.get_run(request.id)["callback_status"] == "sent"
 
 
-def test_agent_run_callback_enqueues_only_result_to_caller_session(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    caller_session_id = _make_avibe_session(monkeypatch, tmp_path)
-    request_store = TaskExecutionStore()
-    request = request_store.enqueue_agent_run(
-        session_id="target-session",
-        message="delegated work",
-        agent_name="codex",
-        callback_session_id=caller_session_id,
-    )
-    request_store.complete(request, ok=True, session_id="target-session")
-    store = SQLiteBackgroundTaskStore()
-    try:
-        store.record_run_message(
-            request.id,
-            text="complete delegated result",
-            message_id=f"suppressed:{request.id}",
-            terminal_status="succeeded",
-        )
-    finally:
-        store.close()
-
-    async def _handle_scheduled_message(context, message, parsed_session_key=None):
-        return None
-
-    controller = _avibe_controller_double(
-        gate=SimpleNamespace(submit_scheduled=lambda *_args, **_kwargs: None, in_flight={}),
-        handle_scheduled_message=_handle_scheduled_message,
-    )
-    service = ScheduledTaskService(
-        controller=controller,
-        store=ScheduledTaskStore(tmp_path / "scheduled_tasks.json"),
-        request_store=request_store,
-    )
-
-    asyncio.run(service._drain_callbacks())
-
-    original = request_store.get_run(request.id)
-    assert original is not None
-    assert original["callback_status"] == "sent"
-    callback_run_id = original["callback_run_id"]
-    assert callback_run_id
-    callback_run = request_store.get_run(callback_run_id)
-    assert callback_run is not None
-    assert callback_run["session_id"] == caller_session_id
-    assert callback_run["source_kind"] == "callback"
-    assert callback_run["parent_run_id"] == request.id
-    assert callback_run["message"] == "complete delegated result"
-    assert callback_run["metadata"]["source_session_id"] == "target-session"
-
-
 @pytest.mark.parametrize("mode", [None, "failure"], ids=["callback", "no-callback"])
 @pytest.mark.parametrize(
     ("outcome", "expected_body"),
@@ -7374,10 +7519,8 @@ def test_agent_run_callback_enqueues_only_result_to_caller_session(tmp_path: Pat
 def test_a_run_that_did_not_complete_always_tells_its_sender(
     tmp_path: Path, monkeypatch, mode, outcome, expected_body
 ) -> None:
-    """docs/plans/bots.md D4 (2026-11-03): a failure reaches the sender with or without a callback, with the reason.
-
-    A completed run tells a callback its result and tells a sender without one nothing.
-    """
+    """docs/plans/bots.md D4 (2026-11-03): a failure reaches the sender, with the reason. A completed run tells nothing:
+    its result is a letter its author writes (2026-12-28), also where a row of an older version still promises it."""
     from core.scheduled_tasks import AGENT_RUN_CALLBACK_MODE_METADATA_KEY
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -7418,8 +7561,7 @@ def test_a_run_that_did_not_complete_always_tells_its_sender(
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
     if outcome == "succeeded":
-        assert [run["message"] for run in told] == ([] if mode else ["the result"])
-        assert original["callback_status"] == ("skipped" if mode else "sent")
+        assert told == [] and original["callback_status"] == "skipped"
         return
     assert [run["message"] for run in told] == [expected_body]
     assert told[0]["session_id"] == caller_session_id
@@ -7557,7 +7699,7 @@ def test_one_terminal_turn_callbacks_once_per_callback_session(
     service.settle_agent_runs_from_terminal_turn(
         [request.id for request in requests],
         turn_id="turn-shared-by-three-runs",
-        outcome="completed",
+        outcome="canceled",
         settled_by="terminal_result",
         evidence_kind="terminal_result",
         evidence={
@@ -7579,7 +7721,7 @@ def test_one_terminal_turn_callbacks_once_per_callback_session(
     assert len(callbacks) == 2
     assert {run["session_id"] for run in callbacks} == set(caller_session_ids)
     assert {run["message"] for run in callbacks} == {
-        "shared immutable terminal result"
+        "The run was canceled after producing the result below.\n\nshared immutable terminal result"
     }
     assert {
         run["metadata"]["delivery_intent"] for run in callbacks
@@ -7629,7 +7771,7 @@ def test_distinct_terminal_turns_callback_same_session_independently(
         service.settle_agent_runs_from_terminal_turn(
             [request.id],
             turn_id=turn_id,
-            outcome="completed",
+            outcome="canceled",
             settled_by="terminal_result",
             evidence_kind="terminal_result",
             evidence={
@@ -7648,8 +7790,8 @@ def test_distinct_terminal_turns_callback_same_session_independently(
     assert len(callbacks) == 2
     assert {run["session_id"] for run in callbacks} == {caller_session_id}
     assert {run["message"] for run in callbacks} == {
-        "terminal result 0",
-        "terminal result 1",
+        "The run was canceled after producing the result below.\n\nterminal result 0",
+        "The run was canceled after producing the result below.\n\nterminal result 1",
     }
     assert {
         run["metadata"]["callback_terminal_turn_id"] for run in callbacks
@@ -7987,7 +8129,7 @@ def test_directed_run_and_callback_remain_distinct_while_target_busy(
         store.record_run_message(
             request.id,
             text="automatic terminal result",
-            terminal_status="succeeded",
+            terminal_status="canceled",
         )
     finally:
         store.close()
@@ -8014,8 +8156,8 @@ def test_directed_run_and_callback_remain_distinct_while_target_busy(
     assert callback["session_id"] == caller_session_id
     assert callback["status"] == "queued"
     assert callback["started_at"] is None
-    assert callback["message"] == "automatic terminal result"
-    assert callback["source_actor"] == request.id
+    assert callback["message"] == "The run was canceled after producing the result below.\n\nautomatic terminal result"
+    assert callback["source_actor"] == f"{request.id}:notice:canceled"
     assert callback["callback_session_id"] is None
     assert explicit.callback_session_id == target_session_id
     stored_explicit = request_store.get_run(explicit.id)
@@ -8162,7 +8304,7 @@ def test_silent_terminal_skips_callback_and_keeps_directed_run(
 
 
 @pytest.mark.parametrize("backend", AGENT_BACKENDS)
-def test_callback_consumes_only_full_terminal_once_across_backends(
+def test_a_result_is_stored_whole_and_carried_to_nobody_across_backends(
     tmp_path: Path,
     monkeypatch,
     backend: str,
@@ -8216,31 +8358,9 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
     assert original is not None
     assert original["status"] == "succeeded"
     assert original["result_text"] == "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪"
-    assert original["callback_status"] == "sent"
-    callback_runs = [
-        run
-        for run in request_store.list_runs()
-        if run.get("source_kind") == "callback"
-        and run.get("parent_run_id") == request.id
-    ]
-    assert len(callback_runs) == 1
-    callback = callback_runs[0]
-    assert callback["id"] == original["callback_run_id"]
-    assert callback["session_id"] == caller_session_id
-    assert callback["source_actor"] == request.id
-    assert callback["message"] == "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪"
-    assert callback["status"] == "queued"
-    assert callback["started_at"] is None
-
-    claimed_callback = request_store.claim(callback["id"])
-    assert claimed_callback is not None
-    callback_context = _harness_turn_context(
-        session_id=caller_session_id,
-        run_id=callback["id"],
-        backend=backend,
-    )
-    mirror_harness_inbound(callback_context, claimed_callback.message)
-    mirror_harness_inbound(callback_context, claimed_callback.message)
+    # Its author writes a result; it is stored whole and carried to nobody (2026-12-28).
+    assert original["callback_status"] == "skipped"
+    assert not [run for run in request_store.list_runs() if run.get("source_kind") == "callback"]
 
     engine = create_sqlite_engine()
     with engine.connect() as conn:
@@ -8289,16 +8409,7 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
         preamble_output.native_message_id(context),
         terminal_output.native_message_id(context),
     ]
-    assert caller_messages == [
-        {
-            "author": "harness",
-            "type": "harness",
-            "source": "harness",
-            "native_message_id": f"agent_run:{callback['id']}",
-            "content_text": "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪",
-        }
-    ]
-    assert all(row["author"] != "user" and row["type"] != "user" for row in caller_messages)
+    assert caller_messages == []
     assert target_events == [
         {
             "event_type": "tool_call",
@@ -8309,11 +8420,11 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
     ]
 
 
-def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
+def test_agent_run_keeps_output_ledger_and_one_terminal_result(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """MESSAGE-DELIVERY-005: One Run retains multiple outputs but callbacks only its terminal result once."""
+    """MESSAGE-DELIVERY-005: One Run retains multiple outputs and one terminal result, which nobody is sent."""
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     caller_session_id = _make_avibe_session(monkeypatch, tmp_path)
@@ -8388,7 +8499,7 @@ def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
     assert duplicate["terminal_transition"] is False
     assert original["status"] == "succeeded"
     assert original["completed_at"] == completed_at
-    assert original["callback_status"] == "sent"
+    assert original["callback_status"] == "skipped"
     assert "deferred_terminal_status" not in original["result_payload"]
     assert "deferred_terminal_result_text" not in original["result_payload"]
     assert original["result_text"] == "terminal delegated result"
@@ -8402,11 +8513,10 @@ def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
         for run in request_store.list_runs()
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
-    assert [run["message"] for run in callback_runs] == ["terminal delegated result"]
-    assert callback_runs[0]["source_actor"] == request.id
+    assert callback_runs == []
 
 
-def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback(
+def test_base_agent_terminal_markdown_example_persists_complete_run(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -8510,7 +8620,7 @@ def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback
         "Intermediate assistant text must not leave its Session; "
         "the literal directive is `<silent>`.\n\n"
         "2. This substantial trailing section must survive parser cleanup.\n"
-        "3. The persisted message, output ledger, and callback must be identical.\n"
+        "3. The persisted message and the output ledger must be identical.\n"
         "4. This line proves the live 339-character truncation cannot recur."
     )
     context = MessageContext(
@@ -8562,15 +8672,10 @@ def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback
 
     completed_run = request_store.get_run(request.id)
     assert completed_run is not None
-    assert completed_run["callback_status"] == "sent"
-    callback_run = request_store.get_run(completed_run["callback_run_id"])
-    assert callback_run is not None
-    assert callback_run["source_kind"] == "callback"
-    assert callback_run["parent_run_id"] == request.id
-    assert callback_run["message"] == specimen
+    assert (completed_run["callback_status"], completed_run["callback_run_id"]) == ("skipped", None)
 
 
-def test_settled_deferred_run_delivers_saved_terminal_result(
+def test_settled_deferred_run_keeps_its_saved_terminal_result(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -8617,7 +8722,7 @@ def test_settled_deferred_run_delivers_saved_terminal_result(
         for run in request_store.list_runs()
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
-    assert [run["message"] for run in callback_runs] == ["terminal delegated result"]
+    assert callback_runs == []
 
 
 @pytest.mark.parametrize(
@@ -8682,6 +8787,9 @@ def test_agent_run_callbacks_only_terminal_status_after_partial_output(
     assert [run["message"] for run in callback_runs] == [expected_message]
     assert callback_runs[0]["source_actor"] == f"{request.id}:notice:{terminal_status}"
     assert callback_runs[0]["metadata"]["source_session_id"] == "target-session"
+    assert callback_runs[0]["metadata"]["failed_message_number"] == original["metadata"]["message_number"]
+    assert callback_runs[0]["metadata"]["failed_message_target"] == "target-session"
+    assert "message_number" not in callback_runs[0]["metadata"]
     assert original["callback_run_id"] == callback_runs[0]["id"]
 
 
@@ -8765,28 +8873,6 @@ def test_claude_terminal_output_records_assistant_text_not_tool_description(
         assistant_text
     ]
     assert "Push branch, confirm repo" not in terminal["result_text"]
-
-    service = ScheduledTaskService(
-        controller=_avibe_controller_double(
-            gate=SimpleNamespace(
-                submit_scheduled=lambda *_args, **_kwargs: None,
-                in_flight={},
-            ),
-            handle_scheduled_message=lambda *_args, **_kwargs: None,
-        ),
-        store=ScheduledTaskStore(tmp_path / "scheduled_tasks.json"),
-        request_store=request_store,
-    )
-    asyncio.run(service._drain_callbacks())
-    asyncio.run(service._drain_callbacks())
-
-    callback_runs = [
-        run
-        for run in request_store.list_runs()
-        if run.get("source_kind") == "callback"
-        and run.get("parent_run_id") == request.id
-    ]
-    assert [run["message"] for run in callback_runs] == [assistant_text]
 
 
 @pytest.mark.parametrize("outage", [False, True])
@@ -10055,6 +10141,47 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
     assert terminal["status"] == "canceled"
     assert terminal["error"] == "Background Activity task-live disconnected"
     assert activity_store.list_activities() == []
+
+
+@pytest.mark.parametrize('waiter', ['own', 'other'])
+def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch, waiter):
+    # The command already told its author. The usual cancellation callback would
+    # start a redundant Turn. Neither it nor a different waiter answers for the target.
+    from storage.agent_mailbox import withdraw
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background_turn_runs import run_update_event_transaction
+    from config.json_time import utc_now
+
+    caller = _make_avibe_session(monkeypatch, tmp_path)
+    target = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_box_target')
+    assert target != caller
+    callback = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_waiter') if waiter == 'other' else caller
+    requests = TaskExecutionStore()
+    request = requests.enqueue_agent_run(
+        session_id=target, message='private', agent_name='worker', callback_session_id=callback,
+        source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
+    )
+    service = ScheduledTaskService(
+        controller=_avibe_controller_double(
+            gate=SimpleNamespace(submit_scheduled=lambda *_args, **_kwargs: None, in_flight={}),
+            handle_scheduled_message=lambda *_args, **_kwargs: None,
+        ),
+        store=ScheduledTaskStore(tmp_path / 'scheduled_tasks.json'), request_store=requests,
+    )
+    number = request.metadata['message_number']
+    with run_update_event_transaction(requests.sqlite_backend.engine) as conn:
+        reserve_write_lock(conn)
+        assert withdraw(conn, caller, number=number, now=utc_now())['ok']
+    asyncio.run(service._drain_callbacks())
+    asyncio.run(service._drain_callbacks())
+    callbacks = [r for r in requests.list_runs() if r['source_kind'] == 'callback']
+    assert len(callbacks) == (1 if waiter == 'other' else 0)
+    if waiter == 'own':
+        assert requests.get_run(request.id)['callback_status'] == 'skipped'
+    if waiter == 'other':
+        assert callbacks[0]['session_id'] == callback
+        assert callbacks[0]['metadata']['failed_message_number'] == number
+        assert 'source_session_id' not in callbacks[0]['metadata']
 
 
 def test_agent_run_callback_builds_failure_message_without_result_text(tmp_path: Path, monkeypatch) -> None:
@@ -11999,6 +12126,111 @@ def test_hfr_477_job_error_event_recovers_only_registered_generation(
     assert generation is not None and generation["job_id"] == job_id
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edge", ["before", "refreshed", "refused", "error_event", "missed", "committed", "running_error"])
+async def test_hfr_477_shutdown_at_one_shot_admission(tmp_path, monkeypatch, edge):
+    """HFR-477/478: the enqueue commit, not a shutdown error, spends the date."""
+    from functools import partial
+
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, JobExecutionEvent
+    from apscheduler.executors import base as executor
+
+    _binding_env(tmp_path, monkeypatch)
+    due = datetime(2026, 11, 11, 10, 27, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(seconds=10)).astimezone(tz)
+
+    monkeypatch.setattr(executor, "datetime", Clock)
+    task = ScheduledTaskStore().add_task(
+        session_key="", prompt="digest", schedule_type="at", run_at=due.isoformat(),
+        timezone_name="UTC", session_policy="create_per_run",
+    )
+
+    def start():
+        service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}))
+        # Drive the registered job and the request worker ourselves, in order.
+        monkeypatch.setattr(service.scheduler, "start", partial(service.scheduler.start, paused=True))
+        monkeypatch.setattr(service, "_spawn_watch_store", lambda: None)
+        monkeypatch.setattr(service, "_request_mobile_probe", lambda **kw: None)
+        service.start()
+        return service
+
+    first = start()
+    job = first.scheduler.get_job(first._job_ids[task.id])
+    first.scheduler.remove_job(job.id)
+    run = first._run_runtime_sync
+    steps = []
+
+    async def interrupt(operation, *args, **kwargs):
+        steps.append(operation)
+        if operation == first.request_store.enqueue_task_run and edge in ("refused", "error_event", "running_error"):
+            if edge == "refused":
+                await first.stop()
+            raise RuntimeError("queue unavailable")
+        if operation == first._recover_failed_one_shot_fire and edge == "error_event":
+            raise RuntimeError("store closed")  # APS now owns the callback error.
+        result = await run(operation, *args, **kwargs)
+        if (edge == "refreshed" and operation == first.store.refresh_task) or (
+            edge == "committed" and operation == first.request_store.enqueue_task_run
+        ):
+            await first.stop()
+        return result
+
+    monkeypatch.setattr(first, "_run_runtime_sync", interrupt)
+    if edge == "missed":
+        event = JobExecutionEvent(EVENT_JOB_MISSED, job.id, "default", due)
+    else:
+        if edge == "before":
+            await first.stop()
+        event, = await executor.run_coroutine_job(job, "default", [due], "test.shutdown")
+        assert event.code == (EVENT_JOB_ERROR if edge == "error_event" else EVENT_JOB_EXECUTED)
+    if edge in ("error_event", "missed"):
+        await first.stop()
+        monkeypatch.setattr(first, "_run_runtime_sync", run)
+        first._on_scheduler_event(event)
+        await asyncio.gather(*first._scheduler_event_tasks)
+    backend = first.request_store.sqlite_backend
+    if edge == "running_error":
+        await first.stop()
+        failed, = backend.list_runs()
+        assert failed["status"] == "failed" and "queue unavailable" in failed["error"]
+        assert backend.owed_failure_notice(failed["id"])["state"] == "pending"
+        return
+    if edge == "before":
+        assert not steps
+    committed = edge == "committed"
+    assert first.store.refresh_task(task.id).enabled == (not committed)
+    rows = backend.list_runs()
+    assert [r["status"] for r in rows] == (["queued"] if committed else [])
+    assert not backend.list_owed_failure_notices()
+
+    second = start()
+    calls = []
+
+    async def dispatch(definition, **kwargs):
+        calls.append(definition.id)
+        return TaskExecutionResult(error=None, session_key="", session_id=None)
+
+    monkeypatch.setattr(second, "_execute_task", dispatch)
+    if committed:
+        assert task.id not in second._job_ids
+    else:
+        restored = second.scheduler.get_job(second._job_ids[task.id])
+        event, = await executor.run_coroutine_job(restored, "default", [due], "test.restart")
+        assert event.code == EVENT_JOB_EXECUTED
+    request, = second.request_store.list_pending()
+    await second._execute_claimed_request(second.request_store.claim(request.id))
+    await second.stop()
+    assert calls == [task.id]
+    owner, = backend.list_runs()
+    assert owner["status"] == "succeeded" and not backend.owed_failure_notice(owner["id"])
+    if committed:
+        assert owner["id"] == rows[0]["id"]
+
+
 @pytest.mark.parametrize("late_seconds", [1.230657, 3, 300, 301])
 @pytest.mark.parametrize("command", [False, True])
 def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, command) -> None:
@@ -12019,6 +12251,7 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
             return now.astimezone(tz)
 
     monkeypatch.setattr(executor, "datetime", Clock)
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso', lambda: (run_at - timedelta(hours=1)).isoformat())
     task = store.add_task(
         session_key="",
         prompt="send digest",
@@ -12069,13 +12302,21 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
                 service._on_scheduler_event(event)
             if service._scheduler_event_tasks:
                 await asyncio.gather(*service._scheduler_event_tasks)
+            if late_seconds > 300 and not command:
+                await service._recovery.poll(now)
+                await service._recovery.poll(now)
             current = store.refresh_task(task.id)
             assert current.enabled is False
             rows = requests._sqlite.list_runs()
             assert len(rows) == 1
             owner = rows[0]
             assert owner["definition_id"] == task.id
-            if late_seconds <= 300:
+            if late_seconds <= 300 or not command:
+                if late_seconds > 300:
+                    facts = owner["metadata"]["cron_fire"]
+                    assert facts == dict(first_due=run_at.astimezone(timezone.utc).isoformat(),
+                                         latest_due=run_at.astimezone(timezone.utc).isoformat(), missed_count=1,
+                                         live_due=None, timezone="Asia/Shanghai", notice=True)
                 assert owner["status"] == "queued"
                 assert current.retirement_reason == "schedule_consumed"
                 assert requests._sqlite.owed_failure_notice(owner["id"]) is None
@@ -12172,7 +12413,7 @@ def test_missed_one_shot_retirement_and_notice_are_atomic(tmp_path: Path, monkey
     assert requests._sqlite.owed_failure_notice(current.last_run_id)["state"] == "pending"
 
 
-def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> None:
+def test_one_shot_and_cron_share_grace(tmp_path: Path, monkeypatch) -> None:
     _binding_env(tmp_path, monkeypatch)
     store = ScheduledTaskStore()
     task = store.add_task(
@@ -12188,7 +12429,7 @@ def test_one_shot_grace_does_not_change_cron(tmp_path: Path, monkeypatch) -> Non
         service.scheduler.start(paused=True)
         try:
             service.reconcile_jobs()
-            assert service.scheduler.get_job(task.id).misfire_grace_time == 1
+            assert service.scheduler.get_job(task.id).misfire_grace_time == 300
         finally:
             service.scheduler.shutdown(wait=False)
             await asyncio.sleep(0)
@@ -12209,6 +12450,8 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     original_instant = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(
         microsecond=0
     )
+    monkeypatch.setattr('core.scheduled_tasks_store._utc_now_iso',
+                        lambda: (original_instant - timedelta(hours=1)).isoformat())
     original_run_at = original_instant.isoformat()
     replacement_run_at = original_instant.astimezone(
         timezone(timedelta(hours=8))
@@ -12271,11 +12514,12 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
     )
     service.scheduler.remove_job(replacement_job_id)
     asyncio.run(service._handle_scheduler_event(missed_event))
+    asyncio.run(service._recovery.poll(datetime.now(timezone.utc)))
     missed = store.refresh_task(task.id)
     assert missed is not None
     assert missed.enabled is False
     assert missed.retired_at is not None
-    assert missed.retirement_reason == "schedule_missed"
+    assert missed.retirement_reason == "schedule_consumed"
     assert service.scheduler.get_jobs() == []
     assert task.id not in service._job_ids
     runs = [
@@ -12284,12 +12528,10 @@ def test_hfr_478_misfire_retires_only_the_schedule_apscheduler_observed(
         if row["definition_id"] == task.id
     ]
     assert len(runs) == 1
-    assert runs[0]["status"] == "failed"
-    assert "did not run" in runs[0]["error"]
+    assert runs[0]["status"] == "queued"
+    assert runs[0]["metadata"]["cron_fire"]["timezone"] == "Asia/Shanghai"
     assert runs[0]["started_at"] is None
-    notice = service.request_store._sqlite.owed_failure_notice(runs[0]["id"])
-    assert notice["state"] == "pending"
-    assert notice["schedule_missed"] is True
+    assert service.request_store._sqlite.owed_failure_notice(runs[0]["id"]) is None
     # Replaying the same event cannot create another Run or another notice.
     asyncio.run(service._handle_scheduler_event(missed_event))
     assert len(service.request_store._sqlite.list_runs()) == 1
@@ -13674,7 +13916,7 @@ def test_request_recovery_registration_is_owned_by_exact_service_generation(
             service._requires_service_lease = True
             monkeypatch.setattr(
                 "core.scheduled_tasks.runtime.current_process_owns_service_instance",
-                lambda: False,
+                lambda *, cached=False: False,
             )
             assert service._owns_service_instance() is False
             stop_task = asyncio.create_task(service.stop())
@@ -18581,6 +18823,74 @@ def test_command_task_timeout_fails_the_run_with_the_timeout_exit_code(
     ), "the UI would tell the user to raise a limit that was never reached"
 
 
+@pytest.mark.asyncio
+async def test_folder_before_per_run_session_uses_its_scope_not_output(tmp_path, monkeypatch):
+    from core.folder_monitor import FolderMonitor, _in_use
+    from core.folder_health import report_folder
+    from storage.models import scope_settings
+    from storage.settings_service import upsert_scope
+
+    db_path = _command_task_env(tmp_path, monkeypatch)
+    work = str(tmp_path / 'project')
+    now = '2026-05-22T00:00:00+00:00'
+    with create_sqlite_engine(db_path).begin() as conn:
+        scope_id = upsert_scope(conn, 'slack', 'channel', 'C123', now=now)
+        conn.execute(scope_settings.insert().values(scope_id=scope_id, enabled=1, workdir=work,
+                     settings_version=1, settings_json='{}', created_at=now, updated_at=now))
+    store = ScheduledTaskStore()
+    task = store.add_task(session_key='', prompt='check', session_policy='create_per_run', schedule_type='at',
+                          run_at='2026-07-28T09:00:00+00:00', timezone_name='UTC', deliver_key='slack::channel::C456',
+                          metadata={'session_scope_id': scope_id})
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    assert work in _in_use()
+    pending = service.request_store.enqueue_task_run(task.id, source_kind='scheduler', task=task,
+        expected_run_at=task.run_at, expected_timezone=task.timezone, expected_job_id=f'test:{task.id}')
+    assert not ScheduledTaskStore().get_task(task.id).enabled
+    assert work in _in_use()  # The Run still needs the scope after consuming the definition.
+    monitor = service.controller.folder_monitor = FolderMonitor(service.controller)
+    try:
+        await monitor.probe(work)
+        assert not await service._folder_wait(pending)  # The Turn can create the missing leaf.
+        report_folder(work, 'hang')
+        assert await service._folder_wait(pending)
+    finally:
+        monitor.task.cancel()
+        await asyncio.gather(monitor.task, return_exceptions=True)
+        report_folder(work, None)
+
+
+@pytest.mark.asyncio
+async def test_folder_task_stays_queued_until_its_directory_recovers(tmp_path, monkeypatch):
+    from core.folder_monitor import FolderMonitor, _in_use
+    from core.folder_health import folder_silence, report_folder
+
+    _command_task_env(tmp_path, monkeypatch)
+    cwd = tmp_path / 'external'
+    store = ScheduledTaskStore()
+    task = _add_command_task(store, shell_command='echo ok > marker', cwd=str(cwd))
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    queued = service.request_store.enqueue_task_run(task.id, source_kind='scheduler', task=task)
+    assert str(cwd) in _in_use()
+    monitor = service.controller.folder_monitor = FolderMonitor(service.controller)
+    monitor.devices[str(cwd)] = '-1'
+    try:
+        await monitor.probe(str(cwd))
+        assert folder_silence(cwd).reason == 'missing'
+        await service._process_pending_request(queued)
+        assert [r.id for r in service.request_store.list_pending()] == [queued.id]
+        assert not service._inflight_executions
+        cwd.mkdir()
+        await monitor.probe(str(cwd))
+        await service._process_pending_request(queued)
+        await asyncio.gather(*service._inflight_executions.values())
+        assert (cwd / 'marker').read_text().strip() == 'ok'
+        assert not service.request_store.list_pending()
+    finally:
+        monitor.task.cancel()
+        await asyncio.gather(monitor.task, return_exceptions=True)
+        report_folder(cwd, None)
+
+
 def test_command_task_with_a_missing_cwd_fails_without_spawning(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -20358,6 +20668,18 @@ def test_an_escalating_command_runs_in_its_bound_sessions_workdir(
     )
 
 
+def test_command_without_folder_or_session_keeps_home_fallback_for_flat_config(tmp_path, monkeypatch):
+    # The running controller has a flat config, unlike the nested runtime below.
+    _command_task_env(tmp_path, monkeypatch)
+    store = ScheduledTaskStore()
+    task = _add_command_task(store, shell_command='echo done > marker', cwd=None)
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    service.controller.config = SimpleNamespace(language='en', default_cwd=str(tmp_path / 'missing'))
+
+    assert _fire_command_task(service, task)['status'] == 'succeeded'
+    assert (tmp_path / 'avibe_home' / 'marker').is_file()
+
+
 def test_a_command_with_nothing_to_inherit_runs_where_agent_work_runs(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -21429,7 +21751,7 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
         executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited", "cron": "*/5 * * * *",
-                                            "metadata": {**task.metadata, "on_failure": "none"}})
+                                            "metadata": {**task.metadata, "on_failure": "none", "words": {"by": "ses_product", "at": "x"}, "plan": {"name": "x"}}})
         assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
         assert (
@@ -21440,6 +21762,8 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         settled = store.get_run(queued.id)
         assert settled is not None, f"{label}: the settled run is unreadable"
         assert settled["metadata"]["on_failure"] == "none"
+        assert settled["metadata"]["words"]["by"] == "ses_product"  # Whose words it brings (``whose_note``).
+        assert settled["metadata"]["plan"] == {"name": "x"}  # And whether they are still a plan of its Session.
         assert "owed_failure_notice" not in settled["metadata"]
         assert settled["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo edited",

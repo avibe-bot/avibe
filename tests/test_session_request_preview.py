@@ -223,7 +223,7 @@ async def test_preview_uses_stored_project_base_over_current_scope(preview_host,
     context = _build_session_context(SESSION)
     request = request_preview.build_preview_request(host.controller, context)
     assert request.context.platform_specific["agent_run_target"]["project_base"] == str(stored_project)
-    sections, _ = await host.harness.agent._avibe_sections(request, cwd=str(cwd), model="menu-alias")
+    sections, _ = host.harness.agent._avibe_sections(request, cwd=str(cwd), model="menu-alias")
     assert any("stored-bound-skill" in block.text for block in sections)
     assert all("scope-skill" not in block.text for block in sections)
     remove = deny_effects(host, monkeypatch)
@@ -273,16 +273,17 @@ async def test_ipc_revalidates_existing_remote_owner_authority(preview_host, mon
     host = preview_host
     await commit_input(host)
     snapshot = _snapshot(role)
-    if role != "owner":
+    allowed = role in {"owner", "member", "editor"}
+    if not allowed:
         monkeypatch.setattr(server, "_build_session_context", forbidden)
     remove = deny_effects(host, monkeypatch)
     try:
         result = await invoke(host, caller={"kind": "remote", "resource_user_context": snapshot})
     finally:
         remove()
-    assert result.status_code == (200 if role == "owner" else 403)
-    if role == "owner":
-        # A stale pairing cannot become the controller's owner either.
+    assert result.status_code == (200 if allowed else 403)
+    if allowed:
+        # A stale pairing cannot become the controller's manager either.
         snapshot["vibe_instance_id"] = "other-instance"
         assert (await invoke(host, caller={"kind": "remote", "resource_user_context": snapshot})).status_code == 403
 
@@ -290,7 +291,7 @@ async def test_ipc_revalidates_existing_remote_owner_authority(preview_host, mon
 def test_cli_parser_and_output_cannot_print_internal_payload(monkeypatch, capsys):
     parser = cli.build_parser()
     args = parser.parse_args(["debug", "request", "preview", "--session-id", SESSION, "--context-seq", "0"])
-    assert cli._CLI_COMMAND_FLOORS[("debug", "request", "preview")] == "owner"
+    assert cli._CLI_COMMAND_FLOORS[("debug", "request", "preview")] == "member"
     async def response(*args, **kwargs):
         return {"status_code": 200, "body": {"status": "ready", "auth": "unbound", "request_body_path": "/private/body", "body": "secret ciphertext", "headers": {"Authorization": "secret"}}}
     monkeypatch.setattr(internal_client, "request_preview", response)
@@ -299,6 +300,8 @@ def test_cli_parser_and_output_cannot_print_internal_payload(monkeypatch, capsys
     assert "ciphertext" not in output.out and "Authorization" not in output.out
     assert json.loads(output.out)["request_body_path"] == "/private/body"
     with invocation_authority(AuthorizationContext(instance_role="member", is_remote=True)):
+        assert cli.cmd_debug_request_preview(args) == 0
+    with invocation_authority(AuthorizationContext(instance_role="viewer", is_remote=True)):
         assert cli.cmd_debug_request_preview(args) == 1
 
 
@@ -319,10 +322,15 @@ async def test_client_preserves_remote_owner_instead_of_daemon_authority(monkeyp
         await internal_client.request_preview(SESSION)
     assert captured[0]["caller"]["kind"] == "remote"
     assert captured[0]["caller"]["resource_user_context"]["vibe_instance_role"] == "owner"
-    with invocation_authority(AuthorizationContext(instance_role="member", is_remote=True)):
+    member_authority = resource_user_context_from_metadata({"resource_user_context": _snapshot("member")})
+    with invocation_authority(member_authority):
+        await internal_client.request_preview(SESSION)
+    assert captured[1]["caller"]["kind"] == "remote"
+    assert captured[1]["caller"]["resource_user_context"]["vibe_instance_role"] == "member"
+    with invocation_authority(AuthorizationContext(instance_role="viewer", is_remote=True)):
         with pytest.raises(PermissionError):
             await internal_client.request_preview(SESSION)
-    assert len(captured) == 1
+    assert len(captured) == 2
 
 
 async def test_artifact_refuses_unsafe_directory_and_future_cut_is_sanitized(preview_host, tmp_path):

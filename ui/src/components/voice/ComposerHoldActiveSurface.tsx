@@ -14,6 +14,7 @@ export function ComposerHoldActiveSurface({
   over = 'home',
   seconds = 0,
   level,
+  starting = false,
   canSend = true,
   onSendLocked,
 }: {
@@ -21,6 +22,7 @@ export function ComposerHoldActiveSurface({
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
 }) {
@@ -51,7 +53,7 @@ export function ComposerHoldActiveSurface({
           aria-hidden="true"
         />
         <div className="mx-auto min-w-0 max-w-[520px] flex-1">
-          <VoiceMeter level={level} mode={cut ? 'still' : 'live'} fill className="h-5" />
+          <VoiceMeter level={level} mode={cut ? 'still' : starting ? 'starting' : 'live'} fill className="h-5" />
         </div>
         <button
           type="button"
@@ -102,7 +104,7 @@ export function ComposerHoldActiveSurface({
         {awayMouse ? <X className="size-4" /> : <Mic className="size-4" />}
       </span>
       <div className="mx-auto min-w-0 max-w-[520px] flex-1">
-        <VoiceMeter level={level} mode={awayMouse ? 'armed' : offHome ? 'still' : 'live'} fill className="h-5" />
+        <VoiceMeter level={level} mode={awayMouse ? 'armed' : offHome ? 'still' : phase === 'starting' ? 'starting' : 'live'} fill className="h-5" />
       </div>
       <span className="shrink-0 font-mono text-[13px] font-semibold">{clock(seconds)}</span>
     </div>

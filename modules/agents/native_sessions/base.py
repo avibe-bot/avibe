@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from core.first_prompt import FIRST_TITLE_LIMIT, first_prompt_title
 from core.reply_enhancer import strip_quick_reply_buttons
 from .types import BackendSessionTitle, NativeResumeSession
 
@@ -51,10 +52,10 @@ def normalize_title_text(text: str, *, limit: int | None = None) -> str:
     return cleaned[:limit] if limit is not None else cleaned
 
 
-def derive_first_prompt_title(first_user_message: str, *, limit: int = 10) -> BackendSessionTitle | None:
+def derive_first_prompt_title(first_user_message: str, *, limit: int = FIRST_TITLE_LIMIT) -> BackendSessionTitle | None:
     """Derive a low-confidence backfill title from the first user message."""
 
-    title = normalize_title_text(first_user_message, limit=limit)
+    title = first_prompt_title(normalize_title_text(first_user_message), limit=limit)
     if not title:
         return None
     return BackendSessionTitle(title=title, source="derived_first_prompt", confidence="low")

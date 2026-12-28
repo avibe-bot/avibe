@@ -67,18 +67,17 @@ async def test_nested_returns_condense_reopen_and_return_to_auto(engine, session
     await _turn(engine, transcript, session, "two")
     old = await _condense(transcript, session, "abandoned checkpoint")
     present = _capture(engine, session)
-    # Status is separate from checkpoint memory: returning must drop both, not reuse
-    # the superseded report as the next digest's 'earlier' input.
+    # Status is separate from checkpoint memory: returning must drop both.
     from datetime import datetime, timezone
     from storage import session_digest
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
-        assert session_digest.reserve(conn, session, now)
-        assert session_digest.finish(conn, session, now, digest={'text': 'abandoned'}, error=None)
+        conn.exec_driver_sql("INSERT INTO session_status VALUES (?,?,'ready',NULL,?)",
+                             (session, now.isoformat(), json.dumps({'text': 'abandoned'})))
     receipt = await back(first)
     with engine.connect() as conn:
-        assert not session_digest.read(conn, session)['digest']
+        assert conn.exec_driver_sql('SELECT digest_json FROM session_status WHERE session_id=?', (session,)).scalar_one() is None
     auto = receipt["saved_point_id"]
     assert auto and receipt["present_is_point"] and "abandoned" not in json.dumps(receipt)
     assert receipt["points"][0]["label_params"]["target"]["label"] == "saved"

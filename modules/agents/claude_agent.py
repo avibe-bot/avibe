@@ -6,9 +6,11 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
+from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
 from core.backend_failure import backend_failure_notification_output, emit_backend_failure, harness_failure_origin_run_id
+from core.closing_slip import said_at_last
 from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
@@ -28,6 +30,7 @@ from core.message_dispatcher import ActivityOutputDeliveryError
 from core.message_output import (
     HARNESS_RUN_ID_TRIGGER_KINDS,
     MessageOutput,
+    process_ended,
     terminal_output_for,
     terminal_turn_output,
 )
@@ -140,6 +143,21 @@ def _result_uuid(message: object) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
+class _SteeringLock(asyncio.Lock):
+    """A retiring client cannot drop the admission fence under a live writer."""
+
+    retire_on_release: Callable[[], None] | None = None
+
+    def release(self) -> None:
+        super().release()
+        if self.retire_on_release is not None:
+            retire, self.retire_on_release = self.retire_on_release, None
+            retire()
+
+
+CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS = 3.0
+
+
 class ClaudeAgent(BaseAgent):
     """Existing Claude Code integration extracted into an agent backend."""
 
@@ -169,8 +187,9 @@ class ClaudeAgent(BaseAgent):
         # result. Under the runtime turn gate there is normally one active entry;
         # the list shape remains for defensive cleanup of older queued state.
         self._pending_reactions: dict[str, list[tuple[str, str]]] = {}
+        self._stop_interrupts: dict[str, asyncio.Future] = {}
         self._pending_requests: dict[str, list[AgentRequest]] = {}
-        self._steering_locks: dict[str, asyncio.Lock] = {}
+        self._steering_locks: dict[str, _SteeringLock] = {}
         self._steering_generations: dict[str, int] = {}
         # Monotonic admission epochs let a writer that was queued before Stop
         # distinguish Stop-owned prewrite rejection from an unrelated runtime
@@ -179,7 +198,7 @@ class ClaudeAgent(BaseAgent):
         self._native_input_receipts: dict[str, list[_ClaudeInputReceipt]] = {}
         self._ambiguous_primary_results: dict[str, object] = {}
         self._steering_input_shutdowns: set[str] = set()
-        self._ambiguous_interrupts: set[str] = set()
+        self._ambiguous_interrupts: dict[str, tuple[Any, str | None]] = {}
         self._steering_closing: set[str] = set()
         self._stop_owned_terminal_keys: set[str] = set()
         self._stop_owned_terminal_epochs: dict[str, int] = {}
@@ -351,6 +370,34 @@ class ClaudeAgent(BaseAgent):
         )
         return captured
 
+    def _output_context(self, session: MessageContext, activities=None) -> MessageContext:
+        """Start a frame on the Session route. Only a matched request or Activity can redirect it."""
+        if not isinstance(session, MessageContext):
+            return session
+        spec = session.platform_specific or {}
+        # The running program keeps its prompt and shell, hence its speech mark.
+        keys = (
+            "platform", "is_dm", "agent_session_id", "workbench_session_id", "agent_session_target",
+            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
+            AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AGENT_TURN_TOKEN,
+        )
+        payload = {key: spec[key] for key in keys if key in spec}
+        origin = activities[0].delivery_origin if activities else None
+        if origin and all(a.delivery_origin == origin for a in activities):
+            return replace(origin, platform_specific={**payload, **origin.platform_specific})
+        # Only resolve visibility at ownerless delivery, not for every SDK frame.
+        lookup = getattr(self.sessions, "get_agent_session_by_id", None)
+        if activities is not None and callable(lookup) and (sid := self._activity_session_id(session)):
+            try:
+                row = lookup(sid)
+                payload["suppress_delivery"] = not row or row.get("visibility") == "background"
+            except Exception:
+                logger.warning("Cannot determine Claude Session visibility", exc_info=True)
+                payload["suppress_delivery"] = True
+        return MessageContext(
+            session.user_id, session.channel_id, session.platform, session.thread_id, platform_specific=payload,
+        )
+
     def _classify_output_record(
         self, record: _ClaudeOutputRecoveryRecord, context: MessageContext,
         *, text: str | None, message=None,
@@ -457,15 +504,65 @@ class ClaudeAgent(BaseAgent):
                 logger.debug("claude: failed to build error diagnostic", exc_info=True)
         return str(error)
 
+    async def _prove_claude_resume(self, request, client) -> dict | None:
+        """Only the failed main process's committed binding can authorize a continuation."""
+        code = get_claude_client_returncode(client)
+        if code is None or request is None or getattr(client, "_vibe_intentional_teardown", False):
+            return None
+        client._vibe_claude_resumable = False
+        native = getattr(client, "_vibe_native_session_id", None)
+        sid = self._reserved_agent_session_id(request.context)
+        if (not isinstance(native, str) or not native.strip() or not sid
+                or getattr(client, "_vibe_agent_session_id", None) != sid
+                or self._uses_namespaced_backend_session(request.context, subagent_name=getattr(request, "subagent_name", None))):
+            return None
+
+        def matches():
+            from sqlalchemy import select
+            from storage.db import get_cached_sqlite_engine
+            from storage.models import agent_sessions as rows
+
+            with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                return conn.execute(select(rows.c.native_session_id).where(
+                    rows.c.id == sid, rows.c.status == "active", rows.c.agent_backend == "claude",
+                )).scalar_one_or_none() == native
+
+        try:
+            async with asyncio.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
+                await self.controller.flush_session_bind(sid)  # Shields the bind itself.
+                if await asyncio.to_thread(matches):
+                    client._vibe_claude_resumable = True
+                    return {"native": native, "code": code}
+        except TimeoutError:
+            logger.info(
+                "Claude resume binding verification timed out after %.2fs",
+                CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug("Could not verify Claude resume binding", exc_info=True)
+        return None
+
     def _translate_error(self, key: str, **kwargs) -> str:
-        translator = getattr(self.session_handler, "_t", None) or getattr(self.controller, "_t", None)
-        if callable(translator):
+        for owner in (getattr(self, "session_handler", None), getattr(self, "controller", None)):
             try:
-                return str(translator(key, **kwargs))
+                translator = getattr(owner, "_t", None)
+                if callable(translator):
+                    translated = translator(key, **kwargs)
+                    if isinstance(translated, str) and translated:
+                        return translated
             except Exception:
                 logger.debug("claude: failed to translate error notify", exc_info=True)
-        lang = getattr(getattr(self.controller, "config", None), "language", "en")
+        try:
+            config = getattr(getattr(self, "controller", None), "config", None)
+            raw_lang = getattr(config, "language", "en")
+            lang = raw_lang if isinstance(raw_lang, str) and raw_lang else "en"
+        except Exception:
+            logger.debug("claude: failed to look up language for error notify", exc_info=True)
+            lang = "en"
         return str(i18n_t(key, lang, **kwargs))
+
+    def _interrupt_failed_notice(self) -> str:
+        return self._translate_error("error.claudeInterruptFailed")
 
     def _format_error_notify(
         self,
@@ -497,7 +594,12 @@ class ClaudeAgent(BaseAgent):
         if returncode is not None:
             reason_key, reason_values = claude_process_exit_reason_i18n(returncode)
             reason = self._translate_error(reason_key, **reason_values)
-            message = self._translate_error("error.claudeProcessTerminated", reason=reason)
+            key = (
+                "error.claudeProcessTerminatedRetryable"
+                if getattr(client, "_vibe_claude_resumable", None) is True
+                else "error.claudeProcessTerminatedUnproved"
+            )
+            message = self._translate_error(key, reason=reason)
             resource_failure = getattr(client, "_vibe_resource_failure", None)
             if resource_failure is not None:
                 if getattr(resource_failure, "kind", None) == "pids":
@@ -632,17 +734,30 @@ class ClaudeAgent(BaseAgent):
                 return
             runtime_base_session_id = getattr(client, "_vibe_runtime_base_session_id", runtime_base_session_id)
             runtime_session_key = getattr(client, "_vibe_runtime_session_key", runtime_session_key)
+            # Before the first wait below: a Stop during it has won this input.
+            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
+            from modules.agents import native_quota
+
+            if not native_quota.admit(context, await native_quota.claude_account(client)):
+                self.controller.mark_turn_complete(context)
+                self._release_service_runtime_turn(context)
+                await self._remove_ack_reaction(request)
+                return
             mark_session_active = getattr(self.session_handler, "mark_session_active", None)
             if callable(mark_session_active):
                 mark_session_active(runtime_session_key)
-
             # Prepare message with file attachment info if present
             message = self._prepare_message_with_files(request)
             message = self.render_input(message, getattr(request, "input_metadata", None))
-            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
 
             try:
-                async with self._steering_lock(runtime_session_key):
+                # A direct teardown can detach a client during its last write.
+                # Drain that fence before looking up the replacement's lock.
+                retiring = self._steering_locks.get(runtime_session_key)
+                if retiring is not None and retiring.retire_on_release is not None:
+                    async with retiring:
+                        pass
+                async with self._client_steering_lock(runtime_session_key, client):
                     if (
                         self._steering_stop_epoch(runtime_session_key)
                         != admission_stop_epoch
@@ -712,6 +827,8 @@ class ClaudeAgent(BaseAgent):
                         **receiver_kwargs,
                     )
                 )
+            self.record_run_route(context, getattr(client, "_vibe_current_model", None),
+                                  getattr(client, "_vibe_reasoning_effort", None))
             self.mark_runtime_turn_started(
                 context,
                 activation_identity=self._client_activation_identity(client),
@@ -753,13 +870,14 @@ class ClaudeAgent(BaseAgent):
             intentional_teardown = self._teardown_is_intentional(
                 runtime_session_key, e, client=client
             )
-            if not intentional_teardown and not input_not_sent:
+            if not intentional_teardown and not input_not_sent and not isinstance(e, FolderTimeout):
                 await self.record_model_hub_native_failure(context, diagnostic)
             # Clean up the specific reaction for this request (not FIFO)
             await self._remove_specific_pending_reaction(runtime_session_key, context, request)
             self._remove_pending_request(runtime_session_key, request)
             self._mark_session_idle_if_no_pending_requests(runtime_session_key)
             await self._remove_ack_reaction(request)
+            await self._prove_claude_resume(request, client)
             error_notify = self._format_error_notify(
                 e,
                 composite_key=runtime_session_key,
@@ -780,6 +898,11 @@ class ClaudeAgent(BaseAgent):
                 # A typed local resume failure or Hub refusal takes precedence
                 # over incidental auth words in a path, model id, or diagnostic.
                 handled = False
+                if isinstance(e, FolderTimeout):
+                    await emit_backend_failure(
+                        self.controller, context, self.name, str(e), request=request, cause=e,
+                    )
+                    return
                 if not missing_session and not input_not_sent and not hub_refusal:
                     handled = await self._offer_auth_recovery(
                         context,
@@ -852,6 +975,7 @@ class ClaudeAgent(BaseAgent):
                         request,
                         diagnostic,
                         contained=contained is True,
+                        client=client,
                     )
             finally:
                 # Stop owns a prewrite rejection's terminal settlement. Keep the
@@ -925,6 +1049,7 @@ class ClaudeAgent(BaseAgent):
         diagnostic: Optional[str],
         *,
         contained: bool,
+        client: Any,
     ) -> None:
         """Settle a turn whose backend produced no terminal result.
 
@@ -962,14 +1087,19 @@ class ClaudeAgent(BaseAgent):
         machine-readable cause; the footer only has to stop claiming success.
         """
 
+        # A forced Stop must carry joined inputs just like an accepted interrupt.
+        stopped = contained and getattr(client, "_vibe_intentional_teardown", None) == "stopped"
+        output = terminal_output_for(request)
+        if not contained and get_claude_client_returncode(client) is not None:
+            output = process_ended(output)
         await emit_output(
             self.controller,
             context,
             TurnEnd(
-                outcome=TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
+                outcome=TurnOutcome.STOPPED if stopped else TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
                 silent=True,
                 terminal_error=None if contained else diagnostic,
-                output=terminal_output_for(request),
+                output=output,
             ),
         )
 
@@ -1035,6 +1165,11 @@ class ClaudeAgent(BaseAgent):
                 sessions_to_clear.append(composite_id)
 
         for composite_id in sessions_to_clear:
+            # A clear retires this process itself. Release its interrupt's steering
+            # lock, leaving Stop to claim the pending request and settle it once.
+            interrupting = self._stop_interrupts.get(composite_id)
+            if interrupting and interrupting.cancel():
+                self._stop_interrupts.pop(composite_id)
             await self._cleanup_runtime_session(
                 composite_id,
                 reason="session_clear",
@@ -1321,7 +1456,9 @@ class ClaudeAgent(BaseAgent):
             return
         cleanup_client = expected_client or current_client
         cleanup_lock = self._steering_lock(composite_key)
-        await self._prepare_steering_cleanup(composite_key)
+        # A late End must not fence a vacant key while the next client is connecting.
+        if expected_client is None or current_client is expected_client:
+            await self._prepare_steering_cleanup(composite_key)
         try:
             await self._cleanup_runtime_session_state(
                 composite_key,
@@ -1486,6 +1623,14 @@ class ClaudeAgent(BaseAgent):
                 self._release_service_runtime_turn(context)
 
     def steering_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
+        if (target.runtime_key in self._ambiguous_interrupt_keys()
+                or target.runtime_key in self._steering_closing_keys()
+                or target.runtime_key in self._steering_input_shutdown_keys()):
+            return None
+        return self.interrupt_native_turn_id(target)
+
+    def interrupt_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
+        """An unacknowledged interrupt closes steering, not the live Turn."""
         composite_key = target.runtime_key
         client = self.claude_sessions.get(composite_key)
         receiver_task = self.receiver_tasks.get(composite_key)
@@ -1495,19 +1640,35 @@ class ClaudeAgent(BaseAgent):
             or receiver_task is None
             or receiver_task.done()
             or composite_key not in active_sessions
-            or composite_key in self._steering_closing_keys()
-            or composite_key in self._steering_input_shutdown_keys()
-            or composite_key in self._ambiguous_interrupt_keys()
         ):
             return None
         return f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
 
-    def _steering_lock(self, composite_key: str) -> asyncio.Lock:
+    def _steering_lock(self, composite_key: str) -> _SteeringLock:
         locks = getattr(self, "_steering_locks", None)
         if locks is None:
             locks = {}
             self._steering_locks = locks
-        return locks.setdefault(composite_key, asyncio.Lock())
+        return locks.setdefault(composite_key, _SteeringLock())
+
+    def _client_steering_lock(self, composite_key: str, client) -> asyncio.Lock:
+        lock = self._steering_lock(composite_key)
+
+        def retire() -> None:
+            self._retire_steering_state(composite_key, expected_lock=lock)
+
+        def detach() -> None:
+            # Drop unfinished words and tools before a successor can register.
+            self._clear_result_phase_state(composite_key)
+            self._suppressed_synthetic_results.discard(composite_key)
+            self._suppressed_synthetic_error_text.pop(composite_key, None)
+            if lock.locked():
+                lock.retire_on_release = retire
+            else:
+                retire()
+
+        client._vibe_retire_steering = detach
+        return lock
 
     def _steering_generation(self, composite_key: str) -> int:
         generations = getattr(self, "_steering_generations", None)
@@ -1590,7 +1751,7 @@ class ClaudeAgent(BaseAgent):
             input_shutdowns.discard(composite_key)
         ambiguous_interrupts = getattr(self, "_ambiguous_interrupts", None)
         if ambiguous_interrupts is not None:
-            ambiguous_interrupts.discard(composite_key)
+            ambiguous_interrupts.pop(composite_key, None)
         self._stop_owned_terminal_keys.discard(composite_key)
         if not self._has_synthetic_delivery_pending(composite_key):
             self._synthetic_pending_owners.pop(composite_key, None)
@@ -1762,10 +1923,10 @@ class ClaudeAgent(BaseAgent):
             self._steering_input_shutdowns = shutdowns
         return shutdowns
 
-    def _ambiguous_interrupt_keys(self) -> set[str]:
+    def _ambiguous_interrupt_keys(self) -> dict[str, tuple[Any, str | None]]:
         interrupts = getattr(self, "_ambiguous_interrupts", None)
         if interrupts is None:
-            interrupts = set()
+            interrupts = {}
             self._ambiguous_interrupts = interrupts
         return interrupts
 
@@ -1969,9 +2130,35 @@ class ClaudeAgent(BaseAgent):
                 receiver_generation=native_turn_id,
             )
 
+    async def _finish_stopped_request(
+        self, composite_key: str, context: MessageContext, stopped_request: AgentRequest | None,
+    ) -> None:
+        self._requeue_request_activity(stopped_request)
+        self._adopt_pending_turn_token(context, stopped_request)
+        if stopped_request is not None:
+            try:
+                # Registry only: ``finish()`` below owns removing the 👀 and
+                # putting ⏹️ in its place, and it can only do that if the
+                # reaction is still on the message when it runs.
+                await self._remove_specific_pending_reaction(
+                    composite_key,
+                    context,
+                    stopped_request,
+                    clear_on_platform=False,
+                )
+                await self._remove_ack_reaction(
+                    stopped_request,
+                    terminal_emoji=STOPPED_REACTION_EMOJI,
+                )
+            except Exception:
+                logger.debug("Failed to clear Claude stop processing indicator", exc_info=True)
+
     async def handle_stop(self, request: AgentRequest) -> bool:
         composite_key = request.composite_session_id
         if composite_key not in self.claude_sessions:
+            if composite_key in self._ambiguous_interrupt_keys():
+                request.stop_failure_reason = "interrupt_failed"
+                return False
             if self._has_synthetic_delivery_pending(composite_key):
                 # Terminal delivery already owns this turn. There is no native
                 # work left to interrupt and Stop must not steal its receipt.
@@ -1981,10 +2168,18 @@ class ClaudeAgent(BaseAgent):
             return False
 
         client = self.claude_sessions[composite_key]
+        payload = getattr(request.context, "platform_specific", None) or {}
+        caller_answers = payload.get("suppress_stop_no_active_notice") and not payload.get("report_interrupt_failure")
+        retry_turn = payload.get("retry_interrupt_turn")
+        if not retry_turn and composite_key in self._ambiguous_interrupt_keys():
+            request.stop_failure_reason = "interrupt_failed"
+            return False
         if not hasattr(client, "interrupt"):
             request.stop_failure_reason = "unsupported"
+            if caller_answers or get_claude_client_returncode(client) is not None:
+                return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ This Claude session cannot be interrupted; consider /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice())
             )
             return False
 
@@ -1992,19 +2187,36 @@ class ClaudeAgent(BaseAgent):
             stopped_request = None
             retained_terminal_owner = False
             async with self._steering_lock(composite_key):
+                # Only a fresh press can retry, never a recovery scan. Even a
+                # reused SDK client can have moved on while we waited for steering.
+                ambiguous = self._ambiguous_interrupt_keys().get(composite_key)
+                turn_id = self._current_turn_id(composite_key, request.context)
+                if (ambiguous or retry_turn) and not (
+                    ambiguous and ambiguous[0] is client and retry_turn and retry_turn == ambiguous[1] == turn_id
+                ):
+                    request.stop_failure_reason = "interrupt_failed"
+                    return False
                 if (
                     self.claude_sessions.get(composite_key) is not client
                     or composite_key in self._steering_closing_keys()
-                    or composite_key in self._ambiguous_interrupt_keys()
                 ):
-                    request.stop_failure_reason = "not_active"
+                    request.stop_failure_reason = "interrupt_failed" if ambiguous else "not_active"
                     return False
                 self._steering_closing_keys().add(composite_key)
                 try:
-                    await client.interrupt()
+                    interrupting = asyncio.ensure_future(client.interrupt())
+                    self._stop_interrupts[composite_key] = interrupting
+                    try:
+                        # Only clear_sessions taking over this interrupt is a Stop.
+                        # Cancellation of our caller still propagates through gather.
+                        await asyncio.gather(interrupting, return_exceptions=True)
+                        if not interrupting.cancelled() or composite_key in self._stop_interrupts:
+                            interrupting.result()
+                    finally:
+                        self._stop_interrupts.pop(composite_key, None)
                 except Exception:
                     self._steering_closing_keys().discard(composite_key)
-                    self._ambiguous_interrupt_keys().add(composite_key)
+                    self._ambiguous_interrupt_keys()[composite_key] = (client, turn_id)
                     raise
                 stop_epoch = self._advance_steering_stop_epoch(composite_key)
                 # Claim the pending Result owner before releasing the lock. A
@@ -2019,38 +2231,25 @@ class ClaudeAgent(BaseAgent):
         except Exception as err:
             request.stop_failure_reason = "interrupt_failed"
             logger.error(f"Failed to interrupt Claude session {composite_key}: {err}")
+            if caller_answers or get_claude_client_returncode(client) is not None:
+                return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ Failed to interrupt Claude session. Please try /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice())
             )
             return False
 
-        self._requeue_request_activity(stopped_request)
-        self._adopt_pending_turn_token(request.context, stopped_request)
-        if stopped_request is not None:
-            try:
-                # Registry only: ``finish()`` below owns removing the 👀 and
-                # putting ⏹️ in its place, and it can only do that if the
-                # reaction is still on the message when it runs.
-                await self._remove_specific_pending_reaction(
-                    composite_key,
-                    request.context,
-                    stopped_request,
-                    clear_on_platform=False,
-                )
-                await self._remove_ack_reaction(
-                    stopped_request,
-                    terminal_emoji=STOPPED_REACTION_EMOJI,
-                )
-            except Exception:
-                logger.debug("Failed to clear Claude stop processing indicator", exc_info=True)
-
+        await self._finish_stopped_request(composite_key, request.context, stopped_request)
         self._suppress_receiver_runtime_release.add(composite_key)
         try:
-            self._mark_session_idle_if_no_pending_requests(composite_key)
-            await self._cleanup_runtime_session(
-                composite_key,
-                reason="user_stop",
-            )
+            # /new may have closed this client meanwhile; the key can already
+            # belong to the next conversation.
+            if self.claude_sessions.get(composite_key) is client:
+                self._mark_session_idle_if_no_pending_requests(composite_key)
+                await self._cleanup_runtime_session(
+                    composite_key,
+                    expected_client=client,
+                    reason="user_stop",
+                )
         except Exception as err:
             logger.error("Failed to clean up stopped Claude session %s: %s", composite_key, err, exc_info=True)
             self._release_service_runtime_turn(request.context)
@@ -2112,6 +2311,7 @@ class ClaudeAgent(BaseAgent):
                 )
         await self._cleanup_runtime_session(
             composite_key,
+            expected_client=client,
             reason="running_agent_end",
         )
         return True
@@ -2141,12 +2341,13 @@ class ClaudeAgent(BaseAgent):
     ):
         """Receive messages from Claude SDK client."""
         receiver_steering_lock = None
+        session_context = context
         try:
             session_key = self.controller._get_session_key(context)
             composite_key = composite_key or f"{base_session_id}:{working_path}"
             if receiver_activation_identity is None:
                 receiver_activation_identity = self._client_activation_identity(client)
-            receiver_steering_lock = self._steering_lock(composite_key)
+            receiver_steering_lock = self._client_steering_lock(composite_key, client)
             receiver_stop_epoch = self._steering_stop_epoch(composite_key)
             self._set_activity_connection(
                 composite_key,
@@ -2184,6 +2385,8 @@ class ClaudeAgent(BaseAgent):
             ending_phase = None
             pending_assistant_phase = None
             while True:
+                synthetic = self._synthetic_pending_owners.get(composite_key)
+                context = self._output_context(getattr(synthetic, "context", None) or session_context)
                 settling_ambiguous_primary = False
                 settling_ambiguous_assistant_text = None
                 settling_ambiguous_had_foreground_tools = False
@@ -2248,10 +2451,11 @@ class ClaudeAgent(BaseAgent):
                         message,
                         base_session_id,
                         session_key,
-                        context,
+                        session_context,
                         working_path=working_path,
                     )
                     if claude_session_id:
+                        context = self._output_context(session_context)
                         self._native_session_ids[composite_key] = claude_session_id
                         runtime_client = self.claude_sessions.get(composite_key)
                         if runtime_client is client:
@@ -2277,6 +2481,17 @@ class ClaudeAgent(BaseAgent):
                             self._schedule_completed_activity_flush(composite_key, context)
                         continue
 
+                    if type(message).__name__ == "RateLimitEvent":
+                        # This receiver outlives many Turns. Only a subsequent
+                        # failure of this same request can spend this evidence.
+                        pending = self._pending_requests.get(composite_key)
+                        if pending:
+                            info = getattr(message, "rate_limit_info", None)
+                            pending[0]._claude_rejected_window = (
+                                info if getattr(info, "status", None) == "rejected" else None
+                            )
+                            pending[0]._claude_answered_since_rejection = False
+                        continue
                     if self.claude_client._is_skip_message(message):
                         continue
 
@@ -2353,6 +2568,7 @@ class ClaudeAgent(BaseAgent):
                     buffer_assistant = (
                         message_type == "assistant"
                         and self._should_buffer_assistant_message(composite_key)
+                        and not self._goes_on_by_itself(context, composite_key)
                     )
                     # A proven human turn takes the path its human Result would
                     # replay it on, only earlier: attributed to the pending
@@ -2496,6 +2712,8 @@ class ClaudeAgent(BaseAgent):
 
                         pending_requests = self._pending_requests.get(composite_key) or []
                         pending_request = pending_requests[0] if pending_requests else None
+                        if (assistant_text or toolcalls) and getattr(pending_request, "_claude_rejected_window", None):
+                            pending_request._claude_answered_since_rejection = True
                         self._adopt_pending_turn_token(context, pending_request)
 
                         pending = self._pending_assistant_message.pop(composite_key, None)
@@ -2694,6 +2912,11 @@ class ClaudeAgent(BaseAgent):
                         superseded_request = None
                         failure_disposition = None
                         async with self._steering_lock(composite_key):
+                            # Replay can outlive teardown; only an ambiguous primary retired itself.
+                            if not settling_ambiguous_primary and not self._receiver_generation_current(
+                                composite_key, client, receiver_activation_identity,
+                            ):
+                                return
                             self._pending_assistant_message.pop(composite_key, None)
                             if self._consume_suppressed_synthetic_result(
                                 composite_key,
@@ -2756,6 +2979,7 @@ class ClaudeAgent(BaseAgent):
                             else:
                                 self._clear_native_input_receipts(composite_key)
                                 failure_disposition = await self._handle_terminal_failure_result(
+                                    client,
                                     context,
                                     composite_key,
                                     message,
@@ -3349,6 +3573,7 @@ class ClaudeAgent(BaseAgent):
                 eof_error,
                 client=client,
             )
+            exit_fact = await self._prove_claude_resume(pending_request, client)
             error_notify = self._format_error_notify(
                 eof_error,
                 composite_key=composite_key,
@@ -3412,7 +3637,8 @@ class ClaudeAgent(BaseAgent):
                                 context,
                                 "notify",
                                 error_notify,
-                                metadata=notification.metadata,
+                                metadata=({**notification.provenance(context), "claude_process_exited": exit_fact}
+                                          if exit_fact else notification.metadata),
                                 native_message_id=notification.idempotency_key,
                             )
                         except Exception:
@@ -3449,6 +3675,7 @@ class ClaudeAgent(BaseAgent):
                 pending_request,
                 diagnostic,
                 contained=contained,
+                client=client,
             )
         finally:
             self._release_service_runtime_turn(context)
@@ -3616,6 +3843,7 @@ class ClaudeAgent(BaseAgent):
                 )
                 self._refresh_activity_provenance_barrier(composite_key)
                 return
+            exit_fact = await self._prove_claude_resume(pending_request, errored_client)
             error_notify = self._format_error_notify(
                 error,
                 composite_key=composite_key,
@@ -3692,7 +3920,8 @@ class ClaudeAgent(BaseAgent):
                             context,
                             "notify",
                             error_notify,
-                            metadata=notification.metadata,
+                            metadata=({**notification.provenance(context), "claude_process_exited": exit_fact}
+                                      if exit_fact else notification.metadata),
                             native_message_id=notification.idempotency_key,
                         )
                     except Exception:
@@ -3705,6 +3934,7 @@ class ClaudeAgent(BaseAgent):
                     pending_request,
                     diagnostic,
                     contained=contained is True,
+                    client=errored_client,
                 )
         finally:
             if not retain_runtime_turn:
@@ -3727,6 +3957,7 @@ class ClaudeAgent(BaseAgent):
             context,
             composite_key,
             diagnostic,
+            message,
         )
         if handled_auth:
             return "auth"
@@ -3787,6 +4018,7 @@ class ClaudeAgent(BaseAgent):
 
     async def _handle_terminal_failure_result(
         self,
+        client,
         context: MessageContext,
         composite_key: str,
         message,
@@ -3795,19 +4027,75 @@ class ClaudeAgent(BaseAgent):
         diagnostic = self._terminal_backend_failure(message, text)
         if diagnostic is None:
             return None
+        # A timed-out interrupt can still take effect. Claude's error Result
+        # then contains the partial answer, not a diagnostic. Match the exact
+        # pending owner under the steering lock, before pop retires the intent.
+        interrupt = self._ambiguous_interrupt_keys().get(composite_key)
+        pending = self._pending_requests.get(composite_key)
+        if (
+            interrupt and interrupt[0] is client and interrupt[1] and pending
+            and interrupt[1] == self._current_turn_id(composite_key, context)
+            and self._interrupt_result_without_cause(message, diagnostic, pending[0])
+        ):
+            request = self._pop_pending_request(composite_key)
+            self._clear_result_phase_state(composite_key)
+            await self._finish_stopped_request(composite_key, context, request)
+            self._mark_session_idle_if_no_pending_requests(composite_key)
+            await emit_output(
+                self.controller, context,
+                TurnEnd(outcome=TurnOutcome.STOPPED, silent=True, output=terminal_output_for(request)),
+            )
+            return "stopped"
         handled_auth = await self._settle_terminal_backend_failure(
             context,
             composite_key,
             diagnostic,
+            message,
         )
         return "auth" if handled_auth else "failure"
+
+    @staticmethod
+    def _interrupt_result_without_cause(message, diagnostic: str, request: AgentRequest) -> bool:
+        # On an interrupted stream or tool, errors can contain the whole
+        # Turn's log and the fallback diagnostic can be the partial answer.
+        reason = getattr(message, "terminal_reason", None)
+        if reason in ("aborted_streaming", "aborted_tools"):
+            return True
+
+        # Older clients omit the reason. For an execution error require the
+        # user-ending diagnostic alone, never a separate execution failure.
+        errors = getattr(message, "errors", None)
+        subtype = getattr(message, "subtype", None)
+        if subtype == "error_during_execution":
+            if not errors or not all(
+                str(error).split(maxsplit=2)[:2] == ["[ede_diagnostic]", "result_type=user"] for error in errors
+            ):
+                return False
+            # Only the Result itself can name a cause here, not the preceding answer.
+            diagnostic = str(getattr(message, "result", None) or "").strip()
+        elif errors or subtype not in ("success", "error", "failed"):
+            return False
+        return (
+            reason in (None, "")
+            and not getattr(message, "api_error_status", None)
+            and not getattr(message, "error", None)
+            and not getattr(message, "isApiErrorMessage", False)
+            and not (getattr(request, "_claude_rejected_window", None) is not None
+                     and not getattr(request, "_claude_answered_since_rejection", False))
+            and not diagnostic.lower().startswith("api error:")
+            and not classify_auth_error("claude", diagnostic)
+            and not ClaudeAgent._is_malformed_tool_call_retry_failure_result(message, diagnostic)
+        )
 
     async def _settle_terminal_backend_failure(
         self,
         context: MessageContext,
         composite_key: str,
         diagnostic: str,
+        message: Any,
     ) -> bool:
+        from modules.agents.native_failure import bind_native_failure, claude_failure_reason
+
         pending_requests = self._pending_requests.get(composite_key) or []
         pending_request = pending_requests[0] if pending_requests else None
         self._adopt_pending_turn_token(context, pending_request)
@@ -3817,10 +4105,19 @@ class ClaudeAgent(BaseAgent):
             diagnostic,
         )
         failure_context = getattr(pending_request, "context", context)
-        await self.record_model_hub_native_failure(failure_context, diagnostic)
+        kind = None
+        if pending_request is not None:
+            reason, reset = claude_failure_reason(
+                message, getattr(pending_request, "_claude_rejected_window", None),
+                answered=getattr(pending_request, "_claude_answered_since_rejection", False),
+            )
+            kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
+        await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
+        # The long-lived receiver adopts tokens but not the current request's
+        # private typed failure and launch; keep these on their actual owner.
         handled_auth = await emit_backend_failure(
             self.controller,
-            context,
+            failure_context if kind == "quota_exhausted" and reset else context,
             self.name,
             diagnostic,
             display_text=f"❌ Claude error: {diagnostic}",
@@ -3935,17 +4232,16 @@ class ClaudeAgent(BaseAgent):
         if not requests:
             return None
         request = requests.pop(0)
-        self._ambiguous_interrupt_keys().discard(composite_key)
+        self._ambiguous_interrupt_keys().pop(composite_key, None)
         if not requests:
             self._pending_requests.pop(composite_key, None)
         return request
 
     @staticmethod
     def _adopt_pending_turn_token(context: MessageContext, pending_request: Optional[AgentRequest]) -> None:
-        """Copy pending Turn identity onto the reused receiver context.
+        """Bind the matched Turn's delivery and identity to this frame.
 
-        Claude runs one long-lived receiver per runtime session, so the context
-        captured when it started can carry an older turn's tokens. The web stream
+        Claude runs one long-lived receiver per runtime session. The web stream
         guard uses ``turn_token`` and the shared backend runtime gate uses
         ``agent_runtime_turn_token``; both must follow the FIFO-matched pending
         request before any assistant/tool/result emit. Harness Run attribution is
@@ -3954,6 +4250,15 @@ class ClaudeAgent(BaseAgent):
         if pending_request is None:
             return
         src = getattr(pending_request, "context", None)
+        if isinstance(src, MessageContext) and isinstance(context, MessageContext) and context is not src:
+            # Copy the matched envelope, not a growing list of routing keys. In
+            # particular an ordinary request has no scheduled override at all.
+            session_id = (context.platform_specific or {}).get("agent_session_id")
+            context.platform_specific = dict(src.platform_specific or {})
+            if session_id:
+                context.platform_specific.setdefault("agent_session_id", session_id)
+            context.user_id, context.channel_id, context.platform = src.user_id, src.channel_id, src.platform
+            context.thread_id, context.message_id, context.files = src.thread_id, src.message_id, src.files
         src_payload = (getattr(src, "platform_specific", None) or {}) if src is not None else {}
         token = src_payload.get(AGENT_TURN_TOKEN)
         runtime_key = src_payload.get(AGENT_RUNTIME_TURN_KEY)
@@ -4037,6 +4342,7 @@ class ClaudeAgent(BaseAgent):
         *,
         owner: AgentRequest | None,
         is_error: bool = False,
+        last_words: dict[str, Any] | None = None,
     ) -> bool:
         """Release this output's captured owner, never the current runtime owner.
 
@@ -4044,6 +4350,8 @@ class ClaudeAgent(BaseAgent):
         owner's terminal boundary: it ends the agent-initiated Turn through the
         canonical silent result before the gate opens for the next Turn. The
         Run, if any, stays with the detached output that already settled it.
+        ``last_words``: what that output was, for a Session whose words are not
+        shown (``core.closing_slip.ask_again``).
         """
 
         synthetic = owner
@@ -4082,7 +4390,7 @@ class ClaudeAgent(BaseAgent):
                 owner_context,
                 TurnEnd(
                     outcome=TurnOutcome.FAILED if is_error else TurnOutcome.DONE,
-                    output=MessageOutput(completes_turn=True, completes_run=False),
+                    output=MessageOutput(completes_turn=True, completes_run=False, metadata=last_words or {}),
                 ),
             )
         except BaseException as exc:
@@ -4520,6 +4828,18 @@ class ClaudeAgent(BaseAgent):
             return
         classification_failed = False
         try:
+            delivery_origin = None
+            if not detached and pending_request is not None and isinstance(source, MessageContext):
+                spec = source.platform_specific or {}
+                keys = (
+                    "is_dm", "delivery_override", "delivery_key_external",
+                    "delivery_scope_session_key", "scheduled_delivery_alias", "turn_source", "delivery_id",
+                )
+                route = {key: copy(spec[key]) for key in keys if key in spec}
+                route["suppress_delivery"] = bool(spec.get("suppress_delivery"))
+                delivery_origin = MessageContext(
+                    source.user_id, source.channel_id, source.platform, source.thread_id, source.message_id, route,
+                )
             classified = registry.classify_provisional_provenance(
                 self.name,
                 composite_key,
@@ -4532,8 +4852,10 @@ class ClaudeAgent(BaseAgent):
                 turn_id=turn_id,
                 run_ids=run_ids,
                 delivery_key_external=delivery_key,
+                delivery_origin=delivery_origin,
                 phase_id=phase_id,
                 detached=detached,
+                began_in=turn_id if detached and getattr(pending_request, "_claude_synthetic_owner", False) else None,
             )
         except Exception as error:
             # Terminal Result provenance is authoritative even when the
@@ -4698,6 +5020,18 @@ class ClaudeAgent(BaseAgent):
         ):
             self._activity_provenance_barriers.add(composite_key)
             self._activity_provenance_barrier_owners[composite_key] = owner
+
+    def _goes_on_by_itself(self, context: MessageContext, composite_key: str) -> bool:
+        """Whether these are frames nobody asked for, in a Session that speaks with ``vibe send``.
+
+        Its texts are steps then, whosever they are, so none has to wait for its Result. Its Turn has to be open before
+        its first command: a word is said in a Turn, or not at all.
+        """
+        return (
+            (context.platform_specific or {}).get("speaks_by_send") is True
+            and not self._buffered_assistant_messages.get(composite_key)
+            and all(getattr(request, "_claude_synthetic_owner", False) for request in self._pending_requests.get(composite_key) or [])
+        )
 
     def _should_buffer_assistant_message(self, composite_key: str) -> bool:
         """Hold an origin-less Assistant frame while Activity ownership is open."""
@@ -5473,6 +5807,10 @@ class ClaudeAgent(BaseAgent):
     ) -> None:
         """Apply the Activity's explicit visible-or-silent output policy."""
 
+        # An attached batch already has its matched request's route and live
+        # settlement state (including the close-after cleanup barrier).
+        if detached:
+            context = self._output_context(context, activities or [activity])
         request_output = getattr(request, "output", None) if request is not None else None
         if output is None:
             output = (
@@ -5489,7 +5827,7 @@ class ClaudeAgent(BaseAgent):
         parsed_visible = process_reply(
             visible_text, include_quick_replies=False, keep_file_links=True,
         )
-        if not parsed_visible.visible_text.strip() and parsed_visible.envelope is None:
+        if not parsed_visible.visible_text.strip():
             # The Turn's content-free end, or detached work's content-free answer.
             await emit_output(
                 self.controller,
@@ -5653,7 +5991,7 @@ class ClaudeAgent(BaseAgent):
                     )
                 elif record.text:
                     receipt = await self.emit_result_message(
-                        record.context or context, record.text,
+                        self._output_context(record.context or context, ()), record.text,
                         subtype=record.subtype, duration_ms=record.duration_ms,
                         parse_mode="markdown", output=record.output,
                     )
@@ -5696,6 +6034,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
+                last_words=said_at_last(record.text, record.activities),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)
@@ -5874,6 +6213,7 @@ class ClaudeAgent(BaseAgent):
                     registry.has_completed_output(self.name, composite_key)
                 )
             if matched_request is not None:
+                context = self._output_context(context)
                 self._adopt_pending_turn_token(context, matched_request)
                 retained = self._request_activities(matched_request)
                 activity = retained[-1]
@@ -6186,7 +6526,7 @@ class ClaudeAgent(BaseAgent):
             mark_active(composite_key)
         latest_activity = completed_activities[-1] if completed_activities else None
         request = AgentRequest(
-            context=self._snapshot_output_context(context),
+            context=self._snapshot_output_context(self._output_context(context, completed_activities)),
             message="",
             user_message="",
             working_path=working_path,

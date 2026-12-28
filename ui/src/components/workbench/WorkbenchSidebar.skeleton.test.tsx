@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
 
+import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,9 +17,18 @@ import type { ProjectSessionsState } from '../../context/WorkbenchProjectsContex
 
 const tree = vi.hoisted(() => ({
   projects: null as WorkbenchProject[] | null,
+  projectsError: null as string | null,
+  refreshProjects: vi.fn(),
+  reloadSessions: vi.fn(),
   sessions: {} as Record<string, Partial<ProjectSessionsState>>,
   expanded: new Set<string>(),
+  version: 0,
+  listeners: new Set<() => void>(),
 }));
+const notifyTree = () => {
+  tree.version += 1;
+  for (const listener of tree.listeners) listener();
+};
 
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({ totalUnread: 0, badgeTotal: 0, unreadSessions: 0, inboxSessions: [], unreadBySession: {}, markRead: vi.fn() }),
@@ -29,22 +39,33 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
   }),
 }));
 vi.mock('../../context/WorkbenchProjectsContext', () => ({
-  useWorkbenchProjectsTree: () => ({
-    projects: tree.projects,
-    projectsError: null,
-    sessionsOf: (id: string): ProjectSessionsState => ({
-      sessions: null, loading: false, loadingMore: false, cursor: null, error: false, ...tree.sessions[id],
-    }),
-    isExpanded: (id: string) => tree.expanded.has(id),
-    toggleExpanded: vi.fn(),
-    loadMore: vi.fn(),
-    creatingSession: () => false,
-    createSessionForProject: vi.fn(),
-    renameProject: vi.fn(),
-    archiveProject: vi.fn(),
-    reorderProjects: vi.fn(),
-    isReorderingProjects: false,
-  }),
+  useWorkbenchProjectsTree: () => {
+    useSyncExternalStore(
+      (listener) => {
+        tree.listeners.add(listener);
+        return () => tree.listeners.delete(listener);
+      },
+      () => tree.version,
+    );
+    return {
+      projects: tree.projects,
+      projectsError: tree.projectsError,
+      refreshProjects: tree.refreshProjects,
+      sessionsOf: (id: string): ProjectSessionsState => ({
+        sessions: null, loading: false, loadingMore: false, cursor: null, error: false, ...tree.sessions[id],
+      }),
+      isExpanded: (id: string) => tree.expanded.has(id),
+      toggleExpanded: vi.fn(),
+      loadMore: vi.fn(),
+      reloadSessions: tree.reloadSessions,
+      creatingSession: () => false,
+      createSessionForProject: vi.fn(),
+      renameProject: vi.fn(),
+      archiveProject: vi.fn(),
+      reorderProjects: vi.fn(),
+      isReorderingProjects: false,
+    };
+  },
   useWorkbenchProjectsActions: () => ({ renameSession: vi.fn() }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
@@ -105,10 +126,16 @@ const fadingBox = (node: HTMLElement): HTMLElement | null => {
 beforeEach(() => {
   window.localStorage.clear();
   tree.projects = [project('a')];
+  tree.projectsError = null;
+  tree.refreshProjects.mockReset();
+  tree.reloadSessions.mockReset();
   tree.sessions = {};
   tree.expanded = new Set(['a']);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  tree.listeners.clear();
+});
 
 describe('the sidebar project tree', () => {
   it('draws project rows as a skeleton before the list is known, with no spinner', () => {
@@ -148,9 +175,11 @@ describe('the sidebar project tree', () => {
 
   it('fades in Sessions that take the skeleton\'s place', () => {
     tree.sessions = { a: { loading: true } };
-    const view = render(app());
-    tree.sessions = { a: { sessions: [session('s1')], loading: false } };
-    view.rerender(app());
+    render(app());
+    act(() => {
+      tree.sessions = { a: { sessions: [session('s1')], loading: false } };
+      notifyTree();
+    });
     expect(loadingRegion(en.workbench.sessionsLoading)).toBeNull();
     expect(fadingBox(screen.getByText('s1'))?.className).toContain(HANDOVER_CLASS);
   });
@@ -162,5 +191,30 @@ describe('the sidebar project tree', () => {
     const region = loadingRegion(en.workbench.sessionsLoading)!;
     expect(region.querySelectorAll(':scope > div:not(.skeleton-shimmer)')).toHaveLength(2);
     expect(spinners()).toHaveLength(0);
+  });
+
+  it('offers clickable retry inside an alert wrapper when a project session list fails with no rows, stays silent when rows exist, and makes projectsError retryable', () => {
+    tree.projectsError = 'read failed';
+    tree.sessions = { a: { sessions: null, loading: false, error: true } };
+    const view = render(app());
+
+    expect(screen.queryByText(en.workbench.sessionsEmpty)).toBeNull();
+    const sessionRetry = screen.getByRole('button', { name: en.projects.loadFailed });
+    expect(sessionRetry.getAttribute('role')).toBeNull();
+    expect(sessionRetry.closest('[role="alert"]')).toBeTruthy();
+    fireEvent.click(sessionRetry);
+    expect(tree.reloadSessions).toHaveBeenCalledWith('a');
+
+    const projectRetry = screen.getByRole('button', { name: en.common.retry });
+    fireEvent.click(projectRetry);
+    expect(tree.refreshProjects).toHaveBeenCalledTimes(1);
+
+    // When rows are already loaded, a background refresh failure keeps them silently.
+    tree.projectsError = null;
+    tree.sessions = { a: { sessions: [session('s1')], loading: false, error: true } };
+    act(() => notifyTree());
+    view.rerender(app());
+    expect(screen.getByText('s1')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

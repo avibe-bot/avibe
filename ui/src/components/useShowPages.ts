@@ -18,7 +18,7 @@ export type { ShowPage, Visibility } from '../lib/showPagesStore';
 export function useShowPageInventory(enabled = true) {
   const api = useApi();
   const store = useMemo(() => getShowPagesInventoryStore(api), [api]);
-  const { pages, loading, loaded } = useSyncExternalStore(
+  const { pages, loading, loaded, error } = useSyncExternalStore(
     store.subscribe,
     store.getSnapshot,
     store.getSnapshot,
@@ -44,6 +44,7 @@ export function useShowPageInventory(enabled = true) {
     pages,
     loading,
     loaded,
+    error,
     mergePage: store.mergePage,
     removePage: store.removePage,
     replaceTitleIfCurrent: store.replaceTitleIfCurrent,
@@ -59,7 +60,7 @@ export function useShowPages() {
   const api = useApi();
   const { showToast } = useToast();
   const { t } = useTranslation();
-  const { pages, loading, loaded, mergePage, replaceTitleIfCurrent, reload } =
+  const { pages, loading, loaded, error, mergePage, replaceTitleIfCurrent, reload } =
     useShowPageInventory();
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -109,7 +110,7 @@ export function useShowPages() {
     }
   };
 
-  return { pages, loading, loaded, busyId, setOffline, rename, uploadIcon, reload };
+  return { pages, loading, loaded, error, busyId, setOffline, rename, uploadIcon, reload };
 }
 
 export type ShowPagesController = ReturnType<typeof useShowPages>;

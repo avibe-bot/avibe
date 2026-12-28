@@ -93,7 +93,7 @@ const LiveSecretRequest: React.FC<{ name: string; requestId?: string }> = ({ nam
 
   if (fulfilled) {
     return (
-      <span className={cn(badgeVariants({ variant: 'success' }), 'align-baseline font-medium')}>
+      <span data-not-words="" className={cn(badgeVariants({ variant: 'success' }), 'align-baseline font-medium')}>
         <CheckCircle2 className="mr-1 inline size-3" />
         {name} — {t('vaults.request.fulfilled')}
       </span>

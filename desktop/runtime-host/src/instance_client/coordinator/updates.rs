@@ -463,11 +463,21 @@ impl Coordinator {
                 Err(_) => admitted.epoch.check()?,
             }
         };
-        // Cut `/api/upgrade` without an answer from Avibe: read once to follow a running install or new version.
+        // Cut `/api/upgrade` without an answer from Avibe, or a repeated/concurrent
+        // request answered with an in-progress code: read once to follow or settle.
+        let in_progress_reply = matches!(
+            &outcome,
+            Ok(Outcome::Ok(reply))
+                if reply["ok"] != true
+                    && matches!(
+                        reply["code"].as_str(),
+                        Some("install_locked" | "restart_pending" | "activation_superseded")
+                    )
+        );
         let mut recovered_read: Option<(Value, bool)> = None;
         if kind == Action::Install
             && path == "/api/upgrade"
-            && matches!(&outcome, Err(error) if error.code != "stale_generation")
+            && (matches!(&outcome, Err(error) if error.code != "stale_generation") || in_progress_reply)
         {
             match session
                 .read(&admitted.epoch, &admitted.account_id, &admitted.instance_id)

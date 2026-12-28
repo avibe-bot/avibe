@@ -27,6 +27,7 @@
     {"method": "GET", "path": "/api/models/agents/<backend>/models/candidates", "response_schema": "AgentModelCandidatesResponse", "exercise": {"path": "/api/models/agents/claude/models/candidates", "status": 200}},
     {"method":"PUT","path":"/api/models/agents/<backend>/models","response_schema":"AgentModelsResponse","exercises":[{"path":"/api/models/agents/claude/models","status":200,"json":{"baseline":[],"models":[]}},{"path":"/api/models/agents/claude/models","status":409,"setup":"backend_model_guard"},{"path":"/api/models/agents/claude/models","status":200,"setup":"backend_model_forced_removal"},{"path":"/api/models/agents/claude/models","status":409,"setup":"candidate_suppliers_guard"}]},
     {"method": "GET", "path": "/api/models/catalog/models-dev?query=<text>", "response_schema": "ModelsDevResponse", "exercise": {"path": "/api/models/catalog/models-dev?query=contract-model", "status": 200}},
+    {"method": "GET", "path": "/api/models/bots", "response_schema": "BotSupplyResponse", "exercise": {"path": "/api/models/bots", "status": 200}},
     {"method": "GET", "path": "/api/models/agents/<backend>/chains", "response_schema": "ChainListResponse", "exercise": {"path": "/api/models/agents/claude/chains", "status": 200}},
     {"method": "GET", "path": "/api/models/agents/<backend>/chain?model=<id>", "response_schema": "ChainResponse", "exercise": {"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200}},
     {"method": "PUT", "path": "/api/models/agents/<backend>/chain?model=<id>", "response_schema": "ChainMutationResponse", "exercises": [{"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200, "json": {"hops": [{"source_id": "src_conform001", "model_id": "claude-opus-4-6"}]}}, {"path": "/api/models/agents/claude/chain?model=claude-opus-4-6", "status": 200, "json": {"hops": []}}]},
@@ -39,6 +40,8 @@
     {"method": "POST", "path": "/api/models/sources/<source_id>/reset-cards/use", "response_schema": "ResetCardResponse", "exercises": [{"path": "/api/models/sources/src_conform001/reset-cards/use", "status": 409, "json": {"kind": "session", "count": 1}}, {"path": "/api/models/sources/src_conform001/reset-cards/use", "status": 400, "json": {"kind": "session"}}, {"path": "/api/models/sources/src_conform001/reset-cards/use", "status": 400, "json": {"kind": "session", "count": 0}}, {"path": "/api/models/sources/src_conform001/reset-cards/use", "status": 400, "json": {"kind": "session", "count": 1, "card": "any"}}, {"path": "/api/models/sources/src_conform001/reset-cards/use", "status": 400, "json": {"kind": "every", "count": 1}}]},
     {"method": "GET", "path": "/api/models/quota", "response_schema": "QuotaResponse", "exercise": {"path": "/api/models/quota", "status": 200}},
     {"method": "POST", "path": "/api/models/quota/refresh", "response_schema": "QuotaResponse", "exercise": {"path": "/api/models/quota/refresh", "status": 200}},
+    {"method": "GET", "path": "/api/models/balance", "response_schema": "BalanceResponse", "exercise": {"path": "/api/models/balance", "status": 200}},
+    {"method": "POST", "path": "/api/models/balance/refresh", "response_schema": "BalanceResponse", "exercise": {"path": "/api/models/balance/refresh", "status": 200}},
     {"method": "GET", "path": "/api/models/hosted-tools", "response_schema": "HostedToolsResponse", "exercise": {"path": "/api/models/hosted-tools", "status": 200}},
     {"method": "PUT", "path": "/api/models/hosted-tools/<tool>", "response_schema": "HostedToolsResponse", "exercise": {"path": "/api/models/hosted-tools/web_search", "status": 200, "json": {"enabled": true, "executor_order": null}}},
     {"method": "POST", "path": "/api/models/hosted-tools/<tool>/clear", "response_schema": "HostedToolsResponse", "exercise": {"path": "/api/models/hosted-tools/web_search/clear", "status": 200, "json": {"source_id": "src_conform001"}}},
@@ -494,6 +497,32 @@
         "chain": {"$ref": "model-hub/agent-chain.schema.json"}
       }
     },
+    "BotSupplySource": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["id", "display_name"],
+      "properties": {"id": {"type": "string"}, "display_name": {"type": "string"}}
+    },
+    "BotSupplyResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "contract_version", "bots"],
+      "properties": {
+        "ok": {"const": true}, "contract_version": {"const": 23},
+        "bots": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["handle", "model", "reasoning_effort", "state", "retry_at", "reason", "action_source", "current_source", "usual"],
+          "properties": {
+            "handle": {"type": "string"},
+            "model": {"type": ["string", "null"]}, "reasoning_effort": {"type": ["string", "null"]},
+            "state": {"enum": ["ok", "waiting", "interrupted", "none"]},
+            "retry_at": {"type": ["string", "null"], "format": "date-time"},
+            "reason": {"type": ["string", "null"]},
+            "action_source": {"$ref": "#/definitions/BotSupplySource"},
+            "current_source": {"$ref": "#/definitions/BotSupplySource"},
+            "usual": {"type": ["boolean", "null"]}
+          }
+        }}
+      }
+    },
     "ChainListResponse": {
       "type": "object",
       "required": ["ok", "contract_version", "chains"],
@@ -687,6 +716,16 @@
         "ok": {"const": true},
         "contract_version": {"const": 23},
         "quota": {"$ref": "model-hub/quota-summary.schema.json"}
+      }
+    },
+    "BalanceResponse": {
+      "type": "object",
+      "required": ["ok", "contract_version", "balance"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {"const": true},
+        "contract_version": {"const": 23},
+        "balance": {"$ref": "model-hub/balance-summary.schema.json"}
       }
     },
     "HostedToolsResponse": {

@@ -3,7 +3,7 @@ from __future__ import annotations
 from storage.agent_session_rows import create_agent_session_row
 from storage.background import SQLiteBackgroundTaskStore
 from storage.importer import ensure_sqlite_state
-from tests.ui_server_test_helpers import _remote_peer, _save_config
+from tests.ui_server_test_helpers import _remote_peer, _save_config, csrf_headers
 from vibe import remote_access, ui_server
 
 
@@ -104,8 +104,13 @@ def test_harness_single_definition_get_parity_404_and_cache_control(monkeypatch,
     watch_body = watch_res.get_json()
     assert task_body["ok"] is True
     assert watch_body["ok"] is True
-    assert task_body["task"] == listed_task
-    assert watch_body["watch"] == listed_watch
+    # Existing fields stay identical; only detail adds the cross-kind classification and owner.
+    for key, body, listed, group in (("task", task_body, listed_task, "waiting"),
+                                     ("watch", watch_body, listed_watch, "waiting")):
+        detail = dict(body[key])
+        assert detail.pop("owner") == dict(session_id=_sid, title="Deploy session", handle=None, deleted=False)
+        assert detail.pop("wait_group") == group
+        assert detail == listed
     assert task_body["task"]["session_title"] == "Deploy session"
     assert task_body["task"]["next_run_at"]
     assert "resource_user_context" not in task_body["task"].get("metadata", {})
@@ -200,9 +205,15 @@ def test_harness_single_definition_get_enforces_remote_rbac(monkeypatch, tmp_pat
     assert client.get(f"/api/harness/tasks/{task_id}", **remote).status_code == 403
     assert client.get(f"/api/harness/watches/{watch_id}", **remote).status_code == 403
 
+    run = f"/api/harness/tasks/{task_id}/run"
+    assert client.get("/api/harness/waits", **remote).status_code == 403
+    assert client.get("/api/harness/waits/counts", **remote).status_code == 403
+    assert client.post(run, headers=csrf_headers(client, remote["base_url"]), **remote).status_code == 403
+
     # Member and owner are authorized -> 200 for present, 404 for absent.
     for role in ("member", "owner"):
         _set_role(role)
         assert client.get(f"/api/harness/tasks/{task_id}", **remote).status_code == 200
         assert client.get(f"/api/harness/watches/{watch_id}", **remote).status_code == 200
         assert client.get("/api/harness/watches/missing", **remote).status_code == 404
+        assert client.post(run, headers=csrf_headers(client, remote["base_url"]), **remote).status_code == 200

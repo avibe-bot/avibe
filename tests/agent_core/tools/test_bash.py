@@ -8,6 +8,7 @@ import functools
 import os
 import signal
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import psutil
@@ -311,7 +312,9 @@ async def test_only_a_live_wrapper_decides_at_the_deadline(tmp_path, make_ctx, m
     quick_kill = functools.partial(jobs_module._terminate_group, timeout_s=0.3)
     monkeypatch.setattr(jobs_module, "_terminate_group", quick_kill)
     host = _host(tmp_path)
-    command = f"echo $$ > {tmp_path / 'sh.pid'}; sleep 30"
+    sh_pid = tmp_path / "sh.pid"
+    sh_pid_tmp = tmp_path / "sh.pid.tmp"
+    command = f"echo $$ > {sh_pid_tmp} && mv {sh_pid_tmp} {sh_pid}; sleep 30"
     if caller == "bash":
         running = asyncio.ensure_future(BashTool(host).execute({"command": command, "timeout": 60}, make_ctx()))
         job_id = None
@@ -328,11 +331,20 @@ async def test_only_a_live_wrapper_decides_at_the_deadline(tmp_path, make_ctx, m
         )
         running = asyncio.ensure_future(host.wait(job_id, deadline_s=None))
     wrapper_pid = os.path.join(host.job_dir(job_id), "pid")
-    # Written, not only created: ``echo $$ >`` creates the file before it writes the pid.
-    while not (os.path.exists(wrapper_pid) and (tmp_path / "sh.pid").exists() and (tmp_path / "sh.pid").read_text()):
+    wrapper_pid_val = None
+    while True:
+        if sh_pid.exists():
+            try:
+                with open(wrapper_pid, encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    wrapper_pid_val = int(text)
+                    break
+            except (OSError, ValueError):
+                pass
         await asyncio.sleep(0.01)
-    os.kill(int(open(wrapper_pid).read()), signal.SIGSTOP)  # the wrapper can no longer decide
-    shell_pid = int((tmp_path / "sh.pid").read_text())
+    os.kill(wrapper_pid_val, signal.SIGSTOP)  # the wrapper can no longer decide
+    shell_pid = int(sh_pid.read_text())
     # The deadline passes now, whatever the launch took; the host reads it from meta.json.
     meta = host.meta(job_id)
     meta["deadline_at"] = jobs_module._iso(datetime.now(timezone.utc))
@@ -449,6 +461,60 @@ async def test_the_foreground_window_hands_over_and_the_command_runs_once(tmp_pa
     assert open(path).read() == "working\nfinished\n"
     assert (tmp_path / "counter").read_text() == "run\n"
     assert watches.by_job == {job_id: "wch_1"}
+
+
+@pytest.mark.parametrize('case', ['cwd', 'literal', 'output', 'other', 'explicit'])
+async def test_silence_explains_only_a_quiet_foreground_handover(tmp_path, make_ctx, monkeypatch, case):
+    """A person already waiting gets a fresh window. Never blame a neighbouring folder or hide output."""
+    from core.folder_health import report_folder
+
+    watches = Watches()
+    host = _host(tmp_path, watches)
+    literal = tmp_path / 'quiet'
+    cwd = tmp_path / 'project' / 'child'
+    cwd.mkdir(parents=True)
+    report_folder(literal, 'hang')
+    monkeypatch.setattr(bash_module, '_PERSON_GRACE_S', 0.4)
+    started = None
+    real_start = host.start
+
+    async def start(*args, **kwargs):
+        nonlocal started
+        job_id = await real_start(*args, **kwargs)
+        started = time.monotonic()
+        if case == 'cwd':
+            report_folder(cwd.parent, 'hang')
+        return job_id
+
+    monkeypatch.setattr(host, 'start', start)
+    ctx = make_ctx(cwd=str(cwd))
+    if case == 'cwd':
+        ctx = replace(ctx, person_waiting_since=lambda: 1.0)
+    prefix = "printf '\\r'; " if case == 'output' else ''
+    path = str(literal) + ('-other' if case == 'other' else '/file')
+    try:
+        result = await BashTool(host, foreground_window_s=1.5 if case == 'cwd' else 0.6).execute(
+            {'command': f'{prefix}sleep 5 # {path}', 'watch': case == 'explicit'}, ctx,
+        )
+        lines = result_text(result).splitlines()
+        if case == 'cwd':
+            assert 0.39 <= time.monotonic() - started < 1.4
+            assert lines[0] == ('Someone wrote to you, so this command was moved aside. It is still running, now as '
+                                'Watch wch_1; starting it again would run it twice. You will get a follow-up message when it finishes.')
+        else:
+            assert lines[0] == 'Command is still running and is now Watch wch_1. You will get a follow-up message when it finishes.'
+        if case in ('cwd', 'literal'):
+            folder = cwd.parent if case == 'cwd' else literal
+            assert lines[1].startswith(f'It has given no output. The folder {folder} has not answered for ')
+            assert ' seconds, which may be why.' in lines[1]
+            assert ("A question from macOS may be waiting on the Mac's screen." in lines[1]) == (os.sys.platform == 'darwin')
+        else:
+            assert lines[1] == ''
+    finally:
+        report_folder(literal, None)
+        report_folder(cwd.parent, None)
+        for job_id in watches.by_job:
+            await host.kill(job_id)
 
 
 class SteppedClock:
@@ -577,18 +643,26 @@ async def test_a_recorded_watch_is_a_handover_even_if_caching_its_id_fails(tmp_p
     await host.kill(result.details["job_id"])
 
 
-async def test_a_failing_watch_is_tried_again_before_the_command_stays_in_the_foreground(tmp_path, make_ctx):
+@pytest.mark.parametrize('person', [False, True])
+async def test_a_failing_watch_is_tried_again_before_the_command_stays_in_the_foreground(tmp_path, make_ctx, monkeypatch, person):
     calls = []
 
     async def failing(meta):
         calls.append(meta["job_id"])
         raise RuntimeError("watch store unavailable")
 
+    ctx = make_ctx()
+    if person:
+        monkeypatch.setattr(bash_module, '_PERSON_GRACE_S', 0.3)
+        ctx = replace(ctx, person_waiting_since=lambda: 1.0)
     result = await BashTool(_host(tmp_path, failing)).execute(
-        {"command": "sleep 1; echo hi", "watch": True}, make_ctx()
+        {'command': 'sleep 1; echo hi', 'watch': not person}, ctx,
     )
 
     assert len(calls) == 2 and len(set(calls)) == 1
+    if person:
+        assert result_text(result).strip() == 'hi'
+        return
     assert result_text(result) == (
         "hi\n\n\n[Watch unavailable (watch store unavailable); the command ran in the foreground.]"
     )

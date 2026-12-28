@@ -989,7 +989,8 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
         return { code, need_bytes: 2_100_000_001, path: 'C:\\Users\\Alice\\.avibe\\state', nothing_changed: true };
       }
       if (
-        code === 'registry_link_target_missing'
+        code === 'interrupted_first_start'
+        || code === 'registry_link_target_missing'
         || code === 'registry_unreadable'
         || code === 'registry_recovery_files_present'
       ) {
@@ -1041,6 +1042,49 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
           ...view.hintParts.map((part) => (part.kind === 'mail' ? part.email : part.text)),
         ].join('\n');
         expect(rendered).not.toMatch(/\bbash\b|\bcurl\b/i);
+      }
+    }
+  });
+
+  it('renders interrupted_first_start in zh and en with the file path in the selectable mono row', () => {
+    for (const [locale, catalog, expectedMessage] of [
+      [
+        'en',
+        enCatalog,
+        'The first start was cut off. The database is still empty, so nothing is lost. Move this file somewhere else, then start Avibe again:',
+      ],
+      [
+        'zh',
+        zhCatalog,
+        '第一次启动中途断了，数据库还是空的，没有丢东西。把这个文件移到别处，再启动一次：',
+      ],
+    ] as const) {
+      for (const dbPath of [
+        '/Users/alex/.avibe/state/vibe.sqlite',
+        'C:\\Users\\alex\\.avibe\\state\\vibe.sqlite',
+      ]) {
+        const view = projectBootstrapCard(
+          status({
+            phase: 'failed',
+            origin: LOOPBACK_ORIGIN,
+            notice: { code: 'interrupted_first_start', path: dbPath },
+            retryable: true,
+          }),
+          catalog,
+        );
+        expect(view.message, `${locale} message`).toBe(expectedMessage);
+        expect(view.hint).toBeNull();
+        expect(view.origin).toBe(dbPath);
+        expect(view.showRetry).toBe(true);
+
+        const container = document.createElement('div');
+        const card = mountBootstrapCard(container, '/logo.png');
+        applyBootstrapCardView(card, view, catalog);
+        expect(card.messageEl.textContent).toBe(expectedMessage);
+        expect(card.hintEl.hidden).toBe(true);
+        expect(card.originRowEl.hidden).toBe(false);
+        expect(card.originEl.tagName).toBe('CODE');
+        expect(card.originEl.textContent).toBe(dbPath);
       }
     }
   });

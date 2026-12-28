@@ -31,6 +31,7 @@ mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod login_launch;
 mod mic_authorization;
 mod migration;
 mod native_frame;
@@ -129,6 +130,7 @@ const ACTIVITY_IDLE: u8 = 0;
 const ACTIVITY_BOOTSTRAP: u8 = 1;
 const ACTIVITY_MONITOR: u8 = 2;
 const ACTIVITY_STOP: u8 = 4;
+const ACTIVITY_ROLLBACK_WAIT: u8 = 5;
 
 const TRAY_ID: &str = "avibe-runtime";
 const OPEN_MENU_ID: &str = "open-avibe";
@@ -589,16 +591,15 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     let stop = MenuItem::with_id(app, STOP_MENU_ID, &catalog.stop, true, None::<&str>)?;
     // Enabled by `refresh_runtime_tray` once the window shows a Workbench.
     let settings = MenuItem::with_id(app, SETTINGS_MENU_ID, &catalog.settings, false, Some("CmdOrCtrl+,"))?;
-    let login_state = app.autolaunch().is_enabled();
+    let login_state = app
+        .autolaunch()
+        .is_enabled()
+        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled));
     let login_unavailable = login_state.is_err();
-    let login = CheckMenuItem::with_id(
-        app,
-        LOGIN_MENU_ID,
-        &catalog.login,
-        true,
-        login_state.unwrap_or(false),
-        None::<&str>,
-    )?;
+    let login_enabled = login_state.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    login_launch::sync_macos_relaunch_on_login(app, login_enabled);
+    let login = CheckMenuItem::with_id(app, LOGIN_MENU_ID, &catalog.login, true, login_enabled, None::<&str>)?;
     let quit = quit_menu_item(app, &catalog.quit)?;
     let notifications = CheckMenuItem::with_id(
         app,
@@ -691,8 +692,7 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     }
     app.set_menu(application_menu)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(TrayRuntimeState::Starting.icon())
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(TrayRuntimeState::Starting.icon())
         .tooltip(&catalog.starting)
         .menu(&tray)
         .build(app)?;
@@ -1006,9 +1006,9 @@ fn refresh_native_controls(app: &AppHandle, requested: Option<TrayRuntimeState>)
             }
             if let Some(tray) = handle.tray_by_id(TRAY_ID) {
                 tray.set_tooltip(Some(&label))?;
-                // Plain set_icon resets the template flag on macOS. Update both
-                // atomically so each status keeps native contrast without flicker.
-                tray.set_icon_with_as_template(Some(state.icon()), cfg!(target_os = "macos"))?;
+                // Plain set_icon resets the template flag on macOS. set_icon_templated
+                // updates both atomically on macOS and falls back to set_icon elsewhere.
+                tray.set_icon_templated(Some(state.icon()))?;
             }
             Ok(())
         };
@@ -1067,10 +1067,14 @@ fn show_lifecycle_busy(app: &AppHandle) {
         .show(|_| {});
 }
 
-fn claim_runtime_stop(activity: &AtomicU8) -> bool {
+fn lifecycle_allows(activity: u8, quit: bool) -> bool {
+    matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR) || (quit && activity == ACTIVITY_ROLLBACK_WAIT)
+}
+
+fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     loop {
         let current = activity.load(Ordering::SeqCst);
-        if !matches!(current, ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+        if !lifecycle_allows(current, quit) {
             return false;
         }
         if activity
@@ -1145,6 +1149,11 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
     !started.swap(true, Ordering::SeqCst)
 }
 
+pub(crate) fn is_exiting(app: &AppHandle) -> bool {
+    app.try_state::<Shell>()
+        .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
+}
+
 /// Everything the shell does before it ends, however the end is carried out.
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
@@ -1172,6 +1181,83 @@ pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
     });
 }
 
+/// Upper bound for waiting on Computer Use teardown before spawning `/usr/bin/open`
+/// after a macOS rollback swap.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ROLLBACK_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const MACOS_ROLLBACK_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+
+/// Releases single-instance ownership before spawning the restored app after
+/// rollback. Unregistering `"single-instance"` BEFORE removing the socket
+/// guarantees our own later `RunEvent::Exit` cannot delete the successor's socket.
+#[cfg(target_os = "macos")]
+fn release_single_instance_for_restart<R: Runtime>(app: &AppHandle<R>) {
+    app.remove_plugin("single-instance");
+    tauri_plugin_single_instance::destroy(app);
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn run_rollback_restart_steps<ShutdownFut>(
+    shutdown_limit: Duration,
+    shutdown: impl FnOnce() -> ShutdownFut,
+    release_single_instance: impl FnOnce(),
+    spawn_open: impl FnOnce() -> Result<(), String>,
+) -> (bool, Result<(), String>)
+where
+    ShutdownFut: std::future::Future<Output = ()>,
+{
+    let shutdown_timed_out = tokio::time::timeout(shutdown_limit, shutdown()).await.is_err();
+    release_single_instance();
+    let spawn_result = spawn_open();
+    (shutdown_timed_out, spawn_result)
+}
+
+/// Restarts the restored bundle after macOS rollback without waiting for
+/// `/usr/bin/open` to return, so a macOS prompt cannot hold the old app alive.
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_after_rollback(app: AppHandle, bundle: std::path::PathBuf) {
+    if !claim_exit_cleanup(&app) {
+        return;
+    }
+    authorize_exit(&app);
+    tauri::async_runtime::spawn(async move {
+        let shutdown_app = app.clone();
+        let release_app = app.clone();
+        let (shutdown_timed_out, spawn_result) = run_rollback_restart_steps(
+            MACOS_ROLLBACK_SHUTDOWN_LIMIT,
+            move || async move {
+                shutdown_computer_use(&shutdown_app).await;
+            },
+            || release_single_instance_for_restart(&release_app),
+            || update_install::spawn_macos_bundle_for_rollback(&bundle).map_err(|e| e.to_string()),
+        )
+        .await;
+        if shutdown_timed_out {
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.diagnostics.record(
+                    "update.restart_shutdown_timeout",
+                    &[("limit_s", MACOS_ROLLBACK_SHUTDOWN_LIMIT.as_secs().to_string())],
+                );
+            }
+        }
+        if let Some(shell) = app.try_state::<Shell>() {
+            match spawn_result {
+                Ok(()) => shell
+                    .diagnostics
+                    .record("update.restart", &[("outcome", "spawned".to_owned())]),
+                Err(error) => shell.diagnostics.record("update.restart_failed", &[("error", error)]),
+            }
+        }
+        app.exit(0);
+        std::thread::spawn(|| {
+            std::thread::sleep(MACOS_ROLLBACK_EXIT_WATCHDOG);
+            std::process::exit(0);
+        });
+    });
+}
+
 /// How long logout, restart or shutdown waits for this app's Runtime to stop.
 /// A stop has taken up to about 15 s with the tunnel connector up. macOS
 /// allows an app two minutes to answer a held quit, and loginwindow gives an
@@ -1196,7 +1282,7 @@ fn stop_for_session_end(app: &AppHandle) -> Option<impl std::future::Future<Outp
     let takeover_in_progress = app
         .try_state::<migration::MigrationController>()
         .is_some_and(|controller| controller.is_in_progress());
-    let stop = shell.host.has_owned_runtime() && claim_runtime_stop(&shell.activity);
+    let stop = shell.host.has_owned_runtime() && claim_lifecycle_stop(&shell.activity, true);
     let host = shell.host.clone();
     let cleanup = claim_exit_cleanup(app);
     let app = app.clone();
@@ -1220,7 +1306,7 @@ fn stop_for_session_end(app: &AppHandle) -> Option<impl std::future::Future<Outp
             if stop
                 || (takeover_in_progress
                     && host.has_owned_runtime()
-                    && claim_runtime_stop(&app.state::<Shell>().activity))
+                    && claim_lifecycle_stop(&app.state::<Shell>().activity, true))
             {
                 let _ = host.stop_owned_runtime().await;
             }
@@ -1254,7 +1340,7 @@ fn carry_out_quit(app: &AppHandle, choice: QuitChoice) {
     match choice {
         QuitChoice::Stop => stop_runtime(app.clone(), true),
         QuitChoice::Keep => {
-            if claim_runtime_stop(&app.state::<Shell>().activity) {
+            if claim_lifecycle_stop(&app.state::<Shell>().activity, true) {
                 exit_shell(app);
             } else {
                 show_lifecycle_busy(app);
@@ -1266,7 +1352,7 @@ fn carry_out_quit(app: &AppHandle, choice: QuitChoice) {
 
 fn request_runtime_lifecycle(app: AppHandle, quit: bool) {
     let shell = app.state::<Shell>();
-    if !matches!(shell.activity.load(Ordering::SeqCst), ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+    if !lifecycle_allows(shell.activity.load(Ordering::SeqCst), quit) {
         show_lifecycle_busy(&app);
         return;
     }
@@ -1293,13 +1379,13 @@ fn request_runtime_lifecycle(app: AppHandle, quit: bool) {
 /// App window page state may be discarded.
 fn continue_runtime_lifecycle(app: AppHandle, quit: bool) {
     let shell = app.state::<Shell>();
-    if !matches!(shell.activity.load(Ordering::SeqCst), ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+    if !lifecycle_allows(shell.activity.load(Ordering::SeqCst), quit) {
         shell.dialog_pending.store(false, Ordering::SeqCst);
         show_lifecycle_busy(&app);
         return;
     }
     if quit && !shell.host.has_owned_runtime() {
-        if claim_runtime_stop(&shell.activity) {
+        if claim_lifecycle_stop(&shell.activity, true) {
             exit_shell(&app);
         } else {
             shell.dialog_pending.store(false, Ordering::SeqCst);
@@ -1374,7 +1460,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
             shell.latest.lock().ok().and_then(|latest| latest.clone()),
         )
     };
-    if !claim_runtime_stop(&activity) {
+    if !claim_lifecycle_stop(&activity, quit) {
         show_lifecycle_busy(&app);
         return;
     }
@@ -1406,6 +1492,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
         if let Some(previous) = previous_status {
             status.origin = previous.origin;
         }
+        updater::on_bootstrap_failed(&app);
         activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
         WindowSink {
             app: app.clone(),
@@ -1422,7 +1509,7 @@ fn toggle_start_at_login(app: &AppHandle) {
     let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
         app.autolaunch()
             .is_enabled()
-            .map(|enabled| !enabled)
+            .map(|enabled| !login_launch::effective_start_at_login(&app.package_info().name, enabled))
             .map_err(|error| error.to_string())
     });
     set_start_at_login(app, requested);
@@ -1451,11 +1538,19 @@ fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_f
             let written = if enabled { manager.enable() } else { manager.disable() };
             written.map_err(|error| error.to_string())
         },
-        || manager.is_enabled().map_err(|error| error.to_string()),
+        || {
+            let enabled = manager.is_enabled().map_err(|error| error.to_string())?;
+            Ok(login_launch::effective_start_at_login(
+                &app.package_info().name,
+                enabled,
+            ))
+        },
         |checked| {
             if let Some(menus) = app.try_state::<NativeMenus>() {
                 let _ = menus.login.set_checked(checked);
             }
+            #[cfg(target_os = "macos")]
+            login_launch::sync_macos_relaunch_on_login(app, checked);
         },
         || {
             if show_failure_dialog {
@@ -1483,9 +1578,17 @@ fn settle_start_at_login(
     render: impl FnOnce(bool),
     report_failure: impl FnOnce(),
 ) -> bool {
+    let requested_enable = matches!(requested, Ok(true));
     let written = requested.and_then(|enabled| write(enabled).map(|()| enabled));
     let observed = observe();
-    render(observed.as_ref().copied().unwrap_or(false));
+    // If enabling itself failed (for example, a locked pre-existing file or a
+    // half-written plist), show OFF rather than trusting a stale file on disk.
+    let displayed = if requested_enable && written.is_err() {
+        false
+    } else {
+        observed.as_ref().copied().unwrap_or(false)
+    };
+    render(displayed);
     let settled = matches!((&written, &observed), (Ok(requested), Ok(observed)) if requested == observed);
     if !settled {
         report_failure();
@@ -1885,6 +1988,77 @@ fn spawn_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
     true
 }
 
+/// Reveals the hidden main window on a terminal bootstrap failure ONLY when
+/// Desktop started hidden at login and has not yet been revealed. Manual
+/// sessions that were closed to the tray stay in the tray on recovery failure.
+fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate, phase: BootstrapPhase) -> bool {
+    phase == BootstrapPhase::Failed && gate.is_background_startup()
+}
+
+/// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
+/// rounds so Quit (and session-end stop) can interrupt the wait without letting
+/// a second bootstrap, Stop Runtime, or uninstall steal ownership.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wait: Duration) -> bool {
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
+    if activity
+        .compare_exchange(
+            ACTIVITY_BOOTSTRAP,
+            ACTIVITY_ROLLBACK_WAIT,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if is_exiting(app) || activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT {
+            let _ = activity.compare_exchange(
+                ACTIVITY_ROLLBACK_WAIT,
+                ACTIVITY_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return false;
+        }
+        if std::time::Instant::now() >= deadline && !app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+            if activity
+                .compare_exchange(
+                    ACTIVITY_ROLLBACK_WAIT,
+                    ACTIVITY_BOOTSTRAP,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+                let _ = activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_ROLLBACK_WAIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 /// Runs bootstrap after the caller has atomically acquired bootstrap activity.
 ///
 /// Only the app-launch run and the user's Try again may hand over from a
@@ -1906,11 +2080,45 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             app: app.clone(),
             latest,
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let status = {
+            use avibe_runtime_host::update_rollback::RollbackDecision as D;
+            let (mut collected_pending, mut retried) = (false, false);
+            loop {
+                let status = host.bootstrap(&sink, trigger).await;
+                if status.phase == BootstrapPhase::Ready {
+                    break status;
+                }
+                match updater::handle_launch_failure(&app, &host, trigger, &status).await {
+                    D::RolledBack => return,
+                    D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
+                    D::WaitPendingLaunch if !collected_pending => {
+                        collected_pending = true;
+                        if !pause_between_rollback_rounds(&app, &activity, Duration::ZERO).await {
+                            return;
+                        }
+                    }
+                    D::RetryBeforeRollback if !retried => {
+                        retried = true;
+                        collected_pending = false;
+                        sink.publish(LoopbackOrigin::parse(&status.origin).map_or_else(
+                            |_| BootstrapStatus::preparing(),
+                            |o| BootstrapStatus::starting(&o, status.attempt),
+                        ));
+                        if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
+                            return;
+                        }
+                    }
+                    _ => break status,
+                }
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let status = host.bootstrap(&sink, trigger).await;
-
         if status.phase == BootstrapPhase::Ready {
             open_workbench(&app, &status, activity);
         } else {
+            updater::on_bootstrap_failed(&app);
             let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
                 .then(|| LoopbackOrigin::parse(&status.origin).ok())
                 .flatten();
@@ -1922,6 +2130,12 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 .is_ok();
             if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
                 start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+            }
+            if app
+                .try_state::<native_frame::InitialMainWindowGate>()
+                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase))
+            {
+                focus_or_restore_main_window(&app);
             }
         }
         refresh_latest_tray(&app);
@@ -2029,6 +2243,7 @@ fn complete_workbench_handoff(
 /// Hands the window to the Workbench. Reached only from a `Ready` status, so the
 /// Runtime has already proved both UI and Controller readiness at this origin.
 fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<AtomicU8>) {
+    updater::on_bootstrap_ready(app);
     let client_enabled = instance_client::enabled(app);
     let _client_navigation = instance_client::bootstrap_navigation(app);
     if client_enabled && _client_navigation.is_none() {
@@ -2126,6 +2341,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
     let generation = app.state::<Shell>().monitor_generation.clone();
@@ -2461,6 +2677,9 @@ fn build_main_child(
         tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External("about:blank".parse().ok()?))
             .incognito(disposable)
             .auto_resize()
+            // As `dragDropEnabled: false` for the first document: with Tauri's
+            // handler on, no drop reaches the page, a file's or its own.
+            .disable_drag_drop_handler()
             .initialization_script(DESKTOP_SHELL_MARKER)
             .initialization_script(DESKTOP_APP_WINDOWS_MARKER)
             .initialization_script(app_windows::PROTOCOL_SCRIPT)
@@ -2613,6 +2832,12 @@ fn start_bootstrap_when_shell_url_ready(
                                     Ordering::SeqCst,
                                 );
                                 refresh_latest_tray(&app);
+                                if app
+                                    .try_state::<native_frame::InitialMainWindowGate>()
+                                    .is_some_and(|gate| gate.is_background_startup())
+                                {
+                                    focus_or_restore_main_window(&app);
+                                }
                             }
                             migration::StartupRecoveryResult::NonePending
                             | migration::StartupRecoveryResult::Recovered => {
@@ -2726,6 +2951,9 @@ pub(crate) fn focus_or_restore_main_window(app: &AppHandle) {
 }
 
 fn focus_or_restore_main_window_unlocked(app: &AppHandle) {
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
+    }
     let created = app.get_window(MAIN_WINDOW).is_none();
     let Some(window) = ensure_main_window(app) else {
         return;
@@ -2847,6 +3075,9 @@ fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
 
 fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item = impl AsRef<str>>) {
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let Some(arguments) = login_launch::single_instance_forward_args(arguments) else {
+        return;
+    };
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
         argument == updater::OPEN_URL
@@ -2862,6 +3093,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     // Result pages only restore the existing account surface; they cannot navigate it.
     if arguments.iter().all(|argument| argument == "avibe://open") && !arguments.is_empty() {
+        if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+            gate.mark_revealed();
+        }
         if app.try_state::<Shell>().is_some() {
             focus_or_restore_main_window(app);
         }
@@ -2897,6 +3131,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
         links.receive_owned(workbench_arguments, instance_client::presentation_owner(app));
+    }
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
     }
     if app.try_state::<Shell>().is_none() {
         return;
@@ -3334,9 +3571,17 @@ fn render_saved_checkmarks(app: &AppHandle) {
         let login = app
             .try_state::<checkmark_peer::Login>()
             .map(|state| state.0)
-            .unwrap_or_else(|| app.autolaunch().is_enabled().unwrap_or(false));
+            .unwrap_or_else(|| {
+                login_launch::effective_start_at_login(
+                    &app.package_info().name,
+                    app.autolaunch().is_enabled().unwrap_or(false),
+                )
+            });
         #[cfg(not(all(target_os = "macos", feature = "app-lock-e2e")))]
-        let login = app.autolaunch().is_enabled().unwrap_or(false);
+        let login = login_launch::effective_start_at_login(
+            &app.package_info().name,
+            app.autolaunch().is_enabled().unwrap_or(false),
+        );
         let _ = menus.login.set_checked(login);
         if let Some(notifications) = app.try_state::<notifications::Notifications>() {
             notifications::sync_native_menu(app, notifications.enabled());
@@ -3387,9 +3632,17 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         updater::CHANNEL_ID => updater::toggle_channel(app),
         LOGIN_MENU_ID => toggle_start_at_login(app),
-        "desktop-client-account" => instance_client::menu_present(app, "account"),
-        "desktop-client-instances" => instance_client::menu_present(app, "instances"),
-        "desktop-client-sign-out" => instance_client::menu_present(app, "sign-out"),
+        "desktop-client-account" | "desktop-client-instances" | "desktop-client-sign-out" => {
+            focus_or_restore_main_window(app);
+            instance_client::menu_present(
+                app,
+                match id {
+                    "desktop-client-account" => "account",
+                    "desktop-client-instances" => "instances",
+                    _ => "sign-out",
+                },
+            );
+        }
         notifications::MENU_ID => {
             notifications::toggle(app);
         }
@@ -3421,16 +3674,33 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 }
 
 pub fn run() {
+    let context = desktop_context();
+    let startup_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .filter_map(|a| a.into_string().ok())
+        .collect();
+    let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
+    #[cfg(windows)]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new()
+        .arg(login_launch::LOGIN_ARG)
+        .build();
+    #[cfg(not(windows))]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new().build();
     let builder = tauri::Builder::default()
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
+        .manage(native_frame::InitialMainWindowGate::new(start_hidden))
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             receive_native_deep_link(app, argv.iter().skip(1));
         }))
         .plugin(tauri_plugin_deep_link::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(login_launch::MacosRelaunchSync::default())
+        .activate_ignoring_other_apps(login_launch::should_activate_ignoring_other_apps(start_hidden));
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos_deep_link::init());
     #[cfg(target_os = "macos")]
@@ -3446,7 +3716,7 @@ pub fn run() {
         )
         .plugin(native_frame::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(autostart_plugin)
         .plugin(tauri_plugin_notification::init())
         // Desktop Mini owns two global shortcuts. The native state machine
         // distinguishes voice press/release from the show/hide toggle and
@@ -3504,6 +3774,10 @@ pub fn run() {
                             api.prevent_close();
                             if let Some(window) = app.get_window(MAIN_WINDOW) {
                                 instance_client::retire_claim_presentation(app);
+                                instance_client::retire_pending_account_presentation(app);
+                                if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+                                    gate.mark_closed_to_tray();
+                                }
                                 let _ = window.hide();
                                 instance_client::retire_claim_presentation(app);
                             }
@@ -3585,6 +3859,7 @@ pub fn run() {
             notifications::desktop_notifications_open_settings,
             updater::desktop_update_prereleases_set,
             updater::desktop_update_auto_update_set,
+            updater::desktop_update_rollback_dismiss,
             updater::desktop_update_remote_decline,
             pet::pet_ready,
             pet::pet_context_menu,
@@ -3661,8 +3936,20 @@ pub fn run() {
             let arguments: Vec<String> = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect();
             #[cfg(target_os = "macos")]
             let arguments = startup_arguments(arguments, computer_use::take_setup_resume(app.handle()));
+            if login_launch::has_interactive_startup_arg(&arguments) {
+                app.state::<native_frame::InitialMainWindowGate>().mark_revealed();
+            }
+            #[cfg(windows)]
+            login_launch::upgrade_legacy_windows_run_entry(&app.package_info().name);
+            let arguments: Vec<String> = arguments
+                .into_iter()
+                .filter(|arg| arg != login_launch::LOGIN_ARG)
+                .collect();
             receive_startup_arguments(app.handle(), arguments);
             updater::init(app.handle())?;
+            if let Ok(data_dir) = app.path().app_local_data_dir() {
+                instance_store::sweep_stale_stores_on_startup(data_dir.join(instance_store::INSTANCE_STORES_DIR));
+            }
             let bundled_origin = if cfg!(windows) {
                 "http://tauri.localhost/"
             } else {
@@ -3687,7 +3974,7 @@ pub fn run() {
             start_bootstrap_when_shell_url_ready(app.handle().clone(), window);
             Ok(())
         })
-        .run(desktop_context())
+        .run(context)
         .expect("failed to start the Avibe desktop shell");
 }
 
@@ -3797,14 +4084,42 @@ mod tests {
             let expected = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR);
             assert_eq!(stop_is_available(true, activity), expected);
             let state = AtomicU8::new(activity);
-            assert_eq!(claim_runtime_stop(&state), expected);
+            assert_eq!(claim_lifecycle_stop(&state, false), expected);
             assert_eq!(
                 state.load(Ordering::SeqCst),
                 if expected { ACTIVITY_STOP } else { activity }
             );
-            assert!(!claim_runtime_stop(&state));
+            assert!(!claim_lifecycle_stop(&state, false));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
+    }
+
+    #[test]
+    fn quit_is_allowed_during_rollback_wait_while_stop_bootstrap_and_uninstall_stay_blocked() {
+        for activity in 0..=u8::MAX {
+            let allow_quit = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR | ACTIVITY_ROLLBACK_WAIT);
+            assert_eq!(lifecycle_allows(activity, true), allow_quit);
+            assert_eq!(
+                lifecycle_allows(activity, false),
+                matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR)
+            );
+            let state = AtomicU8::new(activity);
+            assert_eq!(claim_lifecycle_stop(&state, true), allow_quit);
+            assert_eq!(
+                state.load(Ordering::SeqCst),
+                if allow_quit { ACTIVITY_STOP } else { activity }
+            );
+        }
+        assert!(!stop_is_available(true, ACTIVITY_ROLLBACK_WAIT));
+        assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(
+            ACTIVITY_ROLLBACK_WAIT
+        )));
+        #[cfg(feature = "bundled-runtime")]
+        assert!(!claim_runtime_removal(&AtomicU8::new(ACTIVITY_ROLLBACK_WAIT)));
+        assert_eq!(
+            next_tray_state(Some(TrayRuntimeState::Starting), None, ACTIVITY_ROLLBACK_WAIT),
+            Some(TrayRuntimeState::Starting)
+        );
     }
 
     #[test]
@@ -3976,6 +4291,185 @@ mod tests {
         let started = AtomicBool::new(false);
         assert!(claim_exit_cleanup_flag(&started));
         assert!(!claim_exit_cleanup_flag(&started));
+    }
+
+    #[tokio::test]
+    async fn bounded_rollback_restart_proceeds_when_computer_use_shutdown_hangs() {
+        assert!(MACOS_ROLLBACK_SHUTDOWN_LIMIT >= Duration::from_secs(3));
+        let released = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicBool::new(false));
+        let released_c = released.clone();
+        let spawned_c = spawned.clone();
+        let (timed_out, spawn_result) = run_rollback_restart_steps(
+            Duration::from_millis(25),
+            std::future::pending::<()>,
+            move || released_c.store(true, Ordering::SeqCst),
+            move || {
+                spawned_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(timed_out);
+        assert!(released.load(Ordering::SeqCst));
+        assert!(spawned.load(Ordering::SeqCst));
+        assert_eq!(spawn_result, Ok(()));
+
+        // Spawn failure is surfaced cleanly without hanging.
+        let (err_timed_out, err_result) = run_rollback_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            || {},
+            || Err("open not found".to_owned()),
+        )
+        .await;
+        assert!(!err_timed_out);
+        assert_eq!(err_result, Err("open not found".to_owned()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn single_instance_release_gap_leaves_one_app_and_service_untouched() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        struct SocketCleanup(std::path::PathBuf);
+        impl Drop for SocketCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let identifier = format!("bot.avibe.test.si.{}.{suffix}", std::process::id());
+        let sock = std::path::PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")));
+        let _cleanup = SocketCleanup(sock.clone());
+        let _ = std::fs::remove_file(&sock);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(
+            AppHandle<tauri::test::MockRuntime>,
+            WebviewWindow<tauri::test::MockRuntime>,
+        )>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+        let id_thread = identifier.clone();
+        let app_thread = std::thread::spawn(move || {
+            let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+            ctx.config_mut().identifier = id_thread;
+            let app_a = tauri::test::mock_builder()
+                .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+                .build(ctx)
+                .expect("build mock app with real single-instance plugin");
+            let window_a = WebviewWindowBuilder::new(&app_a, "main", Default::default())
+                .build()
+                .expect("build dummy window for MockRuntime exit");
+            let handle_a = app_a.handle().clone();
+            let mut ready_pair = Some((ready_tx, handle_a, window_a));
+            let mut exit_tx = Some(exit_tx);
+            let _ = app_a.run_return(move |_, event| match event {
+                RunEvent::Ready => {
+                    if let Some((tx, h, w)) = ready_pair.take() {
+                        let _ = tx.send((h, w));
+                    }
+                }
+                RunEvent::Exit => {
+                    if let Some(tx) = exit_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            });
+        });
+
+        let (handle_a, window_a) = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("app_a should reach RunEvent::Ready")
+            .expect("ready channel");
+
+        let bind_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&sock).is_err() {
+            assert!(
+                std::time::Instant::now() < bind_deadline,
+                "real single-instance plugin did not bind {}",
+                sock.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let runtime_activity = Arc::new(AtomicU8::new(ACTIVITY_MONITOR));
+        let interloper_handle: Arc<Mutex<Option<std::thread::JoinHandle<Vec<String>>>>> = Arc::new(Mutex::new(None));
+        let c_forwarded = Arc::new(AtomicBool::new(false));
+
+        let handle_release = handle_a.clone();
+        let sock_release = sock.clone();
+        let sock_relaunch = sock.clone();
+        let interloper_slot = interloper_handle.clone();
+        let c_forwarded_c = c_forwarded.clone();
+
+        let (shutdown_timed_out, spawn_result) = run_rollback_restart_steps(
+            Duration::from_secs(1),
+            || async {},
+            move || {
+                // Exercise the REAL production single-instance release boundary.
+                release_single_instance_for_restart(&handle_release);
+                assert!(!sock_release.exists(), "production release must unlink old A's socket");
+
+                // Right in the gap before A opens C, interloper B (second click or Start at Login)
+                // binds the same single-instance socket path.
+                let listener_b = UnixListener::bind(&sock_release).expect("interloper B binds socket in release gap");
+                *interloper_slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let mut received = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, _) = listener_b.accept().expect("B accepts forwarded launch");
+                        let mut msg = String::new();
+                        stream.read_to_string(&mut msg).expect("read forwarded payload");
+                        received.push(msg);
+                    }
+                    received
+                }));
+            },
+            move || {
+                // Restart-launched C connects to the socket held by B, forwards, and exits.
+                let mut stream = UnixStream::connect(&sock_relaunch).expect("C forwards to interloper B");
+                stream.write_all(b"c-from-restart").expect("write C launch payload");
+                drop(stream);
+                c_forwarded_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!shutdown_timed_out);
+        assert_eq!(spawn_result, Ok(()));
+        window_a.close().expect("close dummy window to trigger RunEvent::Exit");
+
+        tokio::time::timeout(Duration::from_secs(5), exit_rx)
+            .await
+            .expect("app_a should deliver RunEvent::Exit promptly")
+            .expect("exit signal");
+        app_thread.join().expect("app_a thread exit");
+
+        assert!(c_forwarded.load(Ordering::SeqCst));
+        // If production release_single_instance_for_restart omitted remove_plugin("single-instance"),
+        // app_a's real RunEvent::Exit above would invoke single-instance's on_event(Exit) -> destroy()
+        // and unlink interloper B's live socket here.
+        assert!(
+            sock.exists(),
+            "old A's real RunEvent::Exit must not unlink interloper B's live socket"
+        );
+        let mut later_d = UnixStream::connect(&sock).expect("subsequent launch D must still reach B");
+        later_d.write_all(b"d-later").expect("write D launch payload");
+        drop(later_d);
+
+        let received = interloper_handle
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .expect("B accepted both forwarded launches");
+        assert_eq!(received, vec!["c-from-restart", "d-later"]);
+        assert_eq!(runtime_activity.load(Ordering::SeqCst), ACTIVITY_MONITOR);
     }
 
     #[test]
@@ -4598,6 +5092,19 @@ mod tests {
                 ],
             ),
         );
+        // A failed enable (e.g. locked pre-existing file) shows OFF even if a
+        // stale file still reads back true on disk.
+        assert_eq!(
+            settle_login(Ok(true), Err("enable failed".to_owned()), Ok(true)),
+            (
+                false,
+                vec![
+                    LoginEffect::Write(true),
+                    LoginEffect::Render(false),
+                    LoginEffect::ReportFailure,
+                ],
+            ),
+        );
         // The write claimed success but the OS reads back the other state.
         assert_eq!(
             settle_login(Ok(false), Ok(()), Ok(true)),
@@ -4628,6 +5135,31 @@ mod tests {
             settle_login(Err("state unavailable".to_owned()), Ok(()), Ok(true)),
             (false, vec![LoginEffect::Render(true), LoginEffect::ReportFailure]),
         );
+    }
+
+    #[test]
+    fn terminal_failure_reveals_only_hidden_login_startup_once() {
+        // Manual launch (closed to tray): a failed recovery opens NOTHING.
+        let manual = native_frame::InitialMainWindowGate::new(false);
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Ready));
+
+        // Hidden login launch: reveals on terminal failure once, then stays quiet if closed again.
+        let login = native_frame::InitialMainWindowGate::new(true);
+        assert!(!login.should_show_on_ready());
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Ready));
+        assert!(should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        login.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+
+        // Hidden login launch already opened by the user and later closed to tray: opens NOTHING.
+        let opened_then_closed = native_frame::InitialMainWindowGate::new(true);
+        assert!(!opened_then_closed.should_show_on_ready());
+        opened_then_closed.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(
+            &opened_then_closed,
+            BootstrapPhase::Failed
+        ));
     }
 
     #[derive(Debug, PartialEq, Eq)]

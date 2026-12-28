@@ -446,16 +446,21 @@ async def _vibey_post(router, turn_id: str):
             await response.read()
 
 
-async def test_a_launch_onto_a_quota_blocked_route_reaches_its_cut_through_the_gateway(tmp_path):
+@pytest.mark.parametrize("seconds", [None, 3600])
+async def test_a_launch_onto_a_quota_blocked_route_reaches_its_cut_through_the_gateway(tmp_path, seconds):
+    from core.handlers.model_hub.retry import RECOVERY_WINDOW_SECONDS
+
     service, gateway, router = _vibey_router(tmp_path, [])
-    service.recovery.window_seconds = 0
+    # The helper normally opts out. A person's new request uses the real
+    # recovery window even when the route has no runnable source.
+    service.recovery.window_seconds = RECOVERY_WINDOW_SECONDS
     source = service.store.load().sources[0]
     received = _received()
     await service._settle_fallback_source(
         source, ResolutionDecision("fallback", reason="quota_exhausted", cooldown_seconds=300),
         backend="vibey", model_id="menu-alias", target_model_id=source.models[0].id,
         settlement_generation=service._reserve_settlement_generation(source.id, model_id=source.models[0].id),
-        outcome=_quota(TEAM, response_received_at=received, quota_reset_advice="3600"),
+        outcome=_quota(TEAM, response_received_at=received, quota_reset_advice=str(seconds) if seconds else None),
     )
     try:
         await _vibey_post(router, "turn-blocked")
@@ -465,11 +470,11 @@ async def test_a_launch_onto_a_quota_blocked_route_reaches_its_cut_through_the_g
     assert service.adapter.invocations == []
     assert facts is not None
     assert (facts.backend, facts.requested_model, facts.source_id, facts.reset_at) == (
-        "vibey", "menu-alias", TEAM, received + timedelta(seconds=3600),
+        "vibey", "menu-alias", TEAM, received + timedelta(seconds=seconds) if seconds else None,
     )
 
 
-async def test_a_later_launch_refusal_replaces_an_earlier_streamed_cut(tmp_path):
+async def test_a_later_refusal_replaces_an_earlier_streamed_cut(tmp_path):
     service, gateway, router = _vibey_router(
         tmp_path, [InvokeHandle(_quota(TEAM, http_status=200, stream_started=True))],
     )
@@ -481,8 +486,7 @@ async def test_a_later_launch_refusal_replaces_an_earlier_streamed_cut(tmp_path)
         service.store.config.sources[0].state = ModelHubSourceStateConfig(
             status="needs_action", detail_key="models.source.needs_action.credential_revoked",
         )
-        with pytest.raises(ModelHubError):
-            await router.resolve_hop("menu-alias", process_scope="vibey:quota", turn_id="turn-relaunch")
+        await _vibey_post(router, "turn-relaunch")
         assert registry.quota_cut_facts("turn-relaunch", backend="vibey") is None
     finally:
         await gateway.close()

@@ -103,9 +103,11 @@ def test_transcript_types_match_current_constant() -> None:
     assert messages_service.TRANSCRIPT_TYPES == expected
 
 
-def test_searchable_types_match_current_default_query() -> None:
+@pytest.mark.parametrize('owner', [False, True])
+def test_searchable_types_match_current_default_query(owner) -> None:
     from sqlalchemy import create_engine, event
     from storage.models import metadata
+    from vibe.authorization import instance_owner_context
 
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
@@ -118,13 +120,15 @@ def test_searchable_types_match_current_default_query() -> None:
     event.listen(engine, "before_execute", capture)
     try:
         with engine.connect() as connection:
-            messages_service.search_messages(connection, query="catalog-probe")
+            messages_service.search_messages(connection, query="catalog-probe",
+                                              authorization_context=instance_owner_context() if owner else None)
     finally:
         engine.dispose()
 
     expected = ("user", "harness", "annotation", "output", "result", "vault", "interim")
     assert types_with("searchable") == expected
-    assert _message_type_sequences(statements[-1]) == {expected}
+    # Without owner authority the same query also excludes marked private triggers.
+    assert _message_type_sequences(statements[-1]) == ({expected} if owner else {expected, ('harness', 'annotation')})
 
 
 def test_inbox_activity_types_match_current_constant() -> None:
@@ -144,19 +148,18 @@ def test_inbox_activity_types_match_current_constant() -> None:
     assert messages_service.INBOX_ACTIVITY_TYPES == expected
 
 
-def test_inbox_preview_and_settlement_types_match_current_query() -> None:
+def test_inbox_preview_types_match_current_query() -> None:
     connection = _CaptureConnection()
     messages_service.list_inbox_sessions(connection)
     current_query_sets = _message_type_sequences(connection.statements[-1])
 
     expected_preview = ("output", "result", "notify", "vault", "error")
-    expected_settlement = ("result", "notify", "error")
     assert types_with("inboxPreview") == expected_preview
-    assert types_with("inboxSettlesReply") == expected_settlement
+    # Keep both index predicates and the full preview. Harness details
+    # cannot win admission, time or wording. Probe only preview details.
     assert current_query_sets == {
-        messages_service.INBOX_ACTIVITY_TYPES,
-        expected_preview,
-        expected_settlement,
+        messages_service.INBOX_ACTIVITY_TYPES, expected_preview, ('harness', 'vault'), ('vault',),
+        ('output', 'result', 'notify', 'error', 'user', 'annotation'),
     }
 
 
@@ -170,14 +173,31 @@ def test_unread_types_match_current_queries(query: Any) -> None:
 
     expected = ("result",)
     assert types_with("unread") == expected
-    # Separate equality probes cover each catalog type; the by-Session surface
-    # also probes the reserved Session's badge-eligible notices.
+    # Session counts have two disjoint notice probes: workspace notices
+    # and a Bot's first quota ending. Neither makes notify a catalog unread.
+    # They read as the arms of one statement; look into each arm by itself.
+    arms = [arm for statement in connection.statements for arm in getattr(statement, "selects", (statement,))]
     bound = [
-        value for statement in connection.statements
-        for key, value in statement.compile().params.items() if key.startswith("type_")
+        value for arm in arms
+        for key, value in arm.compile().params.items() if key.startswith("type_")
     ]
-    notice = ("notify",) if query is messages_service.unread_counts_by_session else ()
-    assert tuple(bound) == expected + notice
+    if query is messages_service.unread_counts_by_session:
+        assert len(connection.statements) == 1
+        workspace, bot = arms[-2:]
+        assert "$.quota_bot_ending" in bot.compile().params.values()
+        assert "$.quota_bot_ending" not in workspace.compile().params.values()
+        assert tuple(bound) == expected + ("notify", "notify")
+    else:
+        assert tuple(bound) == expected
+
+
+def test_one_generated_session_skips_both_notice_probes() -> None:
+    connection = _CaptureConnection()
+    messages_service.unread_counts_by_session(connection, only_session="ses123ordinary")
+    assert len(connection.statements) == 1
+    statement, = connection.statements
+    assert "notify" not in statement.compile().params.values()
+    assert "agents." not in str(statement)
 
 
 def test_input_turn_pairs_match_current_constant() -> None:
@@ -198,7 +218,6 @@ def test_annotation_catalog_contract_is_explicit() -> None:
         "inputAuthors": ("harness",),
         "inboxActivity": True,
         "inboxPreview": False,
-        "inboxSettlesReply": False,
         "activityRole": "none",
         "detachedCompletion": False,
         "terminalWhenEvents": (),
@@ -296,10 +315,10 @@ def test_web_push_candidate_exact_and_unread_sets_match_current_service() -> Non
 
     for message_type in _catalog_types():
         spec = spec_for(message_type)
-        for event in (None, "backend_failure", "other"):
+        for event in (None, "backend_failure", "model_auth_expired", "other"):
             metadata = {"event": event} if event is not None else {}
             legacy_expected = message_type in {"result", "error"} or (
-                message_type == "notify" and event == "backend_failure"
+                message_type == "notify" and event in {"backend_failure", "model_auth_expired"}
             )
             assert (
                 spec["webPush"] or event in spec["webPushWhenEvents"]

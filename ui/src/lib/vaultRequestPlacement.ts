@@ -215,6 +215,13 @@ export function placeVaultProvisionRequests(
 
     const requestTime = timestampOrderTimeMs(request.created_at);
     const sameTurn = agentMessages.find((message) => sameRequestTurn(request, message));
+    // It was asked for from another room. Unless the partner says something here about it, no message here
+    // owns the card, and none that follows ends its turn: it waits at the end until it is settled.
+    if (request.from_elsewhere) {
+      if (sameTurn) appendRequest(byMessageId, sameTurn.id, request);
+      else awaitingReply.push(request);
+      continue;
+    }
     // The request row can be written after the Agent reply has already been
     // persisted, so its creation timestamp is not a reliable turn boundary.
     // Newer requesters carry the input message id; use that identity first.
@@ -248,10 +255,13 @@ export function placeVaultProvisionRequests(
     // Without an owner, only a request from the latest loaded turn belongs at the
     // tail. A named but unloaded anchor, an uncovered window, or a later input
     // means the request's turn has ended, so it must not sit below newer turns.
+    // Except a turn that is known here and said nothing: who speaks by sending may
+    // only ask. Its form stays in sight like an approval, whatever is said next.
+    const askedInSilence = sourceResolved || vaultRequestSourceTurnId(request) !== null;
     if (
       !explicitReplyUnresolved && !sourceUnresolved &&
       !Number.isNaN(requestTime) && windowCoversRequest &&
-      !inputFollowsRequest(messages, requestTime)
+      (askedInSilence || !inputFollowsRequest(messages, requestTime))
     ) {
       awaitingReply.push(request);
     }

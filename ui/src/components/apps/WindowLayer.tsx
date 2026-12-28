@@ -14,6 +14,7 @@ import { useShowPageInventory } from '../useShowPages';
 import { ShowPageAnnotationHost } from '../workbench/ShowPageAnnotationHost';
 import { AppWindow } from './AppWindow';
 import {
+  isShowPageGone,
   showPageWindowSource,
   showPageWindowStatusAfterRead,
   type ShowPageWindowStatus,
@@ -46,7 +47,7 @@ const ShowPageWindow: React.FC<{
         if (cancelled) return;
         setStatus((current) => showPageWindowStatusAfterRead(current, result));
         const session = result.session;
-        if (!session || typeof session.id !== 'string' || session.status === 'archived') return;
+        if (!session || typeof session.id !== 'string' || isShowPageGone(session.id, session.status === 'archived')) return;
         const liveTitle = (session.title ?? '').trim();
         if (liveTitle) setTitle(win.id, liveTitle);
       })
@@ -235,8 +236,8 @@ export const WindowLayer: React.FC<{ active?: boolean }> = ({ active = true }) =
   }, [active, launchApp, t]);
 
   // Session mutations broadcast `session.activity`. Keep every open Show Page
-  // window's title live, and treat archive as terminal for the frame plus every
-  // parent-owned page control.
+  // window's title live, withdraw the frame while the session is archived, and
+  // re-enable it when the session is brought back (`restored`).
   useEffect(
     () =>
       api.connectWorkbenchEvents({
@@ -253,6 +254,16 @@ export const WindowLayer: React.FC<{ active?: boolean }> = ({ active = true }) =
               next.add(data.session_id);
               return next;
             });
+            return;
+          }
+          if (data.event === 'restored') {
+            setArchivedSessionIds((current) => {
+              if (!current.has(data.session_id)) return current;
+              const next = new Set(current);
+              next.delete(data.session_id);
+              return next;
+            });
+            setShowPageRevalidateVersion((version) => version + 1);
             return;
           }
           if (data.event !== 'updated' || !Object.prototype.hasOwnProperty.call(data, 'title')) return;

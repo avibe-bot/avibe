@@ -23,6 +23,7 @@ export type NativeCapability =
   | 'push'
   | 'showHomeScreen'
   | 'systemSchedule'
+  | 'turnObservation'
   | 'viewport'
   | 'voice'
   | 'voiceCapture'
@@ -843,6 +844,10 @@ export type NativeVoiceCaptureStarted = {
   firstBufferMs?: number;
   bufferedBytes?: number;
   deviceFallback?: boolean;
+  /** Whether haptics during recording were in force once the input started (`allowed`, `failed`, `refused`). */
+  haptics?: string;
+  /** Closed input port active when the take started (`built_in`, `bluetooth`, `wired`, `other`). */
+  inputPort?: 'built_in' | 'bluetooth' | 'wired' | 'other';
 };
 
 /** What a take's App capture says: a chunk of PCM (base64, Int16 little-endian), or its end. */
@@ -928,6 +933,16 @@ export function hasNativeVoiceHoldStart(): boolean {
   return hasNativeCapability('voiceHold', 3) && hasNativeVoiceHold();
 }
 
+/** The hold card's starting-microphone state and pre-audio App-end note. `false` brings back the
+ *  card without them. */
+export const VOICE_HOLD_STARTING_CARD = true;
+
+/** From `voiceHold` 4: the App vibrates and sends `live` only when the first real audio has
+ *  arrived, instead of at `recognised`. */
+export function hasNativeVoiceHoldLive(): boolean {
+  return VOICE_HOLD_STARTING_CARD && hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
+}
+
 /** A place where a hold may record now, in the WebView's own points. */
 export type NativeVoiceHoldSurface = {
   id: string;
@@ -970,10 +985,11 @@ export async function nativeVoiceHoldSurfaces(
 /** The App's own timings of a hold (ms from touch-down unless a duration), numbers and states only. */
 export type NativeVoiceHoldTimings = Record<string, unknown>;
 
-/** What the App says of a press it follows: a hold was `recognised` (the cue was given, its take
- *  waits to be taken), the microphone `failed` to start for it, or a taken take's `timings` at its end. */
+/** What the App says of a press it follows: a hold was `recognised` (its take waits to be taken),
+ *  the microphone went `live` (`voiceHold` 4: first real audio arrived together with the vibration),
+ *  the microphone `failed` to start for it, or a taken take's `timings` at its end. */
 export type NativeVoiceHoldEvent = {
-  phase: 'recognised' | 'failed' | 'timings';
+  phase: 'recognised' | 'live' | 'failed' | 'timings';
   take: string;
   surface?: string;
   step?: string;
@@ -1005,7 +1021,7 @@ export function onNativeVoiceHold(handler: (event: NativeVoiceHoldEvent) => void
     if (!payload || typeof payload !== 'object') return;
     const event = payload as Partial<NativeVoiceHoldEvent>;
     if (typeof event.take !== 'string') return;
-    if (event.phase !== 'recognised' && event.phase !== 'failed' && event.phase !== 'timings') return;
+    if (event.phase !== 'recognised' && event.phase !== 'live' && event.phase !== 'failed' && event.phase !== 'timings') return;
     handler({
       phase: event.phase,
       take: event.take,
@@ -1645,7 +1661,10 @@ export function nativeLiveActivitySetSetting(enabled: boolean) {
 }
 
 export function nativeLiveActivityObserve(observation: NativeLiveActivityObservation) {
-  return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.observe', observation);
+  const capability: NativeCapability = hasNativeCapability('lockScreenProgress')
+    ? 'lockScreenProgress'
+    : 'turnObservation';
+  return callNative<{ ok: true }>(capability, 'liveActivity.observe', observation);
 }
 
 export function nativeLiveActivityOpenSettings() {

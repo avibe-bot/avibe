@@ -99,7 +99,16 @@ pub(super) struct ShowOperation {
 impl ShowOperation {
     pub(super) fn settle(mut self, error: Option<ClientError>) {
         let mut state = self.intents.state.lock().expect("show intents");
-        state.settlement_error = state.settlement_error.take().or(error);
+        if error.is_none()
+            && state
+                .settlement_error
+                .as_ref()
+                .is_some_and(|existing| existing.code == "entry_retirement_failed")
+        {
+            state.settlement_error = None;
+        } else {
+            state.settlement_error = state.settlement_error.take().or(error);
+        }
         self.settled = true;
     }
 
@@ -270,8 +279,43 @@ impl Coordinator {
     /// Called by the native shell on startup/operation/view completion. Selection
     /// decisions live here, alongside the operation they must join.
     pub async fn prepare_show(&self) -> Result<ShowReady, ClientError> {
-        let Some(delivery) = self.accept_show()? else {
-            return Ok(ShowReady::Waiting);
+        let delivery = match self.accept_show() {
+            Ok(Some(delivery)) => delivery,
+            Ok(None) => return Ok(ShowReady::Waiting),
+            Err(error) if error.code == "entry_retirement_failed" => {
+                let Some(operation) = ({
+                    let mut state = self.show_intents.state.lock().expect("show intents");
+                    (state.startup_complete
+                        && state.operations == 0
+                        && !state.effect
+                        && state
+                            .settlement_error
+                            .as_ref()
+                            .is_some_and(|e| e.code == "entry_retirement_failed"))
+                    .then(|| {
+                        state.operations += 1;
+                        ShowOperation {
+                            intents: self.show_intents.clone(),
+                            view: self.view.clone(),
+                            startup: false,
+                            settled: false,
+                            notify: true,
+                        }
+                    })
+                }) else {
+                    return Ok(ShowReady::Waiting);
+                };
+                let cleanup = self.view.settle_retired().await.err();
+                operation.settle(cleanup.clone());
+                if let Some(error) = cleanup {
+                    return Err(error);
+                }
+                let Some(delivery) = self.accept_show()? else {
+                    return Ok(ShowReady::Waiting);
+                };
+                delivery
+            }
+            Err(error) => return Err(error),
         };
         let receipt = delivery.receipt;
         if self.show_intents.state.lock().expect("show intents").login_return == Some(receipt) {

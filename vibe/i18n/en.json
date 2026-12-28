@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "Another conversation",
+      "other": {
+        "name": "{actor} renamed \"{old}\" to \"{new}\"",
+        "avatar": "{actor} changed the avatar of \"{old}\"",
+        "both": "{actor} renamed \"{old}\" to \"{new}\" and changed the avatar"
+      },
+      "self": {
+        "name": "{actor} renamed itself to \"{new}\"",
+        "avatar": "{actor} changed its own avatar",
+        "both": "{actor} renamed itself to \"{new}\" and changed its avatar"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Who the Agent is",
@@ -9,8 +24,8 @@
       "hint": "Lists the tools the Agent may call, such as read, run commands, edit and write files."
     },
     "coding-rules": {
-      "title": "Tool-use rules",
-      "hint": "Rules for using those tools well: how to edit files and when to run calls together, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+      "title": "Runtime guidelines",
+      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
     },
     "instruction-contract": {
       "title": "How instruction files apply",
@@ -174,6 +189,11 @@
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again."
+    }
+  },
   "mcp": {
     "configure_owned_only": "Configure applies only to Avibe-owned servers.",
     "discovery_failed": "MCP discovery failed; check the server configuration and retry."
@@ -217,6 +237,9 @@
   },
   "session": {
     "untitled": "Untitled session"
+  },
+  "mention": {
+    "topic": "Topic"
   },
   "show": {
     "systemEntry": {
@@ -306,6 +329,8 @@
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
     "agentInitiatedContinuation": "Agent-initiated continuation",
+    "idleOwesAnswer": "It is idle now and has not answered the message from here.",
+    "idleOwesWork": "It is idle now and has not answered the work given to it here.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
@@ -370,6 +395,8 @@
     "task": {
       "resultNotRecorded": "The result of this run could not be recorded: the task was reclaimed, repointed or removed while it was running, so its stored state is unchanged.",
       "scheduleMissed": "The one-shot Task scheduled for {run_at} did not run: the scheduler resumed after its five-minute grace period. The Task has been retired; review it before running it manually.",
+      "missedCommandOne": "Scheduled for {first_due}, not run then. A missed command is not run later.",
+      "missedCommandSeveral": "{count} scheduled runs from {first_due} to {latest_due} did not happen. Missed commands are not run later.",
       "schedulerCallbackFailed": "The scheduled fire failed before it could be queued: {detail}",
       "scheduleReplaced": "This scheduled fire belongs to an earlier task schedule and was not executed."
     },
@@ -394,9 +421,11 @@
         "queueHoldExpired": "[Avibe Harness] This run stayed queued behind its session's turn queue for too long and was never started. Check whether that session has a stuck turn, then trigger this run again."
       },
       "privateCallback": {
-        "ended": "The run ended. The Turn that took your message replied to the user; nothing was written back to you.",
-        "failed": "The run failed. The Turn that took your message replied to the user; nothing was written back to you.",
-        "canceled": "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+        "ended": "The run ended.",
+        "failed": "The run failed.",
+        "canceled": "The run was canceled.",
+        "personInput": "The Turn also held a message from the user, so its text is not shown here.",
+        "unknown": "The Turn may also hold a message from the user, so its text is not shown here."
       },
       "fallbackResult": {
         "canceled": "The run was canceled before producing a result.",
@@ -447,7 +476,6 @@
       "failureClass": "Failure class: {failureClass}",
       "lastSucceeded": "Last succeeded: {when}",
       "origin": "Created in: {origin}",
-      "originLink": "Open the message that created it: {url}",
       "originChannel": "{platform} channel {channel}",
       "originChannelThread": "{platform} channel {channel} (thread {thread})",
       "originDirect": "a {platform} direct message with {user}",
@@ -615,6 +643,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "This Bot's chat is not set up yet, so its speed cannot be changed.",
     "settingsConflict": {
       "message": "Agent routing changed while these settings were open.",
       "hint": "Reload the settings and apply your change again."
@@ -666,7 +695,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -679,6 +708,8 @@
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
+    "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one under Intelligence, Agent templates.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -777,7 +808,8 @@
     "settingsFailed": "Failed to open settings. Please try again.",
     "cwdChangeFailed": "Failed to open directory change dialog. Please try again.",
     "resumeFailed": "Failed to open resume dialog. Please try again.",
-    "stopFailed": "Error sending stop command: {error}",
+    "stopFailed": "Couldn't confirm that it stopped; it may still be working. Send /new to start a new conversation.",
+    "stopFailedShort": "Couldn't confirm that it stopped; it may still be working.",
     "cwdSetFailed": "Error setting working directory: {error}",
     "cwdCreateFailed": "Cannot create directory: {error}",
     "cwdNotDirectory": "Path exists but is not a directory: `{path}`",
@@ -818,7 +850,11 @@
     "sessionConnectionLost": "Connection to Claude was lost. Please try your message again.",
     "claudeProcessSignal": "{signal} (signal {number})",
     "claudeProcessExitCode": "exit code {code}",
-    "claudeProcessTerminated": "Claude Code process terminated ({reason}); the session was reset. Please try your message again.",
+    "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
+    "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
+    "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
+    "backendProcessTerminatedRetryable": "{backend} quit unexpectedly. You can retry.",
+    "backendProcessTerminated": "{backend} quit unexpectedly.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
@@ -826,6 +862,7 @@
     "claudeCredentialTypeInvalid": "Choose either API key or auth token for the Claude Code credential.",
     "claudeSessionNotFound": "Claude Code could not find the historical session `{sessionId}` in the current working directory:\n`{path}`\n\nClaude Code sessions are scoped to a working directory. This usually means the conversation was resumed after switching workdirs, or the local Claude Code session data changed. Restore the original session in its original working directory, then explicitly retry the pending input; or start a new conversation from the current directory.",
     "claudeInputRuntimeChanged": "Your message was not sent because the Claude connection changed before the native write. Your conversation and background work are preserved; retry the pending message when ready.",
+    "claudeInterruptFailed": "Claude couldn't be interrupted; it is still on the earlier work.",
     "sessionGeneric": "An error occurred: {error}",
     "codexPromptRefreshUnavailable": "Codex could not confirm that it can safely refresh Avibe's instructions for this existing session. Check or update Codex, then retry this turn.",
     "codexForkBoundaryUnavailable": "Codex could not determine a safe history boundary for this fork. Wait for the source turn to finish, then retry. If the problem persists, check or update Codex.",
@@ -865,7 +902,13 @@
     "opencodeHistoryDowngrade": "This session has newer OpenCode 2.x history that OpenCode 1.x cannot read. Reopen it with OpenCode 2.x, or start a new session.",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x has not finished migrating session history. Wait a moment and retry, or check the OpenCode server logs.",
     "opencodeHistoryContinuityError": "Could not verify message history continuity for this OpenCode session. Reopen it with the OpenCode version holding the latest history, or start a new session.",
-    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry."
+    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry.",
+    "folder_silent": "Avibe can't read this folder right now.",
+    "folder_silent_unchanged": "Nothing was changed: this folder isn't answering right now.",
+    "outcome_unknown": "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
+    "folderSilent": "Avibe can't read “{folder}” right now.",
+    "folderMacQuestion": "Check your Mac's screen: macOS may be waiting for an answer.",
+    "folderResend": "This message was not processed. Please send it again once the folder can be read."
   },
   "success": {
     "settingsUpdated": "Settings updated successfully!",
@@ -1149,6 +1192,7 @@
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
+      "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
       "waitCanceled": "Stopped. It will not continue when the quota returns."
     }
   },
@@ -1195,7 +1239,8 @@
   "message": {
     "ack": "{agent} received, processing...",
     "quickReplyNote": "Reply: {text}",
-    "citationUnresolved": "(source unavailable)"
+    "citationUnresolved": "(source unavailable)",
+    "removedBotNotice": "{name} no longer answers here."
   },
   "reasoning": {
     "none": "None",
@@ -1302,13 +1347,13 @@
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
         "appDialogUnresolved": "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
         "desktopAuditUnavailable": "Avibe cannot record desktop input locally. Stop and tell the user.",
-        "desktopDragUnsupported": "Full desktop control does not support dragging. Drag manually, or use window-scoped Computer Use when both ends are in one authorized window.",
+        "desktopDragUnsupported": "This version of Avibe Desktop does not support dragging in full desktop control. Update Avibe Desktop, or drag manually. If both ends are in one authorized window, you can also use window-scoped Computer Use.",
         "desktopInputFailed": "Desktop input may have been interrupted after it started. Observe what changed before deciding what to do.",
         "desktopModeDisabled": "The instance owner can enable full desktop control in Settings → Computer Use.",
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the Mac desktop. Ask the user to check the Computer Use permissions, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -1470,6 +1515,10 @@
     "routingCanceled": "Routing update canceled."
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "The sign-in for {name} has expired. Sign in again to use it.",
+      "authExpiredMany": "The sign-ins for {names} have expired. Sign in again to use them."
+    },
     "errors": {
       "source_not_found": "Model provider not found.",
       "flow_not_found": "Authorization flow not found.",
@@ -1502,6 +1551,12 @@
       "hosted_content_unpinned": "This request carries hosted-tool content that is not pinned to the provider it was rendered for, so no provider may receive it.",
       "request_too_large": "This request exceeds Avibe's local {limit_mib} MiB request limit. Reduce the images or conversation context and retry.",
       "engine_down": "Model Hub is unavailable on this machine.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
+      "credential_storage_unreadable": "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
+      "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
+      "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+      "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
       "engine_withdrawn": "The engine serving this operation was withdrawn. The operation was stopped and was not replayed.",
       "engine_down_streamed": "Model Hub is unavailable on this machine. This turn's output may be incomplete.",
       "migration_item_conflict": "This migration item conflicts with the current Model Hub state.",
@@ -1579,6 +1634,7 @@
         "request_refused": "request refused",
         "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "credential invalid or lacks permission",
+        "credential_unreadable": "Can't read credential",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
         "plan_excludes_product": "plan excludes this product",
@@ -1597,9 +1653,15 @@
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
-      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
+      "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
-      "quota_continue_reset": "{source} quota used up. Expected back {month} {day}, {time}; this Session continues by itself then.",
+      "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "quota_duration_few_minutes": "in a few minutes",
+      "quota_duration_minutes": "in about {count} minutes",
+      "quota_duration_hour": "in about an hour",
+      "quota_duration_hours": "in about {count} hours",
+      "quota_duration_day": "in about a day",
+      "quota_duration_days": "in about {count} days",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {
@@ -1607,6 +1669,7 @@
       "waiting": "This request could not complete: {source} is temporarily unavailable for model {model}, and no backup is usable. Automatic recovery has ended. You can retry later or choose another model.",
       "waiting_without_retry": "This request could not complete. Automatic recovery has ended. You can retry model {model} or choose another model.",
       "interrupted": "Model {model} is unavailable: {blockers}. Open Models to resolve it.",
+      "credential_unreadable": "{source}: {detail}",
       "route_unconfigured": "Model {model} has no configured route. Open Models to configure one.",
       "last_upstream_failure": "Last provider error ({source}, HTTP {status}): {detail}",
       "last_upstream_failure_without_status": "Last provider error ({source}): {detail}",
@@ -2374,5 +2437,30 @@
     "compactRestartFailed": "Offline compaction restart failed.",
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
+  },
+  "contextReturned": {
+    "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
+  },
+  "partnerTopic": {
+    "opened": "Opened a new topic",
+    "notSent": "A message in a topic was not sent.",
+    "startFailed": "Couldn't start. A message in a topic was not sent."
+  },
+  "topicList": {
+    "error": {
+      "projectAccessDenied": "You do not have permission to create a topic in this project.",
+      "projectArchived": "This project was archived, so no new topic can start in it.",
+      "sessionArchived": "This topic is archived.",
+      "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
+      "sessionFork": {
+        "agentUnavailable": {
+          "message": "The source topic's Agent is no longer available for a new fork."
+        }
+      }
+    },
+    "errors": {
+      "sessionBackendBusy": "This conversation still has background work running on its current backend. Switch after it finishes.",
+      "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this conversation can't switch to it."
+    }
   }
 }

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { AvaultAuthorizationNotice } from '@/components/ui/avault-authorization-notice';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/context/ToastContext';
 import { ApiKeyField, ApiKeySourceForm } from './ApiKeySourceForm';
@@ -40,7 +41,11 @@ import {
 } from './mutationSettlement';
 import { reconcileUnknownWrite } from './reconcileUnknownWrite';
 import { mayHaveWritten, REPAIR_TOAST, wasBlocked } from './repair';
-import { serverText } from './serverCopy';
+import {
+  avaultAuthorizationFailure,
+  credentialStorageFailureKey,
+  serverText,
+} from './serverCopy';
 import {
   type Source,
   type HostedSearchServiceVendor,
@@ -110,6 +115,12 @@ export const AddApiKeyDialog: React.FC<AddApiKeyDialogProps> = (props) => {
   const [revealed, setRevealed] = React.useState(false);
   const [phase, setPhase] = React.useState<Phase>(INITIAL_PHASE);
   const [replacePhase, setReplacePhase] = React.useState<ReplacePhase>({ kind: 'edit' });
+  const persistStorageKey = phase.kind === 'persist_failure'
+    ? credentialStorageFailureKey(phase.messageKey)
+    : null;
+  const replaceStorageKey = replacePhase.kind === 'failure'
+    ? credentialStorageFailureKey(replacePhase.messageKey)
+    : null;
   const [guard, setGuard] = React.useState<GuardPlan | null>(null);
   const [continuation] = React.useState(createContinuationSettlement);
   const [createdDelivery] = React.useState(createSourceCreatedDelivery);
@@ -128,7 +139,10 @@ export const AddApiKeyDialog: React.FC<AddApiKeyDialogProps> = (props) => {
       setReplacePhase({ kind: 'edit' });
       setGuard(null);
     }
-    return () => continuation.invalidate();
+    return () => {
+      continuation.invalidate();
+      if (open) setReplacePhase({ kind: 'edit' });
+    };
   }, [continuation, open, replaceSourceId]);
 
   const publishReplacementEvidence = React.useCallback((
@@ -369,16 +383,22 @@ export const AddApiKeyDialog: React.FC<AddApiKeyDialogProps> = (props) => {
               </div>
             )}
             {replacePhase.kind === 'failure' && (
-              <div
-                className="model-hub-add-key-strip model-hub-add-key-strip--error"
-                data-failure-class={replacePhase.failureClass}
-              >
-                <TriangleAlert className="model-hub-add-key-error-ink size-3.5 shrink-0" />
-                <span className="model-hub-add-key-error-ink model-hub-add-key-strip-title">
-                  {serverText(t, replacePhase.messageKey, REPLACE_FAILURE_KEY[replacePhase.failureClass])
-                    ?? t(REPLACE_FAILURE_KEY[replacePhase.failureClass])}
-                </span>
-              </div>
+              avaultAuthorizationFailure(replacePhase.messageKey) ? (
+                <AvaultAuthorizationNotice forceVisible />
+              ) : (
+                <div
+                  className="model-hub-add-key-strip model-hub-add-key-strip--error"
+                  data-failure-class={replacePhase.failureClass}
+                >
+                  <TriangleAlert className="model-hub-add-key-error-ink size-3.5 shrink-0" />
+                  <span className="model-hub-add-key-error-ink model-hub-add-key-strip-title">
+                    {replaceStorageKey
+                      ? t(replaceStorageKey)
+                      : serverText(t, replacePhase.messageKey, REPLACE_FAILURE_KEY[replacePhase.failureClass])
+                        ?? t(REPLACE_FAILURE_KEY[replacePhase.failureClass])}
+                  </span>
+                </div>
+              )
             )}
           </div>
         )}
@@ -410,13 +430,19 @@ export const AddApiKeyDialog: React.FC<AddApiKeyDialogProps> = (props) => {
               </div>
             )}
             {phase.kind === 'persist_failure' && (
-              <div className="model-hub-add-key-strip model-hub-add-key-strip--error">
-                <CircleX className="model-hub-add-key-error-ink size-3.5 shrink-0" />
-                <span className="model-hub-add-key-error-ink model-hub-add-key-strip-title">
-                  {serverText(t, phase.messageKey, 'settings.models.addKey.fail.unclassified')
-                    ?? t('settings.models.addKey.fail.unclassified')}
-                </span>
-              </div>
+              avaultAuthorizationFailure(phase.messageKey) ? (
+                <AvaultAuthorizationNotice forceVisible />
+              ) : (
+                <div className="model-hub-add-key-strip model-hub-add-key-strip--error">
+                  <CircleX className="model-hub-add-key-error-ink size-3.5 shrink-0" />
+                  <span className="model-hub-add-key-error-ink model-hub-add-key-strip-title">
+                    {persistStorageKey
+                      ? t(persistStorageKey)
+                      : serverText(t, phase.messageKey, 'settings.models.addKey.fail.unclassified')
+                        ?? t('settings.models.addKey.fail.unclassified')}
+                  </span>
+                </div>
+              )
             )}
           </div>
         )}

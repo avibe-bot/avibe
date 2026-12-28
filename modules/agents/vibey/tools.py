@@ -62,7 +62,7 @@ class ToolSuite:
     prune: Optional[Callable[[CallSettled, PrunePass], Awaitable[list[str]]]] = None
     #: ``(call, job_id, stop)``: a surviving job settled as its live call would, from its launch, or until
     #: ``stop``: its status and Watch (``settle_in_foreground``); ``None`` hands a running job over at once.
-    wait_recovered: Optional[Callable[[Any, str, asyncio.Event], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
+    wait_recovered: Optional[Callable[[Any, str, asyncio.Event, float | None], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
     #: The shell commands run in, as the environment block names it (C-7 tools.md section 8).
     shell: str = field(default_factory=lambda: default_shell().describe())
     #: Only the post-readiness recovery worker may enumerate the old job layout.
@@ -108,10 +108,10 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
         return create_coding_tools(jobs, image_sink=image_sink, shell=host.shell)
 
     async def render(call: Any, job_id: str, status: Any, watch_id: Optional[str]) -> Any:
-        return await recovered_result(host, job_id, status, watch_id)
+        return await recovered_result(host, job_id, status, watch_id, explicit_watch=(call.arguments or {}).get('watch') is True)
 
-    async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event) -> tuple[JobStatus, Optional[str]]:
-        return await settle_in_foreground(host, call, job_id, stop=stop)
+    async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event, person_at: float | None):
+        return await settle_in_foreground(host, call, job_id, stop=stop, person_at=person_at)
 
     async def prune(call_settled: CallSettled, report: PrunePass) -> list[str]:
         # Discover a worklist only once per rotation, in bounded off-loop pages. If discovery does
@@ -164,6 +164,7 @@ class HostedTool:
     #: call. A re-resolve can move the Turn to another Source, and the gateway answers only the hop it now holds.
     route: Callable[[], ModelEndpoint] = field(repr=False)
     client: Optional[httpx.AsyncClient] = field(default=None, repr=False)
+    speaks_by_send: bool = False
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         del ctx
@@ -177,13 +178,17 @@ class HostedTool:
         elif route is not None and route.route_switch is not None:
             hosted = replace(hosted, route_switch=route.route_switch)
         query = arguments.get("query")
-        return _result(self.spec.name, hosted, query=query if isinstance(query, str) else None)
+        return _result(
+            self.spec.name, hosted, query=query if isinstance(query, str) else None, speaks_by_send=self.speaks_by_send,
+        )
 
 
-def _result(tool: str, hosted: HostedResult, *, query: Optional[str]) -> ToolResult:
+def _result(
+    tool: str, hosted: HostedResult, *, query: Optional[str], speaks_by_send: bool = False,
+) -> ToolResult:
     """A hosted call's result: its record, and the text the model reads, rendered as a replayed call's is."""
 
-    text = record_text(tool, hosted.record, query=query)
+    text = record_text(tool, hosted.record, query=query, speaks_by_send=speaks_by_send)
     failed = hosted.record.status in ("failed", "incomplete")
     details = {"hosted_route_switch": hosted.route_switch} if hosted.route_switch is not None else {}
     return ToolResult(content=(TextBlock(text),), is_error=failed, hosted=hosted, details=details)
@@ -271,6 +276,8 @@ def _hosted_result(tool: str, body: Any) -> HostedResult:
 def hosted_tools(
     router: HubModelRouter,
     client: Optional[httpx.AsyncClient] = None,
+    *,
+    speaks_by_send: bool = False,
 ) -> tuple[Tool, ...]:
     """Freeze search and fetch declarations in Model Hub order; execute on the current hop."""
 
@@ -282,6 +289,6 @@ def hosted_tools(
         return router.current.endpoint
 
     return tuple(
-        HostedTool(hosted_tool_spec(name), route, client)
+        HostedTool(hosted_tool_spec(name), route, client, speaks_by_send=speaks_by_send)
         for name in frozen.hosted_tools if name != "web_fetch" or v2_config.WEB_FETCH_ACTIVE
     )

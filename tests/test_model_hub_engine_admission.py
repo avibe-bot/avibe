@@ -657,8 +657,8 @@ async def test_cancelled_release_stamp_joins_worker_without_leaking_transport(mo
     from unittest.mock import AsyncMock
 
     owner = adapter()
-    source = SimpleNamespace(allowed_origins=(), protocol="openai_chat")
-    owner.state_store = SimpleNamespace(get_source=lambda _sid: source)
+    source = SimpleNamespace(allowed_origins=(), protocol="openai_chat", credential_ref="cred_fixture01")
+    owner.state_store = SimpleNamespace(get_source=lambda _sid: source, unreadable=frozenset())
     client = SimpleNamespace(invoke=AsyncMock())
     owner.supervisor.client = lambda: client
     monkeypatch.setattr(owner, "_locked_engine_call", AsyncMock(return_value=client))
@@ -686,3 +686,44 @@ async def test_cancelled_release_stamp_joins_worker_without_leaking_transport(mo
     assert owner._active_transports == 0 and owner._transports_idle.is_set()
     assert owner._unsent_requests == 0 and owner._requests_sent.is_set()
     client.invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_nested_operation_with_inherited_lease_does_not_wait_for_swap(monkeypatch):
+    import vibe.model_hub_runtime.admission as admission_module
+
+    monkeypatch.setattr(admission_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 10.0)
+
+    class Owner:
+        lifecycle = None
+        _engine_admission = EngineAdmission()
+
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.continue_outer = asyncio.Event()
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def check_api_key_models(self):
+            self.started.set()
+            await self.continue_outer.wait()
+            return await self.credential_auth_scheme()
+
+        @engine_operation
+        async def credential_auth_scheme(self):
+            return "scheme"
+
+    owner = Owner()
+    task = asyncio.create_task(owner.check_api_key_models())
+    try:
+        await asyncio.wait_for(owner.started.wait(), 1)
+        owner._engine_admission.close("engine_updating")
+        owner.continue_outer.set()
+        assert await asyncio.wait_for(task, 0.5) == "scheme"
+    finally:
+        owner.continue_outer.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -16,7 +16,6 @@ import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { isDesktopViewport } from './lib/useIsDesktop';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
-import { DeferredInboxPreview } from './components/workbench/deferredInboxPreview';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
@@ -77,9 +76,6 @@ export const LazyVaultHandoffReturn = preloadableLazy(() =>
 export const LazyAccessBlocked = preloadableLazy(() =>
   import('./components/AccessBlocked').then((m) => m.AccessBlocked),
 );
-export const LazyMemberHome = preloadableLazy(() =>
-  import('./components/home/MemberHome').then((m) => m.MemberHome),
-);
 export const LazyHomeGuide = preloadableLazy(() =>
   import('./components/home/HomeGuide').then((m) => m.HomeGuide),
 );
@@ -92,10 +88,28 @@ export const ChatPage = lazyPage(() => Promise.all([
 ]).then(([m]) => m.ChatPage));
 export const InboxPage = lazyPage(() => withCopy('inbox', () => import('./components/workbench/InboxPage')).then((m) => m.InboxPage));
 export const ProjectsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ProjectsPage')).then((m) => m.ProjectsPage));
+export const ArchivedChatsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ArchivedChatsPage')).then((m) => m.ArchivedChatsPage));
+export const TopicsPlacePage = lazyPage(() => withCopy('projects', () => import('./components/workbench/topics/TopicsPlacePage')).then((m) => m.TopicsPlacePage));
+export const NewTopicPage = lazyPage(() => import('./components/workbench/topics/NewTopicPage').then((m) => m.NewTopicPage));
 // A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
 // and draws once both are here.
-export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
+export const IntelligencePage = lazyPage(() =>
+  withCopy('settings', () => import('./components/workbench/intelligence/IntelligencePage')).then((m) => m.IntelligencePage),
+);
+export const AgentsPage = lazyPage(() =>
+  withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage),
+);
+export const PartnerAgentDetail = lazyPage(() =>
+  withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.PartnerAgentDetail),
+);
+export const ContactsPage = lazyPage(() =>
+  withCopy('harness', () => import('./components/workbench/contacts/ContactsPage')).then((m) => m.ContactsPage),
+);
+export const BalancePage = lazyPage(() => withCopy('settings', () => import('./components/settings/models/BalancePage')).then((m) => m.BalancePage));
 export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
+export const WaitsPage = lazyPage(() =>
+  withCopy('harness', () => import('./components/workbench/waits/WaitsPage')).then((m) => m.WaitsPage),
+);
 export const HarnessPage = lazyPage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
 export const VaultsPage = lazyPage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
 export const Wizard = lazyPage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
@@ -139,21 +153,28 @@ export const SettingsSourceFilterLogPage = lazyPage(() => settings().then((m) =>
 export const ContextRewriteSessionPickerPage = lazyPage(() => settings().then((m) => m.ContextRewriteSessionPickerPage));
 export const ContextRewritePage = lazyPage(() => settings().then((m) => m.ContextRewritePage));
 export const SettingsVoiceboxPage = lazyPage(() => settings().then((m) => m.SettingsVoiceboxPage));
+export const SettingsTopicListPage = lazyPage(() => settings().then((m) => m.SettingsTopicListPage));
 export const PermissionsPage = lazyPage(() => settings().then((m) => m.PermissionsPage));
 
 const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
   '/inbox': InboxPage,
   '/projects': ProjectsPage,
-  '/agents': AgentsPage,
+  '/archived': ArchivedChatsPage,
+  '/agents': IntelligencePage,
+  '/contacts': ContactsPage,
   '/skills': SkillsPage,
-  '/harness': HarnessPage,
+  '/harness': WaitsPage,
   '/vaults': VaultsPage,
   '/setup': Wizard,
   '/setup/remote-access': SetupRemoteAccess,
 };
 
 function pageForPath(pathname: string): { preload: () => Promise<unknown> } | null {
+  if (pathname === '/topics/new') return NewTopicPage;
   if (pathname.startsWith('/chat/')) return ChatPage;
+  if (pathname.startsWith('/contacts/')) return ContactsPage;
+  if (pathname.startsWith('/topics/')) return TopicsPlacePage;
+  if (pathname.startsWith('/balance/')) return BalancePage;
   if (pathname === '/settings' || pathname.startsWith('/settings/')) return SettingsLayout;
   if (pathname.startsWith('/apps/')) return StandaloneAppRoute;
   return EXACT_PAGES[pathname] ?? null;
@@ -173,6 +194,18 @@ export function preloadInitialRoute(): void {
     pathname = readLastPwaPath() ?? pathname;
   }
   pageForPath(pathname)?.preload().catch(ignore);
+  if (pathname === '/agents' && window.location.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') || params.get('agent')) {
+      AgentsPage.preload().catch(ignore);
+    }
+  }
+  if (pathname === '/harness' && window.location.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') === 'runs' || params.get('run')) {
+      HarnessPage.preload().catch(ignore);
+    }
+  }
   if (pathname === '/') LazyHomeGuide.preload().catch(ignore);
   if (isDesktopViewport()) {
     LazyWorkbenchSidebar.preload().catch(ignore);
@@ -196,12 +229,14 @@ const PREFETCH_ORDER = [
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   LazyImageViewerLightbox,
-  DeferredInboxPreview,
   DeferredMarkdown,
   InboxPage,
   ProjectsPage,
+  IntelligencePage,
+  ContactsPage,
   AgentsPage,
   SkillsPage,
+  WaitsPage,
   HarnessPage,
   VaultsPage,
   LazySettingsOverlayDialog,

@@ -88,13 +88,13 @@ def normalize_scope_routing(routing_payload: dict) -> dict:
     """The route a scope stores for ``routing_payload``.
 
     Claude Code rejects an effort its model does not support, so a Claude
-    route keeps an effort only when that model offers it: from the Model Hub
-    catalog when Claude runs through the Hub, else from the native catalog.
+    route drops one that model is known not to offer: from the Model Hub
+    catalog when Claude runs through the Hub, else from the Direct menu.
     """
     from config.v2_config import is_model_hub_enabled
     from core.handlers.model_hub.service import V2ModelHubConfigStore
     from modules.agents.opencode.utils import normalize_claude_reasoning_effort
-    from vibe import backend_model_catalog
+    from vibe.api import direct_reasoning_efforts
 
     routing = _parse_routing(routing_payload or {})
     backend, agent_model = _route_agent_backend_and_model(routing.agent_name)
@@ -111,12 +111,8 @@ def normalize_scope_routing(routing_payload: dict) -> dict:
             # Unknown Hub rows retain the existing generic normalization;
             # a same-named native model must not grant them Off support.
         else:
-            catalog_efforts = backend_model_catalog.catalog_reasoning_efforts_for_model("claude", model)
-        routing.reasoning_effort = normalize_claude_reasoning_effort(
-            model,
-            routing.reasoning_effort,
-            catalog_efforts,
-        )
+            catalog_efforts = direct_reasoning_efforts("claude", model)
+        routing.reasoning_effort = normalize_claude_reasoning_effort(routing.reasoning_effort, catalog_efforts)
     return routing_to_dict(routing)
 
 
@@ -226,8 +222,8 @@ def apply_scope_change(
                 from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
                 if user_context is None:
-                    raise InstanceAuthorizationError("owner")
-                require_instance_role(user_context, "owner")
+                    raise InstanceAuthorizationError("member")
+                require_instance_role(user_context, "member")
             if expected_bot_handle != stored_bot:
                 raise StaleScopeAgentBindingError(scope_id=scope_id)
         if routing_changes is not None and expected_agent_name != stored_agent:
@@ -262,12 +258,28 @@ def apply_scope_change(
             merged = {**routing_to_dict(updated.routing), **routing_changes}
             updated.routing = normalize_routing_settings(RoutingSettings(**merged))
         bot_handle = updated.routing.bot_handle
-        if bot_handle is not None and bot_handle != stored_bot:
+        materializing_disabled_bot_topic = (
+            kind == "thread"
+            and existing is None
+            and not source.enabled
+            and bot_handle is not None
+        )
+        if bot_handle is not None and (bot_handle != stored_bot or materializing_disabled_bot_topic):
             # The Bot owns its model, effort, native variant and directory.
             updated.routing = RoutingSettings(bot_handle=bot_handle)
             updated.custom_cwd = None
             if kind != "user":
-                updated.require_bind = changes.get("require_bind") is not False
+                from storage.resource_access_service import resolve_resource_access_context
+                from vibe.authorization import InstanceAuthorizationError
+
+                is_access_admin = (
+                    user_context is not None
+                    and resolve_resource_access_context(user_context).can_manage_access_members
+                )
+                if changes.get("require_bind") is False and not is_access_admin:
+                    raise InstanceAuthorizationError("owner")
+                if bot_handle != stored_bot or not is_access_admin:
+                    updated.require_bind = changes.get("require_bind") is not False
         elif bot_handle is not None and (updated.custom_cwd or updated.routing != RoutingSettings(bot_handle=bot_handle)):
             # A matching token with an incompatible override is an invalid
             # edit (400), not an optimistic-concurrency conflict (409).

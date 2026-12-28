@@ -53,9 +53,8 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
 ):
     bot_id = "ses_main"
     if not has_example:
-        monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_: None)
+        monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_, **__: None)
     from storage import session_digest
-    # Hold the prompt-affecting switch constant on both sides of the reset.
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
         session_digest.update_settings(conn, {'enabled': True})
@@ -69,18 +68,15 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     # A conversation reset must clear both the upload and the previous answer, not just
     # the projected transcript. Preserve the cooldown and fence an in-flight completion.
     from datetime import timezone
-    from modules.agents.vibey.side_question import Prefix
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
-        assert session_digest.reserve(conn, bot_id, now)
-    bot.agent.digests.configure(True)
-    bot.agent.digests.sent.latest[bot_id] = Prefix(bot.provider.requests[-1], b'', b'', 1, '', 'm')
+        conn.exec_driver_sql("INSERT INTO session_status VALUES (?,?,'refreshing',NULL,'{}')", (bot_id, now.isoformat()))
     result = await bot.agent.reset_conversation(bot_id, notice="Conversation reset")
     assert result["ok"]
-    assert bot_id not in bot.agent.digests.sent.latest
-    with engine.begin() as conn:
-        assert not session_digest.finish(conn, bot_id, now, digest={'text': 'old'}, error=None)
-        assert session_digest.read(conn, bot_id)['status'] == 'failed'
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            'SELECT status,digest_json FROM session_status WHERE session_id=?', (bot_id,),
+        ).one() == ('failed', None)
     reset_at = result["message"]["created_at"]
     assert [*bot.rows("user"), *bot.rows("result")] == before
     assert memory.read_text() == "memory stays\n"
@@ -104,14 +100,14 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert len(first.messages) == 1 and isinstance(first.messages[0], UserMessage)
     reset_time = format_harness_time(datetime.fromisoformat(reset_at).astimezone())
     example = (
-        ' For example:\nvibe data query --sql "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages'
-        f" WHERE session_id='{bot_id}' AND type='user' AND context_seq <= {reset_view.reset.context_seq}"
-        ' ORDER BY context_seq LIMIT 50" --format text'
+        ' For example:\nvibe data query --sql "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript'
+        f" WHERE session_id='{bot_id}' AND kind IN ('user','result') AND at <= '{reset_at}'"
+        ' ORDER BY at DESC LIMIT 50" --limit 50 --format text'
     ) if has_example else ""
     notice = (
         f"[Harness: conversation reset by the user at {reset_time}. Nothing said before this point is in your "
         "context. Your memory directory still holds what you wrote down. The earlier messages of this conversation "
-        f"are stored in Avibe's messages table, session_id = '{bot_id}'; read them with `vibe data query`.{example}\n"
+        f"are stored in Avibe's transcript view, session_id = '{bot_id}'; read them with `vibe data query`.{example}\n"
         "Read what you need for the message below, and no more than that.]"
     )
     assert first.messages[0].content[0].text.startswith(f"{notice}\n")
@@ -328,13 +324,23 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
         definitions.close()
 
 
+async def _stopped(manager, turn_id, session_id):
+    settled = await manager._terminalize_durable_turn_async(
+        turn_id, "canceled", settled_by="stopped", evidence_kind="terminal_result",
+    )
+    assert settled["changed"]
+    manager.in_flight.pop(session_id)
+    await SessionTurnManager._resume_post_terminal(manager, session_id)
+
+
 @pytest.mark.parametrize(("stop_order", "message_kind"), [
     pytest.param("reset", "unknown", id="reset"),
-    pytest.param("manual_then_reset", "unknown", id="manual_then_reset"),
+    pytest.param("manual", "unknown", id="manual"),
     pytest.param("manual_overlaps_reset", "unknown", id="manual_overlaps_reset"),
     pytest.param("reset", "forwarded", id="reset-forwarded"),
 ])
-async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_path, stop_order, message_kind):
+async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, tmp_path, stop_order, message_kind):
+    """MESSAGE-DELIVERY-346: The words stand behind the Stop's line, or behind the reset's, once."""
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
@@ -372,8 +378,7 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         await bot.agent.handle_message(old)
         if stop_order == "manual_overlaps_reset":
             await old_may_finish.wait()
-        assert await manager.terminalize_turn(old_turn_id, outcome="canceled")
-        manager.in_flight.pop(bot_id)
+        await _stopped(manager, old_turn_id, bot_id)
 
     async def start(_session_id, context, message, **kwargs):
         await bot.agent.handle_message(replace(old, context=context, message=message, user_message=message))
@@ -395,9 +400,18 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
             assert receipt.outcome is SteerOutcome.ACCEPTED
             bot.accept_steer(delivery_id, attempt_id, old_turn_id)
         if stop_order != "reset":
-            assert (await manager.cancel(bot_id))["ok"]
-        if stop_order == "manual_then_reset":
+            assert (await manager.cancel(bot_id, person_stop=True))["ok"]
+        if stop_order == "manual":
             await asyncio.wait_for(running, 3)
+            async with asyncio.timeout(3):
+                while len(bot.provider.requests) == 1:
+                    await asyncio.sleep(0.01)
+            _wire, new_wire = map(_wire_bytes, bot.provider.requests)
+            places = [new_wire.index(body) for body in (b"discard old work", b"Stopped by the person", *map(str.encode, steers))]
+            assert places == sorted(places)
+            # Once each: the copies stand for the rows that the stopped Turn took in.
+            assert all(new_wire.count(body.encode()) == 1 for body in steers)
+            return
         if stop_order == "manual_overlaps_reset":
             cancel = manager.cancel
 
@@ -416,10 +430,6 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         with engine.connect() as conn:
             rows = messages_service.list_session_messages(conn, session_id=bot_id, types=messages_service.TRANSCRIPT_TYPES)
         visible = [row["text"] for row in rows["messages"]]
-        if stop_order != "reset":
-            assert len(bot.provider.requests) == 1
-            assert visible == ["discard old work", *steers, "Conversation reset"]
-            return
         assert len(bot.provider.requests) == 2, visible
         old_wire, new_wire = map(_wire_bytes, bot.provider.requests)
         assert b"discard old work" not in new_wire
@@ -437,8 +447,8 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         await asyncio.gather(*(task for task in (running, reset) if task is not None), return_exceptions=True)
 
 
-@pytest.mark.parametrize("response", ["reply", "tool", "error", "aborted", "error_with_tool_start", "intervening_turn"])
-async def test_busy_reset_retry_keeps_only_the_unhandled_steers_of_its_stop(engine, session, tmp_path, response):
+@pytest.mark.parametrize("response", ["reply", "tool", "error", "aborted", "error_with_tool_start"])
+async def test_busy_reset_retry_keeps_only_the_unread_steers_of_its_stop(engine, session, tmp_path, response):
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
@@ -452,7 +462,7 @@ async def test_busy_reset_retry_keeps_only_the_unhandled_steers_of_its_stop(engi
     first_id, attempt = bot.open_steer("already handled", turn_id, native)
     bot.accept_steer(first_id, attempt, turn_id)
     await store.consume_input(bot_id, first_id, UserMessage((text("already handled"),)))
-    calls = () if response in {"reply", "intervening_turn"} else (ToolCallBlock(id="old_call", name="read", arguments={}),)
+    calls = () if response == "reply" else (ToolCallBlock(id="old_call", name="read", arguments={}),)
     stop_reason = {"error": "error", "aborted": "aborted", "error_with_tool_start": "error"}.get(response)
     message = assistant("response", calls=calls, stop_reason=stop_reason)
     if response == "error_with_tool_start":
@@ -487,8 +497,7 @@ async def test_busy_reset_retry_keeps_only_the_unhandled_steers_of_its_stop(engi
 
     async def old_writer():
         await stop_requested.wait()
-        assert await manager.terminalize_turn(turn_id, outcome="canceled")
-        manager.in_flight.pop(bot_id)
+        await _stopped(manager, turn_id, bot_id)
 
     writer = asyncio.create_task(old_writer())
     manager.in_flight[bot_id] = Turn(task=writer, context=old.context, logical_turn_id=turn_id)
@@ -502,25 +511,12 @@ async def test_busy_reset_retry_keeps_only_the_unhandled_steers_of_its_stop(engi
         writer.cancel()
         await asyncio.gather(writer, return_exceptions=True)
 
-    if response == "intervening_turn":
-        manager._run = AsyncMock()
-        later = await manager.deliver(DeliveryRequest(session_id=bot_id, priority="p3", content="new work"))
-        assert later.turn_id and later.turn_id != turn_id and manager._run.await_count == 1
-        context = manager._run.await_args.args[1]
-        manager.on_native_start(context, backend="vibey", runtime_key="runtime", runtime_turn_id="new-runtime")
-        assert await manager.terminalize_turn(later.turn_id)
     for _ in range(2):
         assert (await manager.reset_bot_conversation(bot_id, notice="Conversation reset"))["ok"]
-    expected = {
-        "error": ["already handled", "unhandled steer"],
-        "aborted": ["already handled", "unhandled steer"],
-        "intervening_turn": [],
-    }.get(response, ["unhandled steer"])
     with engine.connect() as conn:
-        assert [row["text"] for row in message_deliveries.list_queued(conn, bot_id)] == expected
+        assert [row["text"] for row in message_deliveries.list_queued(conn, bot_id)] == ["unhandled steer"]
     rows = await bot.context_rows()
-    if response != "intervening_turn":
-        assert any(row.row_id == second_id and row.kind == "input" for row in rows)
+    assert any(row.row_id == second_id and row.kind == "input" for row in rows)
     assert context_view(rows).messages == ()
 
 
@@ -781,17 +777,17 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
         assert await asyncio.to_thread(cli.cmd_session_reset, cli.build_parser().parse_args(argv)) == 1
         assert json.loads(capsys.readouterr().err)["code"] == "confirmation_required"
         args = cli.build_parser().parse_args([*argv, "--yes"])
-        # A Member claiming to be the Bot still lacks Owner authority.
+        # A Viewer claiming to be the Bot has no more rights for it.
         for key, value in CallerContext(
-            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("viewer"),
         ).to_env().items():
             monkeypatch.setenv(key, value)
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 1
         denied = json.loads(capsys.readouterr().err)
-        assert denied["details"]["minimum_role"] == "owner"
+        assert denied["details"]["minimum_role"] == "member"
         assert [*bot.rows("user"), *bot.rows("result")] == history
         for key, value in CallerContext(
-            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("owner"),
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
         ).to_env().items():
             monkeypatch.setenv(key, value)
         controller.config.language = "zh"
@@ -856,7 +852,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
         response = guest.post(path, json=caller, headers=csrf_headers(guest, base_url=url),
                               base_url=url, environ_base=remote_peer())
         assert response.status_code == 401
-    for role, code in (("viewer", 403), ("member", 403), ("owner", 200)):
+    for role, code in (("viewer", 403), ("member", 200), ("owner", 200)):
         remote = app.test_client()
         remote.set_cookie(remote_access.SESSION_COOKIE_NAME, remote_session_cookie(
             config, f"{role}@example.com", f"{role}-1", role=role,
@@ -865,7 +861,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
         response = remote.post(path, json={}, headers=csrf_headers(remote, base_url=url),
                                base_url=url, environ_base=remote_peer())
         assert response.status_code == code, response.get_json()
-    assert reset.await_count == 2
+    assert reset.await_count == 3
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
@@ -904,7 +900,6 @@ async def test_malformed_call_recovery_persists_tool_start_before_execution_for_
 
     from core.agent_core.ai.provider import MalformedToolCall
     from core.agent_core.messages import AssistantMessage, Usage
-    from storage.agent_transcript import _queue_reset_steers
     from storage.models import messages
     from tests.agent_core.fakes import ORIGIN, FakeTool
 
@@ -993,17 +988,16 @@ async def test_malformed_call_recovery_persists_tool_start_before_execution_for_
         )
 
         # 2. Simulate crash / hard-stop before tool_result commits + a later unhandled steer
-        #    consumed after the error response; _queue_reset_steers must NOT replay the
-        #    already-handled steer, while still replaying the later unhandled steer.
+        #    consumed after the error response; the Stop must NOT put back the
+        #    already-handled steer, while still putting back the later unhandled steer.
         unhandled_id, unhandled_attempt = bot.open_steer("unhandled steer", turn_id, native)
         bot.accept_steer(unhandled_id, unhandled_attempt, turn_id)
         await bot.agent.store.consume_input(bot_id, unhandled_id, UserMessage((text("unhandled steer"),)))
 
         with engine.begin() as conn:
             message_deliveries.terminalize_turn(
-                conn, turn_id, outcome="canceled", settled_by="test_crash", evidence_kind="test",
+                conn, turn_id, outcome="canceled", settled_by="stopped", evidence_kind="test",
             )
-            assert _queue_reset_steers(conn, bot_id, turn_id, after=0) is True
             replayed = [row["text"] for row in message_deliveries.list_queued(conn, bot_id)]
         assert replayed == ["unhandled steer"]
     finally:

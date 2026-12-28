@@ -337,14 +337,21 @@ def test_a_vibey_agent_run_cut_by_a_restart_settles_from_the_continued_work(
             if not lost:
                 lost.append(args[0])
                 return SimpleNamespace(state="reconciling_steer")
-            return await finish(*args, **kwargs)
+            receipt = await finish(*args, **kwargs)
+            # Wake the real retry as soon as its steer is materialized. The
+            # pass must not yield again on its way out (e.g. status projection).
+            manager._restart_recovery_wakes[session_id][1].set()
+            asyncio.get_running_loop().call_soon(after_materialization.set)
+            return receipt
 
+        after_materialization = asyncio.Event()
         manager._finish_steer = lost_once
-        monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_DELAYS", (0.05, 0.05))
+        monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_DELAYS", (5, 0.05))
 
     async def startup():
         await manager.recover_durable_delivery_state(session_id, service_restart=True)
         if step == "steer_retried":
+            assert not after_materialization.is_set()
             # Nothing completed or reran without the steer: the Turn stays open.
             with engine.connect() as conn:
                 assert message_deliveries.get_turn(conn, original.turn_id)["state"] == "active"

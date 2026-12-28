@@ -427,3 +427,128 @@ def test_get_authenticated_login_strict_mode_rejects_missing_login() -> None:
             assert "no login" in str(error)
         else:  # pragma: no cover - unusable identity must fail closed
             raise AssertionError("expected missing login to fail")
+
+
+def test_response_cache_disk_round_trip_revalidates_across_instances(tmp_path: Path) -> None:
+    module = _load_module()
+    cache_path = tmp_path / "state.json.http-cache.json.gz"
+    url = "https://api.github.com/repos/avibe-bot/avibe/pulls/42"
+    stale_url = "https://api.github.com/repos/avibe-bot/avibe/pulls/42/comments?per_page=100&page=2"
+
+    writer = module.ResponseCache()
+    writer.store(url, 'W/"v1"', {"number": 42})
+    writer.store(stale_url, 'W/"old"', [{"id": 1}])
+    # Simulate stale_url not being touched in this cycle.
+    writer._touched.discard(stale_url)
+    writer.save_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+
+    assert cache_path.exists()
+    if hasattr(module.os, "geteuid"):
+        assert (cache_path.stat().st_mode & 0o777) == 0o600
+
+    reader = module.ResponseCache()
+    reader.load_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+    assert reader.etag_for(stale_url) is None
+
+    seen_headers: list[str | None] = []
+
+    def _fake_urlopen(request, timeout=None):
+        seen_headers.append(request.get_header("If-none-match"))
+        raise _not_modified()
+
+    with patch.object(module.urllib.request, "urlopen", side_effect=_fake_urlopen):
+        payload = module.github_get(url, "token", cache=reader)
+
+    assert payload == {"number": 42}
+    assert seen_headers == ['W/"v1"']
+    assert (reader.downloaded, reader.revalidated) == (0, 1)
+
+    module.ResponseCache.remove_file(cache_path)
+    assert not cache_path.exists()
+
+
+def test_response_cache_load_rejects_mismatched_owner_token_corrupt_or_oversized(tmp_path: Path) -> None:
+    module = _load_module()
+    cache_path = tmp_path / "state.json.http-cache.json.gz"
+    url = "https://api.github.com/repos/avibe-bot/avibe/pulls/42"
+
+    writer = module.ResponseCache()
+    writer.store(url, 'W/"v1"', {"number": 42})
+    writer.save_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+
+    wrong_owner = module.ResponseCache()
+    wrong_owner.load_file(cache_path, owner="watch-2", token_fingerprint="tok-a")
+    assert wrong_owner.etag_for(url) is None
+
+    wrong_token = module.ResponseCache()
+    wrong_token.load_file(cache_path, owner="watch-1", token_fingerprint="tok-b")
+    assert wrong_token.etag_for(url) is None
+
+    cache_path.write_bytes(b"not-gzip-at-all")
+    corrupt = module.ResponseCache()
+    corrupt.load_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+    assert corrupt.etag_for(url) is None
+
+    # A gzip payload expanding past HTTP_CACHE_MAX_JSON_BYTES must be rejected safely.
+    with patch.object(module, "HTTP_CACHE_MAX_JSON_BYTES", 64):
+        writer.save_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+        assert not cache_path.exists()
+        with module.gzip.open(cache_path, "wb") as gz:
+            gz.write(b"{" + b" " * 128 + b"}")
+        oversized = module.ResponseCache()
+        oversized.load_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+        assert oversized.etag_for(url) is None
+
+
+def test_response_cache_save_keeps_small_entries_when_one_entry_overflows_budget(tmp_path: Path) -> None:
+    module = _load_module()
+    cache_path = tmp_path / "state.json.http-cache.json.gz"
+    small_url = "https://api.github.com/repos/a/b/pulls/1"
+    huge_url = "https://api.github.com/repos/a/b/pulls/1/comments"
+
+    writer = module.ResponseCache()
+    writer.store(small_url, 'W/"small"', {"number": 1})
+    writer.store(huge_url, 'W/"huge"', [{"body": "x" * 2048}])
+    with patch.object(module, "HTTP_CACHE_MAX_JSON_BYTES", 512):
+        writer.save_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+        reader = module.ResponseCache()
+        reader.load_file(cache_path, owner="watch-1", token_fingerprint="tok-a")
+
+    assert reader.etag_for(small_url) == 'W/"small"'
+    assert reader.etag_for(huge_url) is None
+
+
+def test_github_get_evicts_stale_etag_when_response_omits_etag() -> None:
+    module = _load_module()
+    cache = module.ResponseCache()
+    url = "https://api.github.com/example"
+    cache.store(url, 'W/"stale"', [{"id": 1}])
+
+    with patch.object(
+        module.urllib.request,
+        "urlopen",
+        side_effect=lambda request, timeout=None: _FakeResponse([{"id": 2}]),
+    ):
+        payload = module.github_get(url, "token", cache=cache)
+
+    assert payload == [{"id": 2}]
+    assert cache.etag_for(url) is None
+
+
+@pytest.mark.parametrize("error_type", ["RATE_LIMIT", "RATE_LIMITED"])
+def test_github_graphql_classifies_rate_limit_types_as_rate_limit(error_type: str) -> None:
+    module = _load_module()
+    payload = {"errors": [{"type": error_type, "code": "graphql_rate_limit", "message": "API rate limit exceeded"}]}
+
+    with patch.object(
+        module.urllib.request,
+        "urlopen",
+        side_effect=lambda request, timeout=None: _FakeResponse(payload),
+    ):
+        try:
+            module.github_graphql("query { viewer { login } }", {}, "token")
+        except module.GitHubRateLimit as err:
+            assert err.retryable is True
+            assert err.secondary >= module.DEFAULT_QUOTA_WAIT
+        else:  # pragma: no cover - rate limit must raise GitHubRateLimit
+            raise AssertionError("expected GitHubRateLimit")

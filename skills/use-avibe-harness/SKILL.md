@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.10
+version: 0.3.14
 ---
 
 # Use Avibe Harness
@@ -15,19 +15,23 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Bot | Standing member with one permanent Session and its own memory |
 | Agent | Reusable role (backend, model, instructions); each run starts a fresh Session |
 | Session | Continuing context for one line of work |
+| Topic | A Bot's room with the user (`top...`); same memory |
 | Task | Time trigger: a saved Agent message, or a command with no Agent turn |
-| Watch | Managed waiter that fires when an external condition becomes true |
-| Run | One execution record: status, result, or error |
+| Watch | Waiter that fires when an external condition becomes true |
+| Run | One execution: status, result, or error |
 
-Tasks and Watches create future triggers, and every trigger creates a Run.
+Each trigger creates a Run. People see all three in the app under Timers & waits (定时和等待).
 
 ### Choosing the shape
 | Need | Use |
 | --- | --- |
-| Talk with a Bot | `vibe agent run --bot <bot> --message-file - <<'MSG_END'` |
+| Write to a Session or a Bot | `vibe send sesabc1234567 <<'MSG_END'`, or `main` |
+| Answer a message | `vibe send main/50414 <<'MSG_END'` |
+| Read what could wait; your own | `vibe inbox read`; `vibe outbox` |
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
-| Continue a Session | `vibe agent run --session-id <id> --message-file - <<'MSG_END'` |
-| Fork this Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'` |
+| Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
+| See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
+| Topics of a Bot | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `archive`, `restore`); `vibe send top...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
@@ -36,25 +40,26 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
 | Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-Title every new Session (people see only that); `choose-model` picks Agent, model, effort. Text below `<<'MSG_END'`, `MSG_END` last (double quotes let the shell run backticks and `$`); `--message '<line>'` only for a line without quotes, backticks or `$`.
+Title every new Session; `delegate-work` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run`, `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
-Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.
+A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
 
-Add `--no-reply` to an existing `--session-id` or `--bot` message: receiver sees `[No reply needed.]` and should not answer. It opens no delegation/receipt, does not re-arm a pair, closes a reverse pair, rejects `--sync` and forks/new Sessions, and keeps delivery. Callback flags are deprecated no-ops.
+`vibe send main --no-reply`: no answer is owed.
 
 ### Tasks and Watches
-`vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot, not an explicit pause. Check `enabled` and `next_run_at`.
-Tasks/Watches default to this Session; use named cron weekdays (`mon-fri`), not numbers. Failures go to `--session-id` or the creating Session. Failed Bot, self-bound Task/Watch, and callback/report Runs send a plain notice to the Owner (main for visible custom Bots; otherwise workspace notifications), keep local records, and dedupe identical failures per Session for 10 min. Recurring commands report the second matching failure once (success resets); one-shots the first. `--on-failure agent` reports every failure; `none` only records.
+Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).
 
-Watch waiter contract: `0` = one new event; retry code (default `75`) = waiting; `64` + `avibe-watch: no-event` on stderr = quiet cycle (retires once, re-arms forever). Errors (bare `64`, unconfigured `124`, launch/cwd) stop once/job Watches; forever Watches retry with backoff (no stop code), notifying once at 3 consecutive failures until `0`/quiet/retry resets. Forever waiters need cursors or edges; six events in 60s pauses the Watch.
+`vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot (not an explicit pause); check `enabled` and `next_run_at`. Tasks/Watches default to this Session; use named cron weekdays (`mon-fri`). Failures route to `--session-id` or the creator. Failed Bot, self-bound Task/Watch, and report Runs notify the Owner (deduped 10 min per Session; recurring commands report on 2nd matching failure, one-shots on 1st; `--on-failure agent` reports all, `none` records only).
+
+Watch waiter contract: `0` = new event; `75` = still waiting; `64` + stderr line `avibe-watch: no-event` = nothing new (`once` ends, `--forever` re-arms); `65` + stderr line `avibe-watch: done` = `--forever` ends, stdout is its last report. Other exits, bare `64`/`65` too, are errors: `once` stops, `--forever` retries (notice at 3). Never pipe a waiter: its exit code is lost. `--forever` needs a cursor: 6 events/60s pause it.
 
 ### Steering and queues
-`--session-id` and `--bot` join the running Turn (steer), or start one if idle; `--queue` waits for the running Turn instead. Steer to change current work; queue to let it finish first. `vibe session send-now --session-id <id>` sends the oldest queued message now without adding one; a refused steer stays queued and never stops the Turn. To drop an obsolete queued message, run `vibe session queue list --session-id <id>` first and remove the returned id with `vibe session queue remove <message-id> --session-id <id>`; never guess an id.
+`vibe send` joins the running Turn to change current work (steer), or starts one if idle; `--when next` lets that Turn finish first; `--when later` wakes nobody: up to 30 days in their inbox, counted when their next Turn starts. `vibe session send-now --session-id <id>` sends the oldest queued message now without adding one; a refused steer stays queued and never stops the Turn. `vibe send --withdraw ADDRESS/NUMBER` takes back your waiting message; for another's, run `vibe session queue list --session-id <id>` first and remove the returned id with `vibe session queue remove <message-id> --session-id <id>`; never guess an id.
 
 ### Managing work
-Use `vibe task <list|show|pause|resume|run|remove>`, `vibe watch <list|show|pause|resume|remove>`, and `vibe runs <list|show|cancel>`. Lists read this Session; add `--session-id <id>` for another Session or `--global` for every Session, and find a definition by text with `--q <text>`, such as a PR number. `vibe runs cancel <run-id>` stops the whole Turn that run joined, including other runs sharing it.
+Use `vibe task <list|show|pause|resume|run|remove>`, `vibe watch <list|show|pause|resume|remove>`, and `vibe runs <list|show|cancel>`. Lists read this Session; add `--session-id <id>` for another Session or `--global` for every Session, and find a definition with `--q <text>`, such as a PR number. `vibe runs cancel <run-id>` stops the whole Turn that run joined, including other runs sharing it.
 
-The running service applies these changes. `service_unavailable` or `unsupported_operation` with `execution: not_executed` means nothing changed: report it rather than starting, restarting, or updating the service. `execution_unknown` means the change may have landed: check with the matching `list` or `show` before trying again.
+The running service applies changes. On `service_unavailable`/`unsupported_operation` (`execution: not_executed`), report it—never start, restart, or update the service. On `execution_unknown`, check `list`/`show` before retrying.
 
 Before changing Harness state or if unsure, read `vibe <command> <subcommand> --help`.

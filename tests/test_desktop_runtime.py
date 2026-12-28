@@ -756,6 +756,54 @@ def test_desktop_readiness_accounts_for_client_setup(monkeypatch, initially_migr
 
 
 @pytest.mark.parametrize(
+    ("import_seconds", "budget_seconds", "expect_probes"),
+    [(1.2, 1.0, False), (0.6, 1.0, True)],
+)
+def test_desktop_readiness_charges_import_time_against_budget(
+    monkeypatch, import_seconds, budget_seconds, expect_probes
+):
+    """Lazy imports inside wait_for_desktop_startup_ready must not extend timeout."""
+    import builtins
+    import httpx
+    import time
+
+    offset = 0.0
+    observations = []
+    real_import = builtins.__import__
+
+    def slow_import(name, *args, **kwargs):
+        nonlocal offset
+        if name == "httpx":
+            offset += import_seconds
+        return real_import(name, *args, **kwargs)
+
+    def not_ready(request):
+        nonlocal offset
+        observations.append((request.url.path, offset))
+        offset += 0.25
+        return httpx.Response(503, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":false}'))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(builtins, "__import__", slow_import)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(not_ready), **kw),
+    )
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kw: None)
+    monkeypatch.setattr(runtime, "pid_alive", lambda _pid: True)
+
+    result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=budget_seconds)
+    assert result is None
+    if expect_probes:
+        # 0.6 s spent importing leaves only 0.4 s of the 1.0 s budget (2 probes at +0.25 s each),
+        # not a fresh 1.0 s (which would allow 4+ probes).
+        assert 1 <= len(observations) <= 2
+    else:
+        assert observations == []
+
+
+@pytest.mark.parametrize(
     "response_kind", ["drip", "oversized", "oversized-stream", "starting", "utf16", "compressed", "malformed"],
 )
 def test_desktop_ready_request_body_has_one_deadline_and_size_bound(monkeypatch, response_kind):

@@ -2074,6 +2074,9 @@ VIBE
             stdout=fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            # A background shell lane (release_ai.yml) starts pytest with SIGINT ignored, and
+            # bash cannot undo an inherited ignore. A person's terminal has the default.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         try:
             deadline = time.monotonic() + 20.0

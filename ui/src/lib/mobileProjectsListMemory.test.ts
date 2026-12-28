@@ -8,6 +8,7 @@ import {
   holdMobileProjectsListForChatReturn,
   isChatRoutePath,
   isMobileProjectsListHeldForChatReturn,
+  isWorkbenchTabPath,
   markMobileProjectsListRestored,
   readMobileProjectsListSnapshot,
   rememberMobileProjectsListCounts,
@@ -15,6 +16,7 @@ import {
   rememberMobileProjectsListScroll,
   revealMoreVisibleCount,
   visibleSessionCountFor,
+  appShellIntersectionRoot,
   appShellScrollElement,
   readAppShellScrollTop,
   writeAppShellScrollTop,
@@ -58,6 +60,13 @@ describe('mobile projects list memory', () => {
     expect(isMobileProjectsListHeldForChatReturn()).toBe(false);
     forgetMobileProjectsListUnlessPreserved('/inbox');
     expect(readMobileProjectsListSnapshot()).toEqual({ visibleCounts: {}, scrollTop: 0 });
+  });
+
+  it('holds a snapshot on the way through a topic not yet begun, to its chat and back', () => {
+    holdMobileProjectsListForChatReturn({ visibleCounts: { proj_a: 24 }, scrollTop: 320 });
+    forgetMobileProjectsListUnlessPreserved('/topics/new');
+    forgetMobileProjectsListUnlessPreserved('/chat/ses_12');
+    expect(readMobileProjectsListSnapshot().scrollTop).toBe(320);
   });
 
   it('forgets a held snapshot once the user leaves chat for a non-projects page', () => {
@@ -115,5 +124,23 @@ describe('mobile projects list memory', () => {
     expect(readAppShellScrollTop(node)).toBe(180);
     expect(appShellScrollElement({ getElementById: () => node })).toBe(node);
     expect(readAppShellScrollTop(null)).toBe(0);
+  });
+
+  it('matches /topics/:place under the Workbench tab only when topic_list is on, never /topics/new', () => {
+    expect(isWorkbenchTabPath('/projects', false)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/proj_harbor', false)).toBe(false);
+    expect(isWorkbenchTabPath('/topics/root', false)).toBe(false);
+    expect(isWorkbenchTabPath('/topics/new', false)).toBe(false);
+
+    expect(isWorkbenchTabPath('/projects', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/proj_harbor', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/root', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/new', true)).toBe(false);
+    expect(isWorkbenchTabPath('/inbox', true)).toBe(false);
+  });
+
+  it('returns null from appShellIntersectionRoot when no scrolling Element exists', () => {
+    expect(appShellIntersectionRoot(null)).toBeNull();
+    expect(appShellIntersectionRoot({ getElementById: () => ({ scrollTop: 0 }) })).toBeNull();
   });
 });

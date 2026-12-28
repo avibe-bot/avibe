@@ -8,6 +8,8 @@ import logging
 import re
 import sys
 import threading
+import time
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 
 from config import paths
 from storage.backups import (
+    _fsync_directory,
+    _fsync_file,
     BackupCopySpaceUnavailableError,
     DirectBackupEdge,
     begin_sqlite_backup_migration,
@@ -37,6 +41,7 @@ from storage.compatibility import (
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
+from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
@@ -256,20 +261,24 @@ HEAD_TABLES = (
         "vault_temporary_lifetimes",
         "payload_blobs",
         "session_prompt_overrides",
+        "remote_device_proofs",
         "device_channel_link_kinds",
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
-        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
+        "agent_messages", "agent_message_bodies", "session_message_when",
+        "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
         "topics",
         "topic_messages",
         "session_status",
         "session_digest_runs",
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
+        "message_search_words", "message_search_words_state",
+        "task_clock",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
@@ -703,31 +712,131 @@ def run_migrations(
     from core import device_channel_release
 
     original = db_path or paths.get_sqlite_state_path()
-    candidate = revision == 'head' and not move_empty and _startup_head() is not None
-    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 and not candidate else None
-    if cfg is not None and move_empty:
-        # Only the service owner opts into the breaking empty move. A lazy
-        # opener can coexist with a previous-generation service.
-        cfg.attributes['move_empty'] = True
-    binding = _migration_binding(original, cfg)
+    bootstrap = revision == 'head' and not move_empty
+    candidate = bootstrap and _startup_head() is not None
+    cfg = None
+    if bootstrap and device_channel_release.SHIPS_V1:
+        # Select the path once. Do not make a second identity check until we hold
+        # the lock: another builder might publish between those two observations.
+        binding = RegistryBinding(original)
+    else:
+        cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+        if cfg is not None and move_empty:
+            # Only the service owner opts into the breaking empty move.
+            cfg.attributes['move_empty'] = True
+        binding = _migration_binding(original, cfg)
     target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
     # The optional empty move must yield to ordinary database work. Ordinary
     # repair retains the unbounded lock it owns for migration and validation.
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=0 if move_empty else None):
         with _MIGRATION_LOCK:
+            if bootstrap:
+                if binding is not None:
+                    if binding.identity is None:
+                        binding = RegistryBinding(original)
+                        if binding.path != target_db:
+                            raise IncompatibleDatabaseRevisionError('Registry path changed since selection')
+                    else:
+                        binding.check()
+                absent = binding is None or binding.identity is None
+                if absent and not any(os.path.lexists(f'{target_db}{s}') for s in _DB_FILES):
+                    return _build_first_database(target_db, binding)
+                if binding is not None and not candidate:
+                    cfg = alembic_config(original, binding=binding)
             if candidate:
                 decision = _current_head_preflight(binding)
                 if decision is not None:
                     require_upgrade_space(target_db, decision)
                     return decision
                 cfg = alembic_config(original, binding=binding)
-            return _run_migrations_locked(
-                target_db,
-                revision=revision,
-                prune_backups_after_upgrade=prune_backups_after_upgrade,
-                **({'cfg': cfg} if cfg is not None else {}),
-            )
+            try:
+                return _run_migrations_locked(
+                    target_db,
+                    revision=revision,
+                    prune_backups_after_upgrade=prune_backups_after_upgrade,
+                    **({'cfg': cfg} if cfg is not None else {}),
+                )
+            except Exception as exc:
+                if bootstrap and binding is not None and interrupted_first_start(binding, exc, cfg):
+                    raise InterruptedFirstStartError(target_db, exc) from exc
+                raise
+
+
+_DB_FILES = ('', '-wal', '-shm', '-journal')
+
+
+def _discard_build_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning('Could not remove SQLite build file %s: %s', path.name, exc)
+
+
+def _publish_database(source: Path, target: Path) -> None:
+    from storage.mobile_store_file import UnsupportedPublication, rename_exclusive
+
+    try:
+        rename_exclusive(source, target)
+    except UnsupportedPublication:
+        try:
+            os.link(source, target)  # The private name is unlinked in finally.
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM):
+                raise
+            # Some filesystems have neither primitive. Only cooperating creators
+            # are excluded between this final check and ordinary POSIX rename.
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                os.rename(source, target)
+            else:
+                raise FileExistsError(target) from exc
+
+
+def _build_first_database(target: Path, binding: RegistryBinding | None) -> MigrationPreflight:
+    """Under the real migration lock, publish pre-bridge DDL and stamps together."""
+    prefix = f'.{target.name}.building-'
+    try:
+        for entry in target.parent.iterdir():
+            if entry.name.startswith(prefix) and re.fullmatch(r'[0-9a-f]{32}(?:-wal|-shm|-journal)?', entry.name[len(prefix):]):
+                _discard_build_file(entry)
+    except OSError as exc:
+        logger.warning('Could not list SQLite build files: %s', exc)
+    stage = target.with_name(prefix + uuid.uuid4().hex)
+    try:
+        cfg = alembic_config(stage)
+        result = _run_migrations_locked(stage, revision='head', prune_backups_after_upgrade=False, cfg=cfg)
+        staged = _migration_binding(stage, cfg)
+        with closing(_open_existing_for_write(stage, staged)) as db:
+            busy, frames, copied = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            if busy or frames != copied:
+                raise sqlite3.OperationalError('The new database is still in use')
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                if staged is not None:
+                    staged.check()
+                _fsync_file(stage)
+                if binding is not None:
+                    binding.check()
+                if any(os.path.lexists(f'{p}{s}') for p in (stage, target) for s in _DB_FILES[1:]):
+                    raise IncompatibleDatabaseRevisionError('SQLite recovery files present before publication')
+                _publish_database(stage, target)
+                break
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        _fsync_directory(target.parent)
+        return result
+    except Exception as exc:
+        if _is_disk_full_error(exc):
+            raise DatabaseDiskFullError(rollback_confirmed=not target.exists()) from exc
+        raise
+    finally:
+        for suffix in _DB_FILES:
+            _discard_build_file(Path(f'{stage}{suffix}'))
 
 
 def _run_migrations_locked(
@@ -788,6 +897,8 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
+        # Each legacy step owns both its transaction and connection. Leaving
+        # handles for GC can keep our own WAL/SHM alive past a failed upgrade.
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
@@ -1471,7 +1582,7 @@ def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -1496,7 +1607,7 @@ def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -1523,7 +1634,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -1627,13 +1738,20 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
     if expected is HEAD_TABLES:
         if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
             return False
-        if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
+        if "key_since" not in _column_names(conn, "mail_pins"):
+            return False
+        if not {"name", "since", "added_by", "note", "key_changed", "same_owner", "entry_id", "nickname",
+                "display_name", "remark", "asked_us", "proposal_bot", "blocked_at"}.issubset(_column_names(conn, "mail_friends")):
+            return False
+        if not {"peer_instance_id", "peer_message_id", "claimed_date", "quiet"}.issubset(_column_names(conn, "mail_letters")):
             return False
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary
             # post-cut initialization neither creates nor repairs them.
             # Optional context stores ship on fresh installs but are not startup dependencies.
-            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {"session_prompt_overrides"}
+            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {
+                "session_prompt_overrides", "remote_device_proofs",
+            }
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

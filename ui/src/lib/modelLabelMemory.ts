@@ -47,6 +47,10 @@ const current = (): LabelsByBackend => (labelsByBackend ??= readStored());
 export function rememberModelLabels(backend: string, labels: Record<string, string>): void {
   if (!backend) return;
   readThisLoad.add(backend);
+  // The same answer again wakes nobody: a reader that asks on every draw would ask without end.
+  const held = current()[backend];
+  const ids = Object.keys(labels);
+  if (held && ids.length === Object.keys(held).length && ids.every((id) => labelOf(backend, id) === labels[id])) return;
   const next = Object.assign(Object.create(null), current()) as LabelsByBackend;
   next[backend] = Object.assign(Object.create(null), labels);
   labelsByBackend = next;
@@ -63,20 +67,26 @@ const subscribe = (listener: () => void) => {
   return () => listeners.delete(listener);
 };
 
+const NO_LABELS: Readonly<Record<string, string>> = Object.freeze({});
+
 const labelOf = (backend: string, model: string): string | null => {
   const labels = current()[backend];
   return labels && Object.prototype.hasOwnProperty.call(labels, model) ? labels[model] : null;
 };
 
-/** The remembered label for `model`, reading the backend's labels once if this
- *  browser has none for it. Null keeps the caller on the raw id. */
-export function useRememberedModelLabel(backend: string, model: string | null | undefined): string | null {
+/** A backend's remembered labels, reading them once if this browser has none for one of `models`.
+ *  A model without one keeps the caller on the raw id. */
+export function useRememberedModelLabels(
+  backend: string,
+  models: readonly (string | null | undefined)[],
+): Readonly<Record<string, string>> {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
-  const getLabel = () => (backend && model ? labelOf(backend, model) : null);
-  const label = useSyncExternalStore(subscribe, getLabel, getLabel);
+  const getLabels = () => current()[backend] ?? NO_LABELS;
+  const labels = useSyncExternalStore(subscribe, getLabels, getLabels);
+  const missing = models.some((model) => Boolean(model) && labelOf(backend, model!) === null);
   useEffect(() => {
-    if (!surfaceActive || !backend || !model || label !== null || readThisLoad.has(backend)) return;
+    if (!surfaceActive || !backend || !missing || readThisLoad.has(backend)) return;
     readThisLoad.add(backend);
     effortMenuReadThisLoad.add(backend);
     const epoch = effortMenuEpoch;
@@ -97,8 +107,14 @@ export function useRememberedModelLabel(backend: string, model: string | null | 
         // No answer this load; the open menu still reads the full list.
         () => undefined,
       );
-  }, [api, backend, model, label, surfaceActive]);
-  return label;
+  }, [api, backend, missing, surfaceActive]);
+  return labels;
+}
+
+/** The remembered label for `model`, or null. */
+export function useRememberedModelLabel(backend: string, model: string | null | undefined): string | null {
+  useRememberedModelLabels(backend, [model]);
+  return backend && model ? labelOf(backend, model) : null;
 }
 
 // Per-backend Model Hub `effort_menu` answers held in memory for this page load
@@ -267,14 +283,17 @@ export function rememberFastModels(backend: string, models: FastModels): void {
 }
 
 /** Read a backend's fast-tier answer again now, as after a fast turn whose
- *  response may have confirmed or contradicted it. */
+ *  response may have confirmed or contradicted it. A null Hub answer leaves
+ *  any previously remembered good answer untouched. */
 export function refreshFastModels(api: ApiContextType, backend: string): void {
   if (!backend) return;
   fastReadThisLoad.add(backend);
   void import('./backendModels')
     .then(({ fetchBackendFastModels }) => fetchBackendFastModels(api, backend))
     .then(
-      (models) => rememberFastModels(backend, models),
+      (models) => {
+        if (models !== null) rememberFastModels(backend, models);
+      },
       () => undefined,
     );
 }
@@ -283,6 +302,12 @@ const subscribeFast = (listener: () => void) => {
   fastListeners.add(listener);
   return () => fastListeners.delete(listener);
 };
+
+/** True once Model Hub has answered for `backend` (either in this load or storage). */
+export function useFastModelsKnown(backend: string): boolean {
+  const getKnown = () => Boolean(backend && currentFast()[backend] !== undefined);
+  return useSyncExternalStore(subscribeFast, getKnown, getKnown);
+}
 
 /** Where `model` stands on its vendor's fast tier as far as this browser knows;
  *  when `wanted`, reads the backend's answer again once per page load. */

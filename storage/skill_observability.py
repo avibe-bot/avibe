@@ -304,19 +304,20 @@ def record(
             raise ObservationError("observation_id_conflict")
         return "duplicate"
 
-    if event["event_type"] == "skill.catalog_result":
+    catalog = event["event_type"] == "skill.catalog_result"
+    if catalog:
         from storage.skill_catalogs import compact_event
 
         compact_event(conn, event["id"], event["content"])
 
-    entries = event["content"]["entries"] if event["event_type"] == "skill.catalog_result" else [event["content"]]
+    entries = event["content"]["entries"] if catalog else [event["content"]]
     for entry in entries:
         if entry["skill_key"] is None:
             continue
         counts = dict.fromkeys(COUNTERS, 0)
         maximum = 0
         revision = ""
-        if event["event_type"] == "skill.catalog_result":
+        if catalog:
             counts["catalog_offer_count"] = 1
         else:
             success = entry["outcome"] == "success"
@@ -332,7 +333,9 @@ def record(
         values = {
             "day": observed[:10],
             "scope_id": payload["scope_id"],
-            "session_id": payload["session_id"],
+            # The grain index coalesces NULL. Share offers within the scope;
+            # individual events and all load outcomes retain their Session.
+            "session_id": None if catalog else payload["session_id"],
             "skill_key": entry["skill_key"],
             "skill_name": entry["skill_name"],
             "source_kind": entry["source_kind"],

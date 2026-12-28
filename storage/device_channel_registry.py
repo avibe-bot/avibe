@@ -622,7 +622,7 @@ def revoke(conn, predicate, now):
     from core import device_channel_release
 
     record_end(conn, match, now, rows)
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if device_channel_release.browser_account_channel_enabled():
         from storage.browser_handover_grants import end_links
 
         end_links(conn, links, match, now)

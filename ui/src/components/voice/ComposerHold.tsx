@@ -60,6 +60,10 @@ export type ComposerHoldView = Pick<
   level?: VoiceLevelSource | null;
   /** Live recognition is not working for this take. */
   liveUnavailable?: boolean;
+  /** True while an iOS `voiceHold` 4+ take is still waiting for `live` past its grace window. */
+  micStarting?: boolean;
+  /** True while an iOS `voiceHold` 4+ take is still waiting for `live` (including before 300 ms). */
+  awaitingLive?: boolean;
   /** How the take is recorded: through Web Audio, without it, or without it and getting no sound. */
   captureState?: VoiceCaptureState;
 };
@@ -67,7 +71,7 @@ export type ComposerHoldView = Pick<
 /** What pressed: a mouse (the ring, arc + leave-to-cancel, Esc) or a finger or pen (slide arc). */
 export type HoldPointer = 'mouse' | 'touch';
 
-const live = (phase: ComposerHoldView['phase']) => phase === 'listening' || phase === 'recording' || phase === 'armed';
+const live = (phase: ComposerHoldView['phase']) => phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed';
 
 // How long a note that needs nothing stays up.
 const NOTE_MS = 3_000;
@@ -289,6 +293,7 @@ export function ComposerHoldSurface({
   over = 'home',
   seconds = 0,
   level,
+  starting = false,
   canSend = true,
   onSendLocked,
   onOverlayError,
@@ -303,6 +308,7 @@ export function ComposerHoldSurface({
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
   onOverlayError?: () => void;
@@ -348,6 +354,7 @@ export function ComposerHoldSurface({
           over={over}
           seconds={seconds}
           level={level}
+          starting={starting}
           canSend={canSend}
           onSendLocked={onSendLocked}
         />

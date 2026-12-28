@@ -45,6 +45,11 @@ class _SubprocessStub:
 
 
 def _setup_isolated_env(monkeypatch, tmp_path: Path) -> tuple[Path, Path, Path]:
+    # Use the same cache fixtures for supervised project commands.
+    async def project_command(cmd, cwd, timeout, *, writes):
+        return await (await asyncio.create_subprocess_exec(*cmd, cwd=cwd)).communicate()
+
+    monkeypatch.setattr(skills, '_project_command', project_command)
     home = tmp_path / "home"
     proj = tmp_path / "project"
     xdg = home / ".config"

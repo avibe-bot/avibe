@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 import yaml
 from sqlalchemy import select
@@ -40,6 +40,7 @@ from config.v2_config import (
     config_file_lock,
     AGENT_CREDENTIAL_SECTIONS,
     config_recovery_refusal,
+    enabled_agent_backends,
     hub_supply_block,
 )
 from config.v2_settings import (
@@ -164,6 +165,7 @@ from modules.agents.subagent_router import list_codex_subagents
 from core.vibe_agents import (
     AgentAlwaysEnabledError,
     AgentBotLockedError,
+    BotChatNotReady,
     AgentArchivedEditError,
     AgentArchiveError,
     AssistantSettingsRequired,
@@ -219,11 +221,13 @@ def _native_auth_write(
     from functools import wraps
 
     def decorate(function):
-        def acquire(args, kwargs):
+        def requested(args, kwargs):
             target = str(backend or kwargs.get("backend") or (args[0] if args else "")).strip().lower()
             if target not in NATIVE_CLI_BACKENDS:
                 raise NativeMigrationBlockedError("unsupported_backend", ())
-            lease = NativeCredentialLease((target,)).acquire()
+            return target, NativeCredentialLease((target,))
+
+        def admit(target, lease):
             try:
                 if authentication:
                     lease.assert_auth_custody(target)
@@ -236,7 +240,8 @@ def _native_auth_write(
             @wraps(function)
             async def asynchronous(*args, **kwargs):
                 try:
-                    lease = acquire(args, kwargs)
+                    target, lease = requested(args, kwargs)
+                    admit(target, await lease.claim())
                 except NativeMigrationBlockedError as error:
                     return _native_write_blocked(error)
                 try:
@@ -250,7 +255,8 @@ def _native_auth_write(
         @wraps(function)
         def synchronous(*args, **kwargs):
             try:
-                lease = acquire(args, kwargs)
+                target, lease = requested(args, kwargs)
+                admit(target, lease.claim_blocking())
             except NativeMigrationBlockedError as error:
                 return _native_write_blocked(error)
             try:
@@ -303,14 +309,7 @@ def _enabled_agent_backends_from_config(config: Optional[V2Config] = None) -> li
         cfg = config or load_config()
     except FileNotFoundError:
         return [descriptor.id for descriptor in agent_backend_descriptors() if descriptor.default_enabled]
-    result: list[str] = []
-    agents = getattr(cfg, "agents", None)
-    if agents is not None:
-        for backend in AGENT_BACKENDS:
-            backend_cfg = getattr(agents, backend, None)
-            if backend_cfg is not None and bool(getattr(backend_cfg, "enabled", True)):
-                result.append(backend)
-    return result
+    return enabled_agent_backends(cfg)
 
 
 def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
@@ -779,6 +778,8 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
     Returns ``{"ok": True, "path": <abs>, "parent": <abs|None>, "dirs": [...]}``
     where each entry in *dirs* is ``{"name": ..., "path": ...}``.
     """
+    from core.file_browser_work import BrowserTimeout, step
+
     try:
         target = Path(os.path.expanduser(path or "~")).resolve()
 
@@ -790,20 +791,24 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
 
         entries: list[dict[str, str]] = []
         try:
-            for entry in sorted(os.scandir(abs_path), key=lambda e: e.name.lower()):
+            for entry in os.scandir(abs_path):
+                step()
                 if not show_hidden and entry.name.startswith("."):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     entries.append({"name": entry.name, "path": str(target / entry.name)})
+            entries.sort(key=lambda e: e["name"].lower())
         except PermissionError:
             return {"ok": False, "error": "permission_denied"}
 
         return {"ok": True, "path": abs_path, "parent": parent, "dirs": entries}
+    except BrowserTimeout:
+        raise
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def browse_favorites() -> dict:
+async def browse_favorites() -> dict:
     """Return OS-appropriate quick-access directories for the directory picker.
 
     Each entry is ``{"key": <stable id>, "path": <abs>}``; only directories that
@@ -814,6 +819,7 @@ def browse_favorites() -> dict:
     Linux file managers seed their sidebar per platform.
     """
     import platform
+    from core.file_browser_work import BrowserTimeout, file_work
 
     home = Path(os.path.expanduser("~"))
     system = platform.system().lower()  # 'darwin' | 'linux' | 'windows'
@@ -849,17 +855,21 @@ def browse_favorites() -> dict:
             ("media", Path("/media")),
         ]
 
+    async def available(candidate):
+        try:
+            return await file_work(candidate.is_dir, root=candidate, quick=True)
+        except (BrowserTimeout, OSError):
+            return False
+
+    # A sleeping volume is not evidence about home or any other shortcut.
+    present = await asyncio.gather(*(available(path) for _, path in candidates))
     seen: set[str] = set()
     favorites: list[dict] = []
-    for key, candidate in candidates:
-        try:
-            abs_path = str(candidate)
-            if abs_path in seen or not candidate.is_dir():
-                continue
-        except OSError:
-            continue
-        seen.add(abs_path)
-        favorites.append({"key": key, "path": abs_path})
+    for (key, candidate), exists in zip(candidates, present):
+        abs_path = str(candidate)
+        if exists and abs_path not in seen:
+            seen.add(abs_path)
+            favorites.append({"key": key, "path": abs_path})
 
     return {"ok": True, "system": system, "favorites": favorites}
 
@@ -1188,7 +1198,7 @@ def remote_access_runtime_changed(previous: V2Config | None, current: V2Config) 
             config.remote_access.provider,
             bool(cloud.enabled),
             str(cloud.public_url or ""),
-            str(cloud.tunnel_token or ""),
+            str(cloud.tunnel_token or ''), cloud.tunnel_token_ref, cloud.tunnel_token_generation,
             str(cloud.cloudflared_path or ""),
             *_remote_access_connector_control_signature(config),
         )
@@ -1233,6 +1243,8 @@ def save_config(
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
+    _pairing_prepared: dict | None = None,
+    _capture_base: list | None = None,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1269,7 +1281,14 @@ def save_config(
             section = section.get(part) if isinstance(section, dict) else None
         if isinstance(section, dict) and item.field in section:
             secret_edits[item.key] = section[item.field]
-    prepared = secret_store.prepare_live(secret_edits)
+    from vibe.system_secrets import REMOTE_FIELDS, remote_config_lock
+    remote_keys = {item.key for item in REMOTE_FIELDS}
+    if _pairing_prepared is not None:
+        if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
+            raise ValueError('invalid pairing credential set')
+        prepared = dict(_pairing_prepared)
+    else:
+        prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
     # The list-operations verb is a merge instruction, never config
     # state: pull it out before anything treats the payload as data —
@@ -1302,7 +1321,7 @@ def save_config(
     # losing one another. It cannot identify stale fields a client explicitly
     # resubmits, so UI callers still declare field mutations instead of sending
     # config snapshots.
-    with config_file_lock():
+    with remote_config_lock() if remote_fields or 'ui' in payload else config_file_lock():
         base_payload: dict = {}
         base_config: Optional[V2Config] = None
         try:
@@ -1324,6 +1343,8 @@ def save_config(
                 base_payload.pop("platforms", None)
                 base_payload.pop("platform", None)
 
+        if _capture_base is not None:
+            _capture_base.append(base_config)
         if base_payload:
             merged_payload = _deep_merge_dicts(base_payload, payload)
             if isinstance(raw_list_ops, dict) and raw_list_ops:
@@ -1355,12 +1376,18 @@ def save_config(
         # plaintext replacement. Deletions need no custody binary.
         from config.credential_fields import BY_KEY
 
+        replacements = {}
         for key in secret_edits:
             item = BY_KEY[key]
             owner = item.owner(config)
             if owner is not None and getattr(owner, item.field + "_ref", None):
                 if key not in prepared:
-                    raise ValueError("Cannot replace a stored credential without a compatible custody provider")
+                    if key not in remote_keys or generic_remote_access or not remote_keys <= secret_edits.keys():
+                        raise ValueError('Cannot replace a stored credential without a compatible custody provider')
+                    # Re-pairing on the rollback release writes new plaintext
+                    # credentials, never the retired pairing's references.
+                    prepared[key] = None
+                    replacements[item.field] = secret_edits[key]
                 setattr(owner, item.field + "_ref", None)
                 setattr(owner, item.field + "_generation", None)
                 setattr(owner, item.field + "_masked", None)
@@ -1474,6 +1501,8 @@ def save_config(
         )
         with publishing(base_config, config):
             with secret_store.publishing(base_config, config, prepared):
+                for name, value in replacements.items():
+                    setattr(config.remote_access.vibe_cloud, name, value)
                 config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
@@ -1654,10 +1683,12 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
-            # Preserve the owner choice in the save merge base. Only the
-            # dedicated settings endpoint exposes it to browser clients.
+            # Preserve owner choices in the save merge base. Only their
+            # dedicated settings endpoints expose them to browser clients.
             **(
-                {"computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled}
+                {
+                    "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
+                }
                 if include_internal else {}
             ),
         },
@@ -2149,7 +2180,7 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
     role alone drives ``can_use``/``can_manage``/``can_publish_public``.
     """
 
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2159,9 +2190,9 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
         reconciliation = store.reconcile_resource_policy(page.session_id)
-        can_use = context.has_role("viewer")
-        can_manage = context.has_role("member")
-        can_publish_public = context.has_role("member")
+        with store.engine.connect() as conn:
+            can_use, can_manage = show_page_rights(conn, page.session_id, context)
+        can_publish_public = can_manage
         if not (can_use or can_manage):
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
     finally:
@@ -2191,7 +2222,7 @@ def require_show_access_settings_control(
     *,
     user_context: Any = None,
 ) -> None:
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2200,11 +2231,12 @@ def require_show_access_settings_control(
         page = store.get(session_id)
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-        if not context.has_role("member"):
-            raise ShowPageError(
-                "Show Page access is not permitted.",
-                code="resource_access_forbidden",
-            )
+        with store.engine.connect() as conn:
+            if not show_page_rights(conn, page.session_id, context)[1]:
+                raise ShowPageError(
+                    "Show Page access is not permitted.",
+                    code="resource_access_forbidden",
+                )
     finally:
         store.close()
 
@@ -2329,21 +2361,35 @@ def set_workbench_prefs(
     return get_workbench_prefs()
 
 
-def _catalog_agent_payloads(store, agents, *, brief=False):
+def _catalog_agent_payloads(store, agents, *, brief=False, connection=None):
     """Project human labels after the caller has filtered the exact Agent rows."""
+    from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object, session_speed
+    from storage.models import agent_sessions
+
     rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
-    _attach_catalog_assistant_labels(store, rows)
+    bots = {}
+    for row in rows:
+        if row["bot"] and row["bot"]["handle"] not in SYSTEM_BOT_HANDLES:
+            row["speed"] = None
+            bots["ses_" + row["bot"]["handle"]] = row
+    if bots:
+        c = agent_sessions.c
+        with contextlib.nullcontext(connection) if connection is not None else store.engine.connect() as conn:
+            for sid, owner, raw in conn.execute(select(c.id, c.agent_id, c.metadata_json).where(c.id.in_(bots))):
+                if bots[sid]["id"] == owner:
+                    bots[sid]["speed"] = session_speed(decode_metadata_object(raw))
+    _attach_catalog_assistant_labels(store, rows, connection=connection)
     return rows
 
 
-def _attach_catalog_assistant_labels(store, rows):
+def _attach_catalog_assistant_labels(store, rows, *, connection=None):
     """Add only presentation fields to rows already authorized for this response."""
     from storage.configured_assistants import configured_id, display_names
 
     keys = {row["backend"] for row in rows if configured_id(row.get("backend"))}
     if not keys:
         return
-    with store.engine.connect() as conn:
+    with contextlib.nullcontext(connection) if connection is not None else store.engine.connect() as conn:
         names = display_names(conn, keys)
     for row in rows:
         backend = row.get("backend")
@@ -2428,7 +2474,7 @@ def get_vibe_agents(
                 except VibeAgentAccessError:
                     default_agent = None
             configured = picker_metadata(conn, {agent.backend for agent in agents})
-        rows = _catalog_agent_payloads(store, agents, brief=True)
+            rows = _catalog_agent_payloads(store, agents, brief=True, connection=conn)
         for row in rows:
             capabilities = configured.get(row["backend"])
             if capabilities is not None:
@@ -2591,6 +2637,7 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
         "description",
         "model",
         "reasoning_effort",
+        "speed",
         "effort",
         "system_prompt",
         "metadata",
@@ -2598,6 +2645,8 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
         "enabled",
     }
     kwargs: dict[str, object] = {}
+    if "speed" in payload:
+        kwargs["speed"] = payload["speed"]
     if "description" in payload:
         kwargs["description"] = payload.get("description")
     if "model" in payload:
@@ -2640,9 +2689,12 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             return _agent_archive_error(exc)
         except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
             return _agent_lifecycle_error(exc)
+        except BotChatNotReady:
+            return {"ok": False, "code": "bot_chat_not_ready",
+                    "message": backend_t("error.botChatNotReady", _configured_backend_language())}
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
-        return {"ok": True, "agent": _vibe_agent_payload(agent)}
+        return {"ok": True, "agent": _catalog_agent_payloads(store, [agent])[0]}
     finally:
         store.close()
 
@@ -5953,6 +6005,23 @@ def get_vault_audit(*, secret_name: Optional[str] = None, limit: int = 100) -> d
     return {"ok": True, "events": events}
 
 
+def record_vault_passkey_diagnostic(payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    try:
+        record = vault_service.validate_passkey_unlock_diagnostic(payload)
+    except ValueError as exc:
+        raise VaultApiError("invalid passkey diagnostic payload", code="invalid_request", status=400) from exc
+    engine = _vault_engine()
+    with engine.begin() as conn:
+        vault_service.record_passkey_unlock_diagnostic(conn, record, user_context=user_context)
+    return {"ok": True}
+
+
 def get_vault_requests(
     *,
     status: Optional[str] = "pending",
@@ -6126,7 +6195,7 @@ def _vault_requester_payload(payload: dict) -> dict:
     if payload.get("skill"):
         out["skill"] = str(payload["skill"])
     if isinstance(requester, dict):
-        for key in ("backend", "native_session_id", "skill", "run_id"):
+        for key in ("backend", "native_session_id", "skill", "run_id", "topic"):
             if requester.get(key) and key not in out:
                 out[key] = str(requester[key])
         if requester.get("callback_disabled") is True:
@@ -8039,7 +8108,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
                 default_bot_on_enable=(
-                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.can_manage_instance
                 ),
                 user_context=user_context,
             )
@@ -8213,7 +8282,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
     expanded = Path(binary).expanduser() if binary else None
     explicit = bool(binary) and (os.path.isabs(binary) or os.sep in binary or (os.altsep and os.altsep in binary))
     if explicit and expanded is not None:
-        if expanded.is_file():
+        if os.path.isfile(expanded):
             return backend, str(expanded.absolute())
         if backend is not None:
             return backend, None
@@ -8226,7 +8295,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
             include_npm_global=True,
             candidate_paths=_candidate_cli_paths,
         )
-        path = next((str(p.absolute()) for p in candidates if p.is_file()), None)
+        path = next((str(p.absolute()) for p in candidates if os.path.isfile(p)), None)
     return backend, path
 
 
@@ -9450,6 +9519,10 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         return refusal
 
     current_vibe_path = get_running_vibe_path()
+    if auto_restart:
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
+            return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
         version_info = get_version_info()
@@ -9638,13 +9711,16 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     }
             if result.returncode == 0 and auto_restart and runtime_was_running and not deferred_activation:
                 try:
-                    schedule_restart(
+                    restart = schedule_restart(
                         delay_seconds=2.0,
                         vibe_path=current_vibe_path,
                         trigger="upgrade",
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        record_install_blocked_locked()
+                        return {**restart, 'restarting': False, 'output': None, 'activation_notice': None}
                     restarting = True
                 except Exception as exc:
                     restart_failed = True
@@ -10265,12 +10341,12 @@ def _direct_menu_ids(backend: str, ids, *, removed: bool = False) -> list[str]:
     return [row.id for row in menu.models]
 
 
-def _direct_menu_identity(backend: str) -> Optional[str]:
+def _direct_menu_scope(backend: str) -> Optional[Any]:
     """The current account scope a Claude, Codex or Antigravity Direct menu reads, or None when unproven."""
-    from core.handlers.direct_inventory_identity import inventory_identity
+    from core.handlers.direct_inventory_identity import inventory_scope
 
     try:
-        return inventory_identity(backend, V2Config.load())
+        return inventory_scope(backend, V2Config.load())
     except Exception:
         logger.debug("Direct menu identity unavailable for %s", backend, exc_info=True)
         return None
@@ -10290,6 +10366,7 @@ def direct_model_menu(
     restore list instead. An inventory row's label and efforts come from the backend's answer, falling back
     to the catalog's. Reads only stored state: it never asks the CLI. Storage IO: call off the event loop.
     """
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION
     from core.handlers.direct_model_menu import read_menu
 
     snapshot = snapshot or backend_model_catalog.backend_model_snapshot(
@@ -10305,11 +10382,13 @@ def direct_model_menu(
 
         unavailable = unavailable_public_models()
         fallback = [mid for mid in fallback if mid not in unavailable]
+    scope = _direct_menu_scope(backend)
     menu = read_menu(
         backend,
-        _direct_menu_identity(backend),
+        scope.identity if scope else None,
         fallback=_direct_menu_rows(fallback),
         removed=removed,
+        recommends=scope is not None and scope.mode == SUBSCRIPTION,
     )
     models: list[str] = []
     model_labels: dict[str, str] = {}
@@ -10331,6 +10410,21 @@ def direct_model_menu(
         "reasoning_options": reasoning_options,
         **({"source": "native (last answer)", "sources": ["native"], "observed_at": menu.observed_at} if observed else {}),
     }
+
+
+def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
+    """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
+    our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
+    from core.handlers.direct_model_menu import read_inventory, stated_efforts
+
+    if not model:
+        return None
+    scope = _direct_menu_scope(backend)
+    stated = stated_efforts(read_inventory(backend, scope.identity).models) if scope else {}
+    if model not in stated:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
+        stated = snapshot.get("stated_efforts") or {}
+    return list(stated[model]) if model in stated else None
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
@@ -10677,6 +10771,7 @@ def agent_model_options(
                     "reasoning_efforts": (
                         [] if model.supports_reasoning is False else list(model.reasoning_efforts)
                     ),
+                    **_efforts_unstated(model.supports_reasoning, model.reasoning_efforts),
                 }
                 for model in supply.models
             ],
@@ -10733,6 +10828,11 @@ def agent_model_options(
     return result
 
 
+def _efforts_unstated(supports_reasoning: Optional[bool], efforts: Sequence[str]) -> dict:
+    """Marks a menu entry whose empty effort list means that nobody states the levels, not that the model takes none."""
+    return {"efforts_unstated": True} if supports_reasoning is not False and not efforts else {}
+
+
 def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
     """The Web route picker's menu from Model Hub's Agent payload, or None when Hub does not serve the backend.
 
@@ -10755,10 +10855,9 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         seen.add(model_id)
         menu = row.get("effort_menu") or {}
         omitted = set(menu.get("omitted") or [])
+        declared = row.get("family_efforts", row.get("reasoning_efforts")) or []
         efforts = (
-            []
-            if row.get("supports_reasoning") is False
-            else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
+            [] if row.get("supports_reasoning") is False else [effort for effort in declared if effort not in omitted]
         )
         # Only selectable equivalences are valid for existing routes. Never restore a refused effort.
         aliases = {alias: target for alias, target in (menu.get("aliases") or {}).items()
@@ -10767,6 +10866,8 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
                        "reasoning_efforts": [effort for effort in efforts if effort not in aliases]}
         if aliases:
             entry["effort_aliases"] = aliases
+        if hub_agent.get("backend") == "vibey":
+            entry.update(_efforts_unstated(row.get("supports_reasoning"), declared))
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
@@ -13394,6 +13495,44 @@ def avault_supports_system_secrets() -> bool:
     return bool(path and _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION))
 
 
+class AvaultSystemEnvelopeError(AvaultError):
+    def __init__(self, code: str):
+        super().__init__('invalid system credential envelope')
+        self.code = code
+
+
+def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
+    # avault 0.1.21: accept only known diagnostics. Never forward either
+    # stream, and never offer destructive repair on a transport/ACL error.
+    message = stderr.strip().removeprefix(b'avault: ')
+    if (message.startswith((b'master key not found: ', b'TPM master key not found: ',
+                            b'failed to stat master key: ', b'failed to stat master key directory: '))
+            and message.endswith(b'(os error 2)')):
+        return 'envelope_missing'
+    # Windows avault checks the ACL before opening machine.key and loses
+    # the OS error. Only confirmed absence (never access denied) is damage.
+    if platform.system() == 'Windows' and message in (b'failed to read master key ACL',
+                                                      b'failed to read master key directory ACL'):
+        home = env.get('HOME') or env.get('USERPROFILE')
+        root = env.get('AVAULT_HOME') or (Path(home) / '.avibe' / 'state' / 'vault' if home else None)
+        if root and Path(root).is_absolute():
+            try:
+                (Path(root) / 'machine.key').lstat()
+            except FileNotFoundError:
+                return 'envelope_missing'
+            except OSError:
+                pass
+    return {
+        b'master key has invalid length': 'master_key_damaged',
+        b'master key has invalid length: failed to fill whole buffer': 'master_key_damaged',
+        b'invalid or unauthenticated system credential envelope': 'corrupt_envelope',
+        b'credential key does not match the envelope': 'key_mismatch',
+        b'not a system credential envelope': 'invalid_domain',
+        b'corrupt_envelope': 'corrupt_envelope', b'envelope_missing': 'envelope_missing',
+        b'key_mismatch': 'key_mismatch', b'invalid_domain': 'invalid_domain',
+    }.get(message)
+
+
 def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     from config.credential_fields import validate_system_key
 
@@ -13406,13 +13545,14 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     # Neither stream is diagnostic data: stdout may contain a credential and
     # an incompatible executable could reflect its stdin to stderr.
     try:
+        env = _avault_subprocess_env(launch.exec_path, deliver_run=False)
         proc = subprocess.run(
             [launch.exec_path, *_avault_args(["system", operation, "--key", key])],
             input=data,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
             cwd=launch.exec_dir,
-            env=_avault_subprocess_env(launch.exec_path, deliver_run=False),
+            env=env,
             timeout=_AVAULT_TIMEOUT_SECONDS,
             **isolated_subprocess_kwargs(),
         )
@@ -13421,6 +13561,8 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
         raise _avault_authorization_required()
     if proc.returncode:
+        if operation == 'unseal' and (code := _system_unseal_failure(proc.stderr or b'', env)):
+            raise AvaultSystemEnvelopeError(code)
         raise AvaultError("system credential operation failed")
     return proc.stdout
 
@@ -13436,8 +13578,10 @@ def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
 
 
 def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
-    if envelope.get("domain") != "system" or envelope.get("key") != key:
-        raise AvaultError("invalid system credential envelope")
+    if envelope.get('domain') != 'system':
+        raise AvaultSystemEnvelopeError('invalid_domain')
+    if envelope.get('key') != key:
+        raise AvaultSystemEnvelopeError('key_mismatch')
     return _system_credential_command("unseal", key, json.dumps(envelope).encode())
 
 
@@ -14583,7 +14727,9 @@ def avault_key_authorize() -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "timed_out"}
     if proc.returncode == 0:
+        from vibe.system_secrets import wake_after_authorization
         avault_authorization.clear_authorization_required()
+        wake_after_authorization()
         return {"ok": True, "reason": "authorized"}
     # avault exits 70 for a deny, a cancel, the cooldown after one, and a session
     # that cannot show the dialog alike; classify the process's own session first.
@@ -15863,10 +16009,17 @@ def _hub_backend_connection_auth(config: V2Config, backend: str) -> str:
 
 def _assert_direct_claude_custody() -> None:
     """Admit Direct Claude only under the takeover exclusion; read no credential."""
-    with NativeCredentialLease(("claude",)) as lease:
-        # The caller's config may predate an await or a completed takeover.
-        # acquire() checks pending recovery; custody must be reread under lease.
-        lease.assert_auth_custody("claude")
+    lease = NativeCredentialLease(("claude",))
+    try:
+        with lease:
+            # The caller's config may predate an await or a completed takeover.
+            # acquire() checks pending recovery; custody must be reread under lease.
+            lease.assert_auth_custody("claude")
+    except NativeMigrationBlockedError as error:
+        if error.reason != "native_auth_in_progress" or not lease.held_by_listing():
+            raise
+        # A read neither ends a listing nor reports it as a sign-in. No takeover starts while the listing has the lease.
+        lease.assert_custody("claude")
 
 
 async def get_backend_connection(name: str) -> dict:
@@ -19588,7 +19741,12 @@ def _skills_error_message(exc, context, project_id):
 
 
 async def _skills_guarded(call, *, user_context=None, project_id=None):
-    askill = resolve_cli_path("askill")
+    from core.folder_health import read_folder
+
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service
@@ -19846,17 +20004,21 @@ async def upload_skill_zip(
         shutil.rmtree(workdir, ignore_errors=True)
         return {"ok": False, "error": {"code": "bad_zip", "message": f"could not extract archive: {exc}"}}
 
-    preview = await _skills_guarded(
-        lambda askill, svc: svc.preview_source(
-            askill,
-            unpack,
-            project_dir=project_dir,
-            project_id=project_id,
+    try:
+        preview = await _skills_guarded(
+            lambda askill, svc: svc.preview_source(
+                askill,
+                unpack,
+                project_dir=project_dir,
+                project_id=project_id,
+                user_context=context,
+            ),
             user_context=context,
-        ),
-        user_context=context,
-        project_id=project_id,
-    )
+            project_id=project_id,
+        )
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
     if preview.get("ok"):
         preview["dir"] = unpack
     else:

@@ -406,6 +406,14 @@ class FakeAcpServer:
                 sys.stderr.write("fatal: simulated peer crash\n")
                 sys.stderr.flush()
                 os._exit(2)
+            if text.startswith("say_then_break:"):
+                self._send_text(sid, text.split(":", 1)[1])
+                return self._send_result(req_id, {"stopReason": "max_tokens"})
+            if text.startswith("say_then_wait:"):
+                self._send_text(sid, text.split(":", 1)[1])
+                self._send_update(sid, {"sessionUpdate": "usage_update", "used": 100, "size": 128000})
+                await cancel_event.wait()
+                return self._send_result(req_id, {"stopReason": "cancelled"})
             if text == "thought_then_answer":
                 self._send_text(sid, "Checking.", "agent_thought_chunk")
                 return self._finish_reply(req_id, session, text, "Original answer.")

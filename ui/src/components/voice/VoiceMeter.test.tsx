@@ -85,16 +85,30 @@ describe('VoiceMeter', () => {
     expect(second).toBeGreaterThan(first);
   });
 
-  it('shows one static volume bar, and no frames, with reduced motion', () => {
+  it('sweeps softly while the microphone is still starting', () => {
+    const { container } = render(<VoiceMeter mode="starting" />);
+    expect(container.querySelector('[data-voice-meter="starting"] > span')?.className).toContain('bg-mint/45');
+    for (let at = 16; at <= 500; at += 16) runFrame(at);
+    const first = scales(container).indexOf(Math.max(...scales(container)));
+    for (let at = 516; at <= 800; at += 16) runFrame(at);
+    const second = scales(container).indexOf(Math.max(...scales(container)));
+    expect(second).toBeGreaterThan(first);
+  });
+
+  it('shows one static volume bar, and no frames, with reduced motion (empty while starting)', () => {
     vi.useFakeTimers();
     reduced = true;
     const level = createVoiceLevel();
     level.set(0.05);
-    const { container } = render(<VoiceMeter level={level} mode="live" />);
+    const { container, rerender } = render(<VoiceMeter level={level} mode="live" />);
     expect(frames).toHaveLength(0);
     const fill = container.querySelector<HTMLElement>('[data-voice-meter="live"] span span');
     expect(fill?.style.width).toBe(`${Math.round(voiceLevelHeight(0.05) * 100)}%`);
     expect(fill?.className).not.toContain('transition');
+
+    rerender(<VoiceMeter level={level} mode="starting" />);
+    const startingFill = container.querySelector<HTMLElement>('[data-voice-meter="starting"] span span');
+    expect(startingFill?.style.width).toBe('0%');
   });
 
   it('draws a still shape without frames', () => {

@@ -2343,8 +2343,7 @@
               ],
               "body_sha256": "667f719a1b5f9adc6002fb8b5f12b73441a6c0256bf2065accffbbfcfe7f3c2c"
             }
-          ],
-          "text": "🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)\n\n✅ ⏱️ 5s · 🪙 1.2k tok"
+          ]
         }
       }
     },
@@ -2373,8 +2372,7 @@
               ],
               "body_sha256": "222df127c10b93d7f38a3bf37a27695e91c6c8add0d8b1617fb90f69ed56143a"
             }
-          ],
-          "text": "🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)"
+          ]
         }
       }
     },
@@ -2404,8 +2402,7 @@
               ],
               "body_sha256": "222df127c10b93d7f38a3bf37a27695e91c6c8add0d8b1617fb90f69ed56143a"
             }
-          ],
-          "text": "🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)"
+          ]
         }
       }
     },
@@ -2434,8 +2431,7 @@
               ],
               "body_sha256": "222df127c10b93d7f38a3bf37a27695e91c6c8add0d8b1617fb90f69ed56143a"
             }
-          ],
-          "text": "🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)"
+          ]
         }
       }
     },
@@ -2465,8 +2461,7 @@
               ],
               "body_sha256": "0a527ac2acef9af97986b634a9d0913cdcefb058e50e8fa3bef90f9300fa1be5"
             }
-          ],
-          "text": "[report](/api/media/7EPiDrihQUpry6om5gCmSg)\n\nProvide $<deployKey> first.\n\n🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)"
+          ]
         }
       }
     },
@@ -2496,8 +2491,7 @@
               ],
               "body_sha256": "257292188fb8f7f9721c283a12b2b9f6c56c41cde67b8e1159303fcfa94bd5df"
             }
-          ],
-          "text": "report\n\nProvide $<deployKey> first.\n\n🔎 Background: [example.com](https://example.com/x)\n\nCited. [example.com](https://example.com/x)\n\n✅ ⏱️ 5s"
+          ]
         }
       }
     }

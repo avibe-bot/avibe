@@ -226,6 +226,11 @@ describe('definitionFailureSummaryKey', () => {
 describe('definitionHasNeutralWatchExit', () => {
   it.each([
     ['no-event completion', { health: 'healthy', lifecycle_state: 'waiting', lifecycle_detail: null, last_exit_code: 64, retry_exit_codes: [] }, true],
+    ['forever watch retired with done exit 65', { mode: 'forever', enabled: false, health: 'healthy', lifecycle_state: 'finished', lifecycle_detail: 'normal', retired_at: '2026-12-23T12:00:00Z', last_exit_code: 65, retry_exit_codes: [75] }, true],
+    ['forever watch retired with done exit 65 while final follow-up runs', { mode: 'forever', enabled: false, health: 'healthy', lifecycle_state: 'running', lifecycle_detail: null, retired_at: '2026-12-23T12:00:00Z', last_exit_code: 65, retry_exit_codes: [75] }, true],
+    ['forever watch still enabled with exit 65', { mode: 'forever', enabled: true, health: 'healthy', lifecycle_state: 'running', lifecycle_detail: null, retired_at: '2026-12-23T12:00:00Z', last_exit_code: 65, retry_exit_codes: [75] }, false],
+    ['once watch with exit 65', { mode: 'once', health: 'healthy', lifecycle_state: 'finished', lifecycle_detail: 'normal', retired_at: '2026-12-23T12:00:00Z', last_exit_code: 65, retry_exit_codes: [75] }, false],
+    ['forever watch failing with bare exit 65', { mode: 'forever', health: 'failing', lifecycle_state: 'waiting', lifecycle_detail: null, retired_at: null, last_exit_code: 65, retry_exit_codes: [75] }, false],
     ['default retry exit', { health: 'healthy', lifecycle_state: 'waiting', lifecycle_detail: null, last_exit_code: 75, retry_exit_codes: [75] }, true],
     ['custom retry exit', { health: 'healthy', lifecycle_state: 'waiting', lifecycle_detail: null, last_exit_code: 90, retry_exit_codes: [75, 90] }, true],
     ['manual pause preserves retry history', { health: 'failing', lifecycle_state: 'paused', lifecycle_detail: null, retired_at: null, last_exit_code: 75, retry_exit_codes: [75] }, true],

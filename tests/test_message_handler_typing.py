@@ -579,7 +579,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
 
         await handler.handle_user_message(context, "stop")
 
-        cancel.assert_awaited_once_with("ses-durable")
+        cancel.assert_awaited_once_with("ses-durable", person_stop=True, wait_for_interrupt=True)
         self.assertEqual(controller.agent_service.stop_requests, [])
         self.assertEqual(controller.agent_service.requests, [])
 
@@ -614,7 +614,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         await handler.handle_user_message(context, "stop")
         await handler.handle_user_message(context, "stop")
 
-        cancel.assert_awaited_once_with("ses-durable")
+        cancel.assert_awaited_once_with("ses-durable", person_stop=True, wait_for_interrupt=True)
         self.assertEqual(controller.agent_service.stop_requests, [])
         self.assertEqual(controller.agent_service.requests, [])
 
@@ -1781,7 +1781,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         metadata = await handler.prepare_input_metadata(context, human=True)
         result = metadata.render("hello", controller.config)
 
-        self.assertEqual(result, "[WeChat User<wx-user>]\n[Source: im:wechat]\nhello")
+        self.assertEqual(result, "[Input: im:wechat, from \"WeChat User\" <wx-user>]\nhello")
 
     async def test_control_text_handles_mentioned_inline_stop(self):
         controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)

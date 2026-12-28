@@ -13,6 +13,7 @@ import {
   heldRevisionForMessage,
   isSinceLineDue,
   latestHeldBotRevision,
+  otherHeldRevisions,
   MAX_SEEN_REVISIONS_PER_REQUEST,
   mergeReadRow,
   parseHeldRevision,
@@ -420,6 +421,14 @@ describe('isSinceLineDue', () => {
     expect(isSinceLineDue({ ...dueBase(), read_at: null }, true)).toBe(false);
   });
 
+  it('is true when a partner\'s message is unread again because he had read the words before, and false for one only he sent', () => {
+    const moved = { ...dueBase(), author: 'agent', read_at: null, delivered_at: '2026-12-22T07:42:03Z' };
+    expect(isSinceLineDue(moved, true)).toBe(true);
+    expect(isSinceLineDue({ ...moved, seen_revision: 2 }, true)).toBe(false);
+    expect(isSinceLineDue({ ...moved, read_at: '2026-12-22T08:00:00Z' }, true)).toBe(false);
+    expect(isSinceLineDue({ ...moved, author: 'user' }, true)).toBe(false);
+  });
+
   it('is false when read after or at the exact moment of the rewrite', () => {
     expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:45:00Z' }, true)).toBe(false);
     expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:42:00Z' }, true)).toBe(false);
@@ -529,6 +538,13 @@ describe('held_revision helpers', () => {
     });
     expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), false)).toBeNull();
     expect(heldRevisionForMessage(msg({ id: 'm1', revision: undefined }), true)).toBeNull();
+  });
+
+  it('otherHeldRevisions names every other one of the partner since the last word of the person', () => {
+    const said = (id: string, revision?: number) => msg({ id, author: 'agent', type: 'result', revision });
+    const rows = [said('before', 4), msg({ id: 'u1', author: 'user', type: 'user', revision: undefined }), said('m1', 1), said('m2', 3), said('plain'), said('m3', 2)];
+    expect(otherHeldRevisions(rows, { message_id: 'm3', revision: 2 })).toEqual([{ message_id: 'm2', revision: 3 }, { message_id: 'm1', revision: 1 }]);
+    expect(otherHeldRevisions(rows.slice(0, 5), null)).toEqual([{ message_id: 'm2', revision: 3 }, { message_id: 'm1', revision: 1 }]);
   });
 
   it('latestHeldBotRevision picks newest Bot row (including withdrawn) and omits on unrevised newest, historical window, or switch off', () => {

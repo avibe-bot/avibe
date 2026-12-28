@@ -17,8 +17,10 @@ Protects:
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event
@@ -415,17 +417,7 @@ def test_list_runs_page_status_and_run_type_filters_avoid_full_table_sort_and_ma
         store.close()
 
 
-def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
-    monkeypatch, tmp_path: Path
-) -> None:
-    from storage import device_migration_target
-    from storage.db import dispose_cached_sqlite_engines
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
-    with ui_server._HARNESS_READ_READY_LOCK:
-        ui_server._HARNESS_READ_READY_INODES.clear()
-
+def _seed_harness_pages():
     store = SQLiteBackgroundTaskStore()
     try:
         for i in range(4):
@@ -471,10 +463,112 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
                 )
                 row["status"] = st
                 conn.execute(agent_runs.insert().values(**row))
-        expected_task_counts = store.count_scheduled_tasks()
-        expected_watch_counts = store.count_watches()
+        return store.count_scheduled_tasks(), store.count_watches()
     finally:
         store.close()
+
+
+def test_harness_bootstrap_reuses_badges_and_skips_empty_run_pages(monkeypatch, tmp_path: Path) -> None:
+    from storage import device_migration_target
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    monkeypatch.setattr(device_migration_target, "device_boundary", lambda _script: None)
+    client = ui_server.app.test_client()
+    open_store = ui_server._harness_store
+    stores = []
+
+    @contextmanager
+    def observe_store(*, read_only=False):
+        assert read_only is True
+        with open_store(read_only=read_only) as store:
+            spy = Mock(wraps=store)
+            stores.append(spy)
+            yield spy
+
+    monkeypatch.setattr(ui_server, "_harness_store", observe_store)
+    empty = client.get("/api/harness/bootstrap?tab=runs").get_json()
+    assert empty["counts"]["runs"]["all"] == 0
+    assert empty["page"] == {
+        "runs": [], "counts": empty["counts"]["runs"], "run_types": [],
+        "total": 0, "page": 1, "limit": 30, "has_more": False,
+    }
+    stores[-1].list_runs_page.assert_not_called()
+
+    _seed_harness_pages()
+    badges = client.get("/api/harness/counts").get_json()
+    for tab, params, total, narrowed in [
+        ("tasks", "page=1", 4, False),
+        ("tasks", "status=paused", 2, False),
+        ("tasks", "query=Task%203", 1, True),
+        ("watches", "page=1", 5, False),
+        ("watches", "status=active", 1, False),
+        ("watches", "session_id=other", 0, True),
+        ("runs", "page=1", 4, False),
+        ("runs", "page=3", 4, False),
+        ("runs", "status=completed", 2, False),
+        ("runs", "status=all", 0, False),
+        ("runs", "status=canceled", 0, False),
+        ("runs", "exclude_run_type=watch_runtime&status=succeeded", 2, True),
+        ("runs", "run_type=watch", 1, True),
+        ("runs", "agent_name=other", 0, True),
+        ("runs", "definition_id=other", 0, True),
+        ("runs", "query=missing", 0, True),
+    ]:
+        page = client.get(f"/api/harness/{tab}?limit=2&{params}").get_json()
+        assert page["total"] == total, params
+        result = client.get(f"/api/harness/bootstrap?tab={tab}&limit=2&{params}")
+        assert result.get_json() == {"counts": badges, "tab": tab, "page": page}, params
+        store = stores[-1]
+        assert store.count_scheduled_tasks.call_count == 1 + int(narrowed and tab == "tasks")
+        assert store.count_watches.call_count == 1 + int(narrowed and tab == "watches")
+        assert store.count_runs_by_status.call_count == 1 + int(narrowed and tab == "runs")
+        assert store.count_runs.call_count == int(params == "status=all")
+        if tab == "runs":
+            assert store.list_runs_page.call_count == int(total > 0 and params != "page=3")
+            assert page["run_types"] == ["agent_run", "watch", "watch_runtime"]
+            if params == "page=3":
+                assert page["page"] == 3 and not page["runs"] and not page["has_more"]
+
+    detail = client.get("/api/harness/runs/r-1").get_json()
+    assert detail["ok"] and detail["run"]["id"] == "r-1"
+    missing = client.get("/api/harness/runs/missing")
+    assert missing.status_code == 404
+    assert missing.get_json() == {"ok": False, "code": "run_not_found"}
+
+
+def test_harness_viewer_denied_before_store_access(monkeypatch, tmp_path: Path) -> None:
+    from tests.ui_server_test_helpers import remote_peer, remote_session_cookie, save_config
+    from vibe import remote_access
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = save_config(tmp_path)
+    client = ui_server.app.test_client()
+    client.set_cookie(
+        remote_access.SESSION_COOKIE_NAME,
+        remote_session_cookie(config, "viewer@example.com", "viewer-1", role="viewer", access_source="email"),
+        domain="alex.avibe.bot",
+    )
+    store = Mock(wraps=ui_server._harness_store)
+    monkeypatch.setattr(ui_server, "_harness_store", store)
+    for path in ("/api/harness/bootstrap?tab=runs", "/api/harness/runs/missing"):
+        response = client.get(path, base_url="https://alex.avibe.bot", environ_base=remote_peer())
+        assert response.status_code == 403
+        assert response.get_json()["error"] == "instance_access_forbidden"
+    store.assert_not_called()
+
+
+def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from storage import device_migration_target
+    from storage.db import dispose_cached_sqlite_engines
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with ui_server._HARNESS_READ_READY_LOCK:
+        ui_server._HARNESS_READ_READY_INODES.clear()
+    expected_task_counts, expected_watch_counts = _seed_harness_pages()
 
     # Track count_runs calls and read_only flags on GET routes.
     orig_count_runs = SQLiteBackgroundTaskStore.count_runs

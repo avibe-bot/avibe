@@ -1897,6 +1897,17 @@ class AgentAuthServiceTests(_IsolatedClaudeConfigDirMixin, unittest.IsolatedAsyn
 
         controller.vibe_agent_store.ensure_builtin_default_agents.assert_called_once_with(["codex"])
 
+    async def test_sync_builtin_default_agents_skips_refresh_without_saved_switches(self):
+        controller = _StubController()
+        controller.agent_service.agents["claude"] = object()
+        controller.vibe_agent_store = SimpleNamespace(ensure_builtin_default_agents=Mock())
+        service = AgentAuthService(controller)
+
+        with patch("config.v2_config.V2Config.load", side_effect=OSError("unreadable")):
+            service._sync_builtin_default_agents()
+
+        controller.vibe_agent_store.ensure_builtin_default_agents.assert_not_called()
+
 
 
 

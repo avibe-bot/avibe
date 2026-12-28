@@ -147,6 +147,32 @@ describe('useHostedTools ordering', () => {
     expect(shown(result.current.read)).toBeNull();
   });
 
+  it('MH-HOSTED-UI-007: hides the previous Source identity on the very render revision flips, before effects run', async () => {
+    const nextRead = deferred<HostedToolsStatus>();
+    vi.spyOn(modelsApi, 'getHostedTools')
+      .mockResolvedValueOnce(status(true))
+      .mockReturnValueOnce(nextRead.promise);
+    const seen: { revision: string; kind: RegionRead<HostedToolsStatus>['kind']; enabled: boolean | null }[] = [];
+    const { result, rerender } = renderHook(({ revision }) => {
+      const state = useHostedTools(true, revision);
+      seen.push({ revision, kind: state.read.kind, enabled: shown(state.read) });
+      return state;
+    }, {
+      wrapper,
+      initialProps: { revision: 'identity-a' },
+    });
+    await waitFor(() => expect(shown(result.current.read)).toBe(true));
+
+    // Synchronous portal children mount on this exact commit before parent effects flush:
+    // they must never observe identity-a's settled status under identity-b.
+    rerender({ revision: 'identity-b' });
+    const firstForB = seen.find((entry) => entry.revision === 'identity-b');
+    expect(firstForB).toEqual({ revision: 'identity-b', kind: 'loading', enabled: null });
+
+    await act(async () => { nextRead.resolve(status(false)); await nextRead.promise; });
+    expect(shown(result.current.read)).toBe(false);
+  });
+
   it('MH-HOSTED-UI-007: keeps a tool pending until the read reconciling its lost write lands', async () => {
     const reconcile = deferred<HostedToolsStatus>();
     vi.spyOn(modelsApi, 'getHostedTools').mockResolvedValueOnce(status(false)).mockReturnValueOnce(reconcile.promise);

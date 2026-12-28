@@ -18,6 +18,7 @@ import {
   recoverRemoteAuthFromSessionProbe,
   withApiDeadline,
 } from './apiFetch';
+import { inFlightGetSince } from './inFlightGets';
 
 describe('apiFetch and the page report', () => {
   let stopReport: () => void = () => {};
@@ -99,7 +100,8 @@ describe('apiFetch remote auth recovery', () => {
         vi.fn(async () => Response.json({ error }, { status: 401 })),
       );
 
-      const response = await apiFetch('/api/inbox');
+      const response = await apiFetch(error === 'remote_access_login_required'
+        ? '/api/sessions/example/browser-handovers' : '/api/inbox');
 
       expect(response.status).toBe(401);
       await vi.waitFor(() => expect(remoteAuth.reportRemoteAuthorizationState).toHaveBeenCalledWith(
@@ -121,7 +123,10 @@ describe('apiFetch remote auth recovery', () => {
     expect(remoteAuth.reportRemoteAuthorizationState).not.toHaveBeenCalled();
   });
 
-  it('replays a rejected mutation with the cookie that replaced its header token', async () => {
+  it.each([
+    '/api/sessions/ses-1/attachments',
+    '/api/sessions/ses-1/browser-handovers/hold/take-back',
+  ])('replays %s with the cookie that replaced its rejected CSRF header', async (path) => {
     let cookie = 'vibe_csrf_token=stale-token';
     vi.stubGlobal('document', {
       get cookie() {
@@ -141,9 +146,9 @@ describe('apiFetch remote auth recovery', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await apiFetch('/api/sessions/ses-1/attachments', {
+    const response = await apiFetch(path, {
       method: 'POST',
-      body: new FormData(),
+      ...(path.endsWith('/attachments') ? { body: new FormData() } : {}),
     });
 
     expect(response.status).toBe(201);
@@ -824,6 +829,20 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
       { sessions: ['s1'], unread: 2 },
       { sessions: ['s1'], unread: 2 },
     ]);
+  });
+
+  it('tells since when the request is under way that a GET would join', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    let answer!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    expect(inFlightGetSince('/api/inbox?limit=30')).toBeNull();
+    const request = apiFetch('/api/inbox?limit=30');
+    now.mockReturnValue(12_000);
+    expect([inFlightGetSince('/api/inbox?limit=30'), inFlightGetSince('/api/inbox')]).toEqual([10_000, null]);
+    answer(Response.json({}));
+    await request;
+    expect(inFlightGetSince('/api/inbox?limit=30')).toBeNull();
+    now.mockRestore();
   });
 
   it('propagates a fetch failure to every joined GET caller', async () => {

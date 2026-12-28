@@ -92,8 +92,8 @@ The run makes about ten Turns, plus their checkpoint turns, on the small window.
 - The two check outputs are looked for in every tool result. A read of `check.py`, whose source contains the last
   error's text, could therefore stand in for the second check run. The recorded runs ran both checks with `bash`;
   confirm that in the Session when a run looks suspicious.
-- A checkpoint turn may read files: C-9 allows `read` while dreaming, and its results stay in the `fork_turn` audit
-  row instead of the Session's tool results. A checkpoint that read the fixture could recover a changed value from
+- A checkpoint turn may read files: C-9 allows `read` while dreaming. Those results never enter the Session's
+  tool results; new `fork_turn` rows keep only the round count, not the messages. A checkpoint could recover a changed value from
   disk instead of from the conversation. The recorded runs' checkpoint turns made no tool round (`rounds` is 0 in
   every `fork_turn` row); check that in the Session before recording a row.
 - The two checkpoints the gate counts may include a `dropped` row, which carries the earlier checkpoint without a model

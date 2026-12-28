@@ -58,6 +58,22 @@ from vibe.trace_retention_policy import validate_retention_days
 logger = logging.getLogger(__name__)
 
 CONFIG_LOCK = threading.RLock()
+_CONFIG_OWNER = threading.local()
+
+
+def config_file_locked() -> bool:
+    return getattr(_CONFIG_OWNER, 'held', False)
+
+
+@contextmanager
+def _mark_config_locked():
+    previous = config_file_locked()
+    _CONFIG_OWNER.held = True
+    try:
+        yield
+    finally:
+        _CONFIG_OWNER.held = previous
+
 
 #: How long a config write waits for a peer process before giving up. Config
 #: writes are small and bounded, so a wait this long says the holder is stuck
@@ -209,6 +225,11 @@ def normalize_model_hub_vendor_id(value: object) -> str:
     ):
         raise ValueError("Config 'model_hub.sources.vendor' is invalid")
     return vendor
+
+
+# These engine-held Hub subscriptions shipped as Chat. Only the runtime wire changes;
+# ordinary saves and new grants must still open as Chat on a downgraded build.
+HUB_SUBSCRIPTION_CHAT_UPGRADES = {"gemini": "google", "xai": "openai_responses"}
 
 
 def validate_model_hub_protocol_vendor(vendor: str, protocol: str) -> None:
@@ -1536,7 +1557,7 @@ def try_config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
         raise TimeoutError('config is busy')
     try:
         path = config_path or paths.get_config_path()
-        with _config_file_lock(path, timeout_seconds=0):
+        with _config_file_lock(path, timeout_seconds=0), _mark_config_locked():
             yield
     finally:
         CONFIG_LOCK.release()
@@ -1560,7 +1581,7 @@ def config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
     # Match load/migration and callers already holding the process-local lock.
     # Both locks are re-entrant; never acquire them in the opposite order.
     with CONFIG_LOCK:
-        with _config_file_lock(path):
+        with _config_file_lock(path), _mark_config_locked():
             yield
 
 
@@ -1569,6 +1590,8 @@ def _write_config_payload(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with config_file_lock(path):
         write_atomic(path, content)
+        from vibe.system_secrets import invalidate_remote_access_cache
+        invalidate_remote_access_cache()
 
 
 def _write_config_payload_if_unchanged(
@@ -2183,6 +2206,15 @@ class AgentsConfig:
     avault: AVaultConfig = field(default_factory=AVaultConfig)
 
 
+def enabled_agent_backends(config: object) -> list[str]:
+    """Read backend switches from V2 or its flat AppCompatConfig projection, not runtime registration."""
+    agents = getattr(config, "agents", config)
+    return [
+        name for name in AGENT_BACKENDS
+        if (backend := getattr(agents, name, None)) is not None and getattr(backend, "enabled", True)
+    ]
+
+
 def _recovery_agents() -> AgentsConfig:
     """The backend switches for an installation whose ``agents`` could not be read.
 
@@ -2503,8 +2535,24 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
     # when OAuth reauthentication keeps the credential's handle. Absent until the first such change.
     credential_generation: Optional[str] = None
     manual_test_identity: Optional[str] = None
+    subscription_times: dict[str, str] = field(default_factory=dict)
     # Only request verdicts live here. The Source state is reserved for setup and custody.
     model_states: dict[str, ModelHubSourceStateConfig] = field(default_factory=dict)
+
+    @staticmethod
+    def _subscription_times(raw: object) -> dict[str, str]:
+        result = {}
+        if isinstance(raw, dict):
+            for key in ("tested_at", "blocked_at", "expires_at", "served_at"):
+                value = raw.get(key)
+                if isinstance(value, str):
+                    try:
+                        instant = datetime.fromisoformat(value)
+                    except ValueError:
+                        continue
+                    if instant.tzinfo is not None:
+                        result[key] = instant.isoformat()
+        return result
 
     def state_for(self, model_id: str) -> ModelHubSourceStateConfig:
         if self.state.status not in {"active", "standby"}:
@@ -2566,6 +2614,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "verification_pending",
             "credential_generation",
             "manual_test_identity",
+            "subscription_times",
             "model_states",
         }
         if set(payload) - allowed_fields:
@@ -2592,6 +2641,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
+        if kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = HUB_SUBSCRIPTION_CHAT_UPGRADES.get(vendor, protocol)
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -2697,6 +2748,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             verification_pending=verification_pending,
             credential_generation=credential_generation,
             manual_test_identity=manual_test_identity,
+            subscription_times=cls._subscription_times(payload.get("subscription_times")),
             model_states=cls._model_states(payload.get("model_states")),
         )
 
@@ -2726,6 +2778,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             payload["model_states"] = {target: state.to_payload() for target, state in self.model_states.items()}
         if self.manual_test_identity is not None:
             payload["manual_test_identity"] = self.manual_test_identity
+        if self.subscription_times:
+            payload["subscription_times"] = dict(self.subscription_times)
         if self.credential_generation:
             payload["credential_generation"] = self.credential_generation
         if self.usage is not None:
@@ -4060,12 +4114,18 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
+            if (item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == HUB_SUBSCRIPTION_CHAT_UPGRADES.get(item.vendor)):
+                source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
-            if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
+            times = source.pop("subscription_times", {})
+            if private and (states or times or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest
 
                 # Empty states distinguish a new structural blocker from legacy inference failures.
                 health[item.id] = {"identity": identity_digest(item), "states": states}
+                if times:
+                    health[item.id]["subscription_times"] = times
             proof = source.pop("manual_test_identity", None)
             if proof is not None:
                 proofs[source["id"]] = proof
@@ -4197,6 +4257,8 @@ class VibeCloudRemoteAccessConfig:
         return changed
 
     def persisted_fields(self) -> dict:
+        if getattr(self, '_runtime_only', False):
+            raise ValueError('Resolved remote credentials must not be saved')
         data = self.__dict__.copy()
         for key, marker, default in (("direct", "direct_choice", True), ("public_relay_trial", "public_relay_choice", False)):
             enabled = data[key]
@@ -4238,7 +4300,28 @@ class VibeCloudRemoteAccessConfig:
             if getattr(self, key) not in {"default", "on", "off"}:
                 raise ValueError(f"Config 'remote_access.vibe_cloud.{key}' must be default, on or off")
 
+    def has_credential(self, field: str) -> bool:
+        from config.credential_fields import has_credential
+        return has_credential(self, field, 'remote.vibe_cloud')
+
+    def has_sealed_credentials(self) -> bool:
+        # Include damaged sidecars: never mistake them for an unbound host.
+        return any(getattr(self, name + suffix, None) is not None
+                   for name in ('tunnel_token', 'instance_secret', 'session_secret')
+                   for suffix in ('_ref', '_generation'))
+
+    def has_any_credential(self) -> bool:
+        return self.has_sealed_credentials() or bool(self.instance_secret or self.session_secret or self.tunnel_token)
+
     def runtime_credentials(self) -> tuple[str, str, str] | None:
+        """Active consumer, unlike is_runtime_paired or network snapshot construction."""
+        if self.enabled and self.has_sealed_credentials():
+            from vibe.system_secrets import resolve_remote_access
+            resolved, status = resolve_remote_access(self)
+            return resolved._plaintext_credentials() if status.state == 'ok' else None
+        return self._plaintext_credentials()
+
+    def _plaintext_credentials(self) -> tuple[str, str, str] | None:
         """Return ``(backend_url, instance_id, instance_secret)``, or ``None``.
 
         The single definition of "this pairing can actually reach Avibe
@@ -4353,7 +4436,16 @@ class _NetworkCloud(NamedTuple):
     session_secret_ref: str | None = None
 
     def runtime_credentials(self) -> tuple[str, str, str] | None:
-        return self.credentials
+        return VibeCloudRemoteAccessConfig.runtime_credentials(self)
+
+    instance_secret_generation: str | None = None
+    tunnel_token_generation: str | None = None
+    session_secret_generation: str | None = None
+    has_credential = VibeCloudRemoteAccessConfig.has_credential
+    has_any_credential = VibeCloudRemoteAccessConfig.has_any_credential
+    has_sealed_credentials = VibeCloudRemoteAccessConfig.has_sealed_credentials
+    is_runtime_paired = VibeCloudRemoteAccessConfig.is_runtime_paired
+    _plaintext_credentials = VibeCloudRemoteAccessConfig._plaintext_credentials
 
 
 class _NetworkRemoteAccess(NamedTuple):
@@ -4404,7 +4496,8 @@ class NetworkConfigSnapshot(NamedTuple):
             _NetworkRemoteAccess(_NetworkCloud(
                 cloud.enabled, cloud.backend_url, cloud.public_url, cloud.instance_id, cloud.instance_kind,
                 cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
-                cloud.runtime_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
+                cloud._plaintext_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
+                cloud.instance_secret_generation, cloud.tunnel_token_generation, cloud.session_secret_generation,
             )),
             config.load_warnings, config._recovery_guard,
         )
@@ -4563,11 +4656,7 @@ class V2Config:
     def read_builtin_agent_inputs(cls) -> tuple[object, tuple[str, ...]]:
         """Opaque config revision and enabled backend names, never the shared AgentsConfig."""
         revision = cls._read_revision(None)
-        agents = revision.template.agents
-        return revision.token, tuple(
-            name for name in AGENT_BACKENDS
-            if (backend := getattr(agents, name, None)) is not None and getattr(backend, "enabled", True)
-        )
+        return revision.token, tuple(enabled_agent_backends(revision.template))
 
     @classmethod
     def _read_revision(
@@ -5037,6 +5126,7 @@ class V2Config:
         for source in model_hub.sources:
             entry = health.get(source.id) if isinstance(health, dict) else None
             source.model_states = {}
+            source.subscription_times = {}
             current_health = False
             if isinstance(entry, dict) and source.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest
@@ -5044,6 +5134,7 @@ class V2Config:
                 current_health = entry.get("identity") == identity_digest(source)
                 if current_health:
                     source.model_states = source._model_states(entry.get("states"))
+                    source.subscription_times = source._subscription_times(entry.get("subscription_times"))
             if source.protocol != "search" and (
                 source.state.status == "cooldown"
                 or (not current_health and source.models and source.state.status in {"needs_action", "error"})

@@ -486,6 +486,27 @@ async def model_hub_quota_refresh(starlette_request: FastAPIRequest):
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
+async def _model_hub_balance(starlette_request: FastAPIRequest, *, force: bool):
+    async def handler():
+        from core.handlers.model_hub import ModelHubError
+
+        try:
+            balance = await _ui_server()._model_hub_service().balance_summary(force=force)
+            return _model_hub_success(balance=balance)
+        except ModelHubError as exc:
+            return _model_hub_error(exc)
+
+    return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
+
+
+async def model_hub_balance_get(starlette_request: FastAPIRequest):
+    return await _model_hub_balance(starlette_request, force=False)
+
+
+async def model_hub_balance_refresh(starlette_request: FastAPIRequest):
+    return await _model_hub_balance(starlette_request, force=True)
+
+
 async def model_hub_use_reset_card(source_id: str, starlette_request: FastAPIRequest):
     # Spends a consumable that cannot be given back. Admitted like every other
     # Owner-level change (`http_authorization_policy`): a signed-in Owner, or a
@@ -711,6 +732,26 @@ async def model_hub_source_evidence_clear(source_id: str, starlette_request: Fas
             return _model_hub_success(**result)
         except ModelHubError as exc:
             return _model_hub_error(exc)
+
+    return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
+
+
+async def model_hub_bots_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from config.v2_config import is_model_hub_enabled
+        from core.handlers.model_hub import ModelHubError
+
+        if not is_model_hub_enabled():
+            from core.handlers.model_hub.bot_supply import read_bot_supply
+
+            return _model_hub_success(bots=await asyncio.to_thread(read_bot_supply, None, None, {}))
+        try:
+            return _model_hub_success(bots=await _ui_server()._model_hub_service().bot_supply())
+        except ModelHubError as exc:
+            # This read never relays provider or transport diagnostics.
+            from core.handlers.model_hub.service import CONTRACT_VERSION
+
+            return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": exc.code}), exc.status
 
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
@@ -962,6 +1003,8 @@ def register_model_hub_routes(app) -> None:
     app.get("/api/models/usage", include_in_schema=False)(model_hub_usage_get)
     app.get("/api/models/quota", include_in_schema=False)(model_hub_quota_get)
     app.post("/api/models/quota/refresh", include_in_schema=False)(model_hub_quota_refresh)
+    app.get("/api/models/balance", include_in_schema=False)(model_hub_balance_get)
+    app.post("/api/models/balance/refresh", include_in_schema=False)(model_hub_balance_refresh)
     app.post("/api/models/sources/{source_id}/reset-cards/use", include_in_schema=False)(model_hub_use_reset_card)
     app.get("/api/models/hosted-tools", include_in_schema=False)(model_hub_hosted_tools_get)
     app.get("/api/settings/experimental/source-filter", include_in_schema=False)(model_hub_source_filter_get)
@@ -986,6 +1029,7 @@ def register_model_hub_routes(app) -> None:
     app.post("/api/models/sources/{source_id}/evidence/clear", include_in_schema=False)(
         model_hub_source_evidence_clear
     )
+    app.get("/api/models/bots", include_in_schema=False)(model_hub_bots_get)
     app.route("/api/models/agents/<backend>/chains", methods=["GET"])(model_hub_agent_chains_get)
     app.route("/api/models/agents/<backend>/chain", methods=["GET"])(model_hub_agent_chain_get)
     app.route("/api/models/agents/<backend>/chain", methods=["PUT"])(model_hub_agent_chain_put)

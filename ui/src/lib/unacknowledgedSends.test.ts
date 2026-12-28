@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
@@ -113,5 +113,59 @@ describe('unacknowledgedSends legacy boundReply compatibility', () => {
     } finally {
       settleSend(SESSION, 'cli_new_1');
     }
+  });
+});
+
+describe('a send left by a page that is gone', () => {
+  // The browser's own lock manager, which all its pages share.
+  const held = new Set<string>();
+  const request = async (name: string, options: unknown, callback?: (lock: unknown) => unknown) => {
+    const run = callback ?? (options as (lock: unknown) => unknown);
+    if (callback && held.has(name)) return run(null);
+    held.add(name);
+    try {
+      return await run({ name });
+    } finally {
+      held.delete(name);
+    }
+  };
+  const key = `${UNACKNOWLEDGED_SEND_PREFIX}${encodeURIComponent(SESSION)}:cli_1`;
+  const record = JSON.stringify({ version: 1, sessionId: SESSION, clientId: 'cli_1', principal: 'remote:user-a', text: 'Only once', attachments: [], sentAt: 1 });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', { locks: { request, query: async () => ({ held: [], pending: [] }) } });
+    window.localStorage.setItem(key, record);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    held.clear();
+  });
+
+  it('is given back once, also to a page that still reads the record after it was deleted', async () => {
+    const first = vi.fn(() => true);
+    const second = vi.fn(() => true);
+    await claimUnacknowledgedSends(SESSION, first);
+    // Another process: its copy of the storage has not heard of the deletion yet.
+    window.localStorage.setItem(key, record);
+    await claimUnacknowledgedSends(SESSION, second);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    // Held for a while only: a lock keeps a page out of the browser's Back memory.
+    vi.advanceTimersByTime(60_000);
+    await vi.waitFor(() => expect(held.size).toBe(0));
+  });
+
+  it.each([
+    ['could not take it', () => false],
+    ['failed on it', () => { throw new Error('no composer'); }],
+  ])('stays for the next page when this one %s', async (_name, decide) => {
+    await claimUnacknowledgedSends(SESSION, decide).catch(() => undefined);
+    await vi.waitFor(() => expect(held.size).toBe(0));
+    const next = vi.fn(() => true);
+    await claimUnacknowledgedSends(SESSION, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(window.localStorage.getItem(key)).toBeNull();
   });
 });

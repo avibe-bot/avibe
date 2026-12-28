@@ -51,11 +51,14 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   const accepted = install?.phase === 'accepted';
   // An accepted install the shell still follows: under way, whatever the instance's last answer shows.
   const followed = accepted && following;
-  // A cut install whose single recovery read also failed (e.g. sleeping laptop or
-  // network switch) leaves a failed `instance_unreachable` receipt; once the instance
+  // A cut install or concurrent in-progress reply whose single recovery read also
+  // failed leaves a failed receipt with one of these codes; once the instance
   // answers running another version than `installed_from`, count it as done.
   const unreachableUpgraded = install?.phase === 'failed'
-    && install.error_code === 'instance_unreachable'
+    && (install.error_code === 'instance_unreachable'
+      || install.error_code === 'install_locked'
+      || install.error_code === 'restart_pending'
+      || install.error_code === 'activation_superseded')
     && install.installed_from !== null
     && normalizeVersion(snapshot.current) !== normalizeVersion(install.installed_from);
   // Whether the instance now runs another version than when the install was accepted. Where the shell could

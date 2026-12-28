@@ -14,7 +14,7 @@ use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
     StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
-    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_STATE_FILE,
+    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_STATE_FILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE_MARKER,
 };
 use avibe_runtime_host::computer_use_windows::{interactive_session, require_ordinary_user, verify_owned_pipe};
 use avibe_runtime_host::LoopbackOrigin;
@@ -25,7 +25,7 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
-use crate::computer_use_process::OwnedDriver;
+use crate::computer_use_process::{driver_environment, OwnedDriver};
 
 const TICK: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(3);
@@ -179,7 +179,11 @@ impl Paths {
     }
 
     fn driver_environment(&self, profile: ToolProfile) -> Vec<(OsString, OsString)> {
-        driver_environment(&profile.asset_path(&self.policy))
+        let desktop_policy = match profile {
+            ToolProfile::WindowsDesktopControlV1 => Some(self.state_dir.join("desktop-control-policy.json")),
+            _ => None,
+        };
+        driver_environment(&profile.asset_path(&self.policy), desktop_policy.as_deref())
     }
 }
 
@@ -662,34 +666,6 @@ fn stable_error(error: &io::Error, fallback: &'static str) -> &'static str {
     }
 }
 
-fn driver_environment(policy: &std::path::Path) -> Vec<(OsString, OsString)> {
-    // No PATH, credentials, arbitrary CUA switches or parent environment leaks.
-    let mut env: Vec<_> = [
-        "SystemRoot",
-        "WINDIR",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
-    .collect();
-    env.extend([
-        ("CUA_DRIVER_EMBEDDED".into(), "1".into()),
-        ("CUA_DRIVER_RS_TELEMETRY_ENABLED".into(), "0".into()),
-        ("CUA_DRIVER_RS_UPDATE_CHECK".into(), "0".into()),
-        (
-            "CUA_DRIVER_EMBEDDED_HOST_PID".into(),
-            std::process::id().to_string().into(),
-        ),
-        ("CUA_DRIVER_MANAGED_POLICY_FILE".into(), policy.as_os_str().to_owned()),
-        ("CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS".into(), "500".into()),
-    ]);
-    env
-}
-
 async fn call(
     mut pipe: tokio::net::windows::named_pipe::NamedPipeClient,
     name: &str,
@@ -841,7 +817,16 @@ fn classify_capabilities(payload: &Value) -> CapabilityProbe {
     let verdict = if controller_id.is_none() {
         CapabilityVerdict::Transient
     } else if payload.get("computer_use_windows_schema").and_then(Value::as_u64) == Some(1) {
-        CapabilityVerdict::supported_profile(payload.get("computer_use_tool_profile").and_then(Value::as_str))
+        let marker = payload.get("computer_use_tool_profile").and_then(Value::as_str);
+        let desktop = payload.get("computer_use_desktop_profile").and_then(Value::as_str);
+        let base = CapabilityVerdict::supported_profile(marker);
+        if base == CapabilityVerdict::SupportedSessionDisplayV1
+            && desktop == Some(COMPUTER_USE_WINDOWS_DESKTOP_PROFILE_MARKER)
+        {
+            CapabilityVerdict::SupportedWindowsDesktopControlV1
+        } else {
+            base
+        }
     } else {
         CapabilityVerdict::Unsupported
     };

@@ -31,6 +31,7 @@
     "region": "cn",
     "official_base_url": "https://api.deepseek.com",
     "protocol": "openai_chat",
+    "chat_tool_reasoning_required": true,
     "models_dev_provider": "deepseek",
     "search": {
       "service_id": "deepseek/search",
@@ -90,6 +91,7 @@
     "region": "cn",
     "official_base_url": "https://api.moonshot.cn/v1",
     "protocol": "openai_chat",
+    "chat_tool_reasoning_required": true,
     "models_dev_provider": "moonshotai-cn"
   },
   {

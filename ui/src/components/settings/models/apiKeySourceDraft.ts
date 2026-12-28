@@ -13,6 +13,7 @@
 // refresh — the same split `vendorMarks.ts` and `vendorGlyph.tsx` already make.
 import { modelApiKeyVendorPreset, CUSTOM_VENDOR } from './apiKeyVendors';
 import { apiFailure } from './modelsApi';
+import { settledCredentialStorageFailure } from './serverCopy';
 import {
   SOURCE_DISPLAY_NAME_MAX_LENGTH,
   type ApiKeySourceCreate,
@@ -150,6 +151,7 @@ export const sourceClientNonce = (): string => {
  */
 export const apiKeyWriteSettled = (error: unknown): boolean => {
   const failure = apiFailure(error);
+  if (settledCredentialStorageFailure(failure)) return true;
   const status = failure?.responseStatus;
   return Boolean(failure?.serverNamed) && status !== undefined
     && status >= 400 && status < 500 && status !== 409;

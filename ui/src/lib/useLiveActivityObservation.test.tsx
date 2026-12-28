@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { nativeLiveActivityObserve } from './native';
 import { useLiveActivityObservation } from './useLiveActivityObservation';
 
 const observation = { sessionId: 'ses_a', agentName: '首席安全官', sessionTitle: '依赖审计 🔒', running: true };
@@ -11,11 +12,31 @@ function shell(capabilities: Record<string, number>) {
 }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it.each([{}, { liveActivities: 1 }, { liveActivities: 2 }, { lockScreenProgress: 0 }])('does not observe with capabilities %j', (capabilities) => {
+it.each([
+  {},
+  { liveActivities: 1 },
+  { liveActivities: 2 },
+  { lockScreenProgress: 0 },
+  { turnObservation: 0 },
+  { lockScreenProgress: 0, turnObservation: 0 },
+])('does not observe with capabilities %j', async (capabilities) => {
   const call = shell(capabilities);
   const view = renderHook(() => useLiveActivityObservation(observation));
   view.unmount();
+  expect(await nativeLiveActivityObserve(observation)).toBeNull();
   expect(call).not.toHaveBeenCalled();
+});
+
+it('observes with turnObservation alone without lockScreenProgress', async () => {
+  const call = shell({ turnObservation: 1 });
+  const view = renderHook((props) => useLiveActivityObservation(props), { initialProps: observation });
+  expect(call).toHaveBeenCalledExactlyOnceWith('liveActivity.observe', observation);
+  view.rerender({ ...observation, running: false });
+  expect(call).toHaveBeenLastCalledWith('liveActivity.observe', { ...observation, running: false });
+  view.unmount();
+  expect(call).toHaveBeenLastCalledWith('liveActivity.observe', { sessionId: null });
+  expect(await nativeLiveActivityObserve(observation)).toEqual({ ok: true });
+  expect(call).toHaveBeenCalledTimes(4);
 });
 
 it('observes changed fields once, preserves Unicode and clears on departure', () => {

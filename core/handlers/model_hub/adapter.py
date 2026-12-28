@@ -119,6 +119,18 @@ class SignInRequired:
 
     provider_code: RenewalProviderCode | None
     occurred_at: datetime | None
+    access_token_expires_at: datetime | None = None
+    inference_at: datetime | None = None
+    access_ended: bool = False
+
+
+@dataclass(frozen=True)
+class SubscriptionRecovery:
+    """A cleared flag alone (e.g. an engine restart) proves nothing."""
+
+    access_token_expires_at: datetime | None
+    renewed_at: datetime | None
+    inference_at: datetime | None
 
 
 class EngineHealth(str, Enum):
@@ -353,6 +365,7 @@ class RawCallOutcome:
     # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
     responses_transport_failure: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
+    engine_auth_unavailable: bool = False  # Local admission hint only, never evidence of expiry.
     # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.
     local_model_unregistered: bool = False
     # The cap envelope's own reset in Retry-After syntax, distinct from generic retry advice.
@@ -380,6 +393,10 @@ class DiscoveredModel:
 
     id: str
     supported_parameters: tuple[str, ...] | None = None
+    # The exact levels a native CLI states for the model; None when it says nothing.
+    reasoning_efforts: tuple[str, ...] | None = None
+    # The context length the listing states for the model, in tokens.
+    context_window: int | None = None
     family_id: str | None = None
     family_level: str | None = None
     family_default: bool = False
@@ -928,8 +945,8 @@ class EngineAdapter(Protocol):
 
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
-    ) -> dict[str, SignInRequired]:
-        """Read terminal renewal flags for the supplied Source → (vendor, grant ref) bindings without starting an engine."""
+    ) -> dict[str, SignInRequired | SubscriptionRecovery]:
+        """Read bound renewal evidence from a running engine, without starting one."""
         ...
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
@@ -952,6 +969,23 @@ class EngineAdapter(Protocol):
         last known plan. Raise ``SubscriptionQuotaError`` with a sanitized reason
         (``auth_expired``, ``rate_limited``, ``unsupported``, ``unavailable`` or
         ``malformed``) on every failure. A report only: never feeds resolution.
+        """
+        ...
+
+    async def recognize_relay(self, root: str) -> str | None:
+        """Say which known relay answers at ``root`` (``sub2api`` or ``new-api``, which includes one-api), or None for any other host.
+
+        At most two requests, without a key and without following redirects. Raise
+        ``BalanceError`` when the host could not be asked, which is not a "no".
+        """
+        ...
+
+    async def api_key_balance(self, credential_ref: str, site: str, root: str) -> dict[str, Any]:
+        """Ask ``root`` what is left for this API key and return only the parsed figures.
+
+        The key is sent only where its own stored address already sends it, and
+        redirects are not followed. Raise ``BalanceError`` with a sanitized
+        reason on every failure. A report only: never feeds resolution.
         """
         ...
 

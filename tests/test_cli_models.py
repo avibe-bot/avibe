@@ -171,7 +171,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     monkeypatch.setattr(model_hub_client.internal_client, "_resolve_endpoint_async", endpoint)
     monkeypatch.setattr(model_hub_client.internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
     (tmp_path / "in.png").write_bytes(base64.b64decode(PNG))
-    (tmp_path / "prompt").write_text("A café", encoding="utf-8")
+    (tmp_path / "prompt").write_bytes("A café".encode() + b"\x80")
     result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", "prompt", "--image", "in.png",
                   "--image", "in.png", "--size", "1024x1024", "--option", "quality=high", "--option", "seed=43",
                   "--options-json", '{"background":"transparent","extra":[1,null]}', "--option", "future=true",
@@ -179,6 +179,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     assert result["kind"] == "generated_images" and result["model_id"] == "gpt-image-2"
     assert result["source_id"] == OPENAI and result["source_name"] == "Live token=[redacted]"
     assert result["cost"] == {"usd": None, "basis": None, "billing": "metered"}
+    assert "--prompt-file" in result["notes"][0]
     assert result["revised_prompt"] is None
     path = tmp_path / "art/one.png"
     assert result["files"] == [{"path": str(path), "mime_type": "image/png", "width": 1, "height": 1,
@@ -188,7 +189,7 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
         assert path.stat().st_mode & 0o777 == 0o600
     assert _usage_of(service, OPENAI)
     assert dict(service.adapter.requests[0]) == {
-        "prompt": "A café", "size": "1024x1024", "n": 1, "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 2,
+        "prompt": "A café�", "size": "1024x1024", "n": 1, "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 2,
         "background": "transparent", "output_format": "png", "quality": "high", "seed": 43, "extra": [1, None], "future": True,
     }
 
@@ -361,7 +362,8 @@ def test_image_bad_arguments_never_reach_the_controller(tmp_path, monkeypatch, c
     assert result["code"] == "invalid_arguments"
 
 
-@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537], ids=["not-utf8", "over-limit"])
+@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537, "A café".encode() + b"\xff"],
+                         ids=["not-utf8", "over-limit", "bad-suffix"])
 def test_image_rejects_invalid_prompt_file(tmp_path, monkeypatch, capsys, content):
     path = tmp_path / "prompt"
     path.write_bytes(content)
@@ -585,6 +587,14 @@ def test_quota_refresh_is_explicit_and_filter_does_not_expose_other_accounts(mon
 
     async def rpc(operation, payload):
         calls.append((operation, payload))
+        if operation == "balance_summary":
+            return {**_PRIVATE, "accounts": [
+                {"id": "bal_1", "kind": "relay", "state": "ok", "host": "private-marker", **_PRIVATE,
+                 "balances": [{"currency": "USD", "amount": 12.5, "days_left": 3.0, "source_ids": ["two"], **_PRIVATE}],
+                 "sources": [{"source_id": "two", "basis": "balance", "limits": [], **_PRIVATE}]},
+                {"id": "bal_2", "kind": "direct", "state": "ok", "balances": [],
+                 "sources": [{"source_id": "three", "limits": [{"period": "7d", "used": 1, **_PRIVATE}]}]},
+            ]}
         return {**_PRIVATE, "refresh_interval_seconds": 300, "pending": ["one", "two"], "sources": [
             {"source_id": sid, "account_label": "private-marker", "state": "ok", "plan": "pro", **_PRIVATE,
              "windows": [{"kind": "weekly", "used_pct": 80, "label": "private-marker", **_PRIVATE}]}
@@ -597,7 +607,25 @@ def test_quota_refresh_is_explicit_and_filter_does_not_expose_other_accounts(mon
     assert result["quota"]["sources"] == [{"source_id": "two", "state": "ok", "plan": "pro",
                                            "windows": [{"kind": "weekly", "used_pct": 80}]}]
     assert result["quota"]["pending"] == ["two"]
-    assert calls == [("quota_summary", {"force": False}), ("quota_summary", {"force": True})]
+    # The provider and relay behind an API key are asked on the server's schedule, never by --refresh.
+    assert calls == [("quota_summary", {"force": False}), ("balance_summary", {"force": False}),
+                     ("quota_summary", {"force": True}), ("balance_summary", {"force": False})]
+    assert result["balances"] == [{
+        "id": "bal_1", "kind": "relay", "state": "ok",
+        "balances": [{"currency": "USD", "amount": 12.5, "days_left": 3.0, "source_ids": ["two"]}],
+        "sources": [{"source_id": "two", "basis": "balance", "limits": []}],
+    }]
+
+
+def test_quota_still_prints_when_balances_cannot_be_read(monkeypatch, capsys):
+    async def rpc(operation, payload):
+        if operation == "balance_summary":
+            raise model_hub_client.ModelHubError("source_not_found", status=404)
+        return {"refresh_interval_seconds": 300, "sources": []}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    result = _run(monkeypatch, capsys, "models", "quota")
+    assert result["quota"]["sources"] == [] and result["balances"] is None
 
 
 @pytest.mark.parametrize(("flags", "expected"), [

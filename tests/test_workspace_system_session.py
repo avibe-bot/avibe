@@ -123,7 +123,7 @@ def test_system_is_a_storage_visibility_that_no_caller_can_assign() -> None:
     owns, so a caller must not be able to label an ordinary chat with it.
     """
     assert WORKSPACE_NOTICE_SESSION_VISIBILITY == "system"
-    assert SESSION_VISIBILITIES == {"foreground", "background", "system"}
+    assert SESSION_VISIBILITIES == {"foreground", "background", "system", "topic"}
     assert ASSIGNABLE_SESSION_VISIBILITIES == {"foreground", "background"}
     assert "system" not in ASSIGNABLE_SESSION_VISIBILITIES
     # Positive admission list: a future fourth visibility is hidden by default.

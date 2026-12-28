@@ -19,7 +19,7 @@
 // caller still point where they did.
 
 import postcss from 'postcss';
-import { SyntaxKind, getLeadingCommentRanges, getTrailingCommentRanges } from 'typescript/unstable/ast';
+import { SyntaxKind, getLeadingCommentRanges, getTrailingCommentRanges } from 'typescript/ast';
 
 import { childrenOf, parseSource as parseTypeScript } from './typescriptSource.mjs';
 

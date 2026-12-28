@@ -11,9 +11,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.agent_core.messages import UserMessage, text as user_text
 from core.agent_core.tools.base import ToolSpec
 from core.prompt_registry import PROMPT_MODULES, RenderedPromptBlock
-from modules.agents.vibey.prompt import INSTRUCTIONS_RULE, environment_delta, displayed_environment, render_environment
+from modules.agents.vibey.prompt import (
+    INSTRUCTIONS_RELOAD_HINT,
+    coding_prompt,
+    displayed_environment,
+    environment_delta,
+    parse_environment,
+    render_environment,
+    with_environment,
+)
 from modules.agents.vibey.prompt_snapshot import (
     Component, Prefix, SnapshotStore, State, candidate_prefix, component_tier, decide,
 )
@@ -76,7 +85,6 @@ _READERS = {
 # Modules only the native backends' prompts render; a Vibey prefix never holds them.
 _NATIVE_ONLY = {
     "runtime-snapshot-open", "runtime-snapshot-close", "session-start-prompt", "forked-session-prompt",
-    "codex-skill-reuse", "codex-generated-images",
 }
 
 
@@ -91,10 +99,19 @@ def test_every_name_the_pending_notice_can_list_has_a_reader_in_the_instructions
         if max(component_tier(item, replace(item, content="changed")), component_tier(None, item)) > 1
     }
     assert listed == _READERS.keys()
-    assert all(_READERS[name] in INSTRUCTIONS_RULE for name in listed)
+    assert all(_READERS[name] in INSTRUCTIONS_RELOAD_HINT for name in listed)
     # Instruction files are listed by path.
     assert Component("file:project", "x", "/project/AGENTS.md").name == "/project/AGENTS.md"
-    assert "the file for a path" in INSTRUCTIONS_RULE
+    assert "the file for a path" in INSTRUCTIONS_RELOAD_HINT
+    # The reload hint is emitted on demand when instructions are pending, never statically in the system prompt.
+    static = coding_prompt(("read", "bash", "edit", "write"), builtin_agent=True, rg=True)
+    assert INSTRUCTIONS_RELOAD_HINT not in static
+    current_msg = with_environment(UserMessage((user_text("hi"),)), {"instructions": "current"})
+    assert len(current_msg.content) == 2 and parse_environment(current_msg.content[0].text) == {"instructions": "current"}
+    pending_msg = with_environment(UserMessage((user_text("hi"),)), {"instructions": "pending skills@abc123"})
+    assert parse_environment(pending_msg.content[0].text) == {"instructions": "pending skills@abc123"}
+    assert len(pending_msg.content) == 3
+    assert INSTRUCTIONS_RELOAD_HINT in pending_msg.content[1].text
 
 
 @pytest.mark.parametrize("id", ["quick-replies-prompt", "session-title-prompt", "vault-routing-prompt"])

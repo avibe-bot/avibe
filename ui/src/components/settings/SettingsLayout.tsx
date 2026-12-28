@@ -52,8 +52,6 @@ type SettingsItem = {
   icon: React.ComponentType<{ className?: string }>;
   /** Requires instance management capability (`can_manage_instance`). */
   ownerOnly?: boolean;
-  /** Requires the Instance Owner (`is_instance_owner`). */
-  instanceOwnerOnly?: boolean;
   feature?: 'channels';
   /** Listed only inside the Avibe desktop shell (the host, not the viewport). */
   desktopShellOnly?: boolean;
@@ -127,8 +125,8 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
       { path: '/settings/dependencies', labelKey: 'settings.sections.dependencies', icon: Package, ownerOnly: true },
       { path: '/settings/diagnostics', labelKey: 'settings.sections.diagnostics', icon: Stethoscope, ownerOnly: true },
       { path: '/settings/access', labelKey: 'settings.sections.access', icon: ShieldCheck },
-      // Every item in Experimental is Owner-only on the server.
-      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, instanceOwnerOnly: true },
+      // Experimental settings are Member-managed (Voicebox stays Owner-only inside the page).
+      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, ownerOnly: true },
     ],
   },
 ];
@@ -312,7 +310,6 @@ export const SettingsLayout: React.FC = () => {
         // Over the wizard, only the sections the setup visit keeps: any other
         // row would leave the setup and lose the step it is on.
         if (setupOrigin && !SETUP_VISIT_SETTINGS_PATHS.has(item.path)) return [];
-        if (item.instanceOwnerOnly && !capabilities.is_instance_owner) return [];
         if (item.ownerOnly && !capabilities.can_manage_instance) return [];
         if (item.desktopShellOnly && !desktopShell) return [];
         return [{

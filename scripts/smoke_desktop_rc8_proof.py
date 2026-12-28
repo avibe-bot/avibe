@@ -1294,8 +1294,89 @@ def _r7_same_file(before: Any, after: Any, *, same_bytes: bool) -> bool:
     return type(after.get("size")) is int and after["size"] > 0
 
 
+def _r7_parse_file_size(entry: Any) -> int | None:
+    if isinstance(entry, str) and entry.startswith("f:") and entry[2:].isascii() and entry[2:].isdigit():
+        return int(entry[2:])
+    return None
+
+
+def _r7_safe_kind_token(entry: Any) -> str | None:
+    if entry in {"d", "l", "o"}:
+        return entry
+    size = _r7_parse_file_size(entry)
+    return f"f:{size}" if size is not None else None
+
+
+def _r7_path_outcome(full_path: str, before_entry: Any, after_entry: Any) -> str:
+    """Classify one protected path across snapshots using closed kind/size tokens only."""
+    rel_path = full_path.split("/", 1)[1] if "/" in full_path else full_path
+    if rel_path.endswith(R7_TRANSIENT_SUFFIXES):
+        return "transient"
+    before_tok = _r7_safe_kind_token(before_entry)
+    after_tok = _r7_safe_kind_token(after_entry)
+    if before_entry is None and after_tok is not None:
+        return "added"
+    if before_tok is None:
+        return "invalid"
+    if after_tok is None:
+        return "missing"
+    before_size = _r7_parse_file_size(before_tok)
+    after_size = _r7_parse_file_size(after_tok)
+    if before_size is not None:
+        if after_size is None:
+            return "kind_changed"
+        if full_path == R7_DATABASE_REL.as_posix():
+            if after_size == 0:
+                return "truncated_to_zero"
+            return "unchanged" if after_size == before_size else "size_changed"
+        if before_size > 0 and after_size == 0:
+            return "truncated_to_zero"
+        return "unchanged" if after_size == before_size else "size_changed"
+    return "unchanged" if after_tok == before_tok else "kind_changed"
+
+
+def _r7_compare_protected_paths(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Closed-field before/after kind+size report for every protected config/ and state/ path (no content)."""
+    before_inventory = before.get("protected_inventory")
+    after_inventory = after.get("protected_inventory")
+    paths: dict[str, dict[str, str | None]] = {}
+    changed: dict[str, dict[str, str | None]] = {}
+    unreadable_dirs: list[str] = []
+    for name in R7_PROTECTED_DIRS:
+        kept = before_inventory.get(name) if isinstance(before_inventory, dict) else None
+        now = after_inventory.get(name) if isinstance(after_inventory, dict) else None
+        if not (isinstance(kept, dict) and kept and isinstance(now, dict)):
+            unreadable_dirs.append(name)
+        all_rels = sorted(
+            (set(kept) if isinstance(kept, dict) else set()) | (set(now) if isinstance(now, dict) else set())
+        )
+        for rel in all_rels:
+            if not isinstance(rel, str):
+                continue
+            full_path = f"{name}/{rel}"
+            b_raw = kept.get(rel) if isinstance(kept, dict) else None
+            a_raw = now.get(rel) if isinstance(now, dict) else None
+            b_tok = _r7_safe_kind_token(b_raw)
+            a_tok = _r7_safe_kind_token(a_raw)
+            outcome = _r7_path_outcome(full_path, b_raw, a_raw)
+            paths[full_path] = {"before": b_tok, "after": a_tok}
+            if b_tok != a_tok or outcome not in {"unchanged", "transient"}:
+                changed[full_path] = {"before": b_tok, "after": a_tok, "outcome": outcome}
+    return {
+        "paths": paths,
+        "changed": changed,
+        "unreadable_dirs": unreadable_dirs,
+    }
+
+
 def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
-    """Nothing the user had is gone: entries, every config/state path, config, sentinel, database."""
+    """Nothing the user had is gone or truncated: home entries, every config/state path, config, sentinel, database.
+
+    A path under config/ or state/ that stays present with the same kind may
+    change size while the live service runs, except a non-empty file may never
+    shrink to 0 bytes (truncated), config and sentinel stay byte-identical, and
+    the database stays the same non-empty file.
+    """
     entries = before.get("home_entries")
     if not (
         after.get("home_is_dir") is True
@@ -1316,11 +1397,7 @@ def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
         for path, kind in kept.items():
             if path.endswith(R7_TRANSIENT_SUFFIXES):
                 continue
-            if f"{name}/{path}" == R7_DATABASE_REL.as_posix():
-                # The live database grows and shrinks; it stays a file.
-                if not (isinstance(now.get(path), str) and now[path].startswith("f:")):
-                    return False
-            elif now.get(path) != kind:
+            if _r7_path_outcome(f"{name}/{path}", kind, now.get(path)) not in {"unchanged", "size_changed"}:
                 return False
     return (
         _r7_same_file(before.get("config"), after.get("config"), same_bytes=True)
@@ -1434,8 +1511,16 @@ def evaluate_r7_plain(
     return failures
 
 
-def _r7_details(phase: str, failures: list[str], **runs: dict[str, Any]) -> dict[str, Any]:
-    """Closed-field evidence: the phase reached, failure codes, and each run's exit code, booleans and count."""
+def _r7_details(
+    phase: str,
+    failures: list[str],
+    *,
+    before: dict[str, Any] | None = None,
+    after_purge: dict[str, Any] | None = None,
+    after_plain: dict[str, Any] | None = None,
+    **runs: dict[str, Any],
+) -> dict[str, Any]:
+    """Closed-field evidence: phase, failure codes, each run's facts, and before/after kind+size per protected path."""
     details: dict[str, Any] = {"phase": phase, "failures": list(failures)}
     for name, run in runs.items():
         details[name] = {
@@ -1448,6 +1533,15 @@ def _r7_details(phase: str, failures: list[str], **runs: dict[str, Any]) -> dict
             if type(run.get("listed_process_count")) is int
             else None,
         }
+    if before is not None:
+        protected_paths: dict[str, Any] = {}
+        if after_purge is not None:
+            protected_paths["purge"] = _r7_compare_protected_paths(before, after_purge)
+        if after_plain is not None:
+            protected_paths["plain"] = _r7_compare_protected_paths(before, after_plain)
+        if not protected_paths:
+            protected_paths["preflight"] = _r7_compare_protected_paths(before, before)
+        details["protected_paths"] = protected_paths
     return details
 
 
@@ -1482,7 +1576,7 @@ def _run_r7_uninstall_after_takeover(
     before = _r7_snapshot(avibe_home, trampoline)
     failures = evaluate_r7_preflight(isolation_failures=isolation, before=before, expected_runtime_id=expected_runtime_id)
     if failures:
-        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures, before=before))
 
     purge_run = _r7_run_uninstall(purge=True, env=env, case_root=case_root)
     after_purge = _r7_snapshot(avibe_home, trampoline)
@@ -1490,7 +1584,9 @@ def _run_r7_uninstall_after_takeover(
         before=before, purge_run=purge_run, after_purge=after_purge, expected_runtime_id=expected_runtime_id
     )
     if failures:
-        raise base.AttachAssertionError(failures[0], _r7_details("purge", failures, purge=purge_run))
+        raise base.AttachAssertionError(
+            failures[0], _r7_details("purge", failures, before=before, after_purge=after_purge, purge=purge_run)
+        )
 
     plain_run = _r7_run_uninstall(purge=False, env=env, case_root=case_root)
     time.sleep(1.0)
@@ -1498,7 +1594,9 @@ def _run_r7_uninstall_after_takeover(
     failures = evaluate_r7_plain(
         before=before, plain_run=plain_run, after_plain=after_plain, expected_runtime_id=expected_runtime_id
     )
-    details = _r7_details("plain", failures, purge=purge_run, plain=plain_run)
+    details = _r7_details(
+        "plain", failures, before=before, after_purge=after_purge, after_plain=after_plain, purge=purge_run, plain=plain_run
+    )
     if failures:
         raise base.AttachAssertionError(failures[0], details)
     return {

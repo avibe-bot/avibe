@@ -90,3 +90,40 @@ def test_deferred_wait_does_not_execute_or_open_the_busy_launcher(tmp_path, monk
     monkeypatch.setattr(acceptance.time, "sleep", publish)
     monkeypatch.setattr(acceptance, "run", no_execution)
     acceptance.wait_for_activation(tmp_path)
+
+
+def test_legacy_bootstrap_constraints_drops_only_excluded_multiline_entries():
+    sample = (
+        "# Generated header\n"
+        "cryptography==51.0.1 ; sys_platform != 'darwin' \\\n"
+        "    --hash=sha256:" + "a" * 64 + "\n"
+        "curl_cffi==0.17.1 ; platform_python_implementation == 'CPython' \\\n"
+        "    --hash=sha256:" + "b" * 64 + " \\\n"
+        "    --hash=sha256:" + "c" * 64 + "\n"
+        "pycryptodome==4.8.0 \\\n"
+        "    --hash=sha256:" + "d" * 64 + "\n"
+    )
+    filtered = acceptance.legacy_bootstrap_constraints(sample)
+    assert "curl_cffi" not in filtered
+    assert "b" * 64 not in filtered
+    assert "c" * 64 not in filtered
+    assert "cryptography==51.0.1" in filtered
+    assert "pycryptodome==4.8.0" in filtered
+    assert "d" * 64 in filtered
+    # Ensure no orphaned --hash line follows a removed header.
+    for line in filtered.splitlines():
+        if line.lstrip().startswith("--hash="):
+            assert ("a" * 64 in line) or ("d" * 64 in line)
+
+
+def test_legacy_bootstrap_constraints_on_shipped_file_leaves_no_orphaned_hashes():
+    shipped = (Path(__file__).resolve().parents[1] / "vibe" / "dependency_constraints.txt").read_text(encoding="utf-8")
+    filtered = acceptance.legacy_bootstrap_constraints(shipped)
+    assert "curl-cffi==" not in filtered
+    assert "pycryptodome==" in filtered
+    prev_continues = False
+    for line in filtered.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("--hash="):
+            assert prev_continues, f"Orphaned hash line: {line}"
+        prev_continues = stripped.endswith("\\")

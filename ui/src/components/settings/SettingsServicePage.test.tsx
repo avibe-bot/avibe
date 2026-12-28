@@ -2,7 +2,7 @@
 /* @vitest-environment-options {"url": "http://127.0.0.1:5123/settings/service"} */
 
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
 const statusContext = vi.hoisted(() => ({
-  status: { state: 'running', service_pid: 4321 },
+  status: { state: 'running', service_pid: 4321, ui_pid: 4320 },
   health: true,
   readiness: undefined as ServiceReadiness | undefined,
   refreshStatus: vi.fn(),
@@ -44,18 +44,21 @@ const renderPage = (lng: 'en' | 'zh' = 'en') => {
     interpolation: { escapeValue: false },
     initImmediate: false,
   });
-  return render(
+  const page = () => (
     <I18nextProvider i18n={i18n}>
       <MemoryRouter>
         <SettingsServicePage />
       </MemoryRouter>
-    </I18nextProvider>,
+    </I18nextProvider>
   );
+  const result = render(page());
+  return { ...result, updateStatus: () => result.rerender(page()) };
 };
 
 afterEach(() => {
   cleanup();
-  statusContext.status = { state: 'running', service_pid: 4321 };
+  vi.useRealTimers();
+  statusContext.status = { state: 'running', service_pid: 4321, ui_pid: 4320 };
   statusContext.readiness = undefined;
   authorization.capabilities = { is_instance_owner: true };
   vi.clearAllMocks();
@@ -84,7 +87,7 @@ describe('service control refused by the server', () => {
 
   it('tells the person the start did not happen and why', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
-    statusContext.status = { state: 'stopped', service_pid: 4321 };
+    statusContext.status = { state: 'stopped', service_pid: 4321, ui_pid: 4320 };
     // What StatusProvider.control throws for the 409 /api/control answers when
     // the service running here is not this desktop Runtime's.
     statusContext.control.mockRejectedValue(
@@ -172,6 +175,240 @@ describe('the console server address for someone who is not the owner', () => {
     // Run control and the instance name are as before.
     expect(screen.getByRole('button', { name: en.common.restart })).toBeTruthy();
     expect(screen.getByRole('button', { name: en.common.save })).toBeTruthy();
+  });
+});
+
+describe('browser extension access', () => {
+  it('tells the owner to pair again when publication is paused, while allowing them to turn access off', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    const decisionId = 'a'.repeat(32);
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_required', decision_id: decisionId,
+    })).mockResolvedValueOnce(Response.json({ enabled: false, activation: 'off', closure: 'closed' }));
+    renderPage();
+
+    expect(await screen.findByText(en.settings.browserExtensionPublicationPairingRequired)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionRestart)).toBeNull();
+    const toggle = screen.getByRole('switch', { name: en.settings.browserExtensionTitle });
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: false, decision_id: decisionId });
+  });
+
+  it('shows the applied setting and Wi-Fi controls when pairing finishes without a service restart', async () => {
+    vi.useFakeTimers();
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true, browser_lan: true } });
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_verifying',
+    })).mockResolvedValueOnce(Response.json({ enabled: true, activation: 'applied' }));
+    renderPage();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.queryByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeNull();
+    expect(screen.getByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.getByRole('switch', { name: en.settings.browserLanTitle })).toBeTruthy();
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the saved setting on the same page as both processes restart', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    statusContext.control.mockResolvedValue({});
+    let activation = 'restart_required';
+    apiFetch.mockImplementation(async () => Response.json({ enabled: true, activation }));
+    const page = renderPage();
+
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: en.common.restart }));
+    expect(statusContext.control).toHaveBeenCalledWith('restart');
+
+    activation = 'unknown';
+    statusContext.status = { state: 'restarting', service_pid: 4321, ui_pid: 4320 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionStatusUnknown)).toBeTruthy();
+
+    activation = 'restart_required';
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4320 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+
+    activation = 'applied';
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.getByRole('switch', { name: en.settings.browserExtensionTitle }).getAttribute('aria-checked')).toBe('true');
+  });
+
+  it.each([503, 'unknown'])('finishes restart readback when the first read after startup returns %s', async (firstRead) => {
+    vi.useFakeTimers();
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    statusContext.control.mockResolvedValue({});
+    apiFetch
+      .mockResolvedValueOnce(Response.json({ enabled: true, activation: 'restart_required' }))
+      .mockResolvedValueOnce(firstRead === 503
+        ? Response.json({}, { status: 503 })
+        : Response.json({ enabled: true, activation: firstRead }))
+      .mockResolvedValueOnce(Response.json({ enabled: true, activation: 'applied' }));
+    const page = renderPage();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.common.restart }));
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByText(en.settings.browserExtensionApplied)).toBeTruthy();
+  });
+
+  it('shows the saved default and restart instruction, then reflects the owner PUT response', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'applied', can_enable: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, activation: 'restart_required' })));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    expect(apiFetch.mock.calls[1][0]).toBe('/api/settings/browser-extension');
+    expect(apiFetch.mock.calls[1][1].method).toBe('PUT');
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: true });
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps the saved choice visible while activation is unknown and reflects a fresh read', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, activation: 'applied' })));
+    const view = renderPage();
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(await screen.findByText(en.settings.browserExtensionStatusUnknown)).toBeTruthy();
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    renderPage();
+    expect(await screen.findByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionStatusUnknown)).toBeNull();
+  });
+
+  it.each([
+    ['browser_channel_config_recovery_required', en.settings.browserExtensionRepairConfig],
+    ['browser_channel_save_failed', en.common.saveFailed],
+  ])('handles the saved choice when %s is returned', async (code, message) => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'applied', can_enable: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code }), { status: 409 }));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(toggle);
+    expect((await screen.findByRole('alert')).textContent).toBe(message);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('can close the known decision despite a config warning and retains its ID on database errors', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    const decision_id = 'a'.repeat(32);
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, blocked: 'config', decision_id })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'browser_channel_settings_unavailable' }), { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'off', closure: 'closed' })));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(screen.getByText(en.settings.browserExtensionReadConfigFailed)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionRestart)).toBeNull();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionSettingUnavailable)).toBeTruthy();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: en.settings.browserExtensionTitle })).toBeNull();
+    for (const [, details] of apiFetch.mock.calls.slice(1)) {
+      expect(details.method).toBe('PUT');
+      expect(JSON.parse(details.body)).toEqual({ enabled: false, decision_id });
+    }
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('does not show a first-use row while the database is unavailable', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    renderPage();
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+  });
+
+  it('requires a refresh rather than closing a replacement decision automatically', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, decision_id: 'a'.repeat(32) })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'browser_channel_decision_changed' }), { status: 409 }));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionDecisionChanged)).toBeTruthy();
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(en.settings.browserExtensionClosed)).toBeNull();
+  });
+
+  it('hides first enable until release is ready but lets an existing installation close immediately', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true, browser_lan: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, can_enable: false, activation: 'applied' })));
+    const first = renderPage();
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+    first.unmount();
+
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, can_enable: false, activation: 'applied' })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, can_enable: false, closure: 'closed' })));
+    renderPage();
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(await screen.findByRole('switch', { name: en.settings.browserLanTitle })).toBeTruthy();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
+    expect(screen.queryByRole('switch', { name: en.settings.browserExtensionTitle })).toBeNull();
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('stays hidden without re-reading across runtime changes after a hidden answer', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch
+      .mockResolvedValueOnce(Response.json({ enabled: false, can_enable: false, activation: 'applied' }))
+      .mockRejectedValue(new Error('offline'));
+    const page = renderPage();
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+
+    statusContext.status = { state: 'restarting', service_pid: 4321, ui_pid: 4320 };
+    page.updateStatus();
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    await act(async () => { await Promise.resolve(); });
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionSettingUnavailable)).toBeNull();
   });
 });
 
@@ -320,7 +557,7 @@ describe('database migrating state in Settings > Service', () => {
 
   it('overrides a stale cached running status when readiness reports database_migrating', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
-    statusContext.status = { state: 'running', service_pid: 4321 };
+    statusContext.status = { state: 'running', service_pid: 4321, ui_pid: 4320 };
     statusContext.readiness = MIGRATING_SERVICE_READINESS;
 
     renderPage('en');

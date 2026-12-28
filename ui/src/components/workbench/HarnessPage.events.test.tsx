@@ -1,9 +1,9 @@
 /* @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
@@ -17,7 +17,11 @@ import { HarnessPage } from './HarnessPage';
 // stream is the only thing that wakes it: this drives the real page from a bare
 // frame rather than asserting on a stream stub that never emits.
 
-type WorkbenchEventHandlers = { onRunsUpdated?: (data: unknown) => void };
+type WorkbenchEventHandlers = {
+  onConnected?: () => void;
+  onBotsChanged?: (data: unknown) => void;
+  onRunsUpdated?: (data: unknown) => void;
+};
 
 const eventHandlers: WorkbenchEventHandlers[] = [];
 
@@ -48,7 +52,7 @@ const makeApi = (): FakeApi => ({
   getWorkbenchPrefs: vi.fn().mockResolvedValue({ background_work_banner_enabled: false }),
   getHarnessBootstrap: vi.fn().mockResolvedValue({
     counts: { tasks: {}, watches: {}, runs: {} },
-    page: { tasks: [], counts: {}, has_more: false },
+    page: { runs: [], counts: {}, has_more: false },
   }),
   listVibeAgents: vi.fn().mockResolvedValue({ ok: true, agents: [], default_agent_name: null }),
   connectWorkbenchEvents: vi.fn((handlers: WorkbenchEventHandlers) => {
@@ -60,7 +64,12 @@ const makeApi = (): FakeApi => ({
   }),
 });
 
-const renderAsEditor = (api: FakeApi) => {
+const LocationReadout = () => {
+  const loc = useLocation();
+  return <output data-testid="loc">{`${loc.pathname}${loc.search}`}</output>;
+};
+
+const renderAsEditor = (api: FakeApi, address = '/harness?tab=runs') => {
   apiRef.current = api;
   return render(
     <I18nextProvider i18n={i18n}>
@@ -72,7 +81,8 @@ const renderAsEditor = (api: FakeApi) => {
           capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
         }}
       >
-        <MemoryRouter initialEntries={['/harness']}>
+        <MemoryRouter initialEntries={[address]}>
+          <LocationReadout />
           <HarnessPage />
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
@@ -101,7 +111,42 @@ describe('PERMISSIONS-016 HarnessPage wakes an Editor on the bare runs.updated f
     });
 
     await waitFor(() => expect(api.getHarnessBootstrap.mock.calls.length).toBeGreaterThan(before));
-    // The Agent catalog the rows are labelled from refreshes on the same signal.
-    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBeGreaterThan(agentsBefore));
+    // The Agent catalog refreshes once per coalesced SSE flush alongside the
+    // bootstrap read (so ordinary Agent edits/renames/archives stay fresh),
+    // as well as on Bot catalog and reconnect signals.
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 1));
+
+    await act(async () => {
+      for (const handler of [...eventHandlers]) handler.onBotsChanged?.({});
+    });
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 2));
+
+    await act(async () => {
+      for (const handler of [...eventHandlers]) handler.onConnected?.();
+    });
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 3));
+  });
+});
+
+describe('an address that names a run', () => {
+  it('opens the Runs with that run, also without the tab', async () => {
+    const api = makeApi();
+    renderAsEditor({ ...api, getHarnessRun: vi.fn(() => new Promise(() => {})) } as unknown as FakeApi, '/harness?run=run_1');
+    await waitFor(() => expect(api.getHarnessBootstrap).toHaveBeenCalled());
+    expect(api.getHarnessBootstrap.mock.calls.map(([params]) => params.tab)).toEqual(['runs']);
+  });
+
+  it('keeps Tasks and Watches tabs as doors back to /harness', async () => {
+    for (const label of [en.harness.tabs.tasks, en.harness.tabs.watches]) {
+      const api = makeApi();
+      const view = renderAsEditor(
+        { ...api, getHarnessRun: vi.fn(() => new Promise(() => {})) } as unknown as FakeApi,
+        '/harness?tab=runs&run=run_1',
+      );
+      await waitFor(() => expect(api.getHarnessBootstrap).toHaveBeenCalled());
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(label) }));
+      expect(screen.getByTestId('loc').textContent).toBe('/harness');
+      view.unmount();
+    }
   });
 });

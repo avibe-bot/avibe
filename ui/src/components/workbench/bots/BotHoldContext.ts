@@ -35,9 +35,9 @@ export const BotHoldContext = createContext<BotHoldValue>({ held: null });
 /** The hold of the Bots' avatars, for an avatar to draw and to bind. */
 export const useBotHold = (): BotHoldValue => useContext(BotHoldContext);
 
-/** Whether a press is live: the avatar is held, recording, or about to cancel. */
+/** Whether a press is live: the avatar is held, starting, recording, or about to cancel. */
 export const holdIsLive = (phase: HoldPhase | undefined) =>
-  phase === 'pressing' || phase === 'listening' || phase === 'recording' || phase === 'armed';
+  phase === 'pressing' || phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed';
 
 /** Whether the finger moving belongs to the hold (slide up to cancel), not to a scroll: once the
  *  hold is reached (its ring full), including while the microphone is still opening. */

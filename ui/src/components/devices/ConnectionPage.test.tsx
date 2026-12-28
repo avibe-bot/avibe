@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { defaultPartnerMailboxClient } from '@/components/workbench/letters/partnerMailboxApi';
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { DevicesApiError, LostAnswer, devicesApi, type RenamePreview } from './api';
@@ -29,10 +30,10 @@ function Where() {
   return <div data-testid="where">{location.pathname}</div>;
 }
 
-function mount(path = '/settings/remote-access/connection', remote = false) {
+function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean) {
   const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
   return render(
-    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
+    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind: 'personal', instanceRole: 'owner', capabilities, letters }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/settings/remote-access/connection" element={<><ConnectionPage /><Where /></>} />
@@ -183,10 +184,10 @@ describe('ConnectionPage · settings', () => {
     expect(screen.queryByRole('radiogroup', { name: '传输协议' })).toBeNull();
   });
 
-  it('sends anyone but the owner back to the Devices page and reads nothing', async () => {
-    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: false };
+  it('sends a viewer back to the Devices page and reads nothing, while a member reads connection settings without owner-only address or rebind', async () => {
+    const viewerCapabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: false, is_instance_owner: false };
     render(
-      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'member', capabilities }}>
+      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'viewer', capabilities: viewerCapabilities }}>
         <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
           <Routes>
             <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
@@ -199,6 +200,23 @@ describe('ConnectionPage · settings', () => {
     expect(read).not.toHaveBeenCalled();
     expect(devicesApi.address).not.toHaveBeenCalled();
     expect(devicesApi.rebind).not.toHaveBeenCalled();
+
+    cleanup();
+    const memberCapabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: false };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'member', capabilities: memberCapabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+          <Routes>
+            <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+            <Route path="/settings/remote-access" element={<div>devices</div>} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(devicesApi.address).not.toHaveBeenCalled();
+    expect(devicesApi.rebind).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
   });
 
   it('lets a remote session see that binding again is done at the computer, not the control', async () => {
@@ -352,6 +370,9 @@ describe('ConnectionPage · the domain', () => {
     // One reason at a time, the same sentences as claiming.
     fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'm' } });
     expect(screen.getByText(i18n.t('domainField.short'))).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'ab' } });
+    expect(screen.getByText('至少 3 个字符')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
     fireEvent.change(screen.getByRole('textbox', { name: '新名称' }), { target: { value: 'max-' } });
     expect(screen.getByText(i18n.t('domainField.hyphenEnds'))).toBeTruthy();
     // Emptied: nothing said, nothing to press.
@@ -394,10 +415,43 @@ describe('ConnectionPage · the domain', () => {
     }
     fireEvent.click(screen.getByRole('button', { name: '更改域名' }));
 
-    expect(await screen.findByText(said('这个名字不可用，请换一个。'))).toBeTruthy();
+    expect(await screen.findByText(said('这个名字已被注册。'))).toBeTruthy();
     expect(change).toHaveBeenCalledWith('conf-1');
     // Refused: what renaming would do is folded away, and nothing was changed.
     expect(screen.queryByText('改名后')).toBeNull();
+  });
+
+  it('allows taking back a held short retired name (ab, a-b) while still rejecting other short names', async () => {
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(address({
+      retired: [
+        { hostname: 'ab-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
+        { hostname: 'a-b-app.avibe.bot', releaseAt: '2026-12-23T00:00:00.000Z', devices: [] },
+      ],
+    }));
+    const preview = vi.spyOn(devicesApi, 'previewRename').mockResolvedValue({
+      confirmationId: 'conf-ab', hostname: 'ab-app.avibe.bot', isReturn: true, holdDays: 30, releaseAt: '2026-12-23T00:00:00.000Z', healthConnected: false, devices: [],
+    });
+    mount('/settings/remote-access/connection/address');
+
+    const input = await screen.findByRole('textbox', { name: '新名称' });
+    for (const shortName of ['xy', 'x-y']) {
+      fireEvent.change(input, { target: { value: shortName } });
+      expect(screen.getByText('至少 3 个字符')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '继续' }).hasAttribute('disabled')).toBe(true);
+    }
+
+    // Typing held `a-b` passes and switches the CTA to take back.
+    fireEvent.change(input, { target: { value: 'a-b' } });
+    expect(screen.queryByText('至少 3 个字符')).toBeNull();
+    expect(screen.getByRole('button', { name: '拿回这个名字' }).hasAttribute('disabled')).toBe(false);
+
+    // Clicking the held two-letter take-back chip enables submitting without triggering the 3-char error.
+    fireEvent.click(screen.getByRole('button', { name: /\bab\b/ }));
+    expect(screen.queryByText('至少 3 个字符')).toBeNull();
+    const takeBack = screen.getByRole('button', { name: '拿回这个名字' });
+    expect(takeBack.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(takeBack);
+    await waitFor(() => expect(preview).toHaveBeenCalledWith('ab', undefined));
   });
 
   it('keeps following a change whose answer was lost after its dialog is closed, and shows where it ended', async () => {
@@ -684,6 +738,142 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain('已同步的健康数据会清掉');
+  });
+
+  it('checks mailboxes lazily only when letters is on, shows lostLetters on all three dialogs, and never blocks unbinding on failure', async () => {
+    const openSnapshot = {
+      available: true,
+      avibe: 'studio',
+      bots: [{ bot: 'main', open: true, names: [{ name: 'helper', note: '', writes_from: true, since: '2026-12-24T00:00:00Z', closed_at: null, back_until: null, returns: false }] }],
+    };
+    const closedSnapshot = {
+      available: true,
+      avibe: 'studio',
+      bots: [{ bot: 'main', open: false, names: [] }],
+    };
+    const listMailboxes = vi.spyOn(defaultPartnerMailboxClient, 'listMailboxes').mockResolvedValue(openSnapshot);
+    vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+
+    // 1. letters off: zero mailbox requests on mount or dialog open.
+    const offMount = mount('/settings/remote-access/connection', false, false);
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    const offDialog = await screen.findByRole('dialog');
+    expect(offDialog.textContent).not.toContain('邮箱');
+    expect(listMailboxes).not.toHaveBeenCalled();
+    offMount.unmount();
+
+    // 2. letters on: zero requests on mount; lazy read on Unbind open; shows line when open, omits when closed or failed.
+    const onMount = mount('/settings/remote-access/connection', false, true);
+    const unbindBtn = await screen.findByRole('button', { name: '解除绑定' });
+    expect(listMailboxes).not.toHaveBeenCalled();
+
+    fireEvent.click(unbindBtn);
+    const openDialog = await screen.findByRole('dialog');
+    expect(listMailboxes).toHaveBeenCalledTimes(1);
+    expect(openDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    fireEvent.click(within(openDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // All mailboxes closed -> omits the letters line.
+    listMailboxes.mockResolvedValueOnce(closedSnapshot);
+    fireEvent.click(unbindBtn);
+    const closedDialog = await screen.findByRole('dialog');
+    expect(closedDialog.textContent).not.toContain('邮箱');
+    fireEvent.click(within(closedDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Failed mailbox read or `reason: "later"` STILL opens the dialog and shows the warning line (unknown is not none).
+    listMailboxes.mockRejectedValueOnce(new Error('network down'));
+    fireEvent.click(unbindBtn);
+    const failedReadDialog = await screen.findByRole('dialog');
+    expect(failedReadDialog.textContent).toContain(`解除 ${host} 的绑定？`);
+    expect(failedReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    fireEvent.click(within(failedReadDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    listMailboxes.mockResolvedValueOnce({ available: false, reason: 'later', avibe: null, bots: [] });
+    fireEvent.click(unbindBtn);
+    const laterReadDialog = await screen.findByRole('dialog');
+    expect(laterReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    fireEvent.click(within(laterReadDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // While asking, 「解除绑定」 sets aria-disabled (keeping keyboard focus) and ignores repeated taps.
+    const unbindPreviewSpy = vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-slow');
+    let resolveMailboxes!: (value: typeof openSnapshot) => void;
+    let aborted = false;
+    listMailboxes.mockImplementationOnce((signal?: AbortSignal) => new Promise((resolve) => {
+      signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+      resolveMailboxes = resolve;
+    }));
+    const callsBeforeTap = listMailboxes.mock.calls.length;
+    const previewsBeforeTap = unbindPreviewSpy.mock.calls.length;
+    unbindBtn.focus();
+    fireEvent.click(unbindBtn);
+    expect((unbindBtn as HTMLButtonElement).disabled).toBe(false);
+    expect(unbindBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(unbindBtn);
+    expect(unbindBtn.querySelector('svg')).not.toBeNull();
+    // Repeated clicks while working do nothing (no abort, no second preview/mailbox call).
+    fireEvent.click(unbindBtn);
+    fireEvent.click(unbindBtn);
+    expect(aborted).toBe(false);
+    expect(listMailboxes.mock.calls.length - callsBeforeTap).toBe(1);
+    expect(unbindPreviewSpy.mock.calls.length - previewsBeforeTap).toBe(1);
+    await act(async () => {
+      resolveMailboxes(openSnapshot);
+      await Promise.resolve();
+    });
+    const slowDialog = await screen.findByRole('dialog');
+    expect(slowDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    expect(unbindBtn.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(within(slowDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // If unbindPreview fails/times out while devices() hangs, the button STILL recovers immediately for a second try.
+    const devicesSpy = vi.spyOn(devicesApi, 'devices');
+    const devicesCallsBefore = devicesSpy.mock.calls.length;
+    devicesSpy.mockImplementationOnce(() => new Promise(() => {}));
+    unbindPreviewSpy.mockRejectedValueOnce(new LostAnswer());
+    fireEvent.click(unbindBtn);
+    expect(await screen.findByText(said('没有完成，请再试一次。'))).toBeTruthy();
+    await waitFor(() => expect(devicesSpy.mock.calls.length).toBeGreaterThan(devicesCallsBefore));
+    await waitFor(() => expect(unbindBtn.getAttribute('aria-disabled')).toBeNull());
+    unbindPreviewSpy.mockResolvedValueOnce('unbind-retry');
+    fireEvent.click(unbindBtn);
+    const retryDialog = await screen.findByRole('dialog');
+    expect(retryDialog.textContent).toContain(`解除 ${host} 的绑定？`);
+    onMount.unmount();
+
+    // 3. asNewCloud and asNewLocal both show lostLetters when letters is on and a mailbox is open;
+    //    previewReset failure while rebind() hangs still frees the button for a second try.
+    const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
+    vi.spyOn(devicesApi, 'rebindClaim').mockResolvedValue({ state: 'error', code: 'installation_unverified', reasonCode: 'predecessor_unrecoverable' });
+    const previewResetSpy = vi.spyOn(devicesApi, 'previewReset').mockResolvedValue({ confirmationId: 'reset-1', healthConnected: false });
+    writeClaimMarker({ kind: 'rebind', id: 'rebind-1', at: Date.now() });
+
+    const cloudMount = mount('/settings/remote-access/connection', false, true);
+    const asNewBtn = await screen.findByRole('button', { name: '作为一台新电脑重新绑定' });
+    const rebindCallsBefore = rebindSpy.mock.calls.length;
+    rebindSpy.mockImplementationOnce(() => new Promise(() => {}));
+    previewResetSpy.mockRejectedValueOnce(new LostAnswer());
+    fireEvent.click(asNewBtn);
+    await waitFor(() => expect(rebindSpy.mock.calls.length).toBeGreaterThan(rebindCallsBefore));
+    await waitFor(() => expect((asNewBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(asNewBtn);
+    const cloudDialog = await screen.findByRole('dialog');
+    expect(previewResetSpy).toHaveBeenCalledTimes(2);
+    expect(cloudDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    cloudMount.unmount();
+
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, unbind: { state: 'notUnbound', reason: 'invalidCredential' } });
+    const localMount = mount('/settings/remote-access/connection', false, true);
+    await waitFor(() => expect(devicesApi.devices).toHaveBeenCalled());
+    fireEvent.click(await screen.findByRole('button', { name: '作为一台新电脑重新绑定' }));
+    const localDialog = await screen.findByRole('dialog');
+    expect(localDialog.textContent).toContain('这一步不会动 avibe.bot 上的任何东西。');
+    expect(localDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
+    localMount.unmount();
   });
 
   it('follows binding as a new computer whose answer was lost, and goes on to Devices once it is unbound', async () => {

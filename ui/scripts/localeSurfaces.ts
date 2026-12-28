@@ -55,13 +55,20 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/settings/settingsRoutePages.ts',
     'src/components/settings/models/SettingsModelsPage.tsx',
     'src/components/settings/models/AddModelsDialog.tsx',
+    'src/components/settings/models/BalancePage.tsx',
+    'src/components/workbench/intelligence/IntelligencePage.tsx',
   ],
   agents: [
     'src/components/workbench/AgentsPage.tsx',
     'src/components/workbench/bots/BotProfileDialog.tsx',
+    'src/components/workbench/GlobalPromptsDialog.tsx',
   ],
   skills: ['src/components/workbench/SkillsPage.tsx'],
-  harness: ['src/components/workbench/HarnessPage.tsx'],
+  harness: [
+    'src/components/workbench/HarnessPage.tsx',
+    'src/components/workbench/waits/WaitsPage.tsx',
+    'src/components/workbench/contacts/ContactsPage.tsx',
+  ],
   vaults: [
     'src/components/workbench/VaultsPage.tsx',
     'src/components/ui/vault-secret-dialog.tsx',
@@ -79,7 +86,11 @@ export const SURFACES: Record<string, string[]> = {
   update: ['src/components/update/UpdatePanel.tsx'],
   pet: ['src/pet/PetPage.tsx'],
   inbox: ['src/components/workbench/InboxPage.tsx'],
-  projects: ['src/components/workbench/ProjectsPage.tsx'],
+  projects: [
+    'src/components/workbench/ProjectsPage.tsx',
+    'src/components/workbench/ArchivedChatsPage.tsx',
+    'src/components/workbench/topics/TopicsPlacePage.tsx',
+  ],
   sidebar: ['src/components/workbench/WorkbenchSidebar.tsx'],
 };
 /**

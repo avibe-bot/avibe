@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type AnimationEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type AnimationEvent, type PointerEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { LayoutGrid, Minus, MoreHorizontal, PinOff, Settings, UserRound, X } from 'lucide-react';
@@ -8,6 +8,7 @@ import { showPageAvatar, showPageIconUrl } from '../../apps/showPageAvatar';
 import { ShowPageAvatarContent } from '../../apps/showPageAvatarTile';
 import { useDock } from '../../context/DockContext';
 import { dockIdToSession } from '../../context/dockDoc';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { useSheetDrag } from '../../lib/sheetDrag';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { useShowPageInventory } from '../useShowPages';
@@ -106,9 +107,10 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
     onClose();
   };
 
-  const onTilePointerDown = (item: ResidentTile, label: string) => {
+  const onTilePointerDown = (event: PointerEvent, item: ResidentTile, label: string) => {
     if (!canEditDock) return;
     clearTimer();
+    selectNothingWhileHeld(event);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       suppressClickRef.current = true;
@@ -197,7 +199,7 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
                   type="button"
                   aria-label={label}
                   onClick={() => onTileClick(item)}
-                  onPointerDown={() => onTilePointerDown(item, label)}
+                  onPointerDown={(event) => onTilePointerDown(event, item, label)}
                   onPointerUp={clearTimer}
                   onPointerMove={clearTimer}
                   onPointerLeave={clearTimer}

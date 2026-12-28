@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Optional, Sequence
 
 from sqlalchemy import Integer, and_, cast, func, insert, or_, select, update
 
+from storage.agent_session_rows import require_runnable_session
 from storage.models import agent_runs, agent_sessions, agents, run_definitions, runtime_records
 
 if TYPE_CHECKING:
@@ -172,11 +173,12 @@ def run_update_event_transaction(engine: Any):
     bg = _background()
 
     pending_rows: list[dict[str, Any]] = []
-    from core import revision_events
+    from core import revision_events, speech
 
     pending_queue_session_ids: list[str] = []
     with engine.begin() as conn:
         changes = conn.info[revision_events.PENDING] = {}
+        words = conn.info[speech.SPOKEN] = []
         try:
             yield conn
             pending_rows = bg.pop_deferred_run_event_rows_from_connection(conn)
@@ -189,7 +191,10 @@ def run_update_event_transaction(engine: Any):
             raise
         finally:
             conn.info.pop(revision_events.PENDING, None)
+            conn.info.pop(speech.SPOKEN, None)
             quota_stops = conn.info.pop(_DEFERRED_QUOTA_STOPS, ())
+    for word in words:
+        speech.publish(engine, word)
     for (sid, mid), flags in changes.items():
         revision_events.publish(engine, sid, mid, **flags)
     bg._publish_run_rows_updated(pending_rows)
@@ -474,6 +479,7 @@ def attach_agent_run_delivery_in_connection(
     normalized_run_id = str(run_id or "").strip()
     normalized_session_id = str(session_id or "").strip()
     normalized_delivery_id = str(delivery_id or "").strip()
+    require_runnable_session(normalized_session_id)
     if not normalized_run_id or not normalized_session_id or not normalized_delivery_id:
         return False
     row = conn.execute(
@@ -675,12 +681,18 @@ def cancel_queued_agent_run_delivery_in_connection(
         or str(row["delivery_id"] or "").strip() != normalized_delivery_id
     ):
         return False
+    return cancel_bound_run(conn, normalized_run_id, normalized_session_id, normalized_delivery_id)
+
+
+def cancel_bound_run(conn: Any, run_id: str, session_id: str, delivery_id: str | None, *, withdraw=False) -> bool:
+    """CAS against the observed binding (including not yet bound). Keep the failure callback armed."""
+    bg = _background()
     now = bg._utc_now_iso()
     transition = conn.execute(
         update(agent_runs)
-        .where(agent_runs.c.id == normalized_run_id)
-        .where(agent_runs.c.session_id == normalized_session_id)
-        .where(agent_runs.c.delivery_id == normalized_delivery_id)
+        .where(agent_runs.c.id == run_id)
+        .where(agent_runs.c.session_id == session_id)
+        .where(agent_runs.c.delivery_id == delivery_id)
         .where(
             agent_runs.c.status.in_(
                 bg._status_query_values("queued") + bg._status_query_values("running")
@@ -692,13 +704,15 @@ def cancel_queued_agent_run_delivery_in_connection(
             cancel_requested_at=now,
             completed_at=now,
             updated_at=now,
+            **(dict(prompt=None, message=None, message_payload_json=None,
+                    metadata_json=func.json_set(agent_runs.c.metadata_json, '$.withdrawn', 1)) if withdraw else {}),
         )
     )
     if not transition.rowcount:
         return False
     updated = conn.execute(
         select(agent_runs)
-        .where(agent_runs.c.id == normalized_run_id)
+        .where(agent_runs.c.id == run_id)
         .limit(1)
     ).mappings().one()
     bg._defer_run_rows_updated_from_connection(conn, [updated])
@@ -853,6 +867,8 @@ def upsert_definition_in_connection(
     refused and the caller's transaction must not persist anything that depended on
     it.
     """
+    require_runnable_session(values.get("session_id"))
+    require_runnable_session(values.get("callback_session_id"))
     bg = _background()
 
     existing = conn.execute(
@@ -932,6 +948,8 @@ def enqueue_run_in_connection(conn: Any, values: dict[str, Any]) -> None:
     The event snapshot is deferred to the transaction, so subscribers are told about
     a run only once the row they would read is committed.
     """
+    require_runnable_session(values.get("session_id"))
+    require_runnable_session(values.get("callback_session_id"))
     bg = _background()
 
     existing = conn.execute(

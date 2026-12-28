@@ -20,7 +20,6 @@ from core.run_settlement import (
     SETTLEMENT_TERMINAL_STATUS,
 )
 from core.scheduled_tasks_models import (
-    AGENT_RUN_CALLBACK_MODE_METADATA_KEY,
     AGENT_RUN_DELIVERY_INTENT_METADATA_KEY,
     AGENT_RUN_DELIVERY_STEER,
     ScheduledTask,
@@ -49,6 +48,7 @@ from storage.background import (
     snapshot_task_failure_owner,
 )
 from storage.pagination import PageRequest, PageResult, page_sequence
+from storage.task_recovery import CronFire, run_id as cron_run_id
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ class TaskExecutionStore:
             interrupt_reason=interrupt_reason,
         )
 
-    def mark_execution_started(self, request_id: str) -> bool:
+    def mark_execution_started(self, request_id: str, *, awaiting_delivery: bool = False) -> bool:
         """Persist the boundary between a bare claim and executing its coroutine."""
 
         now = _utc_now_iso()
@@ -271,6 +271,7 @@ class TaskExecutionStore:
                 request_id,
                 pid=os.getpid(),
                 updated_at=now,
+                awaiting_delivery=awaiting_delivery,
             )
         processing_path = self._request_path(request_id, state="processing")
         if not processing_path.exists():
@@ -299,7 +300,9 @@ class TaskExecutionStore:
             request_id, COMMAND_WORKER_METADATA_KEY, identity
         )
 
-    def record_task_execution_snapshot(self, request: TaskExecutionRequest, task: ScheduledTask) -> bool:
+    def record_task_execution_snapshot(
+        self, request: TaskExecutionRequest, task: ScheduledTask, *, delivery_gate: bool = False,
+    ) -> bool:
         """Pin the owner, authority and command policy of the definition actually dispatched.
 
         Task execution reloads the definition; enqueue may have seen an older version
@@ -312,9 +315,16 @@ class TaskExecutionStore:
             COMMAND_SNAPSHOT_METADATA_KEY: command_snapshot(task),
             "on_failure": task.on_failure if task.has_command else None,
             "created_by": metadata.get("created_by"),
+            "words": metadata.get("words"),
+            "plan": metadata.get("plan"),
         }
         prior = request.metadata or {}
         changes = {key: value for key, value in facts.items() if prior.get(key) != value}
+        # A legacy direct call has no durable Delivery. Revoke the proof before dispatch.
+        if request.source_kind == 'scheduler' and not task.has_command and (
+            not delivery_gate or not (task.session_id or task.session_policy == 'create_per_run')
+        ):
+            changes['task_delivery_claim'] = None
         if prior.get(TASK_FAILURE_OWNER_KEY) == owner and not changes:
             return True
         return self._merge_inflight_metadata(request.id, TASK_FAILURE_OWNER_KEY, owner, also_set=changes)
@@ -423,11 +433,16 @@ class TaskExecutionStore:
         expected_reference_agent_id: Optional[str] = None,
     ) -> TaskExecutionRequest:
         if self._sqlite is not None:
-            self._sqlite.enqueue_run(
+            advice = {}
+            number = self._sqlite.enqueue_run(
                 self.queued_run_payload(request),
+                advice=advice,
                 expected_enabled_agent_id=expected_enabled_agent_id,
                 expected_reference_agent_id=expected_reference_agent_id,
             )
+            request.message_when = advice.get('when')
+            if number is not None:
+                request.metadata = {**(request.metadata or {}), "message_number": number}
             if expected_reference_agent_id is not None:
                 stored = self._sqlite.get_run(request.id)
                 if stored is not None:
@@ -453,9 +468,11 @@ class TaskExecutionStore:
     ) -> TaskExecutionRequest:
         """Insert a caller-owned identity without ever resetting an existing Run."""
 
+        advice = {}
         if self._sqlite is not None:
             self._sqlite.enqueue_run(
                 self.queued_run_payload(request),
+                advice=advice,
                 expected_enabled_agent_id=expected_enabled_agent_id,
                 if_absent=True,
             )
@@ -471,7 +488,9 @@ class TaskExecutionStore:
                     return self.enqueue(request, expected_enabled_agent_id=expected_enabled_agent_id)
         if stored is None:
             raise RuntimeError(f"Identified Run {request.id} was not persisted")
-        return TaskExecutionRequest.from_dict(stored)
+        queued = TaskExecutionRequest.from_dict(stored)
+        queued.message_when = advice.get('when')
+        return queued
 
     def enqueue_task_run(
         self,
@@ -480,6 +499,9 @@ class TaskExecutionStore:
         source_kind: str = "cli",
         task: Optional[ScheduledTask] = None,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -518,6 +540,8 @@ class TaskExecutionStore:
             # Record the hold in the enqueue transaction, including one-shot
             # consumption. The old controller may never scan this Run again.
             if scheduled_restart_pending():
+                if paced:
+                    return None
                 metadata["held_for_restart"] = True
         snapshot = command_snapshot(task)
         if snapshot is not None:
@@ -539,6 +563,9 @@ class TaskExecutionStore:
             metadata=metadata,
             drop_definition_resource_context=True,
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -570,6 +597,9 @@ class TaskExecutionStore:
         metadata: Optional[dict[str, Any]] = None,
         drop_definition_resource_context: bool = False,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -579,7 +609,10 @@ class TaskExecutionStore:
         schedule_missed: bool = False,
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
-        request_id = uuid4().hex[:12]
+        if (cron_due_at and suppress_scheduler_successor and source_kind == 'scheduler' and run_type == 'scheduled'):
+            request_id = cron_run_id(definition_id, cron_due_at)
+        else:
+            request_id = uuid4().hex[:12]
         if drop_definition_resource_context:
             from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -615,6 +648,9 @@ class TaskExecutionStore:
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -750,7 +786,6 @@ class TaskExecutionStore:
         source_actor: Optional[str] = None,
         parent_run_id: Optional[str] = None,
         callback_session_id: Optional[str] = None,
-        callback_active: bool = True,
         delivery_intent: str = AGENT_RUN_DELIVERY_STEER,
         metadata: Optional[dict[str, Any]] = None,
         expected_enabled_agent_id: Optional[str] = None,
@@ -786,7 +821,7 @@ class TaskExecutionStore:
             source_actor=source_actor,
             parent_run_id=parent_run_id,
             callback_session_id=callback_session_id,
-            callback_status="pending" if callback_session_id and callback_active else None,
+            callback_status="pending" if callback_session_id else None,
             agent_name=agent_name,
             agent_id=agent_id,
             agent_backend=agent_backend,
@@ -980,12 +1015,6 @@ class TaskExecutionStore:
                 break
             count += 1
         return count
-
-    def record_sync_return(self, run_id: str) -> None:
-        if self._sqlite is not None:
-            from storage.session_delegations import acknowledge_sync_return
-
-            acknowledge_sync_return(self._sqlite.engine, run_id)
 
     def list_pending_callbacks(
         self,
@@ -1226,9 +1255,13 @@ class TaskExecutionStore:
             write_atomic(path, json.dumps(payload, indent=2))
             return
 
-    def mark_callback_pending(self, run_id: str, *, deliver_result: bool = False) -> None:
+    def adopt_waited_runs(self) -> None:
         if self._sqlite is not None:
-            self._sqlite.mark_callback_pending(run_id, deliver_result=deliver_result)
+            self._sqlite.adopt_waited_runs()
+
+    def mark_callback_pending(self, run_id: str) -> None:
+        if self._sqlite is not None:
+            self._sqlite.mark_callback_pending(run_id)
             return
         now = _utc_now_iso()
         for state in ("pending", "processing", "completed"):
@@ -1241,8 +1274,6 @@ class TaskExecutionStore:
                 payload = {"id": run_id}
             if not isinstance(payload, dict):
                 payload = {"id": run_id}
-            if deliver_result and isinstance(payload.get("metadata"), dict):
-                payload["metadata"].pop(AGENT_RUN_CALLBACK_MODE_METADATA_KEY, None)
             payload.update(
                 {
                     "callback_status": "pending",

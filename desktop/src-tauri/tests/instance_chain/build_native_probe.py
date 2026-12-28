@@ -205,14 +205,24 @@ pub fn fixture_presentation_snapshot(app: &AppHandle) {
     }).unwrap();
 }
 ''')
-        needle = "        let result = retired.and(removed);"
+        needle = (
+            "            || destroyed || self.app.get_webview(&check_label).is_none(),\n"
+            "            crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,\n"
+            "        )\n"
+            "        .await"
+        )
         assert native.read_text().count(needle) == 1
-        native.write_text(native.read_text().replace(needle, """
-        let result = retired.and(removed);
-        let result = if result.is_ok() && crate::FIXTURE_RETIRE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            Err(failure("fixture retirement result"))
-        } else { result };
-"""))
+        native.write_text(native.read_text().replace(needle, """            || destroyed || self.app.get_webview(&check_label).is_none(),
+            crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
+        )
+        .await
+        .and_then(|()| {
+            if crate::FIXTURE_RETIRE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err(failure("fixture retirement result"))
+            } else {
+                Ok(())
+            }
+        })"""))
         needle = "                let result = reveal_view(&app, &view, &epoch, &bundle, &destination);"
         assert native.read_text().count(needle) == 1
         native.write_text(native.read_text().replace(needle, needle + """
@@ -737,13 +747,20 @@ def adapt_shell(args, source):
         assert notification_source.count(needle) == 1
         notification_source = notification_source.replace(needle, '''            println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));''')
     else:
-        needle = "native::show(&sink.app, &receipt, copy, sink.registry.clone(), wanted)"
+        needle = """                native::show(
+                    &sink.app,
+                    &receipt,
+                    copy,
+                    sink.registry.clone(),
+                    sink.decision_log.clone(),
+                    wanted,
+                )"""
         assert notification_source.count(needle) == 2
-        notification_source = notification_source.replace(needle, '''{
-            let _ = wanted;
-            println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));
-            Ok::<native::Posted, String>(native::Posted::Now)
-        }''')
+        notification_source = notification_source.replace(needle, '''                {
+                    let _ = wanted;
+                    println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));
+                    Ok::<native::Posted, String>(native::Posted::Now)
+                }''')
     needle = "let _ = window.set_badge_count(badge_count(total));"
     assert notification_source.count(needle) == 1
     notification_source = notification_source.replace(needle, '''let _ = window;\n        println!("{}", serde_json::json!({"event":"badge_output","count":badge_count(total)}));''')
@@ -878,10 +895,10 @@ def adapt_app_windows(source):
 ''')
     # Observe the actual reveal destination without opening Finder. The original
     # arguments, installer, receipt lookup and result handling remain in place.
-    needle = '            let status = Command::new("/usr/bin/open")\n'
+    needle = '            let status = std::process::Command::new("/usr/bin/open")\n'
     assert entry_text.count(needle) == 1
-    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":application}));
-            let status = Command::new("/usr/bin/true")
+    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":installed.application}));
+            let status = std::process::Command::new("/usr/bin/true")
 ''')
     start = entry_text.index("fn fail(app:")
     end = entry_text.index("\n/// Event-driven continuation", start)
@@ -973,7 +990,7 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
                         'match command["label"].as_str() { Some(label)=>handle.get_webview(label), None=>instance_client::active_webview(&handle) }')
     example.write_text(text)
     text = store.read_text()
-    needle = 'pub(crate) fn destroy_completed(window: &Webview) -> Result<(), String> {\n'
+    needle = 'pub fn destroy_completed(window: &Webview) -> Result<(), String> {\n'
     assert text.count(needle) == 1
     text = text.replace(needle, needle + '''    if window.label().starts_with("main-account-") && crate::fixture_apps::failure("account-destroy") {
         println!("{}",serde_json::json!({"event":"account_destroy_failed","label":window.label()}));
@@ -982,7 +999,11 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
 ''')
     needle = '    let app = window.app_handle();\n    let label = window.label();'
     assert text.count(needle) == 1
-    text = text.replace(needle, '    if crate::fixture_apps::failure("destroy") { return Err("fixture native window destruction".into()); }\n' + needle)
+    text = text.replace(needle, '''    if crate::fixture_apps::failure("destroy") {
+        println!("{}",serde_json::json!({"event":"window_destroy_failed","label":window.label()}));
+        return Err("fixture native window destruction".into());
+    }
+''' + needle)
     store.write_text(text)
     text = popup.read_text().replace(".focused(true)", ".focused(false).incognito(true)")
     needle = "    let Ok(window) = builder.build() else {"

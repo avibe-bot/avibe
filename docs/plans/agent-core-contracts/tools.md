@@ -354,7 +354,7 @@ instructions: current
 </environment>
 ```
 
-The date and time are not fields: every input's `[Now: ...]` line (`core/agent_input.py`) already carries the date,
+The date and time are not fields: the line above every input (`core/agent_input.py`) already carries the date,
 time, and UTC offset. Blocks stored while the block still had `date` and `timezone` keep replaying; those two lines
 are ignored when the loop reads back what the model was last told.
 
@@ -421,12 +421,13 @@ How the files are read:
 - Of `.git` and `commondir`, only the one path line Git writes is read (8 KiB at most).
 
 **Where they enter.** A `<project_context>` section of the system prompt. It comes after the Agent's head (preamble,
-tools, guidelines) and before Avibe's injected sections:
+guidelines) and product-static Avibe working principles (`base-capabilities-intro`, `agent-working-principles`, and
+`gpt-reporting-prompt` on OpenAI models), and before the remaining Avibe sections:
 
 ```text
 <project_context>
 Project-specific instructions and guidelines:
-More general files come first; where two conflict, the later, more specific one wins.
+More general files come first; where two conflict, the later, more specific one wins. These are copies: a file changed on disk since then replaces its copy here, in what it forbids and in what it allows.
 A directory below the working directory may hold its own instruction file with more specific rules for that subtree: the first readable one of AGENTS.override.md, AGENTS.md, AGENTS.MD, CLAUDE.md, CLAUDE.MD in that directory, and only that one. Read it before working with files there.
 
 <project_instructions path="/Users/me/.avibe/AGENTS.md">
@@ -448,10 +449,11 @@ A directory below the working directory may hold its own instruction file with m
     `<project_context>`, the line, `</project_context>`.
 - Each path is escaped (see Bound below) and never cut.
 - Three reasons for the place:
-  - It is Pi's order: rules, then project context, then skills.
-  - The head and these files are the same for every Session in that cwd, while Avibe's sections carry the Session's
-    own facts, so the provider's cache shares the longer prefix across Sessions.
-  - The Agent's own definition, in Avibe's sections, is more specific than a repository's guidance, and comes later.
+  - Product-static working principles come first (higher attention, never buried after up to 64 KiB of workspace files),
+    followed by `<project_context>`, then runtime/capability sections and skills.
+  - Automatic prefix-matching providers share the longer prefix across Sessions in that cwd, while Avibe's trailing
+    sections carry the Session's own facts and catalogs.
+  - The Agent's own definition, in Avibe's trailing sections, is more specific than a repository's guidance, and comes later.
 
 **Read every Turn, apply by tier.** Files and prompt catalogs are read again at each Turn start, but the whole
 cached prefix (system prompt components and tool definitions) is retained in the Session's optional

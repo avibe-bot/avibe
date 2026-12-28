@@ -15,16 +15,21 @@ import { ErrorBoundary } from './components/ui/error-boundary';
 import { PetWindow } from './pet/PetWindow';
 import { Workbench } from './components/Workbench';
 import { SearchPage } from './components/workbench/SearchPage';
+import { AgentsRoute } from './components/workbench/AgentsRoute';
+import { HarnessRoute } from './components/workbench/HarnessRoute';
 import {
-  AgentsPage,
+  ArchivedChatsPage,
+  BalancePage,
   ChannelList,
   ChatPage,
-  HarnessPage,
+  ContactsPage,
   InboxPage,
   LazyAccessBlocked,
+  NewTopicPage,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
+  TopicsPlacePage,
   ConnectionPage,
   DevicesPage,
   SettingsBackendPage,
@@ -40,6 +45,7 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
+  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -78,7 +84,7 @@ import { ComposerBridgeProvider } from './context/ComposerBridgeProvider';
 import { UnsavedChangesProvider } from './context/UnsavedChangesProvider';
 import { AgentationToggle } from './components/AgentationToggle';
 import { PwaLoopbackLinkGuard } from './components/PwaLoopbackLinkGuard';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
     checkRemoteAuthForPath,
@@ -92,6 +98,7 @@ import {
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
 import { reportNativePageReloadReason } from './lib/native';
+import { EXPERIMENTS_CHANGED_EVENT } from './lib/experimentsChanged';
 import { invalidateInFlightGets } from './lib/inFlightGets';
 import { useIsDesktop } from './lib/useIsDesktop';
 import { onPageReactivated } from './lib/pageActivity';
@@ -113,6 +120,7 @@ const AppsEditorPage = lazy(() =>
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
+const PhoneAppPage = lazy(() => import('./components/apps/PhoneAppPage').then((m) => ({ default: m.PhoneAppPage })));
 const LibraryAppBody = lazy(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => ({ default: m.LibraryApp })));
 const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
@@ -165,6 +173,7 @@ import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/s
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
 import { withCopy } from './i18n/surfaceCopy';
+import { applyTopicListCopySync, isTopicListCopyEnabled, preloadTopicListCopy } from './i18n/topicList';
 
 const LegacySettingsRedirectRoute = ({ to }: { to: string }) => {
   const { hash } = useLocation();
@@ -370,7 +379,8 @@ const SIGNAL_RECHECK_WINDOW_MS = 60_000;
 function authorityOf(session: SessionInfo | null): string {
     if (!session) return '';
     return JSON.stringify(session, (key, value: unknown) => {
-        if (key === 'session_expires_at') return undefined;
+        // Experimental UI switches turn over in the mounted shell, with what stands in an input.
+        if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -463,7 +473,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     }, [isSetupRoute]);
 
     // Declared before the check below, so that check reads what this render shows.
-    useEffect(() => {
+    // Layout effect: an experiment event firing right after commit must see `'ready'`.
+    useLayoutEffect(() => {
         guardStatusRef.current = guardStatus;
     }, [guardStatus]);
 
@@ -551,6 +562,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         };
     }, [guardStatus]);
 
+    // Which experiments are on is part of the session: read it again, behind the
+    // shell. Two changes in a row are two checks, and only the last one counts.
+    useEffect(() => {
+        const onExperimentsChanged = () => {
+            if (guardStatusRef.current !== 'ready') return;
+            signalRecheckRef.current = true;
+            setAuthCheckVersion((version) => version + 1);
+        };
+        window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
+        return () => window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
+    }, []);
+
     useEffect(() => {
         if (guardStatus !== 'remote-login-required' || !shouldDeferRemoteAuthRedirect()) return;
 
@@ -605,13 +628,38 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // flag as soon as the session answers, before the setup check).
         const behindReplay = provisionalRef.current;
 
-        checkRemoteAuthForPath(location.pathname, getAuthSession).then(({ session, loginRequired, checkSetup }) => {
+        const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
+            const applySession = () => {
+                provisionalRef.current = false;
+                setProvisional(false);
+                setAuthorizationSession(session);
+            };
+            const wantsTopicList = 'topic_list' in session && session.topic_list === true;
+            if (wantsTopicList && !isTopicListCopyEnabled()) {
+                return preloadTopicListCopy().then((loaded) => {
+                    if (superseded()) return;
+                    if (loaded) applyTopicListCopySync(true);
+                    applySession();
+                });
+            }
+            applyTopicListCopySync(wantsTopicList);
+            applySession();
+        };
+
+        checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
             if (superseded()) return;
-            provisionalRef.current = false;
-            setProvisional(false);
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
-            if (!(behindShell && unavailable)) setAuthorizationSession(session);
+            if (!(behindShell && unavailable)) {
+                const pending = commitAuthorizationSession(session);
+                if (pending) {
+                    await pending;
+                    if (superseded()) return;
+                }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
+            }
             if (loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -695,11 +743,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setAwaitingReconnect(true);
                 return;
             }
-            provisionalRef.current = false;
-            setProvisional(false);
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
-            if (authCheck?.session && !(behindShell && retryUnavailable)) setAuthorizationSession(authCheck.session);
+            if (authCheck?.session && !(behindShell && retryUnavailable)) {
+                const pending = commitAuthorizationSession(authCheck.session);
+                if (pending) {
+                    await pending;
+                    if (superseded()) return;
+                }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
+            }
             if (authCheck?.loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -1004,7 +1059,7 @@ const AppsRouteFallback = () => {
 // /apps/library — the App Library route and the redirect target for the retired
 // /admin/show-pages page. On desktop the Library is a workbench window, so open
 // (or focus) it and hand back to the canvas; on mobile there are no windows, so
-// render the Library body full-screen (the same component, its page shell).
+// render the Library body full-screen (the same component, on a phone app's page).
 const LibraryRoute = () => {
   const isDesktop = useIsDesktop();
   const launchApp = useAppLaunch('library');
@@ -1028,11 +1083,11 @@ const LibraryRoute = () => {
 
   if (isDesktop) return null; // transient: the effect hands back to the workbench canvas
   return (
-    <div className="flex h-[calc(100dvh-9.5rem)] min-h-[420px] flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+    <PhoneAppPage appId="library">
       <Suspense fallback={<AppsRouteFallback />}>
         <LibraryAppBody initialTab={initialTab} />
       </Suspense>
-    </div>
+    </PhoneAppPage>
   );
 };
 
@@ -1183,31 +1238,35 @@ const settingsRoute = () => (
     <Route path="access" element={<PermissionsPage />} />
     <Route
       path="experimental"
-      element={<InstanceOwnerGate><SettingsExperimentalPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsExperimentalPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter"
-      element={<InstanceOwnerGate><SettingsSourceFilterPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/log/:entryId"
-      element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><SettingsSourceFilterLogPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context"
-      element={<InstanceOwnerGate><ContextRewriteSessionPickerPage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewriteSessionPickerPage /></InstanceManageGate>}
     />
     <Route
       path="experimental/source-filter/context/:sessionId"
-      element={<InstanceOwnerGate><ContextRewritePage /></InstanceOwnerGate>}
+      element={<InstanceManageGate><ContextRewritePage /></InstanceManageGate>}
     />
     <Route
       path="experimental/voicebox"
       element={<InstanceOwnerGate><SettingsVoiceboxPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/topics"
+      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
     />
   </Route>
 );
@@ -1230,16 +1289,23 @@ const WorkbenchRouteSurface = () => {
     <Route path="/setup" element={<Wizard />} />
     <Route path="/setup/remote-access" element={<SetupRemoteAccess />} />
 
-    {/* Workbench mode — `/` is the canvas root, the five capability
-        entries (Inbox + Agents/Skills/Harness/Vaults) live alongside it. */}
+    {/* Workbench mode — `/` is the canvas root, the four Abilities entries
+        (智能 `/agents`, 通讯录 `/contacts`, 技能 `/skills`, 保险库 `/vaults`)
+        plus 定时和等待 (`/harness`) live alongside Inbox and Projects. */}
     <Route path="/" element={<Workbench />} />
     <Route path="/inbox" element={<InboxPage onOpenSearch={openSearch} />} />
     <Route path="/search" element={<SearchPage />} />
-    <Route path="/agents" element={<AgentsPage />} />
+    <Route path="/agents" element={<AgentsRoute />} />
+    <Route path="/contacts" element={<ContactsPage />} />
+    <Route path="/contacts/:handle" element={<ContactsPage />} />
+    <Route path="/balance/:id" element={<InstanceManageGate><ModelHubCapabilityGate><BalancePage /></ModelHubCapabilityGate></InstanceManageGate>} />
     <Route path="/skills" element={<SkillsPage />} />
-    <Route path="/harness" element={<HarnessPage />} />
+    <Route path="/harness" element={<HarnessRoute />} />
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
+    <Route path="/archived" element={<ArchivedChatsPage />} />
+    <Route path="/topics/new" element={<NewTopicPage />} />
+    <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 
     <Route path="/apps" element={<Navigate to="/apps/files" replace />} />

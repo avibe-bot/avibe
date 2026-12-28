@@ -53,13 +53,34 @@ const editableFixtures = settingsFixtures({
   },
 });
 
+const projectFixtures = settingsFixtures({
+  '/api/permissions': {
+    ...permissions,
+    projection: {
+      ...permissions.projection,
+      capabilities: ['instance.permissions.mutate'],
+      projects: [{
+        project_id: 'proj_site',
+        organization_id: null,
+        display_name: 'Website',
+        access: { mode: 'restricted', revision: 1, bindings: [{ principal_kind: 'email', principal_value: 'marc@acme.dev', access_role: 'viewer' }] },
+        sync: { status: 'in_sync', desired_access_revision: 1, applied_access_revision: 1, last_synced_at: null },
+      }],
+    },
+  },
+});
+
 const editFirst = 'role=button[name="{t:permissions.actions.editAccess}"] >> nth=0';
+
+const projectRule = ['role=tab[name="{t:permissions.tabs.projects}"]', 'role=button[name="{t:permissions.actions.manage}"]'];
 
 const designFrames = frames([
   { name: 'default', title: '设置 · 访问 · 已授权的人', width: 1440, height: 900, status: 'shipped', route, fixtures, render: page },
   { name: 'phone', title: '设置 · 访问 · 手机', width: 390, height: 844, status: 'shipped', route, fixtures, render: page },
   { name: 'edit-picker', title: '设置 · 访问 · 角色选择器', width: 1440, height: 900, status: 'shipped', route, fixtures: editableFixtures, render: page, click: [editFirst] },
   { name: 'edit-picker-phone', title: '设置 · 访问 · 角色选择器 · 手机', width: 390, height: 844, status: 'shipped', route, fixtures: editableFixtures, render: page, click: [editFirst] },
+  { name: 'project-rule', title: '设置 · 访问 · 项目的访问规则', width: 1440, height: 900, status: 'shipped', route, fixtures: projectFixtures, render: page, click: projectRule },
+  { name: 'project-rule-phone', title: '设置 · 访问 · 项目的访问规则 · 手机', width: 390, height: 844, status: 'shipped', route, fixtures: projectFixtures, render: page, click: projectRule },
 ]);
 
 export default designFrames;

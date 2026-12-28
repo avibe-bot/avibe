@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronRight,
   ExternalLink,
@@ -21,7 +21,9 @@ import {
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import type {
+  SessionSpeed,
   VibeAgentBrief,
   VibeAgentFull,
   VibeAgentOnboardingResult,
@@ -29,11 +31,21 @@ import type {
 } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
+import { enqueuePartnerRoutePatch, hostPartnerRouteWrites, readAfterPartnerRouteWrite } from './partnerRouteWrites';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
+import { useAppLaunch } from '../../apps/useAppLaunch';
+import { WindowManagerContext } from '../../context/WindowManagerContext';
+import { isDesktopViewport } from '../../lib/useIsDesktop';
+import { isNativeAppWindow } from '../../lib/desktopShell';
+import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
+import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './bots/partnerSettingsModel';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
+import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
+import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
+import { contactCardPath } from './contacts/contactsModel';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
 import { NewAgentDialog } from './NewAgentDialog';
@@ -48,11 +60,14 @@ import { Input } from '../ui/input';
 import { Textarea } from '../ui/textarea';
 import { EditorDialog } from '../ui/editor-dialog';
 import { onPageReactivated } from '../../lib/pageActivity';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
-import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus } from '../../lib/modelLabelMemory';
+import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useFastModelsKnown, useRememberedFastModel } from '../../lib/modelLabelMemory';
+import { FastToggle, FastUnconfirmedNote } from './FastToggle';
+import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { effortLabel } from '../../lib/effortLabel';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
@@ -64,14 +79,7 @@ import { modelsApi } from '../settings/models/modelsApi';
 import { agentsWithoutModel } from '../settings/models/supply';
 import type { EffortMenu } from '../settings/models/types';
 import { errorMessage } from '@/lib/errorMessage';
-// Tab set + its cross-visit memory live together so the remembered value can
-// never name a tab this page no longer renders (see agentsViewMemory).
-import {
-  AGENTS_TAB_ORDER,
-  resolveAgentsTab,
-  writeAgentsTab,
-  type AgentsTabKey,
-} from '../../lib/agentsViewMemory';
+import { AGENTS_TAB_ORDER, agentsTabFromParam, type AgentsTabKey } from '../../lib/agentsTabs';
 
 function isSystemAgent(agent: { source: string }): boolean {
   return agent.source === 'builtin' || agent.source === 'system';
@@ -94,7 +102,10 @@ type SelectedMutationBatch = {
   operations: SelectedMutationOperation[];
 };
 
-type SelectedMutationResult = { ok: true } | { ok: false; error: unknown };
+const isPartnerRoutePatch = (agent: VibeAgentFull, patch: VibeAgentUpdatePayload): boolean =>
+  Boolean(agent.bot) && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
+
+type SelectedMutationResult = { ok: true; agent?: VibeAgentFull | null } | { ok: false; error: unknown };
 
 type SelectedMutationOperation = {
   id: number;
@@ -276,38 +287,45 @@ export const AgentsPage: React.FC = () => {
     canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
-    limit: botLimit,
-    mainBot,
-    displayName: botDisplayName,
-    openProfile: openBotProfile,
+    botForHandle,
+    displayName,
   } = useBots();
   const {
     capabilities,
   } = useInstanceAuthorization();
-  // General navigation (sidebar / nav / capability tabs) resumes the tab the user
-  // left the page on; a fresh browser opens Definitions. A contextual caller that
-  // needs a specific tab passes ``?tab=`` and wins over the memory — the tab it
-  // asked for is a destination, not a choice the user made, so it is deliberately
-  // NOT written back to the memory.
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
+  const fromParam = searchParams.get('from');
   // ``?agent=`` names the Agent a contextual caller wants open (Model Hub's
-  // "Agent needs attention" list). Like ``?tab=`` it is a destination rather
-  // than a remembered choice, so it wins over the default auto-selection.
+  // "Agent needs attention" list), so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
-  const [agentsTab, setAgentsTab] = useState<AgentsTabKey>(() => resolveAgentsTab(tabParam));
-  // One-way URL -> state, keyed on the param so a later user tab click isn't
-  // yanked back: both a contextual link arriving while this page is already
-  // mounted, and that param going away again (the sidebar link from a pinned URL
-  // changes the URL without remounting) are param changes, and the second one is
-  // bare navigation — back to the remembered tab.
-  useEffect(() => {
-    setAgentsTab(resolveAgentsTab(tabParam));
-  }, [tabParam]);
-  const selectAgentsTab = useCallback((next: AgentsTabKey) => {
-    setAgentsTab(next);
-    writeAgentsTab(next);
-  }, []);
+  const agentsTab = agentsTabFromParam(tabParam) ?? 'definitions';
+  // ``?from=`` is the partner from whose card 运行中 was opened: the way back leads to that card.
+  const openedFrom = agentsTab === 'running' ? botForHandle(fromParam?.trim()) : undefined;
+  const selectAgentsTab = useCallback(
+    (next: AgentsTabKey) => {
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set('tab', next);
+          if (next !== 'running') updated.delete('from');
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+  const clearFromFilter = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const updated = new URLSearchParams(prev);
+        updated.delete('from');
+        return updated;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
   const [runningActiveCount, setRunningActiveCount] = useState<number | null>(null);
   const [eventBridgeConnected, setEventBridgeConnected] = useState(false);
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
@@ -315,7 +333,9 @@ export const AgentsPage: React.FC = () => {
   const [withoutModel, setWithoutModel] = useState<ReadonlySet<string>>(() => new Set());
   const [defaultName, setDefaultName] = useState<string | null>(null);
   const [selected, setSelected] = useState<VibeAgentFull | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [definitionsFailed, setDefinitionsFailed] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showGlobalPrompts, setShowGlobalPrompts] = useState(false);
   const [resourceErrors, setResourceErrors] = useState<ResourceErrors>({
@@ -549,12 +569,17 @@ export const AgentsPage: React.FC = () => {
     };
     void (async (): Promise<void> => {
       setLoading(true);
+      setDefinitionsFailed(false);
       clearResourceError('definitions');
       try {
         const result = await api.listVibeAgents({
           includeDisabled: true,
           cache: false,
+          quiet: true,
         });
+        if (!Array.isArray(result?.agents)) {
+          throw new Error('Invalid agents list response');
+        }
         // A read issued before a stream gap may finish after the catch-up read.
         // Only the latest request may publish its snapshot, so an older response
         // cannot roll the Definitions list back to pre-gap state.
@@ -572,6 +597,8 @@ export const AgentsPage: React.FC = () => {
         });
         setAgents(visibleAgents);
         setDefaultName(result.default_agent_name);
+        setLoaded(true);
+        setDefinitionsFailed(false);
         // List omission is authoritative retirement evidence. The coordinator
         // owns all desired/accepted transitions; stale list responses cannot
         // re-select an identity after retirement because the retired set is
@@ -602,7 +629,16 @@ export const AgentsPage: React.FC = () => {
         settleBarrier(true);
       } catch (err) {
         if (definitionsVersionRef.current.isCurrent(token)) {
-          setResourceError('definitions', errorMessage(err) ?? String(err));
+          if (isAuthorizationRefusal(err)) {
+            setAgents([]);
+            setLoaded(false);
+            setDefaultName(null);
+            selectedCoordinatorRef.current.desiredName = null;
+            selectedCoordinatorRef.current.desiredOpenDetail = false;
+            commitSelected(null);
+            clearResourceError('selection');
+          }
+          setDefinitionsFailed(true);
           settleBarrier(false);
         }
       } finally {
@@ -610,7 +646,7 @@ export const AgentsPage: React.FC = () => {
       }
     })();
     return barrier;
-  }, [api, clearResourceError, setResourceError]);
+  }, [api, clearResourceError, commitSelected]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -1068,7 +1104,8 @@ export const AgentsPage: React.FC = () => {
           publishMutationError(detailResult.error, candidate.sequence);
           return detailResult;
         }
-        return { ok: true };
+        const accepted = coordinator.accepted;
+        return { ok: true, agent: accepted && accepted.name === identity ? accepted : null };
       });
       for (const candidate of operations) {
         if (candidate.resolve) void resultFor(candidate).then(candidate.resolve);
@@ -1155,6 +1192,18 @@ export const AgentsPage: React.FC = () => {
     };
   }, [agents, agentsSurfaceActive]);
 
+  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
+  // never listed as an Agent. The live Bot list decides once it has answered, so a
+  // Bot added or removed since the Agent rows were read moves its Agent at once.
+  const botAgents = useMemo(
+    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
+    [liveBots, botsListed, canManageBots],
+  );
+  const listedAgents = useMemo(
+    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
+    [agents, botAgents],
+  );
+
   // Auto-select the default agent on first load so the detail panel has
   // something to show — eliminates the empty "select an agent" state
   // that confused users on first visit.
@@ -1166,9 +1215,9 @@ export const AgentsPage: React.FC = () => {
       selected ||
       coordinator.accepted ||
       coordinator.desiredName ||
-      agents.length === 0
+      listedAgents.length === 0
     ) return;
-    const available = agents.filter((agent) => !coordinator.retired.has(agent.name));
+    const available = listedAgents.filter((agent) => !coordinator.retired.has(agent.name));
     // A contextual caller's ``?agent=`` is an explicit destination; the default
     // is only a fallback for an empty detail panel, so it must not spend a read
     // on an Agent the param is about to supersede.
@@ -1176,7 +1225,7 @@ export const AgentsPage: React.FC = () => {
     const target = (defaultName && available.find((a) => a.name === defaultName)) || available[0];
     if (target) void selectAgent(target.name, false, true);
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, [defaultName, agents, agentParam]);
+  }, [defaultName, listedAgents, agentParam]);
 
 
   // If the selection clears (agent deleted, or a refresh dropped it) drop the
@@ -1192,18 +1241,18 @@ export const AgentsPage: React.FC = () => {
       return;
     }
     try {
-      const result = await api.getRunningAgents();
+      const result = await api.getRunningAgents({ handleError: false });
       if (result.ok && result.counts) {
         // Badge = the true live-session count (active + idle + orphan) from the
         // running-agents snapshot. Deliberately sourced here (not from the graph
         // tab's counts) so it stays independent of the graph's project/time/
         // visibility filters — a narrowed graph must not shrink the badge.
         setRunningActiveCount(result.counts.total ?? 0);
-      } else {
+      }
+    } catch (err) {
+      if (isAuthorizationRefusal(err)) {
         setRunningActiveCount(null);
       }
-    } catch {
-      setRunningActiveCount(null);
     }
   }, [api, capabilities.can_use_agents]);
 
@@ -1234,7 +1283,9 @@ export const AgentsPage: React.FC = () => {
       onTurnEnd: () => fetchRunningActiveCount(),
       onSessionStatus: () => fetchRunningActiveCount(),
       onAuthorizationChanged: () => {
+        setRunningActiveCount(null);
         void reconcileGap();
+        void fetchRunningActiveCount();
       },
       // A Bot is Agent metadata (docs/plans/bots.md D1): its badge and locks ride
       // on the Agent rows, so a Bot change is a definitions change here.
@@ -1291,8 +1342,20 @@ export const AgentsPage: React.FC = () => {
     };
   }, [capabilities.can_use_agents, eventBridgeConnected, fetchRunningActiveCount]);
 
+  const clearAgentParam = useCallback(() => {
+    if (!searchParams.has('agent')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('agent');
+    // The name alone held this page open (`AgentsRoute`): a bare `/agents` is 智能.
+    if (!next.has('tab')) next.set('tab', 'definitions');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
   const selectAgent = useCallback(
     async (name: string, openDetail = false, auto = false) => {
+      if (!auto && searchParams.has('agent') && searchParams.get('agent') !== name) {
+        clearAgentParam();
+      }
       beginSelectedIntent(name, { auto, openDetail, source: auto ? 'auto' : 'user' });
       clearResourceError('selection');
       await scheduleSelectedReadRef.current?.(name, {
@@ -1302,7 +1365,7 @@ export const AgentsPage: React.FC = () => {
         obligationId: selectedCoordinatorRef.current.intentGeneration,
       });
     },
-    [beginSelectedIntent, clearResourceError],
+    [beginSelectedIntent, clearAgentParam, clearResourceError, searchParams],
   );
 
   // Applied once per value: the list arrives after mount, so this waits for the
@@ -1315,34 +1378,22 @@ export const AgentsPage: React.FC = () => {
       return;
     }
     if (appliedAgentParamRef.current === agentParam) return;
-    if (!agents.some((agent) => agent.name === agentParam)) return;
+    if (!listedAgents.some((agent) => agent.name === agentParam)) return;
     appliedAgentParamRef.current = agentParam;
     void selectAgent(agentParam, true);
-  }, [agentParam, agents, selectAgent]);
+  }, [agentParam, listedAgents, selectAgent]);
 
   const dismissSelected = useCallback(() => {
+    clearAgentParam();
     const coordinator = selectedCoordinatorRef.current;
     beginSelectedIntent(null);
     coordinator.autoSelectDismissed = true;
     coordinator.autoSelectReason = null;
     commitSelected(null);
     setDetailOpen(false);
-  }, [beginSelectedIntent, commitSelected]);
+  }, [beginSelectedIntent, clearAgentParam, commitSelected]);
 
-  // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
-  // never listed as an Agent. The live Bot list decides once it has answered, so a
-  // Bot added or removed since the Agent rows were read moves its Agent at once.
-  const botAgents = useMemo(
-    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
-    [liveBots, botsListed, canManageBots],
-  );
-  const listedAgents = useMemo(
-    () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
-    [agents, botAgents],
-  );
-
-  // Text search and the backend filter apply to both sections. Bots all run on
-  // Vibey, so a filter for another backend leaves none.
+  // Text search and the backend filter apply to the Agent templates list.
   const query = search.trim().toLowerCase();
   const filteredAgents = useMemo(
     () =>
@@ -1358,13 +1409,6 @@ export const AgentsPage: React.FC = () => {
       }),
     [listedAgents, query, backendFilter],
   );
-  const filteredBots = useMemo(() => {
-    if (backendFilter !== 'all' && backendFilter !== 'vibey') return [];
-    if (!query) return liveBots;
-    return liveBots.filter((bot) =>
-      [botDisplayName(bot), bot.role, bot.handle].some((text) => text.toLowerCase().includes(query)),
-    );
-  }, [liveBots, botDisplayName, query, backendFilter]);
 
   const onCreated = (agent: VibeAgentFull) => {
     beginSelectedIntent(agent.name);
@@ -1373,9 +1417,8 @@ export const AgentsPage: React.FC = () => {
     void refreshOnboarding();
   };
 
-
-  const updateField = async (patch: VibeAgentUpdatePayload): Promise<void> => {
-    if (!selected) return;
+  const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+    if (!selected) return undefined;
     const name = selected.name;
     const operation = beginSelectedMutation(name);
     let mutationSettled = false;
@@ -1384,6 +1427,7 @@ export const AgentsPage: React.FC = () => {
       const settled = await settleSelectedMutation(operation, result.ok ? undefined : result);
       mutationSettled = true;
       if (!settled.ok) throw settled.error;
+      return settled.agent ?? undefined;
     } catch (err) {
       if (!mutationSettled) {
         const settled = await settleSelectedMutation(operation, err);
@@ -1516,7 +1560,12 @@ export const AgentsPage: React.FC = () => {
         activeTab={activeTab}
         runningCount={runningActiveCount}
         onSelectTab={selectAgentsTab}
-        running={capabilities.can_use_agents && activeTab === 'running' ? <AgentGraphTab /> : null}
+        back={openedFrom ? { to: contactCardPath(openedFrom.handle), label: displayName(openedFrom) } : null}
+        running={
+          capabilities.can_use_agents && activeTab === 'running' ? (
+            <AgentGraphTab fromHandle={fromParam} onClearFrom={fromParam ? clearFromFilter : undefined} />
+          ) : null
+        }
         onboarding={
           canOnboardAgents && onboardingInventory ? (
             <OrganizationAgentOnboarding
@@ -1529,6 +1578,8 @@ export const AgentsPage: React.FC = () => {
           ) : null
         }
         loading={loading}
+        loaded={loaded}
+        loadFailed={definitionsFailed}
         onRefresh={() => {
           void refresh();
           void refreshOnboarding();
@@ -1539,12 +1590,7 @@ export const AgentsPage: React.FC = () => {
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        bots={canManageBots ? filteredBots : null}
-        botCount={liveBots.length}
-        botLimit={canManageBots ? botLimit : null}
-        mainBot={mainBot}
-        agentCount={listedAgents.length}
-        onAddBot={() => openBotProfile({ kind: 'create' })}
+        agentCount={loaded ? listedAgents.length : null}
         agents={filteredAgents}
         defaultAgentName={defaultName}
         withoutModel={withoutModel}
@@ -1580,6 +1626,128 @@ export const AgentsPage: React.FC = () => {
       )}
     </>
   );
+};
+
+/** What the panel offers for an Agent and never for a partner: a new name, the default, removal. */
+const notForAPartner = async () => undefined;
+
+/**
+ * One partner's settings beside 智能 (its right column, or the whole page on a phone): today's
+ * `AgentDetailPanel`, with the read and the writes it needs. A partner's model, effort and speed go
+ * through the same queue as on the Agents page, so a choice made just before leaving still arrives.
+ */
+export const PartnerAgentDetail: React.FC<{
+  agentName: string;
+  /** A page of its own, one level down. */
+  phone?: boolean;
+  onClose: () => void;
+}> = ({ agentName, phone = false, onClose }) => {
+  const { t } = useTranslation();
+  const tRef = useLatestRef(t);
+  const api = useApi();
+  const { capabilities } = useInstanceAuthorization();
+  const surfaceActive = useRouteSurfaceActive();
+  const [agent, setAgent] = useState<VibeAgentFull | null>(null);
+  const [error, setError] = useState<{ of: 'read' | 'write'; text: string } | null>(null);
+  // Counts reads and writes: an answer older than the last of them says what was, not what is.
+  const seqRef = useRef(0);
+
+  const fail = useCallback((of: 'read' | 'write', value: unknown) => {
+    setError({ of, text: errorMessage(value) || tRef.current('errorBoundary.title') });
+  }, [tRef]);
+  const read = useCallback(async () => {
+    const seq = ++seqRef.current;
+    try {
+      const result = await api.getVibeAgent(agentName, { cache: false });
+      if (seq !== seqRef.current) return;
+      if (!result.ok || !result.agent) throw result;
+      setAgent(result.agent);
+      setError((current) => (current?.of === 'read' ? null : current));
+    } catch (value) {
+      // What was read before stays: one failed read again takes nothing away.
+      if (seq === seqRef.current) fail('read', value);
+    }
+  }, [agentName, api, fail]);
+
+  // On opening, and when Settings, where the Model Hub is, uncovers the page.
+  useEffect(() => {
+    if (surfaceActive) void read();
+    else invalidateEffortMenus();
+  }, [read, surfaceActive]);
+  // The same partner can be changed from its chat, on another device, or by itself. While a choice made
+  // here is out, the read waits for it.
+  useEffect(() => {
+    const again = () => { if (!readAfterPartnerRouteWrite(agentName)) void read(); };
+    return api.connectWorkbenchEvents({ onConnected: again, onBotsChanged: again });
+  }, [agentName, api, read]);
+
+  const committed = useCallback((next: VibeAgentFull) => {
+    seqRef.current += 1;
+    setAgent(next);
+  }, []);
+  // One page is told about every partner's writes: those of the partner he has just left are not this one's.
+  useEffect(() => hostPartnerRouteWrites({
+    beginMutation: (name) => {
+      if (name !== agentName) return 0;
+      setError(null);
+      return ++seqRef.current;
+    },
+    onCommitted: (name, next) => { if (name === agentName) committed(next); },
+    onError: (name, value) => { if (name === agentName) fail('write', value); },
+    onBurstDone: (name, shouldReconcile) => { if (shouldReconcile && name === agentName) void read(); },
+  }), [agentName, committed, fail, read]);
+
+  const onChange = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+    if (!agent) return undefined;
+    if (isPartnerRoutePatch(agent, patch)) return enqueuePartnerRoutePatch(api, agent.name, patch);
+    const seq = ++seqRef.current;
+    setError(null);
+    try {
+      const result = await api.updateVibeAgent(agent.name, patch);
+      if (!result.ok) throw result;
+      // Something newer has settled meanwhile: this answer may still hold the model from before it.
+      if (result.agent && seq === seqRef.current) committed(result.agent);
+      else if (!readAfterPartnerRouteWrite(agentName)) await read();
+      return result.agent;
+    } catch (value) {
+      fail('write', value);
+      throw value;
+    }
+  };
+
+  const card = (
+    <aside
+      data-partner-detail={agentName}
+      className="flex w-full flex-col gap-4 rounded-2xl border border-edge bg-surface p-5 shadow-elevation-0"
+    >
+      {!agent && (
+        <div className="flex items-center justify-between gap-2">
+          {error ? <span className="text-sm font-semibold text-foreground">{agentName}</span> : <Loader2 className="size-5 animate-spin text-muted" />}
+          <PanelClose label={t('common.close')} onClose={onClose} />
+        </div>
+      )}
+      {error && (
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink">
+          {error.text}
+        </div>
+      )}
+      {agent && (
+        <AgentDetailPanel
+          key={agent.id}
+          agent={agent}
+          isDefault={false}
+          canEdit={capabilities.can_manage_agents}
+          canRun={capabilities.can_chat && capabilities.can_use_agents}
+          onChange={onChange}
+          onSetDefault={notForAPartner}
+          onRename={notForAPartner}
+          onDelete={notForAPartner}
+          onClose={onClose}
+        />
+      )}
+    </aside>
+  );
+  return phone ? <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-2">{card}</div> : card;
 };
 
 interface OrganizationAgentOnboardingProps {
@@ -1716,7 +1884,7 @@ interface DetailProps {
   /** Use authority: start a Project session with this Agent. Independent of
    *  `canEdit` — an editor runs an Agent whose definition they cannot touch. */
   canRun: boolean;
-  onChange: (patch: VibeAgentUpdatePayload) => Promise<void>;
+  onChange: (patch: VibeAgentUpdatePayload) => Promise<VibeAgentFull | void>;
   onSetDefault: () => Promise<void>;
   onRename: (newName: string) => Promise<void>;
   onDelete: () => void;
@@ -1731,6 +1899,51 @@ interface DetailProps {
 // and its description. Both then edit the model, effort, and system prompt. Only
 // what applies is drawn; a field the reader cannot change reads as text, and Run
 // follows `canRun`, so a read-only definition can still be launched by whoever may use it.
+const snapshotFromAgent = (value: VibeAgentFull) => ({
+  id: value.id,
+  name: value.name,
+  description: value.description ?? '',
+  model: value.model ?? '',
+  effort: value.reasoning_effort ?? null,
+  speed: (value.speed ?? null) as SessionSpeed,
+  systemPrompt: value.system_prompt ?? '',
+});
+
+function PartnerSettingsWithWindowLaunch({
+  memoryFolder,
+  chatApps,
+  navigateKeepingAgent,
+}: {
+  memoryFolder: PartnerMemoryFolderModel;
+  chatApps: PartnerChatAppsModel;
+  navigateKeepingAgent: (href: string) => void;
+}) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const launchApp = useAppLaunch('deep-link');
+
+  return (
+    <PartnerSettingsRows
+      memoryFolder={memoryFolder}
+      chatApps={chatApps}
+      onOpenMemoryFolder={(path) => {
+        if (isDesktopViewport() || isNativeAppWindow()) {
+          void launchApp({ appId: 'files', params: { path } });
+        } else {
+          navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`);
+        }
+      }}
+      onNavigate={(href) => {
+        if (href.startsWith('/settings/')) {
+          navigate(href, { state: settingsOverlayContinuationState(location) });
+        } else {
+          navigateKeepingAgent(href);
+        }
+      }}
+    />
+  );
+}
+
 export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canEdit, canRun, onChange, onSetDefault, onRename, onDelete, onClose }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -1739,12 +1952,25 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const locked = isSystemAgent(agent) || !canEdit;
   const system = isSystemAgent(agent);
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigateKeepingAgent = useCallback(
+    (href: string) => {
+      const nextSearch = new URLSearchParams(location.search);
+      nextSearch.set('agent', agent.name);
+      navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
+      navigate(href);
+    },
+    [agent.name, location.pathname, location.search, navigate],
+  );
+  const hasWindowManager = useContext(WindowManagerContext) !== null;
   const bots = useBots();
   // A Bot's Agent is drawn as the Bot (docs/plans/bots.md D1): the live Bot list
   // decides once it has answered, so a Bot removed here turns back into an Agent.
   const liveBotAgents = liveBotAgentNames(bots);
   const isBot = liveBotAgents ? liveBotAgents.has(agent.name) : Boolean(agent.bot);
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
+  const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
+  const partnerMeta = usePartnerSettingsMeta(botHandle);
   const [removingBot, setRemovingBot] = useState(false);
   // While an Agent is a Bot it stays enabled and keeps its name and row; a
   // configured assistant's routing name is its stable internal id, so inline
@@ -1756,7 +1982,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // that cannot turn, no default for a Bot or a disabled Agent, no Bot for the default.
   const canToggle = canEdit && !alwaysEnabled && !isBot;
   const canSetDefault = canEdit && !isBot && !isDefault && agent.enabled;
-  const canSetBot = canEdit && bots.canManage && !isDefault && eligibleForBot(agent);
+  const canSetBot = canEdit && !isDefault && eligibleForBot(agent);
   // Every place for a custom Bot is taken: "Set as Bot" stays, disabled, with the reason (D12).
   const botLimit = canSetBot && bots.atLimit ? bots.limit : null;
   const botLimitNoteId = useId();
@@ -1769,6 +1995,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // `?? 'medium'` here would light a segment nobody chose, and switching models
   // would then send only `model` while the record kept no effort at all.
   const [effort, setEffort] = useState<string | null>(agent.reasoning_effort ?? null);
+  const [speed, setSpeed] = useState<SessionSpeed>(agent.speed ?? null);
   const [systemPrompt, setSystemPrompt] = useState(agent.system_prompt ?? '');
   const [systemPromptOpen, setSystemPromptOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -1777,12 +2004,13 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const editorDirtyRef = useRef(false);
   const editorClosingRef = useRef(false);
   const editorBaselineRef = useRef(agent.system_prompt ?? '');
-  type EditableField = 'name' | 'description' | 'model' | 'effort' | 'systemPrompt';
+  type EditableField = 'name' | 'description' | 'model' | 'effort' | 'speed' | 'systemPrompt';
   const fieldRevisionRef = useRef<Record<EditableField, number>>({
     name: 0,
     description: 0,
     model: 0,
     effort: 0,
+    speed: 0,
     systemPrompt: 0,
   });
   const submittedRevisionRef = useRef<Record<EditableField, number>>({
@@ -1790,6 +2018,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     description: 0,
     model: 0,
     effort: 0,
+    speed: 0,
     systemPrompt: 0,
   });
   const pendingRevisionRef = useRef<Record<EditableField, number | null>>({
@@ -1797,6 +2026,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     description: null,
     model: null,
     effort: null,
+    speed: null,
     systemPrompt: null,
   });
   const [modelCatalogs, setModelCatalogs] = useState<
@@ -1811,21 +2041,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   >({});
   const [running, setRunning] = useState(false);
 
-  const serverSnapshotRef = useRef<{
-    id: string;
-    name: string;
-    description: string;
-    model: string;
-    effort: string | null;
-    systemPrompt: string;
-  }>({
-    id: agent.id,
-    name: agent.name,
-    description: agent.description ?? '',
-    model: agent.model ?? '',
-    effort: agent.reasoning_effort ?? null,
-    systemPrompt: agent.system_prompt ?? '',
-  });
+  const serverSnapshotRef = useRef(snapshotFromAgent(agent));
 
   const activeModelCatalog = modelCatalogs[agent.backend];
   const modelOptions = activeModelCatalog?.modelOptions ?? [];
@@ -1834,30 +2050,25 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
 
   useEffect(() => {
     const previous = serverSnapshotRef.current;
-    const next = {
-      id: agent.id,
-      name: agent.name,
-      description: agent.description ?? '',
-      model: agent.model ?? '',
-      effort: agent.reasoning_effort ?? null,
-      systemPrompt: agent.system_prompt ?? '',
-    };
+    const next = snapshotFromAgent(agent);
     const snapshotChanged =
       previous.id !== next.id ||
       previous.name !== next.name ||
       previous.description !== next.description ||
       previous.model !== next.model ||
       previous.effort !== next.effort ||
+      previous.speed !== next.speed ||
       previous.systemPrompt !== next.systemPrompt;
     if (!snapshotChanged) return;
     if (previous.id !== next.id) {
-      fieldRevisionRef.current = { name: 0, description: 0, model: 0, effort: 0, systemPrompt: 0 };
-      submittedRevisionRef.current = { name: 0, description: 0, model: 0, effort: 0, systemPrompt: 0 };
-      pendingRevisionRef.current = { name: null, description: null, model: null, effort: null, systemPrompt: null };
+      fieldRevisionRef.current = { name: 0, description: 0, model: 0, effort: 0, speed: 0, systemPrompt: 0 };
+      submittedRevisionRef.current = { name: 0, description: 0, model: 0, effort: 0, speed: 0, systemPrompt: 0 };
+      pendingRevisionRef.current = { name: null, description: null, model: null, effort: null, speed: null, systemPrompt: null };
       setName(next.name);
       setDescription(next.description);
       setModel(next.model);
       setEffort(next.effort);
+      setSpeed(next.speed);
       setSystemPrompt(next.systemPrompt);
       setSystemPromptOpen(false);
       setEditorOpen(false);
@@ -1875,6 +2086,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       if (pending.description === null && description === previous.description) setDescription(next.description);
       if (pending.model === null && model === previous.model) setModel(next.model);
       if (pending.effort === null && effort === previous.effort) setEffort(next.effort);
+      if (pending.speed === null && speed === previous.speed) setSpeed(next.speed);
       if (pending.systemPrompt === null && systemPrompt === previous.systemPrompt) setSystemPrompt(next.systemPrompt);
       if (!editorDirtyRef.current && editorOpen) {
         editorDraftRef.current = next.systemPrompt;
@@ -1884,7 +2096,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       }
     }
     serverSnapshotRef.current = next;
-  }, [agent.id, agent.name, agent.description, agent.model, agent.reasoning_effort, agent.system_prompt, editorOpen, name, description, model, effort, systemPrompt]);
+  }, [agent, editorOpen, name, description, model, effort, speed, systemPrompt]);
 
   // Load model catalog for the agent's backend so the Combobox can offer
   // suggestions. Keeps `allowCustomValue` so users can type a model the
@@ -1909,7 +2121,10 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     // A confirmed Direct answer ends the Hub-only re-reads; an unread Hub got here only if none was known.
     if (result.effortMenus !== undefined) hubKnownRef.current = true;
     else if (!result.hubUnread) hubKnownRef.current = false;
-    if (!result.hubUnread) rememberEffortMenus(backend, result.effortMenus ?? {});
+    if (!result.hubUnread) {
+      rememberEffortMenus(backend, result.effortMenus ?? {});
+      rememberFastModels(backend, { offered: result.fastModels ?? [], unconfirmed: result.fastUnconfirmed ?? [] });
+    }
     applyModelCatalog(backend, result);
   }, [applyModelCatalog]);
   useEffect(() => {
@@ -1975,7 +2190,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         takeModelCatalog(backend, result);
         settle(accepted ? result : undefined);
       },
-      settle,
+      () => settle(),
     );
   }, [agent.backend, api, surfaceActive, takeModelCatalog]);
   const refreshModelCatalog = useCallback(() => {
@@ -2016,6 +2231,10 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // ladder, which may hold one the model rejects; they stay visible but cannot
   // be picked until the read (or its failure) lands.
   const effortsAnswered = activeModelCatalog !== undefined;
+  const fastState = useRememberedFastModel(agent.backend, model || null, isBot);
+  const fastKnown = useFastModelsKnown(agent.backend);
+  const fastUnknown = !fastKnown && fastState === null;
+  const { fastOn, fastOffered, fastActive, fastUnconfirmed } = deriveFastToggleState(speed, fastState);
   const markFieldEdit = (field: keyof typeof fieldRevisionRef.current) => {
     fieldRevisionRef.current[field] += 1;
     return fieldRevisionRef.current[field];
@@ -2035,32 +2254,42 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       if (field === 'systemPrompt') setSystemPrompt(value);
     }
   };
+  const applyFieldFromSnapshot = (
+    field: EditableField,
+    snapshot: ReturnType<typeof snapshotFromAgent>,
+    syncBaseline: boolean,
+  ) => {
+    if (syncBaseline) serverSnapshotRef.current = { ...serverSnapshotRef.current, [field]: snapshot[field] };
+    if (field === 'name') setName(snapshot.name);
+    else if (field === 'description') setDescription(snapshot.description);
+    else if (field === 'model') setModel(snapshot.model);
+    else if (field === 'effort') setEffort(snapshot.effort);
+    else if (field === 'speed') setSpeed(snapshot.speed);
+    else {
+      setSystemPrompt(snapshot.systemPrompt);
+      if (syncBaseline && !editorDirtyRef.current && editorOpen) {
+        editorDraftRef.current = snapshot.systemPrompt;
+        editorBaselineRef.current = snapshot.systemPrompt;
+        setEditorSeedRevision((seed) => seed + 1);
+      }
+    }
+  };
   const submitFields = (patch: VibeAgentUpdatePayload, fields: EditableField[]): Promise<void> => {
     const revisions = fields.map((field) => {
       const revision = fieldRevisionRef.current[field];
       pendingRevisionRef.current[field] = revision;
       return { field, revision };
     });
-    return onChange(patch).then(() => {
+    return onChange(patch).then((settledAgent) => {
+      const snapshot = settledAgent && settledAgent.id === agent.id
+        ? snapshotFromAgent(settledAgent)
+        : serverSnapshotRef.current;
       for (const { field, revision } of revisions) {
         if (pendingRevisionRef.current[field] !== revision) continue;
         pendingRevisionRef.current[field] = null;
         submittedRevisionRef.current[field] = revision;
         if (fieldRevisionRef.current[field] !== revision) continue;
-        const snapshot = serverSnapshotRef.current;
-        if (field === 'name') setName(snapshot.name);
-        if (field === 'description') setDescription(snapshot.description ?? '');
-        if (field === 'model') setModel(snapshot.model ?? '');
-        if (field === 'effort') setEffort(snapshot.effort);
-        if (field === 'systemPrompt') {
-          const value = snapshot.systemPrompt ?? '';
-          setSystemPrompt(value);
-          if (!editorDirtyRef.current && editorOpen) {
-            editorDraftRef.current = value;
-            editorBaselineRef.current = value;
-            setEditorSeedRevision((seed) => seed + 1);
-          }
-        }
+        applyFieldFromSnapshot(field, snapshot, true);
       }
     }).catch((err) => {
       // A PATCH or its authoritative drain failed. The caller must see the
@@ -2071,12 +2300,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         pendingRevisionRef.current[field] = null;
         submittedRevisionRef.current[field] = revision;
         if (fieldRevisionRef.current[field] !== revision) continue;
-        const snapshot = serverSnapshotRef.current;
-        if (field === 'name') setName(snapshot.name);
-        if (field === 'description') setDescription(snapshot.description ?? '');
-        if (field === 'model') setModel(snapshot.model ?? '');
-        if (field === 'effort') setEffort(snapshot.effort);
-        if (field === 'systemPrompt') setSystemPrompt(snapshot.systemPrompt ?? '');
+        applyFieldFromSnapshot(field, serverSnapshotRef.current, false);
       }
       throw err;
     });
@@ -2095,6 +2319,12 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     markFieldSubmitted('effort');
     setEffort(value);
     consumeBackgroundMutation(submitFields({ reasoning_effort: value }, ['effort']));
+  };
+  const submitSpeedChoice = (value: SessionSpeed) => {
+    markFieldEdit('speed');
+    markFieldSubmitted('speed');
+    setSpeed(value);
+    consumeBackgroundMutation(submitFields({ speed: value }, ['speed']));
   };
   useLayoutEffect(() => {
     settleEffortChoiceRef.current = (result) => {
@@ -2193,7 +2423,10 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // Added in place, the new model is the one chosen when routeable.
   // The list the add left decides the new model's efforts, and is the catalog now.
   const addModel = useAddModelDialog(agent.backend, canEdit, (modelId, catalog) => {
-    if (catalog) applyModelCatalog(agent.backend, catalog);
+    if (catalog) {
+      applyModelCatalog(agent.backend, catalog);
+      if (!catalog.hubUnread) rememberFastModels(agent.backend, { offered: catalog.fastModels ?? [], unconfirmed: catalog.fastUnconfirmed ?? [] });
+    }
     if (modelId) chooseModel(modelId, catalog?.reasoningOptions ?? reasoningOptions, catalog?.effortMenus ?? activeModelCatalog?.effortMenus);
   });
   return (
@@ -2220,12 +2453,12 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           {bot && (
             <div className="flex flex-wrap items-center gap-2">
               {!(bot.builtin && bots.mainBotUnavailable) && (
-                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigate(botSessionPath(bot))}>
+                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigateKeepingAgent(botSessionPath(bot))}>
                   <MessageSquare className="size-3" />
                   {t('bots.agents.openConversation')}
                 </Button>
               )}
-              {canEdit && bots.canManage && (
+              {canEdit && (
                 <Button type="button" variant="outline" size="xs" onClick={() => bots.openProfile({ kind: 'edit', handle: bot.handle })}>
                   <Pencil className="size-3" />
                   {t('bots.agents.editProfile')}
@@ -2365,7 +2598,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       {(effortOptions.length > 0 || refusedEffort) && (
       <Field
         label={t('agents.detail.effort')}
-        labelRight={effortRefreshOut ? <Loader2 aria-label={t('common.loading')} className="size-3 animate-spin text-muted" /> : undefined}
+        labelRight={!canEdit ? <Lock className="size-3 text-muted" /> : effortRefreshOut ? <Loader2 aria-label={t('common.loading')} className="size-3 animate-spin text-muted" /> : undefined}
       >
         <div
           className="grid gap-0.5 rounded-lg border border-edge bg-surface-2 p-0.5 shadow-elevation-0"
@@ -2420,6 +2653,52 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         </div>
         {refusedEffort && <span className="text-[11px] text-gold-ink">{t('chat.picker.effortRefused')}</span>}
       </Field>
+      )}
+
+      {isBot && (
+        <Field label={t('chat.picker.speed')}>
+          <div data-speed-field className={clsx('flex items-center justify-between gap-3 rounded-lg border border-edge px-3 py-2 shadow-elevation-0', canEdit ? 'bg-surface-2' : 'bg-surface-3')}>
+            <span className="min-w-0 flex-1 text-xs leading-snug text-muted">{t('chat.picker.fastDescription')}</span>
+            <FastToggle
+              on={fastOn}
+              offered={fastOffered}
+              unconfirmed={fastState === 'unconfirmed'}
+              active={fastActive || fastUnconfirmed || (fastUnknown && fastOn)}
+              unknown={fastUnknown}
+              disabled={!canEdit || !effortsAnswered}
+              className="shrink-0"
+              onToggle={() => submitSpeedChoice(fastOn ? null : 'fast')}
+            />
+            {!canEdit && <Lock className="size-3 shrink-0 text-muted" />}
+          </div>
+          {effortsAnswered && fastKnown && !fastOffered && fastState !== 'unconfirmed' && (
+            <span className="text-[11px] text-muted">{t('chat.picker.fastUnavailable')}</span>
+          )}
+          {fastUnconfirmed && <FastUnconfirmedNote />}
+        </Field>
+      )}
+
+      {isBot && (
+        hasWindowManager ? (
+          <PartnerSettingsWithWindowLaunch
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            navigateKeepingAgent={navigateKeepingAgent}
+          />
+        ) : (
+          <PartnerSettingsRows
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            onOpenMemoryFolder={(path) => navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`)}
+            onNavigate={(href) => {
+              if (href.startsWith('/settings/')) {
+                navigate(href, { state: settingsOverlayContinuationState(location) });
+              } else {
+                navigateKeepingAgent(href);
+              }
+            }}
+          />
+        )
       )}
 
       {/* System prompt: collapsed by default. Token
@@ -2560,7 +2839,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         )
       )}
 
-      {bot && bots.canManage && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
+      {bot && canEdit && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
 
       {/* Derived, not latched: losing `canRun` mid-dialog unmounts it in the same
           render, so a revoked capability cannot leave an open launcher behind. */}

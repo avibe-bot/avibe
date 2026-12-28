@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import 'fake-indexeddb/auto';
+
+import { act, cleanup, render } from '@testing-library/react';
+import { useEffect } from 'react';
+import { afterEach, expect, it, vi } from 'vitest';
+
+import { InstanceAuthorizationProvider } from '@/context/InstanceAuthorizationProvider';
+import { useWorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
+import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
+
+import { at, projectOf, sessionOf, topicServer } from '../__fixtures__/topicServer';
+import { clearLocalSnapshots, forgetLocalSnapshots, readLocalSnapshot, setLocalSnapshotPrincipal, writeLocalSnapshot } from '../localSnapshots';
+import { readExpandedProjects, rememberExpandedProjects } from '../projectExpansionSnapshot';
+import type { TopicList } from './types';
+import { useTopicList } from './useTopicList';
+
+// Opening the app draws the list as this device last had it, whole and in one
+// frame, and the server's answer replaces it. The risks: a frame with a part of the
+// list, rows of the other list taken for rows of this one, and a list that outlives
+// the reader or the authorization it was stored under.
+
+const apiRef = { current: null as unknown };
+vi.mock('@/context/ApiContext', async () => {
+  const actual = await vi.importActual<typeof import('@/context/ApiContext')>('@/context/ApiContext');
+  return { ...actual, useApi: () => apiRef.current };
+});
+vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+type Frame = { projects: string[]; live: boolean; open: string[]; root: string[] | null; a: string[] | null; words: (string | null)[]; totals: number[]; loading: boolean[] };
+
+function open(server: ReturnType<typeof topicServer>, reader = 'local', on = true) {
+  apiRef.current = {
+    ...server.api,
+    getSession: vi.fn(),
+    getWorkbenchProjectsBootstrap: vi.fn(async () => ({ projects: server.server.projects.map(projectOf), sessions: {} })),
+    listSessions: vi.fn(async () => ({ sessions: [], next_before_id: null })),
+  };
+  const page = { list: null as unknown as TopicList, frames: [] as Frame[] };
+  const Probe = () => {
+    const list = useTopicList();
+    // Something reads the projects whichever list is on.
+    useWorkbenchProjectsTree();
+    const rows = (place: string | null) => list.group(place).rows;
+    page.frames.push({
+      projects: (list.projects ?? []).map((project) => project.id),
+      live: list.projectsLoaded,
+      open: (list.projects ?? []).map((project) => project.id).filter((id) => list.isOpen(id)),
+      root: rows(null)?.map((row) => row.id) ?? null,
+      a: rows('a')?.map((row) => row.id) ?? null,
+      words: [...rows(null) ?? [], ...rows('a') ?? []].map((row) => row.sentence?.text ?? null),
+      totals: [list.group(null).total, list.group('a').total],
+      loading: [list.group(null).loading, list.group('a').loading],
+    });
+    useEffect(() => { page.list = list; });
+    return null;
+  };
+  const app = (authorId: string | null, topicList = on) => (
+    <WorkbenchProjectsProvider>
+      {authorId === null ? null : (
+        <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: topicList, author_id: authorId || null }}>
+          <Probe />
+        </InstanceAuthorizationProvider>
+      )}
+    </WorkbenchProjectsProvider>
+  );
+  const view = render(app(reader));
+  return Object.assign(page, {
+    /** Another reader, or null for nobody: signed out. */
+    as: (other: string | null, topicList?: boolean) => view.rerender(app(other, topicList)),
+  });
+}
+
+const settle = (ms = 100) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+const drawn = (frame: Frame) => frame.projects.length > 0 || frame.root !== null || frame.a !== null;
+
+function fullServer() {
+  const server = topicServer({ projects: ['a', 'b'] });
+  server.put('r1', { at: at(9) });
+  for (let index = 1; index <= 12; index += 1) server.put(`a${index + 10}`, { place: 'a', at: at(index) });
+  server.answer('r1', 20, 'said at the root');
+  server.answer('a22', 21, 'said in a');
+  return server;
+}
+
+/** A visit that leaves ``a`` open, and everything stored. */
+async function visit(server = fullServer()) {
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  // Hiding the page stores what is waiting.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  cleanup();
+  await act(async () => { setLocalSnapshotPrincipal(null); });
+  return server;
+}
+
+afterEach(async () => {
+  cleanup();
+  vi.restoreAllMocks();
+  setLocalSnapshotPrincipal(null);
+  await clearLocalSnapshots();
+});
+
+it('draws the whole stored list in its first frame, and then the answer', async () => {
+  const server = await visit();
+  server.server.holding = true;
+  server.put('new', { place: 'a', at: at(300) });
+  const page = open(server);
+  await settle();
+  const first = page.frames.find(drawn)!;
+  expect(first).toMatchObject({ projects: ['a', 'b'], live: false, open: ['a'], root: ['r1'], totals: [1, 12], loading: [false, false] });
+  expect(first.a).toEqual(['a22', 'a21', 'a20', 'a19', 'a18', 'a17', 'a16', 'a15']);
+  expect(first.words.slice(0, 2)).toEqual(['said at the root', 'said in a']);
+  // Painted rows have no page after them to read on from.
+  act(() => page.list.loadMore('a'));
+  await settle();
+  expect(server.asked().at(-1)).toBe('page a:8');
+
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ live: true, open: ['a'], totals: [1, 13] });
+  expect(page.frames.at(-1)!.a![0]).toBe('new');
+});
+
+it('draws the root at the height the answer has, however far it was paged', async () => {
+  const server = fullServer();
+  for (let index = 2; index <= 12; index += 1) server.put(`r${index + 10}`, { at: at(index) });
+  const page = open(server);
+  await settle();
+  act(() => page.list.loadMore(null));
+  await settle(1_200);
+  expect(page.frames.at(-1)!.root).toHaveLength(12);
+  cleanup();
+  await act(async () => { setLocalSnapshotPrincipal(null); });
+  server.server.holding = true;
+  const again = open(server);
+  await settle();
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle();
+  expect(again.frames.at(-1)!.live).toBe(true);
+  expect(new Set(again.frames.filter(drawn).map((frame) => frame.root!.length))).toEqual(new Set([5]));
+});
+
+it('draws topics in no project when there is no project at all', async () => {
+  const server = topicServer({ projects: [] });
+  server.put('r1', { at: at(9) });
+  await visit(server);
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.find(drawn)).toMatchObject({ projects: [], live: false, root: ['r1'] });
+  expect(page.list.projects).toEqual([]);
+});
+
+it('stores the list as it stands, not as it was read', async () => {
+  const server = fullServer();
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  act(server.answer('a15', 90, 'said later'));
+  await settle(1_200);
+  cleanup();
+  await act(async () => { setLocalSnapshotPrincipal(null); });
+  server.server.holding = true;
+  const again = open(server);
+  await settle();
+  expect(again.frames.find(drawn)).toMatchObject({ words: ['said at the root', 'said later', 'said in a', null, null, null, null, null, null] });
+});
+
+it('takes nothing from the records of the list before it, and leaves them alone', async () => {
+  const old = { projects: [projectOf('old')] };
+  const oldPage = { sessions: [sessionOf(topicServer({ projects: [] }).put('old-row', { place: 'a' }))], next_before_id: null };
+  setLocalSnapshotPrincipal('local');
+  await writeLocalSnapshot('projects:bootstrap', 1, old);
+  await writeLocalSnapshot('projects:sessions:a', 1, oldPage);
+  await rememberExpandedProjects(['a']);
+  setLocalSnapshotPrincipal(null);
+
+  const server = fullServer();
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle(1_200);
+  // Which Projects are open is the same record for both lists.
+  expect(page.frames.at(-1)!.open).toEqual(['a']);
+  expect(await readLocalSnapshot('projects:bootstrap', 1, (value) => value)).toEqual(old);
+  expect(await readLocalSnapshot('projects:sessions:a', 1, (value) => value)).toEqual(oldPage);
+});
+
+it.each([
+  ['a row without a time of its own', (list: Stored) => { delete (list.pages.a.rows[0] as Partial<Row>).sorted_at; }],
+  ['a row without its rights', (list: Stored) => { delete (list.pages.root.rows[0] as Partial<Row>).capabilities; }],
+])('draws nothing of a stored list with %s', async (_what, spoil) => {
+  const server = await visit();
+  setLocalSnapshotPrincipal('local');
+  const stored = (await readLocalSnapshot('topics:list', 1, (value) => value as Stored))!;
+  spoil(stored);
+  await writeLocalSnapshot('topics:list', 1, stored);
+  setLocalSnapshotPrincipal(null);
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+});
+type Row = { sorted_at: string; capabilities: unknown };
+type Stored = { pages: Record<string, { rows: Row[] }> };
+
+it('of one reader is never drawn for another, nor kept on the page when the reader turns out to be another', async () => {
+  const server = await visit();
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.at(-1)!.a).toHaveLength(8);
+  page.frames.length = 0;
+  page.as('remote:someone-else');
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ projects: [], root: null, a: null });
+});
+
+it('asked for one reader is not shown to another who is named before it lands', async () => {
+  const server = fullServer();
+  server.server.holding = true;
+  const page = open(server, 'remote:first');
+  await settle();
+  page.as('remote:second');
+  await settle();
+  const [first] = server.requests;
+  act(() => first.release());
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+  act(() => { for (const request of server.requests.slice(1)) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ projects: ['a', 'b'], live: true });
+});
+
+it('of one reader goes at once when another is named: projects, what was open, and what is asked for', async () => {
+  const server = fullServer();
+  const page = open(server, 'remote:first');
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  server.server.holding = true;
+  server.requests.length = 0;
+  page.frames.length = 0;
+  page.as('remote:second');
+  await settle();
+  expect(page.list.projects).toBeNull();
+  expect(page.frames.at(-1)).toMatchObject({ projects: [], open: [], root: null, a: null });
+  expect(server.asked()).toEqual(['list root:5']);
+});
+
+it.each([
+  ['after a sign-out', async (page: ReturnType<typeof open>) => { page.as(null); await settle(); page.as('remote:second'); }],
+  ['named while the switch was off, which then turns on', async (page: ReturnType<typeof open>) => {
+    page.as('remote:first', false);
+    await settle();
+    apiRef.current = Object.assign(apiRef.current as object, { getWorkbenchProjectsBootstrap: vi.fn(() => new Promise(() => undefined)) });
+    page.as('remote:second', false);
+    await settle();
+    page.as('remote:second', true);
+  }],
+  ['who comes with the switch turning on', async (page: ReturnType<typeof open>) => {
+    page.as('remote:first', false);
+    await settle();
+    page.as('remote:second', true);
+  }],
+])('of one reader, projects included, is not drawn for another %s', async (_when, change) => {
+  const server = fullServer();
+  const page = open(server, 'remote:first');
+  await settle();
+  expect(page.list.projects).toHaveLength(2);
+  act(() => page.list.toggle('a'));
+  await settle();
+  server.server.holding = true;
+  server.requests.length = 0;
+  await change(page);
+  await settle();
+  expect(page.list.projects).toBeNull();
+  // Nor asked for: what the first one had open stays the first one's.
+  expect(new Set(server.asked())).toEqual(new Set(['list root:5']));
+});
+
+it.each([
+  ['before', 100],
+  ['after', 0],
+])('reads a Project that was drawn from the device %s a list landed that was asked for before the reader was named', async (_when, wait) => {
+  const server = await visit();
+  server.requests.length = 0;
+  server.server.holding = true;
+  const page = open(server, '');
+  await settle();
+  expect(server.asked()).toEqual(['list root:5']);
+  server.answer('a11', 400, 'since then');
+  page.as('local');
+  await settle(wait);
+  act(() => server.requests[0].release());
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ live: true, open: ['a'] });
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)!.a![0]).toBe('a11');
+});
+
+it('asks nothing for a list that is off when another reader is named', async () => {
+  const server = fullServer();
+  const page = open(server, 'remote:first', false);
+  await settle();
+  page.as('remote:second');
+  await settle();
+  page.as('remote:third');
+  await settle();
+  expect(server.asked()).toEqual([]);
+});
+
+it('is gone after a sign-out, with what was still waiting to be stored', async () => {
+  const server = fullServer();
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  await act(async () => { await forgetLocalSnapshots(); });
+  await settle(1_200);
+  setLocalSnapshotPrincipal('local');
+  expect(await readLocalSnapshot('topics:list', 1, (value) => value)).toBeNull();
+  expect(await readExpandedProjects()).toEqual([]);
+});

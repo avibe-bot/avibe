@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
-from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+from storage.agent_session_rows import is_partner_topic, is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -21,7 +21,7 @@ from storage.models import (
     scope_settings,
     scopes,
 )
-from vibe.authorization import AuthorizationContext
+from vibe.authorization import AuthorizationContext, manages
 
 PROJECT_SCOPE_PREFIX = "avibe::project::"
 PROJECT_ACCESS_MODES = frozenset({"inherit", "restricted"})
@@ -319,16 +319,34 @@ def get_effective_project_role(
         return context.instance_role if _project_scope(conn, project_id, include_archived=True) else None
     if not is_active_project(conn, project_id):
         return None
+    return _policy_role(context, get_project_policy(conn, project_id))
+
+
+def _policy_role(context: AuthorizationContext, policy: Mapping[str, Any] | None) -> str | None:
     instance_role = context.instance_role
     if instance_role not in _ROLE_RANK:
         return None
-    policy = get_project_policy(conn, project_id)
     if policy is None or policy["mode"] == "inherit":
         return instance_role
     binding_role = _matching_binding_role(context, policy, policy["bindings"])
     if binding_role is None:
         return None
     return min((instance_role, binding_role), key=_ROLE_RANK.__getitem__)
+
+
+def active_project_roles(conn: Connection, context: AuthorizationContext, ids: list[str]) -> dict[str, str | None]:
+    """Same decisions for a page of already loaded, active Project rows."""
+    if context.can_manage_projects or not ids:
+        return dict.fromkeys(ids, context.instance_role)
+    policies = {p["project_id"]: dict(p, bindings=[]) for p in conn.execute(
+        select(project_access_policies).where(project_access_policies.c.project_id.in_(ids))
+    ).mappings()}
+    if policies:
+        for binding in conn.execute(select(project_access_bindings).where(
+            project_access_bindings.c.project_id.in_(policies.keys())
+        )).mappings():
+            policies[binding["project_id"]]["bindings"].append(binding)
+    return {pid: _policy_role(context, policies.get(pid)) for pid in ids}
 
 
 def role_allows(role: str | None, minimum_role: str) -> bool:
@@ -361,6 +379,44 @@ def filter_accessible_projects(
     ]
 
 
+def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids: Sequence[str]) -> dict[str, str]:
+    """One conversation read boundary for individual chats and batched roster facts."""
+    if not ids or not context.can_read_instance:
+        return {}
+    if len(ids) == 1:
+        sid = ids[0]
+        return {sid: context.instance_role} if visible_bot_session_agent_id(conn, sid) is not None else {}
+    visible = visible_bot_session_ids(conn)
+    return {sid: context.instance_role for sid in ids if sid in visible}
+
+
+def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> bool:
+    """Working in a topic: its writes, its cards and page, its notifications. Never granted from Project access."""
+    from storage import topic_list_setting
+
+    return manages(context) and topic_list_setting.enabled(conn)
+
+
+def can_read_partner_history(conn: Connection, context: AuthorizationContext, sid: str) -> bool:
+    from storage import topic_list_setting
+
+    if not is_partner_topic(sid) or not context or not context.can_read_instance or not topic_list_setting.enabled(conn):
+        return False
+    if manages(context):
+        return session_exists(conn, sid)
+    pid = get_session_project_id(conn, sid)
+    return bool(pid and is_active_project(conn, pid) and can_read_project(conn, context, pid))
+
+
+def history_visibility(context):
+    """Batch form inside a switched-on query already restricted to readable active Projects."""
+    c = agent_sessions.c
+    if context is None:
+        return c.visibility == 'foreground'
+    topic = c.visibility == 'topic'
+    return (c.visibility == 'foreground') | (topic if manages(context) else topic & c.scope_id.is_not(None))
+
+
 def get_effective_session_role(
     conn: Connection,
     context: AuthorizationContext,
@@ -368,19 +424,15 @@ def get_effective_session_role(
     *,
     bot_conversation: bool = False,
 ) -> str | None:
+    if is_partner_topic(session_id):  # Read access to its Project shows a topic, and never lets anybody write in it.
+        if not can_read_partner_history(conn, context, session_id):
+            return None
+        return context.instance_role if manages(context) else "viewer"
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
-        if context.can_read_instance and visible_bot_session_agent_id(conn, session_id) is not None:
-            return context.instance_role
-        return None
+        return bot_conversation_roles(conn, context, [session_id]).get(session_id)
     project_id = get_session_project_id(conn, session_id)
     if project_id is None:
-        if context.is_instance_owner:
-            return "owner"
-        if is_bot_session(conn, session_id):
-            return None
-        if context.can_manage_instance and session_exists(conn, session_id):
-            return context.instance_role
-        return None
+        return context.instance_role if manages(context) and session_exists(conn, session_id) else None
     return get_effective_project_role(conn, context, project_id)
 
 
@@ -389,10 +441,7 @@ def can_chat_session(
 ) -> bool:
     if not context.can_chat:
         return False
-    role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
-    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
-        return role is not None
-    return role_allows(role, "editor")
+    return role_allows(get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation), "editor")
 
 
 def get_session_project_id(conn: Connection, session_id: str) -> str | None:

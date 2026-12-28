@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -11,13 +11,16 @@ import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { BotAvatar } from '../ui/bot-avatar';
 import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
-import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { QuotedSentence, VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { TopicOpenedLine } from './TopicOpenedLine';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatRestorePointTime } from './restorePointsFormat';
+import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -30,9 +33,12 @@ import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
 import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
+import type { MessageDeeds } from './MessageActions';
+import { MessageMarks } from './MessageMarks';
+import { WordMarks } from './WordMarks';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
-import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
 import { useDisclosure } from '../../lib/motion';
 import { CHAT_FIND_ACTIVE_MARK_CLASS, CHAT_FIND_PASSIVE_MARK_CLASS, splitTextForFind } from '../../lib/chatFind';
 import { Button } from '../ui/button';
@@ -44,11 +50,15 @@ import { VaultRequestCard } from '../ui/vault-request-card';
 import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
+import { MessageQuote } from './MessageQuote';
+import type { Passage } from '../../lib/letters';
+import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
-import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
+import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
-  formatRevisionHeadStamp,
+  formatWithdrawnStamp,
+  isRewritten,
   revisionOf,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
@@ -218,6 +228,7 @@ export type MessageRowProps = {
     drawnRevision?: number | null,
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  /** His message in a partner's topic that never went out: send it again, or take it away. */
   /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
@@ -245,6 +256,14 @@ export type MessageRowProps = {
   // A message the reader sent that the server has not answered yet: the bubble
   // is drawn as sending until the server's row takes its place.
   pending?: boolean;
+  /** What it points at stands at the top of its bubble. */
+  quoteShown?: boolean;
+  /** He taps an emoji that stands on the message. */
+  onReact?: MessageDeeds['onReact'];
+  /** Go from this message to the one it quotes, and to the words there. */
+  onOpenQuote?: (messageId: string, quotedId: string, words?: string, exact?: Passage) => void;
+  /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
+  seen?: 'live' | 'still';
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -265,7 +284,37 @@ export type MessageRowProps = {
   surfaceVisible?: boolean;
   /** True when a user message (kind `'user'`) stands below this row in the loaded transcript; suppresses the since-line while still reporting shown revisions. */
   answeredByLaterUser?: boolean;
+  /** Stable ref indicating whether the transcript is pinned to the live tail (gates post-hold button fade-in). */
+  followingTailRef?: RefObject<boolean>;
 };
+
+/** How long a message in a topic may be on its way to the partner before the row says so. */
+const UNDELIVERED_AFTER_MS = 5_000;
+
+/** Under a message the partner of a topic has not received yet. Every send waits for a moment, so
+ *  it is said only when it lasts (no model to run on, or busy with a step that takes no input). */
+function UndeliveredMark() {
+  const { t } = useTranslation();
+  const [due, setDue] = useState(false);
+  // Counted from when the row stands here: this device's clock is not the server's.
+  useEffect(() => {
+    const timer = setTimeout(() => setDue(true), UNDELIVERED_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return due ? <span data-undelivered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.undelivered')}</span> : null;
+}
+
+/** Under a message an older version showed in a partner's topic before the partner had it, and that never went
+ *  out. Since then such a message waits in the queue, where it can be sent again (ChatUnconfirmedRows). */
+function UnsentMark() {
+  const { t } = useTranslation();
+  return (
+    <span data-unsent="" role="status" className="flex items-center justify-end gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+      {t('chat.queue.unconfirmed.unsent')}
+    </span>
+  );
+}
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
 // permanently mounted while allowing far-off-screen settled user/agent/system
@@ -291,6 +340,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   }, [pending, onDepart]);
 
   const row = chatRowKind(message);
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const rowRevisionAttr =
+    reviseLatestEnabled && row.kind === 'agent' ? revisionOf(message) ?? undefined : undefined;
   const rowClass = (extra: string) => clsx('flex w-full', extra, highlighted && 'msg-highlight', enterClassName);
 
   if (row.kind === 'user') {
@@ -318,7 +370,11 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
 
   if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
     return (
-      <div data-message-id={message.id} className={rowClass('justify-start')}>
+      <div
+        data-message-id={message.id}
+        {...(rowRevisionAttr !== undefined ? { [REVISION_ATTRIBUTE]: rowRevisionAttr } : {})}
+        className={rowClass('justify-start')}
+      >
         {offloadedHeight != null ? (
           <div
             data-offloaded-body=""
@@ -363,6 +419,10 @@ const MessageRowInner = memo(function MessageRowInner({
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
+  quoteShown = false,
+  onOpenQuote,
+  onReact,
+  seen,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -370,9 +430,10 @@ const MessageRowInner = memo(function MessageRowInner({
   transcriptHydrated = true,
   surfaceVisible = true,
   answeredByLaterUser = false,
+  followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
@@ -415,6 +476,28 @@ const MessageRowInner = memo(function MessageRowInner({
     : [];
   const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
 
+  // Track whether this mounted row's revision just rose so buttons appearing where
+  // the previous revision had none (0 -> N) start held for the same ~530 ms window.
+  const currentRev = reviseLatestEnabled && row.kind === 'agent' ? revisionOf(message) : null;
+  const [seenRev, setSeenRev] = useState<{ id: string; rev: number | null; raised: boolean }>(() => ({
+    id: message.id,
+    rev: currentRev,
+    raised: false,
+  }));
+  let revisionJustRaised = seenRev.raised;
+  if (seenRev.id !== message.id) {
+    setSeenRev({ id: message.id, rev: currentRev, raised: false });
+    revisionJustRaised = false;
+  } else if (seenRev.rev !== currentRev) {
+    const raised =
+      reviseLatestEnabled &&
+      currentRev !== null &&
+      currentRev > 1 &&
+      (seenRev.rev === null || currentRev > seenRev.rev);
+    setSeenRev({ id: message.id, rev: currentRev, raised });
+    revisionJustRaised = raised;
+  }
+
   const isAgentRevisionEligible = reviseLatestEnabled && row.kind === 'agent';
   const isSuccessor = row.kind === 'agent' && message.revision_successor === true;
   // With the switch off the server omits `withdrawn` and `revised_at` on a withdrawn
@@ -437,12 +520,8 @@ const MessageRowInner = memo(function MessageRowInner({
       revisionTracker.latchSinceLine(message, true);
     }
   }, [canEvaluateSinceLine, revisionTracker, message]);
-  const headStamp = formatRevisionHeadStamp(message, {
-    enabled: hasRevisionHead,
-    isWithdrawn,
-    t,
-  });
-  const headStampTitle =
+  const headStamp = isWithdrawn ? formatWithdrawnStamp(message, { t }) : null;
+  const changedAt =
     hasRevisionHead && message.revised_at
       ? formatLocalDateTime(message.revised_at)
       : undefined;
@@ -476,7 +555,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // inbound records a media token rather than a URL, and reading ``url`` directly
   // dropped those rows from the transcript entirely.
   const attachmentsNode = messageAttachments.length > 0 ? (
-    <div className="mt-2 flex flex-col gap-2">
+    <div data-message-attachments={isAgentRevisionEligible ? '' : undefined} data-not-words="" className="mt-2 flex flex-col gap-2">
       {messageAttachments.map((att, i) => {
         // Nothing to point at — no URL and no token to mint one from. Existing
         // behaviour: the transcript says nothing rather than offering a dead card.
@@ -504,11 +583,16 @@ const MessageRowInner = memo(function MessageRowInner({
   const quickRepliesNode =
     !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
+        messageId={message.id}
+        revision={revisionOf(message)}
         options={quickReplyOptions}
         chosen={quickReplyChosen}
         // Archived: keep the record (which options were offered, which was
         // chosen) but lock the group so no click can start a rejected send.
         readOnly={readOnly}
+        surfaceVisible={surfaceVisible}
+        initialHold={revisionJustRaised}
+        animateRevealRef={followingTailRef}
         onChoose={(choice) =>
           isAgentRevisionEligible
             ? onQuickReply(message.id, choice, revisionOf(message))
@@ -535,6 +619,27 @@ const MessageRowInner = memo(function MessageRowInner({
   // original line breaks stay visible (a harness prompt often mixes authored
   // Markdown with line-oriented waiter output); agent/system replies are
   // authored Markdown and must not get stray hard breaks.
+  // Where the answer itself quotes his words, these say what it answers, each at its place in the text.
+  const sentences = agentAuthored && message.quote?.state === 'ok' && message.quote.sentences?.length ? message.quote.sentences : undefined;
+  const quoted = quoteShown && !sentences ? message.quote : undefined;
+  const quoteNode = quoted ? (
+    <MessageQuote
+      quote={quoted}
+      onOpen={onOpenQuote ? () => onOpenQuote(message.id, quoted.message_id, quoted.picked ? quoted.shown ?? quoted.text : undefined) : undefined}
+    />
+  ) : null;
+  const reactHere = onReact ? (emoji: string) => onReact(message, emoji) : undefined;
+  const openSentence = useCallback(
+    (sentence: QuotedSentence) => onOpenQuote?.(message.id, sentence.message_id, sentence.shown ?? sentence.text),
+    [message.id, onOpenQuote],
+  );
+  const passages = useMemo(() => (isUser ? markedPassages(message.text ?? '', message.passages) : undefined), [isUser, message.text, message.passages]);
+  const openPassage = useCallback(
+    ({ message_id, words, source, nth }: MarkedPassage) => (
+      onOpenQuote?.(message.id, message_id, words, nth === undefined ? undefined : { text: source ?? words, nth })
+    ),
+    [message.id, onOpenQuote],
+  );
   const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
@@ -561,6 +666,11 @@ const MessageRowInner = memo(function MessageRowInner({
       readOnly={readOnly}
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
+      stableBlocks={isAgentRevisionEligible}
+      sentences={sentences}
+      onOpenSentence={openSentence}
+      passages={passages}
+      onOpenPassage={onOpenQuote ? openPassage : undefined}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -585,7 +695,8 @@ const MessageRowInner = memo(function MessageRowInner({
           : 'opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100',
       )}
     >
-      <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
+      {/* One that was changed and went to the end stands there since then. */}
+      <span className="whitespace-nowrap">{formatLocalDateTime((agentAuthored && message.delivered_at) || message.created_at)}</span>
       {!isWithdrawn && resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
     </span>
   );
@@ -615,6 +726,27 @@ const MessageRowInner = memo(function MessageRowInner({
     </div>;
   }
 
+  // ----- The partner went back to a restore point: one quiet sentence, in a topic -----
+  if (isContextReturnedNotice(message)) {
+    const pointAt = typeof message.metadata?.point_at === 'string' ? message.metadata.point_at : null;
+    return (
+      <div
+        data-message-id={message.id}
+        data-context-returned=""
+        role="separator"
+        className={rowClass('my-2 items-center gap-3')}
+      >
+        <span className="h-px min-w-4 flex-1 bg-border" aria-hidden="true" />
+        <span className="max-w-[80%] text-center text-[11px] leading-relaxed text-muted">
+          {agentDisplayName && pointAt
+            ? t('bots.conversation.returnedDivider', { name: agentDisplayName, time: formatRestorePointTime(pointAt, i18n.language, t) })
+            : message.text}
+        </span>
+        <span className="h-px min-w-4 flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
+  }
+
   // ----- Conversation reset: quiet centered divider line in place -----
   if (isConversationResetNotice(message)) {
     const resetTime = formatLocalClockTime(message.created_at);
@@ -639,11 +771,70 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
+  // ----- The partner opened a topic: one quiet line that leads into it -----
+  if (isTopicOpenedNotice(message)) {
+    return <TopicOpenedLine message={message} className={rowClass('my-1 justify-center')} />;
+  }
+
+  // ----- Partner profile change: quiet centered line with server-supplied text -----
+  if (isBotProfileChangedNotice(message)) {
+    const body = (message.text || resultPresentation.body).trim();
+    if (!body) return null;
+    const changedTime = formatLocalClockTime(message.created_at);
+    return (
+      <div
+        data-message-id={message.id}
+        data-bot-profile-changed=""
+        className={rowClass('my-1 justify-center')}
+      >
+        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
+          <span className="break-words">
+            {findQuery
+              ? splitTextForFind(body, findQuery, findActiveOccurrence).map((part, idx) =>
+                  part.kind === 'plain' ? (
+                    <Fragment key={idx}>{part.text}</Fragment>
+                  ) : (
+                    <mark
+                      key={idx}
+                      data-chat-find-mark={part.kind}
+                      className={
+                        part.kind === 'active'
+                          ? CHAT_FIND_ACTIVE_MARK_CLASS
+                          : CHAT_FIND_PASSIVE_MARK_CLASS
+                      }
+                    >
+                      {part.text}
+                    </mark>
+                  ),
+                )
+              : body}
+          </span>
+          {changedTime && (
+            <time dateTime={message.created_at} className="shrink-0 tabular-nums">
+              {changedTime}
+            </time>
+          )}
+        </span>
+      </div>
+    );
+  }
+
   // ----- Notify: compact gold pill, left-aligned (a status marker) -----
   if (isNotify) {
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
+    const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
+    // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
+    // itself, a restart says in its own words what became of the work, a notice from another Session or
+    // a task in the background is not about this work, and one that names no Turn is about a message
+    // in a topic that never started.
+    const brokeOff = isBackendFailureNotice(message)
+      && typeof message.metadata?.turn_id === 'string'
+      && message.metadata?.replayed !== true
+      && message.metadata?.detached !== true
+      && !failureSource && !continuationPending && quotaBody === null;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -651,15 +842,15 @@ const MessageRowInner = memo(function MessageRowInner({
             <Bell className="mt-px size-3 shrink-0" />
             <span className="flex min-w-0 flex-col">
               <span className="min-w-0 break-words">
-                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : 'chat.notifyLabel')}</span>
+                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : brokeOff ? 'chat.brokeOffLabel' : 'chat.notifyLabel')}</span>
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
-                {resultPresentation.body && (
+                {notifyBody && (
                   <span className="font-normal text-gold-ink/80">
                     {' · '}
                     {findQuery
-                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                      ? splitTextForFind(notifyBody, findQuery, findActiveOccurrence).map((part, idx) =>
                           part.kind === 'plain' ? (
                             <Fragment key={idx}>{part.text}</Fragment>
                           ) : (
@@ -676,7 +867,7 @@ const MessageRowInner = memo(function MessageRowInner({
                             </mark>
                           ),
                         )
-                      : resultPresentation.body}
+                      : notifyBody}
                   </span>
                 )}
               </span>
@@ -744,30 +935,28 @@ const MessageRowInner = memo(function MessageRowInner({
         />
       ) : null;
     const userInner = (
-      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
+      <div className="group/message relative flex max-w-[min(92%,860px)] flex-col items-end gap-1">
         {senderHead}
         <div
-          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          data-own-bubble=""
+          className={clsx(USER_BUBBLE, 'relative transition-opacity duration-200', pending && 'opacity-60')}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
+          <MessageMarks own reactions={message.reactions} seen={seen} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
             {senderHead ? null : time}
             {isVoiceMessage(message.metadata) && <VoiceMark />}
-            {message.edited === true && (
-              <span
-                data-message-edited=""
-                className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
-              >
-                {t('chat.messageEditedTag')}
-              </span>
-            )}
+            {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
         ) : senderHead ? null : time}
+        {message.unsent ? <UnsentMark />
+          : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;
@@ -905,7 +1094,7 @@ const MessageRowInner = memo(function MessageRowInner({
   const agentInner = (
     <div
       data-message-withdrawn={isWithdrawn ? '' : undefined}
-      className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1"
+      className="group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1"
     >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
       <div
@@ -927,43 +1116,49 @@ const MessageRowInner = memo(function MessageRowInner({
             {name}
           </span>
         )}
-        {headStamp ? <HeadStamp title={headStampTitle}>{headStamp}</HeadStamp> : null}
-        {message.edited === true && (
-          <span
-            data-message-edited=""
-            className={clsx(
-              'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
-              hasRevisionHead && 'shrink-0',
-            )}
-          >
-            {t('chat.messageEditedTag')}
-          </span>
-        )}
+        {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
       {!isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
-          className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
+          className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
           style={messageFontStyle}
         >
+          {quoteNode}
           {bodyNode}
           {attachmentsNode}
           {isAgentRevisionEligible && (
             <BubbleRevisionFooter
               messageId={message.id}
               revision={message.revision}
-              showSinceLine={showSinceLine}
               surfaceVisible={surfaceVisible}
               transcriptHydrated={transcriptHydrated}
               transcriptScrollRef={transcriptScrollRef}
               onRevisionShown={onRevisionShown}
             />
           )}
+          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
+          {isAgent && <WordMarks message={message} canReact={Boolean(onReact)} />}
         </div>
       ) : null}
       {quickRepliesNode}
       {vaultRequestsNode}
-      {time}
+      {/* A rewrite glides this line as one piece (`data-message-time`, lib/transcriptMotion). */}
+      <div data-message-time={isAgentRevisionEligible ? '' : undefined} className="flex max-w-full flex-wrap items-center gap-0.5">
+        {isAgentRevisionEligible && !isWithdrawn && isRewritten(message) && (
+          <RewrittenMark
+            sessionId={message.session_id ?? ''}
+            messageId={message.id}
+            revision={message.revision}
+            news={showSinceLine}
+            title={changedAt}
+            fontSize={messageFontStyle.fontSize}
+            belowButtons={Boolean(quickRepliesNode || vaultRequestsNode)}
+          />
+        )}
+        {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        {time}
+      </div>
     </div>
   );
   if (omitOuterWrapper) return agentInner;

@@ -30,6 +30,7 @@ from .adapter import (
     SourceObservation,
 )
 from .classification import ResolutionDecision
+from .balance import BalanceError
 from .migration import MigrationConflictError
 from .provenance import ExactHopBlocker, HopOrigin, TurnOutcomeProjectionInput
 from .quota import SubscriptionQuotaError
@@ -331,6 +332,12 @@ class UnavailableEngineAdapter:
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
         raise SubscriptionQuotaError("unavailable")
+
+    async def recognize_relay(self, root: str) -> str | None:
+        raise BalanceError("unavailable")
+
+    async def api_key_balance(self, credential_ref: str, site: str, root: str) -> dict[str, Any]:
+        raise BalanceError("unavailable")
 
     async def provision_transient_credential(
         self, vendor: str, secret: str, base_url: str | None,

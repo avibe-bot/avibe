@@ -210,3 +210,29 @@ def test_only_testflight_can_use_ios_release_credentials():
             if isinstance(environment, dict):
                 environment = environment.get("name")
             assert (environment == "ios-release") == approved_job, location
+
+
+def test_only_android_sign_can_use_android_release_credentials():
+    workflows = repository_workflows()
+    android = workflows["android-release.yml"]["jobs"]
+    assert "environment" not in android["build"]
+    assert "environment" not in android["publish"]
+    assert android["sign"]["needs"] == "build"
+    assert android["publish"]["needs"] == "sign"
+    assert android["sign"].get("permissions") == {"contents": "read"}
+    assert android["publish"].get("permissions") == {"actions": "read", "contents": "write"}
+    mirror_steps = workflows["release-mirror.yml"]["jobs"]["mirror"]["steps"]
+    tools_step = next(s for s in mirror_steps if s.get("name") == "Ensure Android APK verification tools")
+    assert "secrets." not in json.dumps(tools_step)
+    references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')ANDROID_RELEASE_", re.IGNORECASE)
+    for name, workflow in workflows.items():
+        jobs = workflow.pop("jobs")
+        assert not references.search(json.dumps(workflow)), f"{name}: Android credentials outside a job"
+        for job_id, job in jobs.items():
+            location = (name, job_id)
+            approved_job = location == ("android-release.yml", "sign")
+            assert bool(references.search(json.dumps(job))) == approved_job, location
+            environment = job.get("environment")
+            if isinstance(environment, dict):
+                environment = environment.get("name")
+            assert (environment == "android-release") == approved_job, location

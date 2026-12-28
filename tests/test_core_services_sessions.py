@@ -268,6 +268,8 @@ def test_public_surface_is_stable():
         "SessionBackendLockedError",
         # The turn watermark a bound backend switch is verified against:
         "latest_session_turn_id",
+        # A word spoken in an ended topic brings it back:
+        "reopen_topic",
         # Terminal-archive guard raised by update_session on an archived row:
         "SessionArchivedError",
         # Localized user-facing copy for that guard's 409 body:
@@ -587,7 +589,7 @@ def test_update_session_scope_move_drops_stale_legacy_mapping(isolated_state):
     assert moved["scope_id"] == target_scope_id
     assert moved["metadata"]["kept"] is True
     assert "legacy_scope_key" not in moved["metadata"]
-    assert moved["session_anchor"] == f"avibe_proj_moved:session_{session['id']}"
+    assert moved["session_anchor"] == session["id"]
 
     target = resolve_session_id_target(session["id"])
     assert target.scope_id == target_scope_id

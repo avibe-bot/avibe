@@ -98,15 +98,17 @@ export type DevicesPageViewProps = DevicesPageActions & {
   thisDeviceMeasure?: ThisDeviceMeasure;
   devices: Device[];
   activity?: DeviceActivity[];
+  /** The activity list as read: being read for the first time, or not readable. Absent once read. */
+  activityRead?: 'loading' | 'unknown';
   /** The activity list has older entries the instance still keeps: offered, or being read. */
   moreActivity?: 'available' | 'loading';
   /** The device list as read: being read for the first time, or not readable. Absent once read. */
   list?: 'loading' | 'unknown';
   /** A member of a shared instance sees only their own devices and nothing of the owner's. */
   viewer?: 'owner' | 'member';
-  /** The viewer is a member who may operate the instance: they keep the remote-access switch and
-   *  「优化线路」. Binding, the domain, the connection settings and other people's devices stay the
-   *  owner's. */
+  /** The viewer is a member who may operate the instance: they keep the remote-access switch,
+   *  connection settings and 「优化线路」. Binding, the domain, host LAN and other people's devices
+   *  stay the owner's. */
   operate?: boolean;
   optimize?: OptimizeState;
   /** The account the person looking is signed in as, when the page knows it. */
@@ -196,7 +198,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
   selfKind?: 'desktop' | 'phone';
   /** The terminal's way of binding exists on this instance. */
   terminal?: boolean;
-  /** A member who may operate the instance: the switch and 「优化线路」, nothing of the owner's. */
+  /** A member who may operate the instance: the switch, connection settings and 「优化线路」, nothing owner-only. */
   operate?: boolean;
   optimize?: OptimizeState;
   actions: DevicesPageActions;
@@ -340,18 +342,17 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate ? on && (
+      {operate && on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
-      ) : (
-        <button
-          type="button"
-          onClick={actions.onOpenConnection}
-          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <span>{t('devices.reach.connection')}</span>
-          <ChevronRight className="size-4" />
-        </button>
       )}
+      <button
+        type="button"
+        onClick={actions.onOpenConnection}
+        className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span>{t('devices.reach.connection')}</span>
+        <ChevronRight className="size-4" />
+      </button>
     </SettingsPanel>
   );
 }
@@ -702,7 +703,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 }
 
 export function DevicesPageView({
-  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
   healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
@@ -730,9 +731,22 @@ export function DevicesPageView({
       <SettingsPageShell title={t('devices.activity.title')} subtitle={t('devices.activity.subtitle')} activeTab="remote-access">
         <BackToDevices onBack={actions.onBack} />
         <SettingsPanel>
-          {latest.length > 0
-            ? latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
-            : <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>}
+          {latest.length > 0 ? (
+            latest.map((item) => <ActivityRow key={item.id} item={item} wide />)
+          ) : activityRead === 'loading' ? (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('common.loading')}</p>
+          ) : activityRead === 'unknown' ? (
+            <div role="alert" className="flex flex-col items-center gap-2.5 px-5 py-6 text-center">
+              <p className="text-[12px] text-muted">{t('waits.loadErrorInitial')}</p>
+              {actions.onRetry && (
+                <Button type="button" variant="outline" size="xs" onClick={actions.onRetry}>
+                  {t('common.retry')}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <p className="px-5 py-3 text-[12px] text-muted">{t('devices.activity.empty')}</p>
+          )}
           {moreActivity && (
             <div className="flex justify-center border-t border-border px-5 py-2.5">
               <Button variant="ghost" size="compact" disabled={moreActivity === 'loading'} onClick={actions.onMoreActivity}>

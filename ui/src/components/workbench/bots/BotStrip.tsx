@@ -8,7 +8,7 @@ import { useApi } from '../../../context/ApiContext';
 import { useBots, type BotProfileRequest, type BotRuntimeStatus } from '../../../context/BotsContext';
 import { useUnsavedChangesActionGuard } from '../../../context/useUnsavedChangesActionGuard';
 import { botRole, botSessionPath, type Bot } from '@/lib/bots';
-import { messageExcerpt } from '@/lib/messageExcerpt';
+import { formatRowSummary, type RowSummary } from '@/lib/conversationRowSummary';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { Popover, PopoverAnchor, PopoverContent } from '../../ui/popover';
 import { BotAvatar } from '../../ui/bot-avatar';
@@ -306,6 +306,7 @@ const holdFaceClass = (held: HeldBot) => {
   switch (held.phase) {
     case 'pressing':
       return held.pointer === 'touch' && held.progress > 0 ? 'scale-95' : undefined;
+    case 'starting':
     case 'listening':
     case 'recording':
       return held.over && held.over !== 'home' ? 'opacity-70 ring-2 ring-border-strong' : 'shadow-glow-md-mint ring-2 ring-mint';
@@ -442,8 +443,8 @@ const BotSlot = memo(function BotSlot({
   const hoverOpen = hoverEpoch === scrollEpoch;
   const setHoverOpen = (open: boolean) => setHoverEpoch(open ? scrollEpoch : null);
   const [menuOpen, setMenuOpen] = useState(false);
-  // The latest message as the card shows it: when, and a short plain-text excerpt.
-  const [latest, setLatest] = useState<{ at: string; excerpt: string } | null | undefined>(undefined);
+  // The latest message as the card shows it: when, and its words, the same as in the lists.
+  const [latest, setLatest] = useState<{ at: string; words: RowSummary | null } | null | undefined>(undefined);
   const openTimer = useRef<number | null>(null);
   const closeTimer = useRef<number | null>(null);
   const slotRef = useRef<HTMLDivElement | null>(null);
@@ -491,7 +492,7 @@ const BotSlot = memo(function BotSlot({
       .then((feed) => {
         if (!live) return;
         const row = feed.sessions.find((session) => session.session_id === bot.session_id);
-        setLatest(row ? { at: row.last_activity_at, excerpt: messageExcerpt(row.preview_text) } : null);
+        setLatest(row ? { at: row.last_activity_at, words: row.summary ?? null } : null);
       })
       .catch(() => {
         if (live) setLatest(null);
@@ -512,6 +513,7 @@ const BotSlot = memo(function BotSlot({
 
   const showMenu = canManage && menuOpen && !unavailable;
   const label = unread > 0 ? t('bots.slotLabelUnread', { name, count: unread }) : name;
+  const said = formatRowSummary(latest?.words, t);
   const showCard = hoverOpen && !showMenu && !held && !unavailable;
   // Hold to talk (BotHold): the press is the hold's until it is a tap, a scroll, or a right-click.
   const hold = unavailable ? undefined : bind?.(bot);
@@ -698,7 +700,7 @@ const BotSlot = memo(function BotSlot({
                     })
                     : running ? t('bots.running') : t('bots.latest')}
                 </span>
-                {latest?.excerpt && <span className="line-clamp-2 break-words">{latest.excerpt}</span>}
+                {said && <span className="line-clamp-2 break-words">{said}</span>}
               </span>
             )}
             <span className="flex items-center gap-1.5 text-[12px] font-semibold text-cyan-ink">

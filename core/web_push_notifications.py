@@ -11,18 +11,19 @@ import time
 import urllib.parse
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import literal_column, or_, select
+from sqlalchemy import func, literal_column, or_, select
 
 from storage.device_push_registry import linked_push_device
 from storage.web_push_cutover import may_dispatch
 from storage import messages_service, web_push_service
 from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, WORKSPACE_NOTICE_UNREAD_METADATA_KEY
-from storage.models import agent_sessions, messages
+from storage.models import agent_sessions, message_deliveries, messages, runtime_records
+from storage.rooms import TOPIC_INPUT
 from vibe.message_types import spec_for, types_with
-from vibe.authorization import AuthorizationContext, context_from_session_payload
+from vibe.authorization import AuthorizationContext, context_from_session_payload, is_personal_owner_grant
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ _NOTIFIABLE_TYPES = {
 }
 _UNREAD_GATED_TYPES = set(types_with("unread"))
 WEB_PUSH_NOTIFICATION_DELAY_SECONDS = 3.0
+_ON_SCREEN_DELAY = 30.0
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 WEB_PUSH_USER_KEYS_METADATA = "_web_push_user_keys"
 WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA = "_web_push_authorization_contexts"
@@ -53,14 +55,14 @@ WEB_PUSH_DISPOSITION_HIDDEN = "hidden"
 
 WEB_PUSH_DISPOSITION_CONFIG_UNAVAILABLE = "config_unavailable"
 
-_ORGANIZATION_REVISION_DISPOSITIONS = {
+_REVISION_DISPOSITIONS = {
     "unsigned": (
         WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED,
-        "organization claims lack a signed authorization revision",
+        "claims lack a signed authorization revision",
     ),
     "unavailable": (
         WEB_PUSH_DISPOSITION_REVISION_UNAVAILABLE,
-        "organization authorization revision unavailable after one bounded retry",
+        "authorization revision unavailable",
     ),
     "mismatch": (
         WEB_PUSH_DISPOSITION_REVOKED,
@@ -195,6 +197,10 @@ def _notification_policy_for_record(
     return "personal"
 
 
+def _requires_revision_check(policy: str, context: AuthorizationContext) -> bool:
+    return not is_personal_owner_grant(policy, context.instance_role, context.instance_access_source)
+
+
 def _paired_instance_id(config: Any) -> str | None:
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     if cloud is None or not cloud.enabled:
@@ -248,17 +254,10 @@ def _evaluate_record_authorization(
 ) -> OwnerAuthorizationDecision:
     """Authorize one persisted prompt snapshot under its notification policy.
 
-    Personal policy: the installed PWA's subscription is durable state, so
-    delivery follows the persisted signed snapshot. It is not gated on the
-    interactive authorization refresh cutoff or on Organization membership,
-    group, or authorization-revision state, and ordinary Personal
-    sliding-session renewal never strands the subscription (#1433/#1434).
-
-    Organization policy: current access is resolved at delivery time through
-    the instance authorization revision watermark. A confirmed change (signed
-    revision no longer current) stops delivery, while temporary revision or
-    control-plane unavailability gets exactly one bounded retry and is never
-    treated as confirmed revocation.
+    Notification delivery never uses the interactive refresh cutoff (#1433/#1434).
+    Personal guests and all Organization recipients need a current signed
+    revision. A mismatch stops delivery; an unavailable watermark can be
+    retried once and is not confirmed revocation.
     """
 
     from vibe import remote_access
@@ -444,7 +443,7 @@ def _evaluate_record_authorization(
                 reason="persisted snapshot lacks a binding to the current paired instance",
             )
         context = replace(context, instance_kind=paired_kind)
-    if policy == "personal":
+    if not _requires_revision_check(policy, context):
         return OwnerAuthorizationDecision(
             user_key=user_key,
             policy=policy,
@@ -453,21 +452,14 @@ def _evaluate_record_authorization(
             disposition=None,
             reason="personal access resolved from the persisted signed snapshot",
         )
-    if not _record_carries_signed_revision(record):
-        # Organization delivery-time verification is only possible against a
-        # signed revision; unsigned claims can never be confirmed current,
-        # whether or not revision sync is configured right now.
-        return OwnerAuthorizationDecision(
-            user_key=user_key,
-            policy=policy,
-            context=context,
-            authorized=False,
-            disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED,
-            reason="organization claims lack a signed authorization revision",
-        )
-    revision_state = remote_access.session_authorization_revision_state(config, record)
+    # Unsigned claims need a refresh even when revision sync is not configured.
+    revision_state = (
+        remote_access.session_authorization_revision_state(config, record)
+        if _record_carries_signed_revision(record)
+        else "unsigned"
+    )
     if revision_state == "not_configured":
-        # A revision-signed Organization snapshot proves the instance was
+        # A revision-signed snapshot proves the instance was
         # revision-synced when the snapshot was minted. Being unable to check
         # the watermark now — missing, unreadable, or unpaired local config —
         # is unavailability, not evidence that no sync ever applied, and must
@@ -485,9 +477,9 @@ def _evaluate_record_authorization(
             context=context,
             authorized=True,
             disposition=None,
-            reason="organization access current at delivery time",
+            reason="signed authorization revision is current at delivery time",
         )
-    disposition, reason = _ORGANIZATION_REVISION_DISPOSITIONS.get(
+    disposition, reason = _REVISION_DISPOSITIONS.get(
         revision_state,
         (WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, "unknown revision state"),
     )
@@ -514,7 +506,7 @@ def _resolve_owner_authorization_decisions(
     """Resolve per-owner notification authorization from persisted records.
 
     The bounded watermark refresh is shared by the whole owner set: one merged
-    prompt with several Organization owners performs at most one synchronous
+    prompt with several recipients performs at most one synchronous
     sync request per delivery, never one request timeout per owner.
     """
 
@@ -543,10 +535,10 @@ def _resolve_owner_authorization_decisions(
         allow_sync_retry
         and not config_load_failed
         and any(
-            _notification_policy_for_record(
-                config, record, snapshot_kind=snapshot_kind
+            _requires_revision_check(
+                _notification_policy_for_record(config, record, snapshot_kind=snapshot_kind),
+                context_from_session_payload(record),
             )
-            == "organization"
             for _user_key, record in records
         )
     ):
@@ -715,7 +707,7 @@ def evaluate_delivery_authorization_for_context(
             "reason": "local install namespace; no remote authorization gates apply",
         }
     record = web_push_authorization_context_record(user_key, context)
-    if record is None:
+    if record is None or context is None:
         return {
             "user_key": user_key,
             "policy": "unknown",
@@ -738,7 +730,7 @@ def evaluate_delivery_authorization_for_context(
         "disposition": decision.disposition,
         "reason": decision.reason,
     }
-    if decision.policy == "organization" and config is not None:
+    if config is not None and _requires_revision_check(decision.policy, context):
         from vibe import remote_access
 
         evaluation["revision_state"] = remote_access.session_authorization_revision_state(
@@ -799,22 +791,26 @@ def _parse_metadata(value: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> None:
+def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> bool:
     """Schedule Web Push for a newly persisted inbox-visible Workbench message.
 
     Called after the message row and inbox row exist in the same durable write
     path. Sending happens on a background thread with its own SQLite connection
     so a slow push service never blocks message persistence or SSE fan-out.
+
+    True means handed over. False is final ineligibility, not a retry hint:
+    the quota drain closes its debt on either return. Transient failures must
+    raise so that the caller can keep the hand-over pending.
     """
 
     if not message or not inbox_row:
-        return
+        return False
     if message.get("platform") != "avibe":
-        return
+        return False
     if message.get("author") != "agent":
-        return
+        return False
     if not _is_notifiable_message(message.get("type"), message.get("metadata")):
-        return
+        return False
 
     # ``session_id`` used to be a hard requirement, which made this the LAST rung of
     # the failure-notification ladder to be empty rather than the one that always
@@ -827,23 +823,113 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     #
     # A workspace-addressed notice needs no session because it is addressed to the
     # workspace. Where a session IS named the deep link still points at it.
-    session_id = message.get("session_id")
-    url = _notification_url(session_id, message.get("id"))
-    tag = f"session:{session_id}" if session_id else "harness:failure"
+    threading.Thread(target=_send_to_enabled_subscriptions, args=(_inbox_payload(message, inbox_row),), daemon=True).start()
+    return True  # Handed over, not a device receipt.
 
+
+_changed_lock = threading.Lock()
+#: The one wait each changed message is in. Whoever wakes and finds another one here has nothing left to do.
+_changed_waiting: dict[tuple[str, str], object] = {}
+#: How often each of them became unread again. What waits to ring for an earlier time, the first one too, rings no more.
+_unread_again: dict[str, int] = {}
+
+
+def ring_again(engine: Any, session_id: str, message_id: str) -> None:
+    """A message that was read says something else now. It has the wait of every message (``_send_to_enabled_subscriptions``);
+    who reads it meanwhile has it where it stood. Else it goes to the end and rings. A restart in between leaves it unread
+    in its place."""
+    with _changed_lock:
+        _unread_again[message_id] = _unread_again.get(message_id, 0) + 1
+    _wait_changed(_ring_again, engine, session_id, message_id)
+
+
+def new_words(engine: Any, session_id: str, message_id: str) -> None:
+    """An unread message says something else: a notification that shows it takes the new words, without a sound.
+    After the wait of the first, so it never overtakes it. The words are read when it goes out, so one is enough for
+    several changes, and none is needed while it waits to ring."""
+    _wait_changed(_new_words, engine, session_id, message_id, unless_one_waits=True)
+
+
+def _wait_changed(then: Any, engine: Any, session_id: str, message_id: str, *, unless_one_waits: bool = False) -> None:
+    mine = object()
+    with _changed_lock:
+        if unless_one_waits and (session_id, message_id) in _changed_waiting:
+            return
+        _changed_waiting[session_id, message_id] = mine
+
+    def over() -> bool:
+        with _changed_lock:
+            if _changed_waiting.get((session_id, message_id)) is not mine:
+                return False
+            del _changed_waiting[session_id, message_id]
+            return True
+
+    threading.Thread(target=then, args=(engine, session_id, message_id, over), name="changed-message", daemon=True).start()
+
+
+def _ring_again(engine: Any, session_id: str, message_id: str, over: Any) -> None:
+    from core import revision_events
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background_turn_runs import run_update_event_transaction
+    from storage.message_revisions import move_down
+
+    time.sleep(max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS))
+    # Before somebody who does not move just now it stays for a while: it does not jump away under his eyes.
+    time.sleep(_left_on_screen(engine, session_id, message_id))
+    if not over():
+        return
+    try:
+        with run_update_event_transaction(engine) as conn:
+            reserve_write_lock(conn)
+            if not move_down(conn, session_id, message_id):
+                return
+            revision_events.defer(conn, session_id, message_id)
+        with engine.connect() as conn:
+            message = messages_service.get_message(conn, message_id, session_id=session_id)
+            card = messages_service.get_inbox_session(conn, session_id)
+    except Exception:
+        logger.exception("web push: a changed message could not be moved")
+        return
+    if message and card:
+        _send_to_enabled_subscriptions(_inbox_payload(message, card), delay=0.0, before_him=False)
+
+
+def _new_words(engine: Any, session_id: str, message_id: str, over: Any) -> None:
+    time.sleep(max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS))
+    if not over():
+        return
+    try:
+        with engine.connect() as conn:
+            message = messages_service.get_message(conn, message_id, session_id=session_id)
+            card = messages_service.get_inbox_session(conn, session_id)
+    except Exception:
+        logger.exception("web push: new words for a notification could not be read")
+        return
+    if message and card:
+        _send_to_enabled_subscriptions({**_inbox_payload(message, card), "quiet": True}, delay=0.0)
+
+
+def _is_newest(conn: Any, session_id: Any, message_id: Any) -> bool:
+    order = messages_service.transcript_order_value()
+    return conn.execute(
+        select(messages.c.id).where(messages.c.session_id == session_id, messages.c.platform == "avibe",
+                                    messages.c.author == "agent", messages.c.type.in_(_NOTIFIABLE_TYPES))
+        .order_by(order.desc(), messages.c.id.desc()).limit(1)).scalar() == message_id
+
+
+def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[str, Any]:
     # ``badge_count`` is computed per subscription owner at send time, not from
     # this one session's unread count. That keeps it current after the debounce
     # delay and aligned with the recipient's Project-filtered Inbox.
-    payload = {
+    session_id = message.get("session_id")
+    return {
         "title": inbox_row.get("title") or inbox_row.get("project_name") or "avibe",
         "body": (message.get("text") or inbox_row.get("preview_text") or "").strip()[:240],
-        "url": url,
-        "tag": tag,
+        "url": _notification_url(session_id, message.get("id")),
+        "tag": f"session:{session_id}" if session_id else "harness:failure",
         "message_id": message.get("id"),
         "session_id": session_id,
     }
-    thread = threading.Thread(target=_send_to_enabled_subscriptions, args=(payload,), daemon=True)
-    thread.start()
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -875,7 +961,11 @@ def _message_still_unread(conn: Any, message_id: str | None) -> bool:
     metadata = _parse_metadata(row[2])
     # A row that counts as unread is gated on it, like the Inbox counts it: a catalog unread
     # type, or a new workspace notice (messages_service.unread_message_predicates).
+    from storage.quota_episode import UNREAD
+
     gated = row[0] in _UNREAD_GATED_TYPES or (
+        row[0] == "notify" and metadata.get(UNREAD) is True
+    ) or (
         row[0] == "notify"
         and row[3] == WORKSPACE_NOTICE_SESSION_ID
         and metadata.get(WORKSPACE_NOTICE_UNREAD_METADATA_KEY) is True
@@ -953,16 +1043,16 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and route.get("failure"):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired')):
         return config, "local"
-    if not route.get("last_resort"):
+    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
     cloud = config.remote_access.vibe_cloud
     if not cloud.enabled:
         raise _WorkspaceSkip("workspace_remote_disabled")
-    if not cloud.session_secret:
+    if not cloud.has_credential('session_secret'):
         raise _WorkspaceSkip("workspace_missing_binding")
     try:
         subject = live_owner(config)["owner_subject"]
@@ -1052,13 +1142,27 @@ def _web_push_owner_metadata_for_message(
     ):
         return None, {}
     session_id, result_insertion_order = agent_row[0], agent_row[1]
+    from storage.quota_episode import UNREAD
+
+    meta = _parse_metadata(agent_row[3])
+    if meta.get(UNREAD) and '_web_push_topic_input' in meta:
+        # Only the original sender, never an earlier main-chat author, even if the input is gone.
+        asked = meta['_web_push_topic_input']
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == asked,
+                          messages.c.author == 'user', messages.c.platform == 'avibe'))
+        if raw is None and asked:  # It never reached the partner, so its topic does not show it yet.
+            waiting = conn.scalar(select(message_deliveries.c.snapshot_json).where(
+                message_deliveries.c.id == TOPIC_INPUT + asked))
+            raw = _parse_metadata(waiting).get('metadata_json')
+        return session_id, _parse_metadata(raw)
     if session_id == WORKSPACE_NOTICE_SESSION_ID:
         # The last-resort routes supply a creator field even when its value is
         # empty. The general failure ladder also ends here but has no marker.
         metadata = _parse_metadata(agent_row[3])
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
-        return session_id, {"failure": failure, "last_resort": failure and marked}
+        auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
+        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)
@@ -1066,6 +1170,7 @@ def _web_push_owner_metadata_for_message(
         .where(messages.c.platform == "avibe")
         .where(messages.c.author == "user")
         .where(messages.c.type == "user")
+        .where(messages.c.id.not_like(TOPIC_INPUT + "%"))
         .where(messages.c.metadata_json.is_not(None))
         .where(
             or_(
@@ -1096,7 +1201,9 @@ def _web_push_owner_metadata_for_message(
 
 def _check_workspace_grant(conn, message_id, route, principal, metadata, subscription, expected_device) -> None:
     """Revalidate this grant; never reroute an in-flight payload."""
-    if _web_push_owner_metadata_for_message(conn, message_id) != (WORKSPACE_NOTICE_SESSION_ID, route):
+    if not route.get('folder_alert') and _web_push_owner_metadata_for_message(conn, message_id) != (
+        WORKSPACE_NOTICE_SESSION_ID, route,
+    ):
         raise _WorkspaceSkip("workspace_route_changed")
     if _workspace_owner_metadata(conn, principal) != metadata:
         raise _WorkspaceSkip("workspace_grant_changed")
@@ -1170,6 +1277,13 @@ def _owners_hidden_from_session(
 ) -> list[str]:
     """Subscription owners who cannot read this Bot conversation."""
     from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+    from storage.agent_session_rows import is_partner_topic
+
+    if is_partner_topic(session_id):
+        from storage.project_access_service import can_read_partner_topic
+        from vibe.authorization import instance_owner_context
+        return [key for key in user_keys if not can_read_partner_topic(
+            conn, instance_owner_context() if key == 'local' else contexts.get(key))]
 
     if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
         return []
@@ -1216,9 +1330,11 @@ def _badge_count_for_user_key(
                 for project_id in project_access_service.accessible_project_ids(conn, context)
             ]
 
+    from storage.project_access_service import can_read_partner_topic
+    from vibe.authorization import instance_owner_context
     per_session = messages_service.unread_counts_by_session(
-        conn,
-        platform="avibe",
+        conn, topics=can_read_partner_topic(conn, instance_owner_context() if user_key == 'local' else contexts[user_key]),
+        platform="avibe", include_marks=True,
         scope_ids=scope_ids,
         include_visible_bots=user_key == "local" or contexts[user_key].can_read_instance,
         hidden_session_ids=hidden_session_ids,
@@ -1585,20 +1701,99 @@ def _remote_access_enabled() -> bool:
         return True
 
 
-def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
-    delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
+def _screen_key(session_id, message_id, owner, revision=None):
+    """One hint for these very words: a changed message has its own time before him."""
+    return 'screen:' + hashlib.sha256(json.dumps([session_id, message_id, owner, revision]).encode()).hexdigest()
+
+
+def _revision_shown(conn, message_id):
+    return conn.scalar(select(func.json_extract(messages.c.content_json, '$.revision')).where(messages.c.id == message_id))
+
+
+def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
+    """A cross-process hint, never a read or a request to send."""
+    if not isinstance(ids, list) or not 0 < len(ids) <= 20 or not all(isinstance(i, str) for i in ids):
+        return
+    m, r = messages.c, runtime_records.c
+    # Evaluate eligibility in the projection so only the supplied IDs drive the lookup.
+    eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
+        *messages_service.unread_message_predicates(session_id))
+    rows = conn.execute(select(m.id, eligible, func.json_extract(m.content_json, '$.revision')).where(m.id.in_(ids)))
+    keys = [_screen_key(session_id, mid, who, revision) for mid, unread, revision in rows if unread for who in (owner, None)]
+    if not keys:
+        return
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    expiry = (now + timedelta(seconds=_ON_SCREEN_DELAY)).isoformat()
+    expired = select(r.id).where(r.record_type == 'on_screen', r.scope_id.is_(None), r.expires_at < stamp).limit(40)
+    conn.execute(runtime_records.delete().where(r.id.in_(expired)))
+    conn.execute(runtime_records.insert().prefix_with('OR IGNORE').values([
+        dict(id=k, record_type='on_screen', record_key=k, payload_json='{}', created_at=stamp,
+             updated_at=stamp, expires_at=expiry) for k in keys]))
+
+
+def _left_on_screen(engine, session_id, message_id) -> float:
+    """How long it still counts as standing before somebody, whoever it is."""
+    r = runtime_records.c
+    try:
+        with engine.connect() as conn:
+            until = conn.scalar(select(r.expires_at).where(
+                r.id == _screen_key(session_id, message_id, None, _revision_shown(conn, message_id))))
+        return max(0.0, (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()) if until else 0.0
+    except Exception:
+        logger.warning('web push: screen hints unavailable')
+        return 0.0
+
+
+def _on_screen(conn, session_id, message_id, owners, cutoff):
+    r = runtime_records.c
+    try:
+        revision = _revision_shown(conn, message_id)
+        keys = {_screen_key(session_id, message_id, key, revision): key for key in owners}
+        return {keys[k] for k in conn.scalars(select(r.id).where(
+            r.id.in_(list(keys)), r.created_at <= cutoff, r.expires_at > datetime.now(timezone.utc).isoformat()))}
+    except Exception:
+        logger.warning('web push: screen hints unavailable')
+        return set()
+
+
+def push_folder_alert(text, pending):
+    # Controller only. Never place folder names in the shared Inbox or its history.
+    payload = dict(title="Avibe", body=text, tag="folders", url="/", session_id=WORKSPACE_NOTICE_SESSION_ID)
+    return _send_to_enabled_subscriptions(payload, pending)
+
+
+def _send_to_enabled_subscriptions(payload: dict[str, Any], folder_pending=None, *, delay: float | None = None,
+                                   before_him: bool = True) -> bool | None:
+    """``before_him``: one that stands before somebody waits for him first. A message that moved has had that wait."""
+    delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS if delay is None else delay)
+    deadline = time.monotonic() + _ON_SCREEN_DELAY
+    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat() if before_him else ""  # No hint is as old.
+    deferred: set[str] = set()
+    time_unread = _unread_again.get(str(payload.get("message_id")), 0)
     if delay:
         time.sleep(delay)
 
     attempt = _new_delivery_attempt(payload)
     try:
-        _deliver_inbox_push(payload, attempt)
+        _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unread)
     except Exception as exc:
         if attempt["session_id"] != WORKSPACE_NOTICE_SESSION_ID:
             raise
         reason = str(exc) if isinstance(exc, _WorkspaceSkip) else "workspace_lookup_failed"
         _record_workspace_skip(attempt, reason)
         _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED)
+    finally:
+        # No connection or owner lock across the wait. Recheck all delivery gates.
+        if deferred:
+            time.sleep(max(0.0, deadline - time.monotonic()))
+            _deliver_inbox_push(payload, _new_delivery_attempt(payload), deferred, None, None, time_unread)
+    if attempt['disposition'] in (WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION, WEB_PUSH_DISPOSITION_MUTED) or (
+        attempt['disposition'] == WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
+        and attempt.get('reason') == 'workspace_device_unlinked'
+    ):
+        return None
+    return attempt["disposition"] == WEB_PUSH_DISPOSITION_SENT
 
 
 def _record_workspace_skip(attempt, reason):
@@ -1608,19 +1803,30 @@ def _record_workspace_skip(attempt, reason):
         entry.update(disposition=WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED, reason=reason)
 
 
-def _deliver_inbox_push(payload, attempt):
+def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None, time_unread=0):
     from config.json_time import utc_now_iso_z
-    from core.web_push import is_native_relay_subscription, send_web_push
+    from core.web_push import is_native_relay_subscription, send_web_push, takes_quiet_words
     from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
+    def outstanding(conn):
+        if folder_pending is not None:
+            return folder_pending()
+        return _unread_again.get(str(payload.get("message_id")), 0) == time_unread and _message_still_unread(conn, payload.get("message_id"))
+
     with sqlite_engine_scope() as engine:
         with engine.connect() as conn:
-            session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
+            if folder_pending is not None:
+                session_id = WORKSPACE_NOTICE_SESSION_ID
+                owner_metadata = dict(folder_alert=True)
+            else:
+                session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
+            if cutoff is None and session_id != payload.get('session_id'):
+                return
             workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
             if workspace:
                 attempt["session_id"] = session_id
-                if not _message_still_unread(conn, payload.get("message_id")):
+                if not outstanding(conn):
                     _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
                     return
         if workspace:
@@ -1637,7 +1843,7 @@ def _deliver_inbox_push(payload, attempt):
                 # Attribute the suppression to the resolved owners so the
                 # scoped status surface can still explain this outcome.
                 logger.debug("web push: skip notification for message already read or missing")
-                for user_key in _metadata_user_keys(owner_metadata):
+                for user_key in deferred if cutoff is None else _metadata_user_keys(owner_metadata):
                     attempt["owners"][user_key] = {
                         "policy": "local" if user_key == "local" else "unknown",
                         "disposition": WEB_PUSH_DISPOSITION_SUPPRESSED_READ,
@@ -1645,11 +1851,11 @@ def _deliver_inbox_push(payload, attempt):
                     }
                 _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
 
-            if not _message_still_unread(conn, payload.get("message_id")):
+            if not outstanding(conn):
                 _finish_suppressed_read()
                 return
             decisions = _resolve_owner_authorization_decisions(owner_metadata)
-            if not _message_still_unread(conn, payload.get("message_id")):
+            if not outstanding(conn):
                 # The authorization resolution may block for a bounded sync
                 # retry; a message opened meanwhile must not still notify.
                 _finish_suppressed_read()
@@ -1771,6 +1977,16 @@ def _deliver_inbox_push(payload, attempt):
                     notification_category,
                 )
             authorized_keys = loud_authorized_keys
+            if cutoff is not None and not workspace and authorized_keys:
+                deferred.update(_on_screen(conn, session_id, payload.get('message_id'), authorized_keys, cutoff))
+            if deferred:
+                # Partition only after authorization, including any local fallback.
+                owners = attempt['owners']
+                keep = owners.keys() - deferred if cutoff is not None else owners.keys() & deferred
+                if not keep:
+                    return
+                attempt['owners'] = {key: owners[key] for key in keep}
+                authorized_keys = [key for key in authorized_keys if key in keep]
             if not authorized_keys:
                 disposition = next(
                     (
@@ -1790,10 +2006,14 @@ def _deliver_inbox_push(payload, attempt):
             deliveries = []
             linked_devices = {}
             seen_endpoints: set[str] = set()
+            quiet = bool(payload.get("quiet"))
+            newest = quiet and _is_newest(conn, session_id, payload.get("message_id"))
             for user_key in authorized_keys:
                 for subscription in web_push_service.list_enabled(conn, user_key=user_key):
                     endpoint = subscription.get("endpoint")
                     if not isinstance(endpoint, str) or endpoint in seen_endpoints:
+                        continue
+                    if quiet and not takes_quiet_words(subscription, newest):
                         continue
                     if workspace and user_key != "local":
                         try:
@@ -1808,6 +2028,8 @@ def _deliver_inbox_push(payload, attempt):
                     seen_endpoints.add(endpoint)
                     deliveries.append((subscription, user_key))
         if not deliveries:
+            if quiet:
+                return  # The one that rang stands in the record.
             _mark_owners_without_delivery(attempt, [])
             if workspace and attempt.get("reason"):
                 _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED)
@@ -1830,7 +2052,7 @@ def _deliver_inbox_push(payload, attempt):
                     delivery.enter_context(_owner_delivery_lock(delivery_owner))
                 preferences = get_notification_preferences(delivery_owner)
                 with engine.connect() as conn:
-                    if not _message_still_unread(conn, payload.get("message_id")):
+                    if not outstanding(conn):
                         suppressed_read_count += 1
                         owner_suppressed_read_counts[delivery_owner] = (
                             owner_suppressed_read_counts.get(delivery_owner, 0) + 1
@@ -1848,9 +2070,8 @@ def _deliver_inbox_push(payload, attempt):
                     raw_body: str | None = None
                     if payload.get("message_id"):
                         stored = conn.execute(
-                            select(messages.c.content_text, messages.c.type, messages.c.session_id).where(
-                                messages.c.id == payload["message_id"]
-                            )
+                            select(messages.c.content_text, messages.c.type, messages.c.session_id, messages.c.metadata_json)
+                            .where(messages.c.id == payload["message_id"])
                         ).first()
                         if stored:
                             raw_body = stored.content_text
@@ -1859,17 +2080,19 @@ def _deliver_inbox_push(payload, attempt):
                                 # debounce, without scheduling another push on update.
                                 from storage import quota_notices
 
-                                projection = quota_notices.text_by_id(conn, stored.session_id)
-                                raw_body = projection.get(payload["message_id"], raw_body)
+                                raw_body = quota_notices.push_text(
+                                    conn, stored.session_id, payload["message_id"], stored.metadata_json
+                                ) or raw_body
                     if not isinstance(raw_body, str) or not raw_body.strip():
                         raw_body = str(payload.get("body") or "")
                     from core.mention_resolution import render_plain_mentions_in_conn
+                    from vibe.authorization import instance_owner_context
 
                     resolved_body = render_plain_mentions_in_conn(
                         conn,
                         raw_body.strip(),
                         include_bare_sessions=True,
-                        authorization_context=contexts.get(delivery_owner),
+                        authorization_context=instance_owner_context() if delivery_owner == "local" else contexts.get(delivery_owner),
                     ).strip()[:240]
                 if workspace:
                     # Like ordinary and badge sends, take the lock before checkout:
@@ -1879,7 +2102,7 @@ def _deliver_inbox_push(payload, attempt):
                         with _owner_delivery_lock(delivery_owner), engine.connect() as conn:
                             _check_workspace_grant(conn, payload.get("message_id"), route, principal, owner_metadata,
                                                    subscription, linked_devices.get(subscription["endpoint"]))
-                            if not _message_still_unread(conn, payload.get("message_id")):
+                            if not outstanding(conn):
                                 suppressed_read_count += 1
                                 owner_suppressed_read_counts[delivery_owner] = suppressed_read_count
                                 continue

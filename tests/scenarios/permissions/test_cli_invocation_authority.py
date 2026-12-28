@@ -471,17 +471,52 @@ def test_permissions_026_kindless_organization_owner_without_binding_cannot_eras
 
 def test_permissions_026_every_cli_command_declares_a_role_floor():
     """PERMISSIONS-026: no command can be added without being classified."""
-    paths = list(_parser_paths(cli.build_parser()))
+    default_paths = dict(_parser_paths(cli.build_parser()))
+    paths = list(_parser_paths(cli.build_parser(account_browser=True)))
     commands = {path for path, terminal in paths if terminal}
     reachable = {path for path, _ in paths}
 
+    assert {path for path, terminal in default_paths.items() if terminal} <= commands
+    optional_paths = reachable - default_paths.keys()
+    assert optional_paths and all(path[:2] == ("device", "tab") for path in optional_paths)
+    assert not any(path[:2] == ("device", "tab") for path in default_paths)
+    assert all(cli._CLI_COMMAND_FLOORS.get(path) == "member" for path in optional_paths & commands)
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}
+
+
+@pytest.mark.parametrize("role", ["member", "viewer"])
+def test_permissions_026_browser_tab_command_keeps_member_floor(role, invoke, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from config.v2_config import V2Config
+    from vibe import browser_channel_setting, cli_device_channel
+
+    config = V2Config.load()
+    cloud = config.remote_access.vibe_cloud
+    cloud.backend_url = "https://backend.test"
+    cloud.session_secret = "browser-fixture-binding"
+    config.save()
+    monkeypatch.setattr(browser_channel_setting, "release_ready", lambda: True)
+    browser_channel_setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    calls = []
+
+    def run_tab(args, _write):
+        calls.append((args.device_verb, args.target))
+        return 0
+
+    monkeypatch.setattr(cli_device_channel, "_execute_tab", run_tab)
+    status = invoke(["device", "tab", "snapshot", "hold_test"], caller=_caller_env(role))
+    if role == "member":
+        assert status == 0 and calls == [("snapshot", "hold_test")]
+    else:
+        assert status == 1 and not calls
+        assert _refusal(capsys)["details"]["minimum_role"] == "member"
 
 
 @pytest.mark.parametrize(
@@ -692,7 +727,7 @@ def test_permissions_026_a_stale_snapshot_cannot_reach_a_command_that_forwards_i
 
     try:
         before = counts()
-        argv = ["agent", "run", "--message", "hi", "--no-callback"]
+        argv = ["agent", "run", "--message", "hi"]
         assert invoke(argv, caller=caller) == 1
         payload = _refusal(capsys)
         assert payload["code"] == "instance_access_forbidden"
@@ -711,8 +746,6 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
         ("viewer", ["who"], ("who",), True),
-        ("member", ["who", "refresh", "--session-id", "probe", "--wait", "--json"], ("who", "refresh"), True),
-        ("viewer", ["who", "refresh"], ("who", "refresh"), False),
         ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
@@ -745,15 +778,18 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("owner", ["vault", "key", "export"], ("vault", "key", "export"), True),
         ("viewer", ["remote", "direct", "status"], ("remote", "direct", "status"), False),
         ("member", ["remote", "direct", "status"], ("remote", "direct", "status"), True),
-        ("member", ["remote", "direct", "on"], ("remote", "direct", "on"), False),
-        ("member", ["remote", "direct", "off"], ("remote", "direct", "off"), False),
+        ("viewer", ["remote", "direct", "on"], ("remote", "direct", "on"), False),
+        ("viewer", ["remote", "direct", "off"], ("remote", "direct", "off"), False),
+        ("member", ["remote", "direct", "on"], ("remote", "direct", "on"), True),
+        ("member", ["remote", "direct", "off"], ("remote", "direct", "off"), True),
         ("owner", ["remote", "direct", "on"], ("remote", "direct", "on"), True),
         ("owner", ["remote", "direct", "off"], ("remote", "direct", "off"), True),
         ("viewer", ["computer", "observe", "session"], ("computer", "observe", "session"), False),
         ("member", ["computer", "observe", "session"], ("computer", "observe", "session"), True),
         ("viewer", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), False),
         ("member", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), True),
-        ("member", ["remote", "direct", "install"], ("remote", "direct", "install"), False),
+        ("viewer", ["remote", "direct", "install"], ("remote", "direct", "install"), False),
+        ("member", ["remote", "direct", "install"], ("remote", "direct", "install"), True),
         ("owner", ["remote", "direct", "install", "--offline"], ("remote", "direct", "install"), True),
     ],
 )
@@ -790,7 +826,7 @@ def test_permissions_026_each_namespace_admits_at_its_own_floor(
     ("sources", ["/api/models/sources"]),
     ("routes", ["/api/models/agents/vibey/sources", "/api/models/agents/vibey/chains"]),
     ("tools", ["/api/models/hosted-tools"]),
-    ("quota", ["/api/models/quota", "/api/models/quota/refresh"]),
+    ("quota", ["/api/models/quota", "/api/models/quota/refresh", "/api/models/balance", "/api/models/balance/refresh"]),
     ("usage", ["/api/models/usage"]),
     ("status", ["/api/dependencies", "/api/models/runtime/status", "/api/models/events"]),
 ])
@@ -967,7 +1003,7 @@ def test_permissions_026_internal_activation_entry_points_stay_owner_work(
     [
         ("viewer", ["mcp", "--help"], "member"),
         ("viewer", ["mcp", "--unknown-option"], "member"),
-        ("member", ["mcp", "server", "--remove", "extra"], "owner"),
+        ("viewer", ["mcp", "server", "--remove", "extra"], "member"),
     ],
 )
 def test_permissions_026_raw_mcp_admission_precedes_help_and_usage(invoke, capsys, role, argv, floor):

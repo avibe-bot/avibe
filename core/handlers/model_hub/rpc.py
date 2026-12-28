@@ -219,6 +219,8 @@ async def dispatch_model_hub_rpc(
         )
     if operation == "quota_summary":
         return await service.quota_summary(force=payload.get("force") is True)
+    if operation == "balance_summary":
+        return await service.balance_summary(force=payload.get("force") is True)
     if operation == "generate_image":
         return await service.generate_image(payload)
     if operation == "hosted_tools_status":
@@ -241,6 +243,8 @@ async def dispatch_model_hub_rpc(
         return await service.clear_source_evidence(payload.get("source_id"), payload.get("target"))
     if operation == "get_agent_chain":
         return service.agent_chain(payload.get("backend"), payload.get("model_id"))
+    if operation == "get_bot_supply":
+        return await service.bot_supply()
     if operation == "get_agent_chains":
         return service.agent_chains(payload.get("backend"))
     if operation == "get_opencode_public_models":

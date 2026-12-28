@@ -239,7 +239,6 @@ def render_prompt_context(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(agent_instructions, str):
         raise PromptRenderInputError("invalidField", field="agent_instructions")
     options = _render_options(request.get("options", {}))
-    options.setdefault("include_codex_generated_images", backend == "codex")
     blocks = build_system_prompt_blocks(agent_instructions=agent_instructions, backend=backend, **options)
     if backend == "codex":
         blocks = runtime_snapshot_blocks(blocks)

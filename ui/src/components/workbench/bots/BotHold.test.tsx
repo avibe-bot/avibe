@@ -43,9 +43,9 @@ vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => ({
     ...((hold.options = options), {}),
-    phase: hold.phase, interruptReason: 'send-failed', text: 'heard', stash: '', seconds: 3,
+    phase: hold.phase, interruptReason: 'send-failed', text: hold.phase === 'starting' ? '' : 'heard', stash: '', seconds: hold.phase === 'starting' ? 0 : 3,
     progress: hold.progress, ringDurationMs: hold.ringDurationMs, outcome: null,
-    available: hold.available, holdable: hold.phase !== 'interrupted', canRetry: false,
+    available: hold.available, holdable: hold.phase !== 'interrupted', canRetry: false, micStarting: hold.phase === 'starting',
     bind: {
       onPointerDown: () => {}, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
       onLostPointerCapture: () => {}, onClick: () => {}, onContextMenu: () => {},
@@ -137,6 +137,7 @@ describe('which touch moves the hold owns', () => {
     expect(holdOwnsTouch(held('pressing', 0.5))).toBe(false);
     // Reached, the microphone still opening (11-20: the cue waits for capture).
     expect(holdOwnsTouch(held('pressing', 1))).toBe(true);
+    expect(holdOwnsTouch(held('starting', 1))).toBe(true);
     expect(holdOwnsTouch(held('listening', 1))).toBe(true);
     expect(holdOwnsTouch(held('armed', 1))).toBe(true);
     expect(holdOwnsTouch(held('settling', 1))).toBe(false);
@@ -384,6 +385,20 @@ describe('the hold every Bot avatar shares', () => {
     expect(hold.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('ses_pm', {
       text: 'Ping pm',
       metadata: { input: 'voice' },
+    });
+  });
+
+  it('shows the starting card and 3-target arc on a Bot avatar while the microphone is still starting', async () => {
+    const { getByText, rerender } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'touch' });
+    hold.phase = 'starting';
+    rerender(view([pm, cso]));
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('voice.starting');
+      expect(document.querySelector('[data-voice-meter="starting"]')).not.toBeNull();
+      expect(document.querySelector('[data-voice-target="lock"]')).not.toBeNull();
+      expect(document.querySelector('[data-voice-target="cancel"]')).not.toBeNull();
     });
   });
 });

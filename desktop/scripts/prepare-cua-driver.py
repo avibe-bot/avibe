@@ -36,6 +36,10 @@ TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-v0.31.0.json"
 WINDOWS_TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-windows-v0.31.0.json"
 DESKTOP_CONTROL_POLICY = ROOT / "cua-driver" / "desktop-control" / "policy.yaml"
 DESKTOP_CONTROL_SNAPSHOT = ROOT / "cua-driver" / "desktop-control" / "tools-v0.31.0.json"
+WINDOWS_DESKTOP_CONTROL_POLICY = ROOT / "cua-driver" / "desktop-control" / "policy-windows.yaml"
+WINDOWS_DESKTOP_CONTROL_SNAPSHOT = (
+    ROOT / "cua-driver" / "desktop-control" / "tools-windows-v0.31.0.json"
+)
 # Released policy/snapshot pairs the shell selects for a Runtime that does not
 # advertise the current profile. Bytes are frozen: these digests are what the
 # released Runtimes approve, so a change here can never be compatible.
@@ -93,9 +97,18 @@ def windows_patch_chain(manifest: dict) -> list[dict[str, str]]:
 
 
 def patch_chain_for_target(manifest: dict, target: str) -> list[dict[str, str]]:
-    if target == WINDOWS_TARGET:
-        return windows_patch_chain(manifest)
     driver = manifest["driver"]
+    if target == WINDOWS_TARGET:
+        chain = windows_patch_chain(manifest)
+        expected_prefix = [
+            {key: driver["patch"][key] for key in ("file", "sha256")},
+            {key: driver["windows"]["patch"][key] for key in ("file", "sha256")},
+        ]
+        if chain[:2] != expected_prefix:
+            raise ValueError(
+                "Windows Cua Driver patch chain must begin with the base and security patches"
+            )
+        return chain
     chain = ordered_patch_chain(driver["macos"], "macOS")
     if chain[0] != {key: driver["patch"][key] for key in ("file", "sha256")}:
         raise ValueError("macOS Cua Driver patch chain must begin with the snapshot's base patch")
@@ -174,6 +187,7 @@ def load_manifest(path: Path = SOURCES) -> dict:
     load_windows_snapshot(payload)
     verify_released_profile_assets()
     verify_desktop_control_assets(macos.get("desktop_control_profile"))
+    verify_windows_desktop_control_assets(driver["windows"].get("desktop_control_profile"))
     return payload
 
 
@@ -187,6 +201,20 @@ def verify_desktop_control_assets(profile: dict | None) -> None:
         raise ValueError("invalid macOS desktop control profile assets")
     verify_managed_policy_surface(
         policy_path=DESKTOP_CONTROL_POLICY, snapshot_path=DESKTOP_CONTROL_SNAPSHOT
+    )
+
+
+def verify_windows_desktop_control_assets(profile: dict | None) -> None:
+    if not isinstance(profile, dict) or profile != {
+        "policy": "desktop-control/policy-windows.yaml",
+        "policy_sha256": digest(WINDOWS_DESKTOP_CONTROL_POLICY),
+        "tool_snapshot": "desktop-control/tools-windows-v0.31.0.json",
+        "tool_snapshot_sha256": digest(WINDOWS_DESKTOP_CONTROL_SNAPSHOT),
+    }:
+        raise ValueError("invalid Windows desktop control profile assets")
+    verify_managed_policy_surface(
+        policy_path=WINDOWS_DESKTOP_CONTROL_POLICY,
+        snapshot_path=WINDOWS_DESKTOP_CONTROL_SNAPSHOT,
     )
 
 
@@ -490,6 +518,48 @@ def verify_desktop_control_contract(binary: Path) -> None:
             ) from exc
 
 
+def verify_windows_desktop_control_contract(binary: Path) -> None:
+    """Read full Windows desktop-control host metadata without a daemon or GUI."""
+    with tempfile.TemporaryDirectory(prefix="avibe-cua-win-desktop-contract-") as state:
+        base = Path(state)
+        for name in ("home", "avibe", "tmp"):
+            (base / name).mkdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("CUA_DRIVER_")}
+        env.update({
+            "HOME": str(base / "home"),
+            "USERPROFILE": str(base / "home"),
+            "AVIBE_HOME": str(base / "avibe"),
+            "TMP": str(base / "tmp"),
+            "TEMP": str(base / "tmp"),
+            "CUA_DRIVER_RS_HOME": str(base / "avibe"),
+            "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+            "CUA_DRIVER_RS_UPDATE_CHECK": "false",
+            "CUA_DRIVER_EMBEDDED": "1",
+            "CUA_DRIVER_MANAGED_POLICY_FILE": str(WINDOWS_DESKTOP_CONTROL_POLICY),
+            "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY": str(base / "unused-desktop-policy.json"),
+        })
+        try:
+            metadata = subprocess.check_output(
+                [str(binary), "dump-docs", "--type", "mcp-wire"],
+                env=env, encoding="utf-8", timeout=30,
+            )
+            actual = json.loads(metadata)["tools"]
+            expected = json.loads(
+                WINDOWS_DESKTOP_CONTROL_SNAPSHOT.read_text(encoding="utf-8")
+            )["tools"]
+            by_name = {tool["name"]: tool for tool in actual}
+            if (
+                len(by_name) != len(actual)
+                or len(by_name) != len(expected)
+                or any(by_name.get(tool["name"]) != tool for tool in expected)
+            ):
+                raise ValueError("tool definitions differ")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            raise ValueError(
+                "patched Windows Cua Driver hosted metadata does not match the Windows desktop control profile"
+            ) from exc
+
+
 def sign_adhoc(binary: Path) -> None:
     """Sign the built helper ad hoc, as Apple's linker already does for arm64 output.
 
@@ -583,6 +653,7 @@ def reuse_verified(
         if target == WINDOWS_TARGET:
             if verify_windows_contract:
                 verify_windows_built_contract(output)
+                verify_windows_desktop_control_contract(output)
         else:
             verify_code_signature(output)
             verify_built_contract(output)
@@ -631,6 +702,7 @@ def prepare(
         if target == WINDOWS_TARGET:
             if verify_windows_contract:
                 verify_windows_built_contract(prepared)
+                verify_windows_desktop_control_contract(prepared)
         else:
             if keep_arm64_linker_signature:
                 verify_code_signature(prepared)
@@ -642,10 +714,14 @@ def prepare(
         shutil.copyfile(prepared, temporary_output)
         temporary_output.chmod(0o755)
         os.replace(temporary_output, output)
+        base_patch = ROOT / "cua-driver" / (
+            driver["windows"]["patch"]["file"]
+            if target == WINDOWS_TARGET else driver["patch"]["file"]
+        )
         provenance = provenance_record(
             manifest,
             target,
-            patch_sha256=digest(patches[-1] if target == WINDOWS_TARGET else patches[0]),
+            patch_sha256=digest(base_patch),
             binary_sha256=digest(output),
         )
         provenance_output = output.with_name(f"{output.name}.provenance.json")

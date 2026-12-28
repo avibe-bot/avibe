@@ -759,7 +759,7 @@ async def test_on_real_engine_upstream_429_after_partial_text_is_terminal_and_pr
                 "message": "Upstream rate limit exceeded.",
             }
         ]
-        assert env.service._source(env.service.store.load(), PRIMARY_SRC).state.status == "cooldown"
+        assert env.service._source(env.service.store.load(), PRIMARY_SRC).state_for(MODEL).status == "cooldown"
 
 
 @pytest.mark.asyncio

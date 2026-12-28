@@ -40,6 +40,7 @@ export function ComposerHoldActiveCard({
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
       captureState={hold.captureState}
+      starting={hold.micStarting}
       onCancel={hold.cancelSettling}
       actions={
         phase === 'interrupted' && hold.canRetry ? (
@@ -76,6 +77,8 @@ export function ComposerHoldActiveCard({
       seconds={hold.seconds}
       heard={heard}
       interruptReason={hold.interruptReason}
+      starting={hold.micStarting}
+      awaitingLive={hold.awaitingLive}
       card={cardNode}
       extraAboveArc={attachmentBadge}
       onSend={hold.sendLocked ?? hold.sendInterrupted}

@@ -171,7 +171,8 @@ def _startup_boundaries(monkeypatch):
             ui_server.run_ui_server('127.0.0.1', 0)
 
 
-def test_interrupted_creation_leaves_service_owned_predecessor(successor, monkeypatch, caplog):
+@pytest.mark.parametrize('existing', [False, True])
+def test_interrupted_creation_only_leaves_a_predecessor_for_an_existing_file(successor, monkeypatch, caplog, existing):
     from tests.fixtures.device_test_helpers import reap_child
     # Gate after the real first stage commits. Kill it before its recursive
     # migration call, not while we merely hold a test-created file lock.
@@ -186,6 +187,9 @@ importer.ensure_sqlite_state()'''
     private = paths.get_sqlite_state_path().parent / 'mobile/mobile.sqlite3'
     private.parent.mkdir(parents=True, exist_ok=True)
     private.write_bytes(b'original')
+    path = paths.get_sqlite_state_path()
+    if existing:
+        path.touch()
     inode = private.stat().st_ino
     with subprocess.Popen([sys.executable, '-c', prog], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
         try:
@@ -194,9 +198,15 @@ importer.ensure_sqlite_state()'''
         finally:
             reap_child(p)
     successor()
-    with pytest.raises(migrations.ServiceUpdatePending, match='The Avibe service is still running the previous version'):
+    if existing:
+        with pytest.raises(migrations.ServiceUpdatePending, match='The Avibe service is still running the previous version'):
+            importer.ensure_sqlite_state()
+        assert _stamp() == PARENT
+    else:
+        assert not path.exists() and list(path.parent.glob(f'.{path.name}.building-*'))
+        migrations.preflight_database(path, read_only=True)  # Desktop precheck
         importer.ensure_sqlite_state()
-    assert _stamp() == PARENT
+        assert _stamp() == NEXT and not list(path.parent.glob(f'.{path.name}.building-*'))
     assert _start(monkeypatch, caplog) == 'unusable' and _stamp() == NEXT
     assert (private.stat().st_ino, private.read_bytes()) == (inode, b'original')
 

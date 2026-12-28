@@ -602,6 +602,46 @@ def test_lru_cache_eviction_preserves_touched_and_active_temp_files(tmp_path, mo
     assert active_tmp.exists()
 
 
+def test_thumb_route_slow_warmup_serves_original_without_marking_folder_silent(
+    tmp_path, monkeypatch, sqlite_schema_db_factory,
+):
+    from core.folder_health import folder_silence
+
+    ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
+    image = _make_large_png(tmp_path / 'upload.png', (320, 240)).resolve()
+    with engine.begin() as conn:
+        token = media_service.register(
+            conn, scope_id=_seed_scope_and_session(conn), session_id='sess_media', kind='image',
+            source='user_upload', local_path=str(image), content_type='image/png',
+        )
+
+    encoding, release = threading.Event(), threading.Event()
+    save = Image.Image.save
+
+    def slow_encode(self, *args, **kwargs):
+        if kwargs.get('format') == 'WEBP':
+            encoding.set()
+            assert release.wait(15)
+        return save(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, 'save', slow_encode)
+    client = ui_server.app.test_client()
+    url = f'/api/media/{token}/thumb?w=800'
+    try:
+        warmup = media_derivatives.schedule_image_thumbnail_warmup(image, max_width=800, require_canonical=True)
+        assert warmup is not None and encoding.wait(5)
+        response = client.get(url)
+        assert response.status_code == 200 and response.content == image.read_bytes()
+        assert not warmup.done() and folder_silence(image.parent) is None
+        assert client.get(f'/api/media/{token}').content == response.content
+        release.set()
+        assert warmup.result(timeout=5) is not None
+        assert client.get(url).headers['Content-Type'].startswith('image/webp')
+    finally:
+        release.set()
+        engine.dispose()
+
+
 def test_thumb_route_headers_etag_304_and_auth_revocation_gates(tmp_path, monkeypatch, sqlite_schema_db_factory):
     ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
     img_path = _make_large_png(tmp_path / "screen.png", (1200, 800))

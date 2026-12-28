@@ -139,6 +139,9 @@ def main() -> None:
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--patch-0001-sha256", required=True)
     parser.add_argument("--patch-0002-sha256", required=True)
+    parser.add_argument("--patch-0007-sha256")
+    parser.add_argument("--desktop-control-policy", type=Path)
+    parser.add_argument("--desktop-control-snapshot", type=Path)
     args = parser.parse_args()
 
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
@@ -171,6 +174,74 @@ def main() -> None:
     (args.output_dir / "tools-list.stderr").write_bytes(tools_stderr)
     write_json(args.output_dir / "tools-list.json", tools_list)
 
+    desktop_control_verified = False
+    desktop_control_fields: dict[str, Any] = {}
+    if args.desktop_control_policy is not None or args.desktop_control_snapshot is not None:
+        if args.desktop_control_policy is None or args.desktop_control_snapshot is None:
+            raise RuntimeError(
+                "both --desktop-control-policy and --desktop-control-snapshot are required"
+            )
+        with tempfile.TemporaryDirectory(prefix="avibe-cua-win-dc-capture-") as dc_state:
+            dc_base = Path(dc_state)
+            dc_env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("CUA_DRIVER_")
+            }
+            dc_env.update(
+                {
+                    "HOME": str(dc_base),
+                    "USERPROFILE": str(dc_base),
+                    "AVIBE_HOME": str(dc_base / "avibe"),
+                    "CUA_DRIVER_RS_HOME": str(dc_base / "avibe"),
+                    "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+                    "CUA_DRIVER_RS_UPDATE_CHECK": "false",
+                    "CUA_DRIVER_EMBEDDED": "1",
+                    "CUA_DRIVER_MANAGED_POLICY_FILE": str(args.desktop_control_policy),
+                    "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY": str(
+                        dc_base / "unused-desktop-policy.json"
+                    ),
+                }
+            )
+            completed = subprocess.run(
+                [str(args.binary), "dump-docs", "--type", "mcp-wire"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dc_env,
+                check=False,
+                timeout=60,
+            )
+            if completed.returncode != 0:
+                stderr = decode_utf8(completed.stderr, "desktop-control mcp-wire stderr")
+                raise RuntimeError(
+                    f"desktop-control dump-docs --type mcp-wire failed with exit {completed.returncode}: {stderr}"
+                )
+            wire_raw_path = args.output_dir / "desktop-control-wire.raw.json"
+            wire_raw_path.write_bytes(completed.stdout)
+            wire = json.loads(decode_utf8(completed.stdout, "desktop-control mcp-wire stdout"))
+            actual_tools = wire.get("tools")
+            expected_tools = json.loads(
+                args.desktop_control_snapshot.read_text(encoding="utf-8")
+            )["tools"]
+            if not isinstance(actual_tools, list):
+                raise RuntimeError("desktop-control mcp-wire did not return a tools array")
+            by_name = {tool["name"]: tool for tool in actual_tools if isinstance(tool, dict) and "name" in tool}
+            if (
+                len(by_name) != len(actual_tools)
+                or len(by_name) != len(expected_tools)
+                or any(by_name.get(tool["name"]) != tool for tool in expected_tools)
+            ):
+                raise RuntimeError(
+                    "Windows desktop-control mcp-wire metadata does not match the pinned snapshot"
+                )
+            desktop_control_verified = True
+            desktop_control_fields = {
+                "desktop_control_policy_sha256": digest(args.desktop_control_policy),
+                "desktop_control_snapshot_sha256": digest(args.desktop_control_snapshot),
+                "desktop_control_wire_sha256": digest(wire_raw_path),
+            }
+
     evidence = {
         "schema_version": 1,
         "target": TARGET,
@@ -179,10 +250,13 @@ def main() -> None:
         "source_commit": args.source_commit,
         "patch_0001_sha256": args.patch_0001_sha256,
         "patch_0002_sha256": args.patch_0002_sha256,
+        **({"patch_0007_sha256": args.patch_0007_sha256} if args.patch_0007_sha256 else {}),
         "tools_list_sha256": digest(args.output_dir / "tools-list.raw.jsonl"),
         "dump_docs_sha256": digest(args.output_dir / "dump-docs.raw.json"),
         "tool_count": len(tools_list["result"]["tools"]),
         "tool_names": [tool["name"] for tool in tools_list["result"]["tools"]],
+        "desktop_control_wire_verified": desktop_control_verified,
+        **desktop_control_fields,
         "capture_commands": {
             "version": [args.binary.name, "--version"],
             "dump_docs": [args.binary.name, "dump-docs", "--type", "mcp"],

@@ -16,8 +16,13 @@ from core.delivery_evidence import (
     DeliveryEvidence,
 )
 from core.delivery_target import routed_delivery_context
+from core.folder_health import FolderTimeout
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
-from core.native_dispatch_phase import backend_dispatch_attempted
+from core.native_dispatch_phase import (
+    backend_dispatch_attempted,
+    mark_prewrite_input_retired,
+    mark_prewrite_recovery_required,
+)
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
@@ -46,6 +51,23 @@ def is_backend_failure_notification(message_type: str | None, metadata: Any) -> 
         event == BACKEND_FAILURE_EVENT
         and event in spec_for(normalized_type)["terminalWhenEvents"]
     )
+
+
+def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
+    """Auth recovery and ordinary errors can both quote a private input, even before a steer receipt."""
+    from storage import message_deliveries as store
+    from storage.db import get_cached_sqlite_engine
+
+    spec = getattr(context, 'platform_specific', None) or {}
+    if str(spec.get('delivery_id') or '').startswith(store.TOPIC_INPUT):
+        return True
+    tid = turn_id or spec.get('turn_token')
+    target = spec.get('agent_session_target')
+    sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
+    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        return any(row.get('room_id') for row in store.deliveries_for_turn(conn, tid))
 
 
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:
@@ -243,7 +265,7 @@ def _model_hub_failure(
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller)),
+            render_turn_outcome_copy(projection, _controller_language(controller), include_reset_time=False),
             projection.local_error_detail,
             projection,
         )
@@ -487,15 +509,45 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
+    folder_timeout = isinstance(cause, FolderTimeout)
+    folder_spec = (getattr(context, "platform_specific", None) or {}) if folder_timeout else {}
+    primary_platform = getattr(controller, "primary_platform", None) if folder_timeout else None
+    primary_fallback = primary_platform if isinstance(primary_platform, str) else None
+    folder_background = bool(folder_spec.get("suppress_delivery")) if folder_timeout else False
+    if folder_timeout:
+        folder_platform = resolve_context_platform(
+            routed_delivery_context(context), fallback_platform=primary_fallback,
+        )
+        if (folder_platform == "avibe" or folder_background) and getattr(controller, "shutdown_requested", False) is not True:
+            mark_prewrite_recovery_required(context, "folder_silent")
+        display_text = cause.message(controller)
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
-    hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    hub_failure = None if folder_timeout else _model_hub_failure(controller, context, request, backend_name)
+    terminal = _terminal_output(request, output)
+    if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
+            and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
+        # The backend measured the silence; the Hub only knows that its answer ended.
+        hub_failure = (None, *hub_failure[1:])
     if hub_failure is not None and hub_failure[0] is not None:
         visible = hub_failure[0]
-    terminal = _terminal_output(request, output)
     if hub_failure is not None and hub_failure[1] and not getattr(controller, "shutdown_requested", False):
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
+    if (
+        hub_failure is not None
+        and hub_failure[0] is not None
+        and hub_failure[2].quota_notice is not None
+        and not getattr(controller, "shutdown_requested", False)
+    ):
+        quota_notice = hub_failure[2].quota_notice
+        quota_meta: dict[str, Any] = {
+            "source": quota_notice.source,
+            "language": _controller_language(controller),
+        }
+        if quota_notice.reset_at is not None:
+            quota_meta["reset_at"] = quota_notice.reset_at.isoformat()
+        terminal = replace(terminal, metadata={**terminal.metadata, "quota_notice": quota_meta})
 
     dispatcher_start = not notify_conversation and _dispatcher_owns_failed_start(context, request)
     dispatcher_owned = dispatcher_start or (not notify_conversation and await dispatcher_owns_failure(context, request))
@@ -518,6 +570,10 @@ async def emit_backend_failure(
         # Even a delivery-suppressed notify in a foreground Session becomes
         # an Inbox preview on refresh. Keep the diagnostic on the Run there;
         # background Sessions retain their ordinary local transcript as well.
+        # A quota wait is not a terminal Run failure. The terminal writer can
+        # supply its Bot ending only if the reservation actually succeeds.
+        if getattr(context, "platform", None) == "avibe":
+            terminal = replace(terminal, metadata={**terminal.metadata, "held_bot_ending": True})
         await settle_terminal_failure(failure_id)
         return False
 
@@ -570,8 +626,8 @@ async def emit_backend_failure(
     if owns_failure_contract and live_delivery is None:
         live_delivery = DeliveryEvidence()
 
-    # Auth recovery is unconditional for non-Harness live callers, and there is no
-    # switch to turn it off. A real interactive 401 should offer its reset-OAuth
+    # Auth recovery writes directly, so exclude private diagnostics before it runs.
+    # A real interactive 401 should offer its reset-OAuth
     # affordance immediately; a Harness Turn uses the ordinary backend failure
     # notification so the Run fallback remains backend-neutral.
     #
@@ -582,7 +638,9 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause):
+    if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
+            and not is_model_hub_refusal(cause)
+            and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(
                 context,
@@ -600,8 +658,31 @@ async def emit_backend_failure(
     # Shutdown stops the Model Hub engine and backend processes before in-flight
     # Turns end, so a failure reported after it began names a symptom (gateway
     # down, process exited) instead of the cause. Say the restart interrupted it.
-    if getattr(controller, "shutdown_requested", False) is True:
+    shutdown = getattr(controller, "shutdown_requested", False) is True
+    folder_chat_resend = False
+    if folder_timeout and not shutdown:
+        notice_platform = resolve_context_platform(
+            routed_delivery_context(notice_context), fallback_platform=primary_fallback,
+        )
+        folder_chat_resend = (
+            backend_dispatch_attempted(context) is False
+            and bool(notice_platform)
+            and notice_platform != "avibe"
+            and not folder_background
+            and not harness_run_id
+            and not harness_failure_origin_run_id(context, request)
+            and not str(folder_spec.get("source_kind") or "").strip()
+            and getattr(context, "message_kind", None) != "system"
+            and folder_spec.get("message_kind") != "system"
+        )
+    if shutdown:
         visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
+    elif folder_chat_resend:
+        # A chat app has no Retry: tell the person to send the message again,
+        # and retire the input below only after proof this notice was delivered.
+        visible = f"{visible}\n{i18n_t('error.folderResend', _controller_language(controller))}"
+        if live_delivery is None:
+            live_delivery = DeliveryEvidence()
 
     # ``delivery`` is passed only when the emitter supports it. Durable Turn and
     # Harness contexts create the object automatically, but controller-like test
@@ -632,5 +713,10 @@ async def emit_backend_failure(
             live_delivery.delivered_id = str(receipt.message_id)
             live_delivery.send_returned = True
     finally:
+        # A chat app's input is retired only once the user was told to send it
+        # again, even if settling the turn then raises; an undelivered notice
+        # leaves it to the ordinary startup retries.
+        if folder_chat_resend and live_delivery is not None and live_delivery.delivered:
+            mark_prewrite_input_retired(context, "folder_silent")
         await settle_terminal_failure(notification_identity, live_delivery)
     return False

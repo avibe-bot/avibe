@@ -7,6 +7,7 @@ from sqlalchemy import delete, insert, select, update
 from storage.models import agent_runs, device_channel_links, device_channel_observations, run_definitions, session_turns
 from storage.models import browser_handover_grants as grants
 from storage.models import browser_handover_successors as successors
+from storage.rooms import open_topic
 
 WATCH_CYCLE_KEY = "browser_watch_cycle_started_at"
 WATCH_SETTLED_CYCLE_KEY = "browser_watch_cycle_settled_at"
@@ -36,10 +37,12 @@ def active_for_device(conn, device_id):
     )).mappings().one_or_none()
 
 
-def active_for_session(conn, session_id):
-    return conn.execute(select(grants).where(
+def active_for_session(conn, session_id, room=None):
+    """The live grants of a Session: those whose card stands in ``room`` (a topic of its partner, or its own chat), or all."""
+    rows = conn.execute(select(grants).where(
         grants.c.session_id == session_id, grants.c.ended_reason.is_(None),
     )).mappings().all()
+    return rows if room is None else [row for row in rows if (open_topic(conn, session_id, row["topic_id"]) or session_id) == room]
 
 
 def for_owner(conn, session_id, turn_id, *, live_only=False):
@@ -259,9 +262,9 @@ def _reconciliation_query(definition_id, device_id):
 
 def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
     """Retire invalidated registrations after a committed Harness decision."""
-    from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
+    from storage.browser_handover_receipts import has_grant_storage
 
-    if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not has_grant_storage(conn):
         return
     for grant in conn.execute(_reconciliation_query(definition_id, device_id)).mappings().all():
         refs = _refs(conn, grant["id"])
@@ -293,10 +296,10 @@ def matches_accepted_successor(conn, grant, run_ids):
     return False
 
 
-def end_links(conn, registry_links, predicate, now):
+def end_links(conn, registry_links, predicate, now, *, reason="device_removed"):
     """Record definitive removal while the registry generation is still present."""
     retired = select(registry_links.c.epoch).where(predicate)
-    _end_matching(conn, grants.c.link_epoch.in_(retired), "device_removed", now)
+    _end_matching(conn, grants.c.link_epoch.in_(retired), reason, now)
 
 
 def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):

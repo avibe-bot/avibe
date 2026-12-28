@@ -1,3 +1,4 @@
+import asyncio
 import calendar
 import errno
 import getpass
@@ -34,6 +35,7 @@ from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core import device_channel_release
+from core.daemon_pool import DaemonPool
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
@@ -63,6 +65,7 @@ SERVICE_PHASE_RUNNING = "running"
 #: knows. The service records it just before exiting; whoever started it, and
 #: ``vibe status``, report this sentence instead of "the process exited".
 SERVICE_START_FAILURE_DATABASE_DISK_FULL = "database_disk_full"
+SERVICE_START_FAILURE_INTERRUPTED_FIRST_START = "interrupted_first_start"
 #: ``vibe status`` while the service backs up, migrates or validates the database.
 DATABASE_MIGRATING_DETAIL = (
     "Updating the Avibe database. This can take a few minutes on a large database; don't stop Avibe."
@@ -76,6 +79,10 @@ DATABASE_DISK_FULL_DETAIL = (
 DATABASE_DISK_FULL_UNCONFIRMED_DETAIL = (
     "Avibe couldn't update its database because the disk is full. "
     "Free some space on the disk that holds your Avibe data, then start Avibe again."
+)
+INTERRUPTED_FIRST_START_DETAIL_TEMPLATE = (
+    "The first start was cut off. The database is still empty, so nothing is lost. "
+    "Move this file somewhere else, then start Avibe again: {path}"
 )
 
 
@@ -193,6 +200,7 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
+_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -270,7 +278,13 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
+def record_service_start_failure(
+    code: str,
+    *,
+    rollback_confirmed: bool | None = None,
+    startup_refusal: dict | None = None,
+    path: str | None = None,
+) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
@@ -279,6 +293,7 @@ def record_service_start_failure(code: str, *, rollback_confirmed: bool | None =
             "code": code,
             **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
             **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
+            **({"path": path} if path is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -325,6 +340,15 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
         return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+    if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
+        path = record.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        return {
+            **record,
+            "detail": INTERRUPTED_FIRST_START_DETAIL_TEMPLATE.format(path=path),
+            "receipt_reason": "runtime_not_ready",
+        }
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
@@ -581,6 +605,9 @@ def _open_service_instance_lock():
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
+    lock_file.lease_lost = threading.Event()
+    threading.Thread(target=_monitor_service_lock, args=(lock_file,), name='service-lock', daemon=True).start()
+    paths.pin_service_home(lock_path.parent.parent)
     return lock_file
 
 
@@ -967,6 +994,7 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     remove_records = not verify_owner or current_process_owns_service_instance()
     _SERVICE_INSTANCE_LOCK_HANDLE = None
     _SERVICE_INSTANCE_LOCK_OWNER_PID = None
+    lock_file.lease_lost.set()
     try:
         if not remove_records:
             # The pathname may already belong to a successor. Close only our
@@ -984,6 +1012,7 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
             logger.debug("Failed to truncate service instance lock", exc_info=True)
         _unlock_file(lock_file)
     finally:
+        paths.pin_service_home(None)
         lock_file.close()
 
 
@@ -1014,29 +1043,45 @@ def service_lock_holder_pid() -> int | None:
     return holder_pid
 
 
-def current_process_owns_service_instance() -> bool:
-    """Return whether this process is still the active service owner.
+def _monitor_service_lock(file) -> None:
+    # No expiry on a slow disk. A late answer belongs only to this descriptor.
+    while not file.lease_lost.wait(1):
+        if not _same_service_lock(file):
+            file.lease_lost.set()
 
-    Controller-owned background services capture whether they require this gate
-    at construction time. A real service process constructs them only after
-    acquiring the lock, so losing this handle later means the process must stop
-    scheduling work.
 
-    It is answered from the handle this process holds, and so asked freely on
-    the event loop: no lock is taken and nothing waits. The lease is gone once
-    the handle is released, in a child that inherited it, or when the file it
-    locks is no longer the one at the lock path -- removed or replaced, so that
-    another service could lock the new one.
-    """
-    lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
-    if lock_file is None or _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
-        return False
+def _same_service_lock(file) -> bool:
     try:
-        held = os.fstat(lock_file.fileno())
-        current = os.stat(get_service_lock_path())
+        return os.path.samestat(os.fstat(file.fileno()), os.stat(file.name))
     except (OSError, ValueError):
         return False
-    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+
+
+def current_process_owns_service_instance(*, cached: bool = False) -> bool:
+    """Fresh by default. Only use cached for non-authorizing loop gates."""
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    if handle is None or _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
+        return False
+    file = handle.file if type(handle) is _BorrowedServiceHandle else handle
+    if cached:
+        return not file.closed and not file.lease_lost.is_set()
+    return _same_service_lock(file) and handle is _SERVICE_INSTANCE_LOCK_HANDLE
+
+
+async def check_service_lease(live: Callable[[], bool]) -> bool:
+    """Abandon only the admission read on stop, never an admitted operation."""
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
+        return False  # An inherited pool has no live workers.
+    probe = asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
+    try:
+        while live() and handle is _SERVICE_INSTANCE_LOCK_HANDLE:
+            if probe.done():
+                return probe.result()
+            await asyncio.wait((probe,), timeout=0.1)
+        return False
+    finally:
+        probe.cancel()
 
 
 def service_instance_lock_attached_to_process() -> bool:
@@ -3651,15 +3696,18 @@ def wait_for_desktop_startup_ready(
     copy again and stop at the same point. The phase never counts as readiness.
     """
 
+    # Start the budget before lazy imports so module loading cannot silently
+    # extend the caller's --desktop-ready-timeout on a slow machine.
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout)
+    hard_deadline = started + max(max(0.0, timeout), SERVICE_MIGRATION_TIMEOUT_SECONDS)
+
     import asyncio
 
     import httpx
 
     from vibe.desktop_runtime import desktop_origin
 
-    started = time.monotonic()
-    deadline = started + max(0.0, timeout)
-    hard_deadline = started + max(max(0.0, timeout), SERVICE_MIGRATION_TIMEOUT_SECONDS)
     origin = desktop_origin(host, port)
 
     async def observe(client):
@@ -3991,6 +4039,22 @@ def ui_server_argv(python: str, host: str, port: int) -> list[str]:
 
 
 _UI_BIND_RESULT_ENV = "AVIBE_UI_BIND_RESULT_PATH"
+_UI_STARTER_ENV = "AVIBE_UI_STARTER_PID"
+
+
+def _ui_start_remaining(pid: int) -> float:
+    """A failed listener probe alone cannot distinguish an unbound child from a stale UI."""
+    age = process_age_seconds(pid)
+    if age is None or age >= SERVICE_SLOW_START_TIMEOUT_SECONDS:
+        return 0.0
+    try:
+        child = psutil.Process(pid)
+        parent = child.parent()
+        if parent and child.environ().get(_UI_STARTER_ENV) == str(parent.pid) and pid_alive(parent.pid):
+            return SERVICE_SLOW_START_TIMEOUT_SECONDS - age
+    except (psutil.Error, OSError):
+        pass
+    return 0.0
 
 
 class UIPortInUseError(RuntimeError):
@@ -4048,7 +4112,8 @@ def start_ui(
 
     port = normalize_desktop_port(port)
     pid_path = paths.get_runtime_ui_pid_path()
-    if pid_path.exists():
+    deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
+    while pid_path.exists():
         record = _RuntimePidRecord.read(pid_path)
         existing_pid = record.pid if record else None
         if record and record.start_token is not None and pid_alive(existing_pid):
@@ -4065,6 +4130,14 @@ def start_ui(
                     start_info.capture(existing_pid, reused=True)
                 return existing_pid
             if is_ui_server:
+                # Let the original launcher finish binding. Take no admission lock
+                # here: the child needs it. Re-read and reclaim after every wait.
+                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None else 0.0
+                now = time.monotonic()
+                deadline = min(deadline, now + remaining)
+                if now < deadline:
+                    time.sleep(min(0.1, deadline - now))
+                    continue
                 logger.warning(
                     "Stopping stale UI process pid=%s because required listener or identity checks failed for %s",
                     existing_pid,
@@ -4088,6 +4161,7 @@ def start_ui(
                 )
         if record:
             record.forget()
+        break
 
     spawn_kwargs = {}
     # `start_info` is captured inside the spawn, not after it returns: in between,
@@ -4097,6 +4171,7 @@ def start_ui(
         spawn_kwargs["start_info"] = start_info
     argv = ui_server_argv((launcher or current_service_launcher()).python, host, port)
     env = runtime_environment()
+    env[_UI_STARTER_ENV] = str(os.getpid())
     with ExitStack() as launch:
         if require_bind:
             # One private result per launch. HTTP replies only identify the

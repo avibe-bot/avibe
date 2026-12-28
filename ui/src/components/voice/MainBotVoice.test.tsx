@@ -156,4 +156,20 @@ describe('MainBotHoldOverlay iOS keyboard inset lifecycle', () => {
       consoleError.mockRestore();
     }
   });
+
+  it('shows the starting card and 3-target arc while the microphone is still starting', async () => {
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MainBotHoldOverlay hold={makeHold({ phase: 'starting', micStarting: true })} bot={{ name: 'Vibey', avatar: null }} />
+      </I18nextProvider>,
+    );
+    await act(async () => {
+      await import('./MainBotHoldActiveOverlay');
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="lock"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="cancel"]')).toBeTruthy();
+  });
 });

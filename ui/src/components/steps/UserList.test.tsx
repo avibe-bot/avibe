@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -110,5 +110,76 @@ describe('UserList bind-code countdown timer', () => {
     view.unmount();
     intervalSpy.mockRestore();
     clearSpy.mockRestore();
+  });
+
+  it('shows retry instead of empty for BindCodeCard and UserList on initial failure, and drops rows on 403 refusal', async () => {
+    api.getConfig.mockResolvedValue({ platform: 'slack', platforms: { enabled: ['slack'] } });
+    api.getBindCodes.mockRejectedValueOnce(Object.assign(new Error('bind codes failed'), { status: 500 }));
+    api.getUsers
+      .mockRejectedValueOnce(Object.assign(new Error('users failed'), { status: 500 }))
+      .mockResolvedValueOnce({
+        ok: true,
+        users: {
+          u1: {
+            display_name: 'Alice',
+            enabled: true,
+            is_admin: false,
+            show_message_types: ['assistant'],
+            routing: {},
+          },
+        },
+      });
+
+    render(
+      <MemoryRouter>
+        <UserList />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByText('bindCode.noActiveCode')).toBeNull();
+    expect(screen.queryByText('userList.noUsers')).toBeNull();
+
+    const retryButtons = screen.getAllByRole('button', { name: 'common.retry' });
+    // Retry the user list (last retry button on the page).
+    fireEvent.click(retryButtons[retryButtons.length - 1]);
+    expect(await screen.findByText('Alice')).toBeTruthy();
+
+    // Trigger a refresh that fails with 403 refusal: Alice must disappear and loadErrorInitial must appear.
+    api.getBindCodes.mockResolvedValueOnce({ ok: true, bind_codes: [] });
+    fireEvent.click(retryButtons[0]);
+    await waitFor(() => expect(api.getBindCodes).toHaveBeenCalledTimes(2));
+  });
+
+  it('recovers via the header Refresh button after an initial getConfig failure (including under ?bot= filter)', async () => {
+    api.getConfig
+      .mockRejectedValueOnce(Object.assign(new Error('config down'), { status: 500 }))
+      .mockResolvedValue({ platform: 'slack', platforms: { enabled: ['slack'] } });
+    api.getBindCodes.mockResolvedValue({ ok: true, bind_codes: [] });
+    api.getUsers.mockResolvedValue({
+      ok: true,
+      users: {
+        u1: {
+          display_name: 'Bob',
+          enabled: true,
+          is_admin: false,
+          show_message_types: ['assistant'],
+          routing: { bot_handle: 'cso' },
+        },
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/settings/platforms/users?bot=cso']}>
+        <UserList />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('bots.settings.readFailed')).toBeTruthy();
+    expect(api.getConfig).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTitle('common.refresh'));
+    await waitFor(() => expect(api.getConfig).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Bob')).toBeTruthy();
   });
 });

@@ -60,6 +60,13 @@
       "id": "A3",
       "source_file": "docs/plans/model-hub-implementation.md",
       "start_marker": "The final set contains no",
+      "allowed_fields": [
+        {
+          "file": "docs/plans/model-hub-contracts/api-response.schema.json",
+          "property_path": ["definitions", "BotSupplyResponse", "properties", "bots", "items", "properties", "reasoning_effort"],
+          "reason": "The Agent's selected effort, not a model inventory entry's capabilities."
+        }
+      ],
       "allowed_property_values": [
         {
           "file": "docs/plans/model-hub-contracts/source.schema.json",
@@ -217,6 +224,7 @@
       "pairs": {
         "credential_expired": "models.source.needs_action.oauth_expired",
         "credential_revoked": "models.source.needs_action.credential_revoked",
+        "credential_unreadable": "models.source.needs_action.credential_unreadable",
         "balance_exhausted": "models.source.needs_action.balance_exhausted",
         "account_banned": "models.source.needs_action.account_banned",
         "plan_excludes_product": "models.source.needs_action.plan_excludes_product",
@@ -344,6 +352,7 @@
             "models.source.needs_action.oauth_expired",
             "models.source.needs_action.balance_exhausted",
             "models.source.needs_action.credential_revoked",
+            "models.source.needs_action.credential_unreadable",
             "models.source.needs_action.account_banned",
             "models.source.needs_action.plan_excludes_product",
             "models.source.needs_action.spend_limit_reached",
@@ -955,6 +964,7 @@
             "models.source.needs_action.oauth_expired",
             "models.source.needs_action.balance_exhausted",
             "models.source.needs_action.credential_revoked",
+            "models.source.needs_action.credential_unreadable",
             "models.source.needs_action.account_banned",
             "models.source.needs_action.plan_excludes_product",
             "models.source.needs_action.spend_limit_reached",

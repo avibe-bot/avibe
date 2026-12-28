@@ -142,6 +142,55 @@ def _run_session(handler: SessionHandler, context: MessageContext):
 
 
 @pytest.mark.asyncio
+async def test_native_prompt_stalled_skill_leaves_the_only_shared_worker_free(tmp_path, monkeypatch):
+    """A native prompt used to read the Skill itself on the executor needed for admission."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from core import managed_skills
+    from core.folder_health import FolderTimeout
+
+    root = tmp_path / "project"
+    skill = root / ".agents" / "skills" / "example" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: example\ndescription: Local example\n---\nBody\n")
+    handler = SessionHandler(_Controller(root))
+    context = MessageContext(user_id="U123", channel_id="C123")
+
+    async def prompt():
+        return await handler._build_claude_system_prompt(
+            context, session_key="test::C123", agent_name="claude", session_anchor="slack_C123",
+            agent_system_prompt=None, working_path=str(root), model=None,
+        )
+
+    healthy = await prompt()
+    assert "- example: Local example" in healthy["append"]
+    entered, release = threading.Event(), threading.Event()
+    original = managed_skills._open_regular_file
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(managed_skills, "_open_regular_file", blocked)
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        run = loop.run_in_executor
+        monkeypatch.setattr(loop, "run_in_executor", lambda pool, fn, *args: run(pool or worker, fn, *args))
+        task = asyncio.create_task(prompt())
+        try:
+            async with asyncio.timeout(2):
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "admitted"), 1) == "admitted"
+            with pytest.raises(FolderTimeout):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_claude_prompt_guidance_respects_the_effective_tool_allowlist(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -181,6 +230,42 @@ async def test_claude_prompt_guidance_respects_the_effective_tool_allowlist(
 
     assert len(captured) == 2
     assert all("include_computer_use" not in kwargs for kwargs in captured)
+
+
+@pytest.mark.asyncio
+async def test_claude_custom_agent_prompt_preserves_claude_code_preset(
+    tmp_path: Path,
+) -> None:
+    """Custom Vibe Agent instructions append to the claude_code preset instead of replacing it."""
+    handler = SessionHandler(_Controller(tmp_path))
+    context = MessageContext(user_id="U123", channel_id="C123")
+    result = await handler._build_claude_system_prompt(
+        context=context,
+        session_key="test::C123",
+        agent_name="claude-reviewer",
+        session_anchor="slack_C123",
+        agent_system_prompt="Focus on security boundaries.",
+        model="claude-opus-5-6",
+    )
+
+    assert isinstance(result, dict)
+    assert result["type"] == "preset"
+    assert result["preset"] == "claude_code"
+    assert result["snapshot"] is False  # Changed instructions reach a chat that exists.
+    assert "Focus on security boundaries." in result["append"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speaks", [True, False])
+async def test_claude_is_told_that_what_it_writes_is_not_displayed(tmp_path: Path, speaks: bool) -> None:
+    """Its own prompt says the opposite. Asked of the call that builds what the real program is given."""
+    handler = SessionHandler(_Controller(tmp_path))
+    context = MessageContext(user_id="U123", channel_id="C123", platform_specific={"speaks_by_send": True} if speaks else {})
+    result = await handler._build_claude_system_prompt(
+        context=context, session_key="test::C123", agent_name="claude", session_anchor="slack_C123", agent_system_prompt=None, model="claude-opus-5-6")
+    assert isinstance(result, dict)
+    assert ("text you output is displayed to the user. In Avibe it is not" in result["append"]) is speaks
+    assert ("## Silent replies" in result["append"]) is not speaks
 
 
 @pytest.mark.parametrize("allowed_tools", [["Read", "Bash"], None])
@@ -582,7 +667,7 @@ def test_session_handler_uses_exact_launch_reasoning_catalog(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", _StubClaudeSDKClient)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["low"],
     )
 
@@ -646,7 +731,7 @@ def test_session_handler_turns_thinking_off_only_when_the_model_declares_none(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", _StubClaudeSDKClient)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["low", "none"] if declared else ["low"],
     )
 
@@ -750,7 +835,7 @@ def test_cached_claude_rechecks_effective_reasoning_and_preserves_resume(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", Client)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda _backend, model: catalogs.get(model),
     )
     controller = _Controller(tmp_path)
@@ -839,7 +924,7 @@ def test_claude_launch_change_keeps_a_busy_client_until_its_session_is_idle(monk
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", Client)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["none", "medium"],
     )
     controller = _Controller(tmp_path)
@@ -1410,8 +1495,10 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
 
     first = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     prompt = first.options.system_prompt
-    assert prompt.endswith("\n\n" + policy)
-    assert prompt.count(policy) == 1
+    assert isinstance(prompt, dict)
+    assert prompt["type"] == "preset" and prompt["preset"] == "claude_code"
+    assert prompt["append"].endswith("\n\n" + policy)
+    assert prompt["append"].count(policy) == 1
 
     second = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     assert second is first
@@ -1421,7 +1508,9 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
     third = await handler.get_or_create_claude_session(context, agent_system_prompt=edited_policy)
     assert third is not first
     assert clients == [first, third]
-    assert third.options.system_prompt.endswith("\n\n" + edited_policy)
+    assert isinstance(third.options.system_prompt, dict)
+    assert third.options.system_prompt["preset"] == "claude_code"
+    assert third.options.system_prompt["append"].endswith("\n\n" + edited_policy)
 
 
 def test_session_handler_includes_show_pages_despite_legacy_opt_out(
@@ -2198,10 +2287,14 @@ def test_session_handler_recreates_cached_client_when_git_path_changes(
     assert second_client.options.env["PATH"] == "/managed/git/bin:/gitless/bin"
 
 
-@pytest.mark.parametrize("context_change", ["run", "session"])
+@pytest.mark.parametrize(
+    "context_change",
+    ["run", "session", "own_native", "unknown_native", "wrong_native", "rebound", "remote", "revision"],
+)
 def test_session_handler_caches_claude_client_by_session_stable_caller_env(
     monkeypatch, tmp_path: Path, context_change: str
 ) -> None:
+    """RUNTIME-GEN-001: learning the busy client's own id must not interrupt its work."""
     captured: dict[str, Any] = {"clients": []}
 
     class _StubClaudeSDKClient:
@@ -2231,20 +2324,44 @@ def test_session_handler_caches_claude_client_by_session_stable_caller_env(
         },
     )
 
+    controller.agent_service = SimpleNamespace(force_end_runtime_activities=Mock())
+    target = context.platform_specific["agent_session_target"]
+    if context_change == "rebound":
+        target["native_session_id"] = "previous"
+    authority = {"sub": "editor", "vibe_instance_authorization_revision": 1}
+    if context_change == "revision":
+        context.platform_specific["message_metadata"] = {"resource_user_context": authority}
     first_client = _run_session(handler, context)
+    key = first_client._vibe_runtime_session_key
+    handler.mark_session_active(key)
+    if context_change != "unknown_native":
+        controller.settings_manager.sessions.bind_agent_session = Mock(return_value="ses-parent")
+        handler.capture_session_id("slack_C123", "native", "test::C123", working_path=str(tmp_path))
     if context_change == "run":
         context.platform_specific["task_execution_id"] = "run-two"
         context.platform_specific["task_trigger_kind"] = "task_callback"
     else:
-        context.platform_specific["agent_session_target"]["id"] = "ses-other"
+        target["native_session_id"] = "other" if context_change == "wrong_native" else "native"
+        if context_change == "session":
+            target["id"] = "ses-other"
+        elif context_change == "remote":
+            context.platform_specific["message_metadata"] = {"resource_user_context": authority}
+        elif context_change == "revision":
+            authority["vibe_instance_authorization_revision"] = 2
     second_client = _run_session(handler, context)
 
-    recreated = context_change == "session"
+    recreated = context_change not in {"run", "own_native"}
     assert (first_client is not second_client) is recreated
     assert first_client.disconnects == int(recreated)
     assert len(captured["clients"]) == 1 + int(recreated)
+    if recreated:
+        controller.agent_service.force_end_runtime_activities.assert_called_once_with("claude", key)
+    else:
+        controller.agent_service.force_end_runtime_activities.assert_not_called()
+        assert "AVIBE_NATIVE_SESSION_ID" not in first_client.options.env
+        assert "AVIBE_NATIVE_SESSION_ID" not in first_client._vibe_caller_env
     assert first_client.options.env["AVIBE_SESSION_ID"] == "ses-parent"
-    assert second_client.options.env["AVIBE_SESSION_ID"] == ("ses-other" if recreated else "ses-parent")
+    assert second_client.options.env["AVIBE_SESSION_ID"] == target["id"]
     assert all("AVIBE_RUN_ID" not in client.options.env for client in captured["clients"])
     assert all("AVIBE_CALLER_SOURCE" not in client.options.env for client in captured["clients"])
 

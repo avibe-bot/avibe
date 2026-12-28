@@ -18,6 +18,7 @@ import {
   botDisplayName,
   botLimitReached,
   keepBotOrder,
+  nextBotActivityReadOrder,
   type Bot,
   type BotLimit,
   type MainBotUnavailableCode,
@@ -45,6 +46,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   const [loaded, setLoaded] = useState(false);
   // A list the server returned, as opposed to a first read that merely ended.
   const [listed, setListed] = useState(false);
+  const [rosterReadOrder, setRosterReadOrder] = useState(0);
   // A non-owner read explicitly refused (403 on an older server before non-owner Bots):
   // degrade cleanly to no-Bots so the phone tab bar keeps `+` and Inbox badges still sync.
   const [denied, setDenied] = useState(false);
@@ -82,6 +84,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     if (!canRead) return;
     if (options?.refreshStatuses) pendingStatusReconcileRef.current = true;
     const read = ++readRef.current;
+    const readOrder = nextBotActivityReadOrder();
     try {
       const { bots: next, limit, main_bot_unavailable: unavailable } = await api.listBots({ cache: false });
       if (read !== readRef.current) return;
@@ -94,6 +97,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       setMainBotUnavailable(nextUnavailable);
       setDenied(false);
       setListed(true);
+      setRosterReadOrder(readOrder);
       const known = sessionIdsRef.current;
       const seeded: Record<string, BotRuntimeStatus> = {};
       const needsFetch: string[] = [];
@@ -204,6 +208,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     mainBotUnavailable,
     loaded,
     listed,
+    rosterReadOrder,
     denied,
     statuses,
     heldOrder,
@@ -275,7 +280,7 @@ function useBotManagement({
 export const BotsProvider = ({ children }: { children: ReactNode }) => {
   const { t } = useTranslation();
   const { capabilities } = useInstanceAuthorization();
-  const canManage = capabilities.is_instance_owner === true;
+  const canManage = capabilities.can_manage_instance === true;
   const canRead = capabilities.can_read_instance === true || canManage;
   const canChat = capabilities.can_chat === true || canManage;
   const roster = useReadableBotRoster(canRead, canManage);
@@ -288,8 +293,8 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   });
 
   const mainDefault = t('bots.mainDefaultName');
-  // The Owner sees Bots from first paint; a non-owner waits for GET /api/bots to confirm
-  // the backend serves non-owner Bots (so a 403 on an older server degrades cleanly).
+  // Who manages them sees Bots from first paint; a viewer waits for GET /api/bots to confirm
+  // the backend serves them to viewers (so a 403 on an older server degrades cleanly).
   const enabled = canManage || (canRead && roster.listed && !roster.denied);
   const rosterValue = useMemo<Omit<BotsState, 'statusBySession'>>(() => {
     const bots = !enabled ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;
@@ -307,6 +312,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       bots,
       loaded: canRead && roster.loaded,
       listed: enabled && roster.listed,
+      rosterReadOrder: enabled ? roster.rosterReadOrder : 0,
       mainBot: bots.find((bot) => bot.builtin) ?? null,
       mainBotUnavailable: enabled && canManage ? roster.mainBotUnavailable : null,
       limit,
@@ -316,6 +322,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       botForHandle: (handle) => (handle ? byHandle.get(handle) : undefined),
       displayName: (bot) => botDisplayName(bot, mainDefault),
       afterWrite: management.afterWrite,
+      refresh: roster.refresh,
       holdOrder: roster.holdOrder,
       setHideDetails: management.setHideDetails,
       openProfile: management.openProfile,
@@ -332,9 +339,11 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     roster.mainBotUnavailable,
     roster.loaded,
     roster.listed,
+    roster.rosterReadOrder,
     roster.holdOrder,
     mainDefault,
     management.afterWrite,
+    roster.refresh,
     management.setHideDetails,
     management.openProfile,
     management.profileRequest,

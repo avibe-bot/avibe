@@ -10,7 +10,8 @@ import pytest
 from core.controller import Controller
 
 
-def test_runtime_services_start_when_post_update_notification_fails(monkeypatch) -> None:
+@pytest.mark.parametrize("shutdown_during_seed", [False, True])
+def test_runtime_services_start_when_post_update_notification_fails(monkeypatch, shutdown_during_seed) -> None:
     controller = Controller.__new__(Controller)
     opencode_agent = SimpleNamespace(restore_active_polls=AsyncMock(return_value=0))
     codex_agent = SimpleNamespace(prepare_model_hub_runtime=AsyncMock())
@@ -30,7 +31,12 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
         check_and_send_post_update_notification=AsyncMock(side_effect=ConnectionError("transport unavailable")),
         start=Mock(),
     )
+    async def prepare_clocks():
+        if shutdown_during_seed:
+            controller._cleanup_owns_loop = True
+
     controller.scheduled_task_service = SimpleNamespace(
+        prepare_cron_clocks=AsyncMock(side_effect=prepare_clocks),
         start=Mock(),
         notify_transport_ready=Mock(),
         recover_processing_requests=Mock(),
@@ -82,12 +88,13 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
     async def start_up():
         try:
             await asyncio.wait_for(controller._on_runtime_ready(), timeout=5)
-            assert await asyncio.to_thread(scanning.wait, 5)
+            if not shutdown_during_seed:
+                assert await asyncio.to_thread(scanning.wait, 5)
         finally:
             release.set()
 
     asyncio.run(start_up())
-    assert seed_started == [True]
+    assert seed_started == ([] if shutdown_during_seed else [True])
     assert events == ["ready", "maintenance"]
 
     opencode_agent.restore_active_polls.assert_awaited_once_with({"avibe"})
@@ -96,6 +103,12 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
         ready_platform="avibe"
     )
     controller.update_checker.start.assert_called_once_with()
+    controller.scheduled_task_service.prepare_cron_clocks.assert_awaited_once_with()
+    if shutdown_during_seed:
+        controller.scheduled_task_service.start.assert_not_called()
+        controller.watch_service.start.assert_not_called()
+        controller.runtime_command_watcher.start.assert_not_awaited()
+        return
     controller.scheduled_task_service.start.assert_called_once_with()
     controller.watch_service.start.assert_called_once_with()
     controller.runtime_command_watcher.start.assert_awaited_once_with()

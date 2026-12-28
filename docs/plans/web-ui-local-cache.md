@@ -105,6 +105,7 @@ Caps:
 | --- | --- | --- | --- |
 | Inbox feed and unread map (`WorkbenchInboxProvider`) | First page (30 rows), unread map | Provider mount, before `listInbox` | The first `listInbox` page and unread map; later SSE upserts are written back, debounced |
 | Projects sidebar (`WorkbenchProjectsProvider`) | `projects-bootstrap` payload | Provider mount | `getWorkbenchProjectsBootstrap` |
+| Topic list, in place of the sidebar's record while `experimental.topic-list` is on (`lib/topicList/snapshot`) | Projects, the first 8 rows of the root and of up to 23 projects with their sentences, the places of unread chats | Provider mount, whole or not at all | `GET /api/topic-list`; live changes are written back, debounced and when the page is hidden |
 | Conversation (`ChatPage`) | Session row, tail messages, `next_before_id`, agents, default agent, `can_chat`, message font size | Session switch, before the bootstrap | `getSessionBootstrap`: cached rows are dropped and the bootstrap window installed, keeping any rows that arrived over SSE meanwhile |
 
 An IndexedDB read answers only after the first frame, so the conversations
@@ -152,7 +153,13 @@ paging cursor, and no live window replaces it. The send carries
 answers with, on its queue row, and on the Message the event stream publishes.
 For 24 hours from submission, resending the same input with that id as the same
 reader in the same session returns the existing Delivery without clearing a
-newer draft. A reservation still awaiting dispatch is not acknowledged as sent.
+newer draft. A committed reservation awaiting a controller wake, including
+while the service restarts, returns 200 with `dispatch_pending: true`,
+`queued: true` and its Delivery id. This acknowledges storage, not execution.
+Web queue and bootstrap include these reservations immediately. The queue
+DELETE can withdraw one only before claim, under the same access checks as a
+queued message. A later definitive refusal leaves a dismissible `unsent`
+input, not a draft overwrite; sending it again requires a fresh id.
 A definitive pre-acceptance rejection can retry dispatch on the same Delivery;
 a timeout with unknown acceptance cannot start a second dispatch. A new id, or
 distinct message content sent by a client that recycles ids, starts a separate

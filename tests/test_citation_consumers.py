@@ -109,16 +109,16 @@ def without_media_ids(payload: Any) -> Any:
 
     Persisting a ``file://`` attachment registers it and writes a proxy URL
     carrying a new random id, so the stored body - and therefore its digest -
-    differs between two identical runs. Both are blanked here so the rest of
-    the row is still compared byte for byte; that the digest describes the body
-    it was written with is asserted on the recorded row itself, below.
+    differs between two identical runs. Check each sidecar against its row's
+    text before blanking the id and digest for comparison.
     """
     if isinstance(payload, dict):
         blanked = {key: without_media_ids(value) for key, value in payload.items()}
         if isinstance(blanked.get("text"), str) and MEDIA_TOKEN_RE.search(blanked["text"]):
-            blanked["text"] = MEDIA_TOKEN_RE.sub("/api/media/<id>", blanked["text"])
-            for cite in blanked.get("citations") or ():
+            for cite in blanked["content"]["citations"]:
+                assert cite["body_sha256"] == body_digest(blanked["text"])
                 cite["body_sha256"] = "<digest of a body holding a fresh media id>"
+            blanked["text"] = MEDIA_TOKEN_RE.sub("/api/media/<id>", blanked["text"])
         return blanked
     if isinstance(payload, list):
         return [without_media_ids(item) for item in payload]
@@ -150,6 +150,7 @@ class BridgeFixtureTests(unittest.TestCase):
                 stored = row["row"]
                 self.assertTrue(row["why"].strip())
                 content = stored["content"]
+                self.assertNotIn("text", content)
                 [cite] = content["citations"]
                 self.assertEqual(cite["body_sha256"], body_digest(stored["text"]))
                 self.assertEqual(

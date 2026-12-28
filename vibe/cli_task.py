@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from zoneinfo import ZoneInfo
 
@@ -355,6 +356,10 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
         )
         if has_command:
             metadata["on_failure"] = effective_on_failure
+        if plan := getattr(args, "plan", None):
+            from core.session_plans import PLAN
+
+            metadata[PLAN] = plan  # Set by a Session's own closing slip, never by a flag.
         # The invoking client's own local zone, as when it resolved this itself.
         timezone_name = args.timezone or getattr(args, "invocation_timezone", None) or cli._default_timezone_name()
         try:
@@ -915,6 +920,10 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             post_to = task.post_to
             deliver_key = task.deliver_key
         metadata = dict(task.metadata or {})
+        if plan := getattr(args, "plan", None):
+            from core.session_plans import PLAN
+
+            metadata[PLAN] = plan  # Only from a Session's own closing slip, as in ``_task_add``.
         if requested_scope_key:
             metadata["session_scope_id"] = requested_scope_key
         elif scope_arg_present:
@@ -970,6 +979,11 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             if message_changed
             else task.prompt
         )
+        if message_changed:
+            from core.session_plans import reworded
+
+            caller = cli.caller_context_from_env(invocation.caller_env)
+            reworded(metadata, task.session_id, by=caller.session_id if caller else None, slip=bool(getattr(args, "plan", None)))
 
         schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
             args,

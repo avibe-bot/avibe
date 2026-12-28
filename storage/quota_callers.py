@@ -12,6 +12,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_input import format_harness_time
 from storage import message_deliveries as store
+from storage.optional_step import StepFailed, optional_step
 from storage.models import agent_runs, message_deliveries, session_delegations
 
 Row = dict[str, Any]
@@ -24,8 +25,7 @@ WAITING_PREFIX = (
     "It continues by itself when its route is available again{expected}"
 )
 CANCEL = "\nTo end it instead: `vibe runs cancel {run_id}`."
-WAITING = WAITING_PREFIX + "; its result comes to you then." + CANCEL
-WAITING_FOR_FIRE = WAITING_PREFIX + "." + CANCEL
+WAITING = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
     "#<{session}> was stopped{by} while it waited for quota and will not continue. "
@@ -68,13 +68,33 @@ def _time(value: str) -> str:
 
 
 def _open(conn: Connection, run: Row) -> bool:
+    """Whether whoever gave this work has heard nothing since. A later letter of his stands for the ones before it."""
     if run["source_kind"] != "agent":
         return True
-    pair = session_delegations.c
-    return bool(conn.scalar(select(pair.run_id).where(
-        pair.sender_session_id == run["source_actor"], pair.recipient_session_id == run["session_id"],
-        pair.run_id == run["id"], pair.state == "open",
-    )))
+    r, d, pair = agent_runs.c, message_deliveries.c, session_delegations.c
+    giver, taker = run["source_actor"], run["session_id"]
+    latest = conn.execute(select(pair.run_id, pair.state, r.created_at).join(agent_runs, r.id == pair.run_id).where(
+        pair.sender_session_id == giver, pair.recipient_session_id == taker)).first()
+    if latest and latest.run_id == run["id"]:
+        return latest.state == "open"
+    created_at = conn.scalar(select(r.created_at).where(r.id == run["id"]))
+    if not created_at or latest and latest.created_at > created_at:
+        return False
+    # A letter that answers opens no debt, and can hold work all the same: then only a word back tells, one he took in
+    # after the work was. What never got through to him told him nothing.
+    taken_in = _taken_in(conn, run["id"])
+    return not taken_in or conn.scalar(select(r.id).join(message_deliveries, d.id == r.delivery_id).where(
+        r.source_kind == "agent", r.session_id == giver, r.source_actor == taker, r.created_at > created_at,
+        d.state == "accepted", d.materialized_at > taken_in,
+    ).limit(1)) is None
+
+
+def _taken_in(conn: Connection, run_id: str) -> str | None:
+    """When this work was first taken in. A wait gives it another Delivery, which is taken in again at its end."""
+    row = conn.execute(select(agent_runs.c.metadata_json, message_deliveries.c.materialized_at).select_from(
+        agent_runs.outerjoin(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)).where(agent_runs.c.id == run_id)).one()
+    wait = store._json_object(row.metadata_json).get("quota_wait") or {}
+    return wait.get("taken_in") or row.materialized_at
 
 
 def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
@@ -86,7 +106,7 @@ def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
     if run["run_type"] in AUTOMATIC:
         caller, authority = ScheduledTaskService._definition_failure_owner({**run, "metadata": metadata})
     elif run["source_kind"] == "agent":
-        caller = run["callback_session_id"] or run["source_actor"]
+        caller = run["source_actor"]
         authority = metadata.get("resource_user_context")
     else:
         return None, None
@@ -231,14 +251,13 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
         waiting = prior.get("notice")
         if not waiting and owner["state"] != "accepted":
             reset = cut.get("reset_at")
-            template = WAITING_FOR_FIRE if run["run_type"] in AUTOMATIC else WAITING
-            waiting = _notify(conn, run, "waiting", template.format(
+            waiting = _notify(conn, run, "waiting", WAITING.format(
                 session=run["session_id"], cut_at=_time(cut["at"]), run_id=rid,
                 cause_source=" ".join(cut["source_label"].splitlines()),
                 expected=EXPECTED.format(reset_at=_time(reset)) if reset and store._utc_instant(reset) > store._utc_instant(cut["at"]) else "",
             ))
         store._rebind_runs(conn, [rid], delivery["id"], source_turn_id=cut["turn_id"],
-                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting})
+                           quota_wait={"leader": owner["id"], "at": cut["at"], "notice": waiting, "taken_in": _taken_in(conn, rid)})
     if not store.cas_delivery(conn, owner["id"], expected_version=owner["version"], expected_states=(owner["state"],),
                               values={}, history_event={"kind": "quota_participants", "version": 1, "members": members}):
         raise RuntimeError("lost quota group")
@@ -246,7 +265,7 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
 
 def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
     try:
-        with conn.begin_nested():
+        with optional_step(conn):
             runs = candidates(conn, [row])
             if runs is None:
                 # A terminal input is never revived through an ordinary carry.
@@ -269,7 +288,7 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
                 cut = ending
             transfer(conn, owner, runs, cut)
         return True
-    except Exception:
+    except StepFailed:
         logging.getLogger(__name__).warning("Quota late transfer failed for Turn=%s", cut["turn_id"])
         return False
 
@@ -303,15 +322,14 @@ def stop_outcomes(
         if rid == inline_return:
             # The sender's cancel command returns this exact outcome itself.
             metadata["quota_sync_read"] = True
-        sync = run["callback_session_id"] and run["callback_status"] is None and rid != inline_return
         # Each return is addressed to one caller, so it may say "you".
-        callback = None if sync or rid == inline_return else _notify(conn, run, "stopped", line(
+        callback = None if rid == inline_return else _notify(conn, run, "stopped", line(
             by=_by(stopped_by, _destination(conn, run)[0] if "quota_stopped_by" in metadata else None),
         ))
         conn.execute(update(agent_runs).where(agent_runs.c.id == rid).values(
             status="canceled", cancel_requested=1, cancel_requested_at=now, updated_at=now, completed_at=now,
             result_text=outcome, metadata_json=store._canonical_json(metadata), callback_run_id=callback,
-            callback_status="sent" if callback else None if sync else "skipped",
+            callback_status="sent" if callback else "skipped",
         ))
         conn.execute(update(session_delegations).where(session_delegations.c.run_id == rid,
             session_delegations.c.state == "open").values(state="answered", updated_at=now))

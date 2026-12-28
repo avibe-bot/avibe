@@ -67,11 +67,21 @@ export function liveUpdatePlan(targetTag, targetUrl, previousTag = DEFAULT_PREVI
   };
 }
 
+export function parseLiveScenario(raw) {
+  if (raw === undefined || raw === null || raw === '') return 'update';
+  if (raw === 'update' || raw === 'rollback') return raw;
+  throw new Error('invalid_live_scenario');
+}
+
 if (import.meta.main) {
   try {
     const previousTag = process.env.LIVE_PREVIOUS_TAG || DEFAULT_PREVIOUS_TAG;
     const previousUrl = process.env.LIVE_PREVIOUS_URL;
-    console.log(JSON.stringify(liveUpdatePlan(process.env.LIVE_TARGET_TAG, process.env.LIVE_TARGET_URL, previousTag, previousUrl)));
+    const scenario = parseLiveScenario(process.env.LIVE_SCENARIO);
+    console.log(JSON.stringify({
+      ...liveUpdatePlan(process.env.LIVE_TARGET_TAG, process.env.LIVE_TARGET_URL, previousTag, previousUrl),
+      scenario,
+    }));
   } catch (error) {
     // Return only a fixed reason, never dispatch inputs.
     const allowed = [
@@ -80,6 +90,7 @@ if (import.meta.main) {
       'target_not_forward_from_3_2_11',
       'target_not_forward_from_previous',
       'invalid_release_asset_input',
+      'invalid_live_scenario',
     ];
     const reason = allowed.includes(error.message) ? error.message : 'target_validation_failed';
     console.log(JSON.stringify({ reason }));

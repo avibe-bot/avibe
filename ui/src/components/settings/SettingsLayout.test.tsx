@@ -47,9 +47,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock('../LanguageSwitcher', () => ({
-  LanguageSwitcher: ({ openUpward }: { openUpward?: boolean }) => (
-    <div data-testid="language-switcher" data-open-upward={String(openUpward)} />
-  ),
+  LanguageSwitcher: () => <div data-testid="language-switcher" />,
 }));
 vi.mock('../ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }));
 vi.mock('../AccountMenu', () => ({
@@ -757,10 +755,15 @@ describe('SettingsLayout', () => {
     expect(frame?.className).toContain('md:animate-none');
   });
 
-  it('hides Experimental from a Member (can_manage_instance without is_instance_owner) and shows it to the Owner', () => {
-    authorization.capabilities = { can_manage_instance: true, can_read_instance: true, is_instance_owner: false };
+  it('shows Experimental to a Member and Owner, and hides it from a Viewer', () => {
+    authorization.capabilities = { can_manage_instance: false, can_read_instance: true, is_instance_owner: false };
     renderLayout('/settings');
     expect(screen.queryByRole('link', { name: 'settings.sections.experimental' })).toBeNull();
+
+    cleanup();
+    authorization.capabilities = { can_manage_instance: true, can_read_instance: true, is_instance_owner: false };
+    renderLayout('/settings');
+    expect(screen.getByRole('link', { name: 'settings.sections.experimental' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'settings.sections.service' })).toBeTruthy();
 
     cleanup();

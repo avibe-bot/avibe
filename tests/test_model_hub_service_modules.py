@@ -143,6 +143,7 @@ def test_model_hub_service_inherits_mixins_without_method_collisions() -> None:
         "usage_summary",
         "use_reset_card",
         "quota_summary",
+        "balance_summary",
         "list_events",
         "held_notice_route",
         "route_waits_for_recovery",

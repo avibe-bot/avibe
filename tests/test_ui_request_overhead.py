@@ -15,7 +15,7 @@ from starlette.requests import Request
 from config import paths
 from config.v2_config import V2Config
 from core.vibe_agents import VibeAgentStore
-from storage import agent_session_rows, state_switches
+from storage import agent_session_rows
 from storage.db import get_cached_sqlite_engine
 from tests.test_bot_instance_access import call, installed_state, signed_client  # noqa: F401 -- signed Bot fixture
 from tests.test_ui_project_access import REMOTE_ORIGIN, _save_config, _setup_state
@@ -201,7 +201,7 @@ def test_shared_bot_bootstrap_uses_worker_classification(installed_state, monkey
         "foreground": "running", "connection": "connected", "pending_activity_output_count": 2,
         "background_activities": [{"item_kind": "backend_activity"}],
     }}))
-    response = call(signed_client(installed_state, "member"), "GET", "/api/sessions/ses_visible/bootstrap")
+    response = call(signed_client(installed_state, "viewer"), "GET", "/api/sessions/ses_visible/bootstrap")
     assert response.status_code == 200
     assert response.get_json()["turn_state"] == {
         "foreground": "running", "connection": "connected", "in_flight": True, "native_turn_started": False,
@@ -316,8 +316,7 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route, code", [("quota", "quota_auto_continue_disabled"), ("queue", "not_found")])
-async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch, route, code):
+async def test_a_topic_without_its_partner_is_read_off_the_loop(monkeypatch):
     loop = asyncio.get_running_loop()
     tick = threading.Event()
     observed = []
@@ -325,17 +324,10 @@ async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch, r
     def blocked(*_):
         loop.call_soon_threadsafe(tick.set)
         observed.append(tick.wait(timeout=2))
-        return route == "queue"
 
-    monkeypatch.setattr(state_switches, "quota_auto_continue_enabled", blocked)
-    monkeypatch.setattr(agent_session_rows, "is_bot_session", blocked)
+    monkeypatch.setattr("storage.rooms.person_of", blocked)
     monkeypatch.setattr(internal_client, "send_now", AsyncMock())
-    monkeypatch.setattr(internal_client, "cancel_quota_continuation", AsyncMock())
     with ui_server.app.test_request_context("/api/sessions/example", method="POST"):
-        ui_server.g.authorization_context = SimpleNamespace(is_instance_owner=False)
-        handler = ui_server.sessions_cancel_quota_continuation if route == "quota" else ui_server.sessions_queue_send_now
-        response, status = await handler("ses_main", "missing")
+        response, status = await ui_server.sessions_queue_send_now("topk7m2x9qf4c", "missing")
     assert observed == [True]
-    assert status == 404 and response.body == ui_server.jsonify({"ok": False, "code": code}).body
-    internal_client.send_now.assert_not_awaited()
-    internal_client.cancel_quota_continuation.assert_not_awaited()
+    assert status == 409 and response.body == ui_server.jsonify({"ok": False, "code": "bot_unavailable"}).body

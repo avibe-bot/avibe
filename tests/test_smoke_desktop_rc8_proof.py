@@ -1281,6 +1281,90 @@ def test_r7_tolerates_a_live_service_rotating_its_transient_files():
     )
 
 
+def test_r7_allows_live_file_size_change_and_rejects_deleted_or_truncated_file():
+    # Live file under state/ that stays a non-empty file may grow or shrink; config and sentinel stay byte-identical.
+    before = _r7_snapshot()
+    grown = _r7_snapshot(protected_inventory=_r7_state(**{"sessions/a.json": "f:512"}))
+    shrunk = _r7_snapshot(protected_inventory=_r7_state(**{"sessions/a.json": "f:120"}))
+    assert rc8.evaluate_r7_purge(before=before, purge_run=PURGE_RUN, after_purge=grown, expected_runtime_id=RID) == []
+    assert rc8.evaluate_r7_purge(before=before, purge_run=PURGE_RUN, after_purge=shrunk, expected_runtime_id=RID) == []
+
+    # An empty file before may stay empty or grow.
+    empty_before = _r7_snapshot(protected_inventory=_r7_state(**{"empty.marker": "f:0"}))
+    empty_still = _r7_snapshot(protected_inventory=_r7_state(**{"empty.marker": "f:0"}))
+    empty_grown = _r7_snapshot(protected_inventory=_r7_state(**{"empty.marker": "f:18"}))
+    assert (
+        rc8.evaluate_r7_purge(before=empty_before, purge_run=PURGE_RUN, after_purge=empty_still, expected_runtime_id=RID)
+        == []
+    )
+    assert (
+        rc8.evaluate_r7_purge(before=empty_before, purge_run=PURGE_RUN, after_purge=empty_grown, expected_runtime_id=RID)
+        == []
+    )
+
+    # Counter-check 1: a deleted file must fail and be named as missing.
+    deleted = _r7_snapshot(protected_inventory=_r7_state(**{"sessions/a.json": None}))
+    assert "r7_purge_deleted_data" in rc8.evaluate_r7_purge(
+        before=before, purge_run=PURGE_RUN, after_purge=deleted, expected_runtime_id=RID
+    )
+    deleted_detail = rc8._r7_details("purge", ["r7_purge_deleted_data"], before=before, after_purge=deleted, purge=PURGE_RUN)
+    assert deleted_detail["protected_paths"]["purge"]["paths"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": None,
+    }
+    assert deleted_detail["protected_paths"]["purge"]["changed"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": None,
+        "outcome": "missing",
+    }
+
+    # Counter-check 2: a non-empty file truncated to 0 bytes must fail and be named as truncated_to_zero.
+    truncated = _r7_snapshot(protected_inventory=_r7_state(**{"sessions/a.json": "f:0"}))
+    assert "r7_purge_deleted_data" in rc8.evaluate_r7_purge(
+        before=before, purge_run=PURGE_RUN, after_purge=truncated, expected_runtime_id=RID
+    )
+    trunc_detail = rc8._r7_details("purge", ["r7_purge_deleted_data"], before=before, after_purge=truncated, purge=PURGE_RUN)
+    assert trunc_detail["protected_paths"]["purge"]["paths"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": "f:0",
+    }
+    assert trunc_detail["protected_paths"]["purge"]["changed"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": "f:0",
+        "outcome": "truncated_to_zero",
+    }
+
+    # On a pass, every protected path still reports before/after kind+size, and changed sizes are recorded.
+    pass_after_plain = _after_plain(protected_inventory=_r7_state(**{"sessions/a.json": "f:640"}))
+    pass_detail = rc8._r7_details(
+        "plain",
+        [],
+        before=before,
+        after_purge=grown,
+        after_plain=pass_after_plain,
+        purge=PURGE_RUN,
+        plain=PLAIN_RUN,
+    )
+    assert pass_detail["protected_paths"]["purge"]["paths"]["config/config.json"] == {
+        "before": "f:120",
+        "after": "f:120",
+    }
+    assert pass_detail["protected_paths"]["purge"]["changed"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": "f:512",
+        "outcome": "size_changed",
+    }
+    assert pass_detail["protected_paths"]["plain"]["changed"]["state/sessions/a.json"] == {
+        "before": "f:300",
+        "after": "f:640",
+        "outcome": "size_changed",
+    }
+    # Non-token content injected into a snapshot value is stripped (never leaked into details).
+    poisoned = _r7_snapshot(protected_inventory=_r7_state(**{"sessions/a.json": f"f:{SECRET}"}))
+    poisoned_detail = rc8._r7_details("purge", ["r7_purge_deleted_data"], before=before, after_purge=poisoned, purge=PURGE_RUN)
+    assert "SECRET" not in json.dumps(poisoned_detail)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads unreadable directories")
 def test_r7_inventories_reject_a_tree_they_cannot_read(tmp_path):
     generations = tmp_path / "install-generations"

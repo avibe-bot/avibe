@@ -112,6 +112,7 @@ export function BotHoldActiveLayer({
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
       captureState={hold.captureState}
+      starting={hold.micStarting}
       onCancel={hold.cancelSettling}
       actions={
         phase === 'interrupted' && hold.canRetry ? (
@@ -135,6 +136,8 @@ export function BotHoldActiveLayer({
         seconds={hold.seconds}
         heard={heard}
         interruptReason={hold.interruptReason}
+        starting={hold.micStarting}
+        awaitingLive={hold.awaitingLive}
         card={card}
         onSend={hold.sendLocked ?? hold.sendInterrupted}
         onCancel={hold.cancelLocked ?? hold.discard}

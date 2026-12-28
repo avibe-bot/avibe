@@ -11,7 +11,7 @@ import {
   isStringLiteral,
   type Node,
   type SourceFile,
-} from 'typescript/unstable/ast';
+} from 'typescript/ast';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { parseSource } from '../../scripts/typescriptSource.mjs';

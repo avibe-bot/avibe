@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
@@ -9,20 +9,21 @@ import { BotRosterContext } from '../../context/BotRosterContext';
 import { NotificationPreferencesContext } from '../../context/NotificationPreferencesContext';
 import type { Bot } from '../../lib/bots';
 import { writeInboxFilter } from '../../lib/inboxFilterMemory';
-import { unreadByCategory, type NotificationPreferences } from '../../lib/notificationPreferences';
+import { type NotificationPreferences } from '../../lib/notificationPreferences';
 import { InboxPage } from './InboxPage';
 
 const feed = vi.hoisted(() => ({
   inboxSessions: [] as InboxSession[],
   unreadBySession: {} as Record<string, number>,
   markRead: vi.fn(async () => true),
+  markAllRead: vi.fn(),
+  commitMarkAllRead: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
     ...feed,
     totalUnread: Object.values(feed.unreadBySession).reduce((sum, n) => sum + n, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    unreadByCategory: unreadByCategory(feed.unreadBySession, new Set(['ses_cso'])),
     nextCursor: null,
     loading: false,
     loadingMore: false,
@@ -47,12 +48,13 @@ const botsState = {
   enabled: true,
   bots,
   botForSession: (id: string | null | undefined) => bots.find((bot) => bot.session_id === id),
+  botForHandle: (handle: string | null | undefined) => bots.find((bot) => bot.handle === handle),
   displayName: (bot: Bot) => bot.display_name,
 } as unknown as BotsState;
 
 const row = (sessionId: string, title: string | null): InboxSession => ({
   session_id: sessionId, title, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
-  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent',
   preview_text: `Reply in ${sessionId}`, preview_at: null, unread_count: 0, unread: false,
 });
 
@@ -70,10 +72,8 @@ function mount(preferences: NotificationPreferences = { enabled: true, bots: tru
   );
 }
 
-const sectionOf = (name: string) => screen.getByText(name).closest('section')!;
-
 beforeEach(() => {
-  writeInboxFilter('all', 0);
+  writeInboxFilter('all');
   feed.inboxSessions = [row('sesa1', 'Fix cache'), row('ses_cso', null), row('sesb2', 'Audit'), row('sesc3', 'Billing')];
   feed.unreadBySession = { ses_cso: 2, sesa1: 1, sesb2: 3 };
   feed.markRead.mockClear();
@@ -85,32 +85,47 @@ afterEach(() => {
 });
 
 describe('Inbox page with Bots', () => {
-  it('shows Bots above Sessions, each in the feed order', () => {
-    mount();
+  const cards = () => Array.from(document.querySelectorAll('[data-inbox-session-id]'));
+  const card = (id: string) => document.querySelector<HTMLElement>(`[data-inbox-session-id="${id}"]`)!;
 
-    const sections = Array.from(document.querySelectorAll('section')).map((section) =>
-      Array.from(section.querySelectorAll('[data-inbox-session-id]')).map((node) => node.getAttribute('data-inbox-session-id')),
-    );
-    expect(sections).toEqual([['ses_cso'], ['sesa1', 'sesb2', 'sesc3']]);
-    // The section says Bot already; its card carries no Bot tag.
-    expect(within(sectionOf('workbench.inbox.sections.bots')).queryByText('bots.tag')).toBeNull();
+  it('files Bots and Sessions in one list, in the order of the feed, with no head and no tag', () => {
+    mount();
+    expect(cards().map((node) => node.getAttribute('data-inbox-session-id'))).toEqual(['sesa1', 'ses_cso', 'sesb2', 'sesc3']);
+    expect(document.querySelector('section')).toBeNull();
+    expect(card('ses_cso').textContent).toContain('CSO');
   });
 
-  it('marks only the Sessions section read from its header', () => {
+  it("leads a topic's row with its partner's face, and places the project after the title", () => {
+    feed.inboxSessions = [
+      { ...row('topic1', 'Pricing page'), partner: 'cso', agent_backend: 'vibey' },
+      { ...row('sesb2', 'Audit'), agent_backend: 'codex' },
+      row('sesc3', 'Billing'),
+    ];
     mount();
-
-    fireEvent.click(within(sectionOf('workbench.inbox.sections.sessions')).getByRole('button', { name: /workbench.inbox.sections.markRead/ }));
-
-    expect(feed.markRead.mock.calls.map(([id]) => id).sort()).toEqual(['sesa1', 'sesb2']);
+    expect(card('topic1').firstElementChild!.querySelector('.bot-avatar')).not.toBeNull();
+    expect(card('topic1').textContent).toContain('Pricing page · avibe');
+    expect(card('sesb2').firstElementChild!.getAttribute('aria-hidden')).toBe('true');
+    expect(card('sesb2').querySelector('.bot-avatar')).toBeNull();
+    expect(card('sesc3').firstElementChild!.querySelector('.bot-avatar')).toBeNull();
+    expect(card('sesc3').children).toHaveLength(2);
   });
 
-  it('shows the mode on its Notifications button, mutes the quiet section, and opens the switches', () => {
+  it('marks everything read from the one button', () => {
+    mount();
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.inbox.markAllRead' }));
+    expect(feed.markAllRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the mode on its Notifications bell, greys the muted kind count pill, and opens the switches', () => {
     mount({ enabled: true, bots: true, sessions: false });
 
-    expect(within(sectionOf('workbench.inbox.sections.sessions')).getByText('workbench.inbox.sections.muted')).toBeTruthy();
-    expect(within(sectionOf('workbench.inbox.sections.bots')).queryByText('workbench.inbox.sections.muted')).toBeNull();
+    const csoPill = card('ses_cso').querySelector('[data-unread-count]')!;
+    const sesPill = card('sesa1').querySelector('[data-unread-count]')!;
+    expect(csoPill.className).toContain('bg-mint');
+    expect(sesPill.className).not.toContain('bg-mint');
+    expect(sesPill.className).toContain('bg-foreground/[0.18]');
 
-    const button = screen.getByRole('button', { name: /workbench.notifications.button/ });
+    const button = screen.getByRole('button', { name: 'workbench.notifications.open' });
     expect(button.textContent).toContain('workbench.notifications.mode.bots');
     fireEvent.click(button);
     expect(screen.getAllByRole('switch').map((node) => [node.getAttribute('aria-label'), node.getAttribute('aria-checked')])).toEqual([

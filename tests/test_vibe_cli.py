@@ -5682,6 +5682,51 @@ def test_start_ui_does_not_reuse_unrelated_pid_with_healthy_endpoint(tmp_path, m
     assert paths.get_runtime_ui_pid_path().read_text(encoding="utf-8") == "67890"
 
 
+@pytest.mark.parametrize('case', ['binds', 'replaced', 'orphan', 'expired', 'timeout'])
+def test_second_start_waits_only_for_a_young_ui_with_its_starter(start_runtime, monkeypatch, case):
+    env = {}
+    stopped = []
+    probes = []
+    now = [0.0]
+    spawn = runtime.spawn_background
+
+    def record(*args, **kwargs):
+        env.update(kwargs['env'])
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, 'spawn_background', record)
+    assert runtime.start_ui('127.0.0.1', 5123, wait_for_ready=False) == 5678
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: f'start-{pid}')
+    runtime._write_runtime_pid(start_runtime.ui_path, 5678)
+    starter = SimpleNamespace(pid=os.getpid())
+    child = SimpleNamespace(environ=lambda: env, parent=lambda: None if case == 'orphan' else starter)
+    monkeypatch.setattr(runtime.psutil, 'Process', lambda pid: child)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: pid in (5678, 9012, starter.pid))
+    monkeypatch.setattr(runtime, '_stop_runtime_pid', lambda pid, *_: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, 'process_age_seconds', lambda pid: {'expired': 121, 'timeout': 119.95}.get(case, 1))
+
+    def pause(seconds):
+        now[0] += seconds
+        if case == 'replaced':
+            start_runtime.ui_path.write_text('9012', encoding='utf-8')
+        assert now[0] < 1
+
+    def compatible(host, port, **kwargs):
+        probes.append(port)
+        return case in ('binds', 'replaced') and len(probes) > 1
+
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: now[0], sleep=pause))
+    monkeypatch.setattr(runtime, 'ui_server_compatible', compatible)
+    info = runtime.ProcessStartInfo()
+    pid = runtime.start_ui('127.0.0.1', 5123, start_info=info)
+    if case in ('binds', 'replaced'):
+        assert pid == info.pid == (9012 if case == 'replaced' else 5678)
+        assert info.reused and not stopped and start_runtime.spawned == ['ui']
+    else:
+        assert not info.reused and stopped == [5678]
+        assert now[0] == pytest.approx(.05 if case == 'timeout' else 0)
+
+
 def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
     runtime.ensure_dirs()

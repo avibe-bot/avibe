@@ -12,7 +12,7 @@ import {
 import { RoutingConfigPanel, type RoutingConfigValue } from '../components/shared/RoutingConfigPanel';
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { is_instance_owner: true, can_manage_access_members: true } }),
+  useInstanceAuthorization: () => ({ capabilities: { is_instance_owner: true, can_manage_instance: true, can_manage_access_members: true } }),
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../components/workbench/AgentRoutePicker', () => ({

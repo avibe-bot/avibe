@@ -127,7 +127,7 @@ curves also exposed as `ease-*` utilities through `@theme inline`.
 | `--motion-drift` | 30% | How far the page beneath drifts the other way on a push |
 | `--motion-scale-enter-sm` / `--motion-scale-enter` | 0.98 / 0.96 | The scale a large surface (a card) or an element enters from |
 | `--motion-scale-press` / `--motion-scale-press-control` | 0.97 / 0.94 | A pressed surface (card, row); a pressed control (button, chip) |
-| `--motion-scale-morph` | 0.6 | An icon trading places with another (Send ↔ Stop, a badge leaving) |
+| `--motion-scale-morph` | 0.6 | A badge or an icon leaving |
 | `--motion-scale-arm` | 1.15 | What a swipe uncovers grows its icon to once letting go would commit it (M7) |
 | `--motion-disclose-open-duration` / `--motion-disclose-close-duration` | 440 / 350 ms (move) | A disclosure in the transcript opening, and closing with its cross-fade (M3) |
 | `--motion-disclose-summary-duration` | 90 ms (enter) | What stands for a disclosure closed coming in after a fold that cross-fades into nothing (the running card's compact view, M3) |
@@ -300,12 +300,10 @@ reduced-motion form.
   optimistic row.
 - **Frames**: `motion/send/phone`, `phone-reduced`, `phone-failed`, `desktop`.
 
-### M2 · Send ↔ Stop, and the working bubble (P1)
+### M2 · The send button, and the working bubble (P1)
 
-- **Send → Stop**: Send scales to `--motion-scale-morph` and fades (`instant`,
-  exit), then Stop grows from it on `spring-snappy` while it fades in (`fast`). The queue-send
-  button that appears beside Stop when there is text enters the same way.
-  Stop → Send is the mirror.
+- **Send** stays where it is while the Agent works: a chat is stopped from the
+  ⋯ menu beside its title, not from the composer.
 - **Working bubble**: enters one beat (`--motion-beat`) after the message,
   growing in place from its top-left corner as every item on the left does
   (M3); it leaves by fading where the reply grows over it, or where the running
@@ -334,7 +332,12 @@ reduced-motion form.
     message that started it by one `--motion-beat`.
   - The running card takes the working bubble's place as the reply does: the
     bubble fades, the card grows in. When the turn ends the card fades
-    (`instant`) and the reply and its chip grow in.
+    (`instant`) and the reply and its chip grow in. When the working bubble or
+    running card leaves and nothing takes its place (such as after Stop or a
+    turn ending without a new message, with or without `revise_latest`), it
+    fades in place (`fast`, exit) first, and only once it is down to 10% does
+    the conversation glide into the room (`350 ms`, `move`); if a message
+    arrives in between, it takes over from the remaining fade as below.
   - **One after the other.** What takes the place of the turn at work (the
     card for the bubble; the reply and the chip for the card, together or a
     moment apart) starts once the copy of what held it has faded to 10%
@@ -349,6 +352,24 @@ reduced-motion form.
     live one replaces, an older page. The first row the stream delivers after
     a reconnect is live again. A row is live only while it is shown: one the
     retained window dropped, read back with an older page, lands still.
+  - **Rewriting or withdrawing the latest Bot message** (`revise_latest`): when
+    a live event raises a visible on-screen row's revision while the reader
+    follows the tail, changed paragraphs and the old button block fade out
+    (`instant`, exit, 0–~90 ms); from ~90 ms new paragraphs fade in (`base`,
+    enter) over a 3 s pale mint wash (ease-out, opacity only) as the
+    conversation glides as for a disclosure (`440 ms` open / `350 ms` close,
+    `move`), while unchanged start/end paragraphs keep their DOM nodes and
+    compensate the glide. The bubble, words, and rows animate only `opacity`,
+    `transform`, and `clip-path`; as one allowed exception, an empty, contained,
+    `aria-hidden` outline box behind the row animates its own `width` and
+    `height` on the same curve so the right and lower edges travel together
+    without laying out anything after it. On withdrawal, words and buttons fade out together and the room closes
+    (`350 ms`, `move`), leaving the head. Any quick-reply buttons on the
+    rewritten row are held non-interactive (place kept) for ~530 ms in every
+    on-screen form (full motion, reduced motion, and scrolled up), then fade in
+    (`fast`, enter) under full motion. Reduced motion swaps words at once with
+    no fade or glide, keeps the 3 s wash on changed paragraphs, and keeps the
+    same ~530 ms button hold; scrolled up neither moves, fades, nor washes.
 - **Opening and closing** what the transcript folds (an execution-process
   chip, a Harness group, a Harness row's body, the running card's full view;
   owner, 2026-11-08, variant D of the disclosure lab at 0.5×): the layout
@@ -654,13 +675,7 @@ send (they change `ChatPage`).
 - **Not pinned.** When the reader is up in the history nothing glides. Sending
   from there still takes the reader to the new message, as optimistic send
   (#3261) shipped it; the message's entrance plays where it lands.
-- **The composer.** When Send and Stop trade places, the control that arrives
-  grows in where the other was, and the one that leaves goes at once (it is
-  unmounted, and the two share a place, so the trade reads as one control
-  changing). Each control is keyed as its own element; unkeyed, React turned
-  Stop's element into Send, which kept its finished animation and only
-  shifted colours. Nothing morphs as the composer first draws; the queue-send button
-  beside Stop always morphs in.
+- **The composer.** The send button is one element, working or not.
   The typed text clears at once instead of in the two beats M1 describes: the
   message rises from behind the composer's top edge, so the two never overlap.
 - **The queue strip** fades in, and a message queued from this tab rises into

@@ -33,7 +33,24 @@ JSON_VALUE_PREFIX = "__json__:"
 #:
 #: There is no CHECK constraint on the column, so this set IS the vocabulary — every
 #: writer validates against it in Python.
-SESSION_VISIBILITIES = frozenset({"foreground", "background", "system"})
+SESSION_VISIBILITIES = frozenset({"foreground", "background", "system", "topic"})
+TOPIC_NOT_RUNNABLE = "topic_not_runnable"
+
+
+#: ``is_partner_topic`` as an SQL pattern.
+PARTNER_TOPIC_GLOB = "top" + f"[{SESSION_ID_ALPHABET}]" * 10
+
+
+def is_partner_topic(session_id: Any) -> bool:
+    """Reserved namespace, including at doors without an open database."""
+    sid = str(session_id or "").strip()
+    return len(sid) == 13 and sid.startswith("top") and all(c in SESSION_ID_ALPHABET for c in sid[3:])
+
+
+def require_runnable_session(session_id: Any) -> None:
+    if is_partner_topic(session_id):
+        raise ValueError(TOPIC_NOT_RUNNABLE)
+
 
 #: The subset a CALLER may choose. ``system`` is deliberately excluded: it is a runtime
 #: classification, not a user preference, so ``PATCH /api/sessions/<id>`` and
@@ -247,6 +264,7 @@ def reserve_write_lock(conn: Connection) -> None:
     # caller for the busy timeout: the loop-writer census still counts it.
     loop_writers.mark_write_attempt(conn)
     conn.exec_driver_sql("BEGIN IMMEDIATE")
+    loop_writers.mark_writer_reserved(conn)
 
 
 def try_reserve_write_lock(conn: Connection) -> bool:
@@ -337,7 +355,7 @@ MAIN_SESSION_METADATA_VALUE = "main"
 BOT_SESSION_METADATA_VALUE = "bot"
 
 
-def _visible_bot_sessions():
+def _visible_bot_sessions(*, include_other_backends=False):
     """The canonical public Bot: an enabled Bot Agent and its active foreground conversation."""
     from storage.models import agents
 
@@ -354,8 +372,8 @@ def _visible_bot_sessions():
             agent_sessions.c.scope_id.is_(None),
             agent_sessions.c.status == "active",
             agent_sessions.c.visibility == "foreground",
-            agent_sessions.c.agent_backend == "vibey",
-            agents.c.backend == "vibey",
+            include_other_backends or agent_sessions.c.agent_backend == "vibey",
+            include_other_backends or agents.c.backend == "vibey",
             agents.c.enabled.is_(True),
             agents.c.archived_at.is_(None),
             func.json_extract(agents.c.metadata_json, "$.bot.removed_at").is_(None),
@@ -368,8 +386,28 @@ def _visible_bot_sessions():
     )
 
 
+def bot_route_row(conn: Connection, session_id: str):
+    from storage.models import agents
+
+    c = agent_sessions.c
+    return conn.execute(_visible_bot_sessions().where(c.id == session_id).add_columns(
+        c.model, c.reasoning_effort, c.metadata_json, c.title, c.visibility, c.pinned,
+        agents.c.model.label("agent_model"), agents.c.reasoning_effort.label("agent_effort"),
+    )).first()
+
+
 def visible_bot_session_ids(conn: Connection) -> set[str]:
     return set(conn.execute(_visible_bot_sessions()).scalars())
+
+
+def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str]:
+    """Backend by Agent id, using the same visible permanent Session as the topic list."""
+    from storage.models import agents
+
+    if not agent_ids:
+        return {}
+    rows = conn.execute(_visible_bot_sessions().add_columns(agent_sessions.c.agent_backend).where(agents.c.id.in_(agent_ids)))
+    return {row.bot_agent_id: row.agent_backend for row in rows}
 
 
 def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
@@ -668,10 +706,11 @@ def create_agent_session_row(
         raise ValueError(f"cannot create agent session without workdir for scope_id={scope_id!r}")
 
     visibility_value = str(visibility or "").strip()
-    if visibility_value not in SESSION_VISIBILITIES:
+    if visibility_value not in SESSION_VISIBILITIES or visibility_value == "topic":
         raise ValueError(f"invalid session visibility: {visibility!r}")
 
     row_id = str(session_id or new_session_id(conn))
+    require_runnable_session(row_id)
     anchor = str(session_anchor) if session_anchor is not None else row_id
     now_value = now or utc_now_iso()
     backend = str(agent_backend or "")
@@ -686,12 +725,15 @@ def create_agent_session_row(
         if agent_title is not None else (title or "").strip() or None
     )
     metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
-    project_base = normalize_session_project_base(
-        resolved_workdir,
-        metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
-    ) or normalize_session_project_base(resolved_workdir, scope_workdir)
-    if project_base is not None:
-        metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
+    # A Workbench move can explicitly snapshot *no* parent rules. A fork
+    # inherits that absence, unlike a new chat with no snapshot at all.
+    if metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
+        project_base = normalize_session_project_base(
+            resolved_workdir,
+            metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
+        ) or normalize_session_project_base(resolved_workdir, scope_workdir)
+        if project_base is not None:
+            metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
 
     conn.execute(
         agent_sessions.insert().values(
@@ -761,6 +803,7 @@ def get_or_create_agent_session_row(
        needs reclaiming here.
     """
 
+    require_runnable_session(session_anchor)
     anchor = str(session_anchor) if session_anchor is not None else None
     backend = str(agent_backend or "")
 
@@ -869,6 +912,7 @@ def insert_superseded_native_snapshot(
         metadata_value[SESSION_NAME] = {"session": snapshot_id, "id": route, "name": name}
     metadata_value["superseded_native_binding"] = dict(binding)
     snapshot = dict(row)
+    snapshot.pop("marked_unread_at", None)
     snapshot.update(
         {
             "id": snapshot_id,

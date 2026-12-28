@@ -35,7 +35,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -47,9 +46,9 @@ from core.run_settlement import NON_COMPLETING_TURN_SETTLEMENTS
 from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
-from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, session_envelopes as envelope_store, tool_activity_service
-from storage import message_revisions
-from storage.agent_session_rows import reserve_write_lock
+from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage import message_revisions, rooms
+from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
@@ -106,10 +105,15 @@ def _retry_mirror(operation: Callable[[], _MirrorCommit | None], *, failure: Any
         return committed
 
     try:
-        return retry_sqlite_write(write)
+        committed = retry_sqlite_write(write)
     except Exception as error:
         logger.exception("Message mirror transaction failed: %s", getattr(operation, "func", operation))
         return _MirrorCommit(failure, error=error)
+    # A late quota mirror may owe a push acknowledgement write. Finish it on
+    # the worker, strictly outside the retry, before passing the receipt back.
+    if isinstance(committed.value, dict) and committed.value.get("quota_staged"):
+        return _MirrorCommit(_finish_mirror(committed))
+    return committed
 
 
 def _finish_mirror(committed: _MirrorCommit, error_sink: list | None = None) -> Any:
@@ -126,11 +130,16 @@ def _finish_mirror(committed: _MirrorCommit, error_sink: list | None = None) -> 
 
 
 async def _land_mirror(
-    operation: Callable[[], _MirrorCommit | None], *, failure: Any = None, error_sink: list | None = None
+    operation: Callable[[], _MirrorCommit | None], *, failure: Any = None, error_sink: list | None = None, prepare=None
 ) -> Any:
     from core.runtime_work import land_step, rearm_caught_cancellation
 
-    step, cancelled = await land_step(asyncio.to_thread(_retry_mirror, operation, failure=failure))
+    async def write():
+        if prepare is not None:
+            await prepare()
+        return await asyncio.to_thread(_retry_mirror, operation, failure=failure)
+
+    step, cancelled = await land_step(write())
     try:
         # The worker's result, publication, and error sink land before cancellation
         # reaches the caller's next await, just as with an on-loop store step.
@@ -230,6 +239,18 @@ def _publish_event(topic: str, payload: dict) -> None:
         logger.exception("message_mirror: %s publish failed after commit", topic)
 
 
+def publish_inbox_answer(appended_row, inbox_row, presentation=None):
+    if inbox_row is not None:
+        _publish_event("inbox.session.updated", inbox_row)
+        try:
+            from core.web_push_notifications import maybe_notify_inbox_message
+
+            if presentation is None or presentation.web_push:
+                maybe_notify_inbox_message(appended_row, inbox_row)
+        except Exception:
+            logger.debug("web push notification scheduling failed", exc_info=True)
+
+
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -295,7 +316,7 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
     payload for both sources. Called only when ``show_agent_activity`` is on;
     the payload carries its own display data (no read-after-announce).
     """
-    if not event_row or not event_row.get("session_id"):
+    if not event_row or not event_row.get("session_id") or event_row.get(tool_activity_service.OWN_WORDS):
         return
     payload = {
         "id": event_row.get("id"),
@@ -356,6 +377,15 @@ def _apply_live_facts(steps: list[dict], live_facts: dict[str, Any] | None) -> l
     return overlaid
 
 
+def _saved_progress(engine, context: MessageContext, session_id: str | None) -> bool:
+    spec = context.platform_specific or {}
+    if session_id and spec.get("task_trigger_kind") == "quota_continuation":
+        from storage import quota_episode
+
+        return quota_episode.saved_progress(engine, spec, session_id)
+    return False
+
+
 async def publish_tool_projection(
     context: MessageContext, response_id: str, *, call_id: str | None = None,
     facts: dict[str, Any] | None = None, live_facts: dict[str, Any] | None = None,
@@ -373,6 +403,9 @@ async def publish_tool_projection(
     session_id = spec.get("agent_session_id")
     if not session_id or (facts is None and not publish):
         return
+
+    def _streaming_enabled() -> bool:
+        return frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
     def _load_steps(conn) -> list[dict]:
         steps = tool_activity_service.response_steps(conn, session_id=session_id, response_ids=(response_id,)) if publish else []
@@ -398,15 +431,27 @@ async def publish_tool_projection(
                 )
                 steps = _load_steps(conn)
                 ranked = bool(steps) and workbench_sessions_service.touch_session_agent_activity(conn, session_id)
+            enabled = _streaming_enabled()
         else:
+            enabled = _streaming_enabled()
+            needs_quota_progress = spec.get("task_trigger_kind") == "quota_continuation"
             with engine.connect() as conn:
-                steps = _load_steps(conn)
-                needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
+                if enabled or needs_quota_progress:
+                    steps = _load_steps(conn)
+                    needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
+                else:
+                    if not needs_session_agent_activity_touch(conn, session_id):
+                        return _MirrorCommit()
+                    # A response row alone isn't evidence of activity: formatting,
+                    # hosted results and call_id can all leave no matching steps.
+                    steps = _load_steps(conn)
+                    needs_touch = bool(steps)
             ranked = False
             if needs_touch:
                 with track_read_op("mirror_tx"), engine.begin() as wconn:
                     ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
-        enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
+        if steps:
+            _saved_progress(engine, frozen, session_id)
 
         def after_commit() -> None:
             if ranked and frozen.platform == "avibe":
@@ -419,7 +464,7 @@ async def publish_tool_projection(
     await _land_mirror(work)
 
 
-def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, session_id) -> dict:
+def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, session_id, prepared) -> dict:
     """A hosted-tool card as the row stores it: on the Workbench, each image gains its media URL.
 
     The card is a trace row, which never passes the transcript's media rewrite,
@@ -442,7 +487,10 @@ def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, sessi
             continue
         try:
             # Canonical, as the transcript's rewrite registers it, so both share one token.
-            canonical = str(Path(path).resolve())
+            if not (info := prepared.get(path)):
+                registered.append(image)
+                continue
+            canonical = info[0]
             mime = image.get("mime")
             token = register_agent_reply_media(
                 conn,
@@ -453,6 +501,7 @@ def _hosted_card(conn, context: MessageContext, hosted: dict, *, scope_id, sessi
                 file_name=os.path.basename(canonical),
                 # The record names the image's type; a path need not carry a suffix that says it.
                 content_type=mime if mime in IMAGE_MIME_TYPES else None,
+                prepared=info,
             )
             row = media_service.get_by_token(conn, token) or {}
         except DBAPIError:
@@ -566,42 +615,12 @@ def _trace_ids_from_context(context: MessageContext) -> tuple[Optional[str], Opt
     return turn_id, run_id
 
 
-def persist_room_envelope(conn, call, body: str, envelope: dict[str, str],
-                          native_message_id: str | None) -> dict | None:
-    """Mirror an authorized room send, returning private evidence for a silent close."""
-    session_id = call.session_id
-    if not body:
-        created_at = messages_service.canonical_message_timestamp(_now())
-        matched = envelope_store.record(
-            conn, message_id=None, session_id=session_id, envelope=envelope, created_at=created_at,
-            allow_open=False, close_witness_id=call.response_id,
-        )
-        if matched is not None:
-            return {'closes': envelope['closes'], 'closes_matched': matched, 'created_at': created_at}
-        return None
-    session = _session_row(conn, session_id)
-    if not session:
-        raise LookupError(session_id)
-    author_id, author_name = assistant_history.mirror_author(
-        conn, session['agent_id'], session['agent_name'], session['agent_backend'],
-    )
-    row = messages_service.append(
-        conn, scope_id=session['scope_id'], session_id=session_id, platform='avibe', author='agent',
-        source='agent', author_id=author_id, author_name=author_name, message_type='assistant',
-        text=body, content={'kind': 'assistant', 'envelope': envelope}, native_message_id=native_message_id,
-        metadata={'reply_tool_envelope': True},
-    )
-    envelope_store.record(conn, message_id=row['id'], session_id=session_id,
-                          envelope=envelope, created_at=row['created_at'])
-
-
 def persist_agent_message(
     context: MessageContext,
     canonical_type: str,
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
-    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -625,7 +644,6 @@ def persist_agent_message(
         _persist_agent_message_attempt, _snapshot_context(context), canonical_type, text,
         **deepcopy(dict(
             quick_replies=quick_replies, result_footer=result_footer, citations=citations,
-            envelope=envelope,
             metadata=metadata, native_message_id=native_message_id, existing_row_id=existing_row_id,
             hosted=hosted, turn_reply=turn_reply, presentation=presentation,
             final_reply=final_reply, has_files=has_files, has_secrets=has_secrets,
@@ -638,10 +656,31 @@ async def persist_agent_message_async(
     context: MessageContext, canonical_type: str, text: str, *, error_sink: list | None = None, **kwargs: Any
 ) -> Optional[dict]:
     """Land the frozen transaction off-loop, then publish and return its receipt on this loop."""
+    frozen = _snapshot_context(context)
+    prepared = {}
     operation = partial(
-        _persist_agent_message_attempt, _snapshot_context(context), canonical_type, text, **deepcopy(kwargs)
+        _persist_agent_message_attempt, frozen, canonical_type, text, prepared=prepared, **deepcopy(kwargs)
     )
-    return await _land_mirror(operation, error_sink=error_sink)
+
+    async def prepare():
+        from core.workbench_media import prepare_reply_media_async
+        try:
+            prepared.update(await prepare_reply_media_async(*sources))
+        except Exception:
+            logger.exception('Could not prepare optional reply media')
+
+    sources = _media_sources(frozen, canonical_type, text, operation.keywords.get('hosted'))
+    return await _land_mirror(operation, error_sink=error_sink, prepare=prepare if sources else None)
+
+
+def _media_sources(context, canonical_type, text, hosted):
+    if context.platform != 'avibe' or not (context.platform_specific or {}).get('agent_session_id'):
+        return None
+    if _is_tool_call_type(canonical_type):
+        return (None, hosted) if hosted and hosted.get('images') else None
+    message_type = _AGENT_TYPE_BY_CANONICAL.get(canonical_type or '', 'assistant')
+    if canonical_type != 'system' and text and 'file:' in text.casefold() and spec_for(message_type)['transcript']:
+        return text, None
 
 
 def _persist_agent_message_attempt(
@@ -650,7 +689,6 @@ def _persist_agent_message_attempt(
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
-    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -662,6 +700,8 @@ def _persist_agent_message_attempt(
     final_reply: bool = False,
     has_files: bool = False,
     has_secrets: bool = False,
+    stage_quota: bool = False,
+    prepared: dict | None = None,
 ) -> Optional[_MirrorCommit]:
     """Persist one agent output into the workbench ``messages`` store.
 
@@ -695,33 +735,7 @@ def _persist_agent_message_attempt(
     instead use the session's project scope (``agent_session_id`` from
     ``context.platform_specific``), which is what the per-session inbox groups on.
     """
-    if not context.platform:
-        return
-    if not text or not text.strip():
-        # Already on the retryable mirror worker. Never publish a blank message.
-        # Vibey has a committed model row; other backends have only a close effect.
-        session_id = (context.platform_specific or {}).get("agent_session_id")
-        if not envelope or not session_id or not (existing_row_id or envelope.get("closes")):
-            return
-        with get_cached_sqlite_engine().begin() as conn:
-            created_at = messages_service.canonical_message_timestamp(_now())
-            if existing_row_id:
-                reserve_write_lock(conn)
-                hidden = _write_committed_row(
-                    conn, existing_row_id, session_id=session_id, platform=context.platform,
-                    scope_id=None, message_type="assistant", text="",
-                    content={"kind": "assistant", "envelope": envelope}, metadata=None,
-                    native_message_id=None, parent_native_message_id=None, suppress_delivery=True,
-                )
-                if not hidden:
-                    return
-                if "closes_matched" in hidden["content"]["envelope"]:
-                    return  # Replayed committed display; keep the original observation.
-                created_at = hidden["created_at"]
-            envelope_store.record(
-                conn, message_id=existing_row_id, session_id=session_id,
-                envelope=envelope, created_at=created_at, allow_open=False,
-            )
+    if not context.platform or not text or not text.strip():
         return
     metadata = presentation_metadata(presentation, metadata)
     # ``system`` messages are generated by us (init banners, status lines), not the
@@ -776,6 +790,7 @@ def _persist_agent_message_attempt(
                                 conn, session_id
                             )
                     tool_event_row = projected_step
+                    _saved_progress(engine, context, session_id)
 
                     def publish_omitted() -> None:
                         if activity_ranked:
@@ -787,6 +802,10 @@ def _persist_agent_message_attempt(
                             _publish_activity_event(tool_event_row)
 
                     return _MirrorCommit(None, publish_omitted)
+        if prepared is None:
+            from core.workbench_media import prepare_reply_media
+            sources = _media_sources(context, canonical_type, text, hosted)
+            prepared = prepare_reply_media(*sources, keep_unread=True) if sources else {}
         with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent
@@ -845,7 +864,8 @@ def _persist_agent_message_attempt(
                         content={
                             "kind": canonical_type or "tool_call",
                             **(
-                                {"hosted": _hosted_card(conn, context, hosted, scope_id=scope_id, session_id=row_session_id)}
+                                {"hosted": _hosted_card(conn, context, hosted, scope_id=scope_id,
+                                                        session_id=row_session_id, prepared=prepared)}
                                 if hosted else {}
                             ),
                         },
@@ -883,7 +903,7 @@ def _persist_agent_message_attempt(
                         from core.workbench_media import rewrite_agent_media
 
                         text = rewrite_agent_media(
-                            conn, scope_id=scope_id, session_id=row_session_id, text=text
+                            conn, scope_id=scope_id, session_id=row_session_id, text=text, prepared=prepared
                         )
                     except DBAPIError:
                         raise
@@ -903,11 +923,6 @@ def _persist_agent_message_attempt(
                 # render their own native buttons from the same parse).
                 if quick_replies:
                     content = {**(content or {}), "quick_replies": list(quick_replies)}
-                if envelope:
-                    declaration = dict(envelope)
-                    if not row_session_id and envelope.get("closes"):
-                        declaration["closes_matched"] = False
-                    content = {**(content or {}), "envelope": declaration}
                 # Keep the generated duration/token summary as structured content.
                 # IM delivery may still fold it into ``text``, while the Web
                 # transcript can render it beside the timestamp without guessing.
@@ -919,13 +934,19 @@ def _persist_agent_message_attempt(
                 # survives reload because it lives on the row, not in the delivery.
                 if citation_rows:
                     content = {**(content or {}), "citations": citation_rows}
+                room = None
+                if stage_quota and context.platform != "avibe":
+                    from storage import quota_episode
+
+                    room = [context.platform, context.channel_id, context.thread_id or ""]
+                    if (context.platform_specific or {}).get("is_dm"):
+                        room.append(context.user_id)
+                    if suppress_delivery or not session_id or not quota_episode.matches_room(conn, session_id, room):
+                        return None
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
-                    # Acquire SQLite's write lock right before _write_committed_row's
-                    # SELECT+UPDATE (after rewrite_agent_media's filesystem I/O) so we
-                    # never hold the write lock across the first file's resolve/stat
-                    # while still serializing metadata_json updates against concurrent
+                    # Serialize the committed row's SELECT+UPDATE against concurrent
                     # append_tool_result_with_display_facts and record_tool_started commits.
                     reserve_write_lock(conn)
                     appended_row = _write_committed_row(
@@ -980,14 +1001,12 @@ def _persist_agent_message_attempt(
                     # output send, so only now may that row become a receipt.
                     guarded = (context.platform == 'avibe' and row_session_id
                                and message_revisions.guard_replay(conn, row_session_id))
-                    if guarded or (envelope and envelope.get("closes")):
+                    if guarded:
                         previous = messages_service.get_native_message(
                             conn, platform=context.platform, scope_id=scope_id, native_message_id=native_message_id,
                         )
-                        if guarded and previous and previous['session_id'] != row_session_id:
+                        if previous and previous['session_id'] != row_session_id:
                             return None  # A shared unscoped native ID cannot move another Session's reply.
-                        if previous and previous["session_id"] == row_session_id:
-                            _keep_close_result(previous["content"], content)
                     appended_row = messages_service.promote_suppressed_native_message(
                         conn,
                         platform=context.platform,
@@ -1000,23 +1019,13 @@ def _persist_agent_message_attempt(
                         metadata=metadata,
                         include_local_error_detail=True,
                     )
-                if envelope and appended_row is not None and "closes_matched" not in appended_row["content"]["envelope"]:
-                    matched = envelope_store.record(
-                        conn,
-                        message_id=str(appended_row["id"]),
-                        session_id=row_session_id,
-                        envelope=envelope,
-                        created_at=str(appended_row["created_at"]),
-                    )
-                    if matched is not None:
-                        appended_row["content"]["envelope"]["closes_matched"] = matched
                 if (appended_row is not None and context.platform == 'avibe' and not suppress_delivery
                         and spec_for(message_type)['transcript']):
                     display = message_revisions.receipt(
                         conn, appended_row, committed=existing_row_id is not None,
                         final=(final_reply and not context.platform_specific.get('has_im_origin')
                                and (not native_message_id or native_message_id == appended_row['native_message_id'])),
-                        files=has_files, secrets=has_secrets, author_id=identity.get('author_agent_id'),
+                        files=has_files, secrets=has_secrets,
                         turn_token=context.platform_specific.get('turn_token'),
                     )
                     # The row was built before the receipt savepoint. Only a
@@ -1027,7 +1036,22 @@ def _persist_agent_message_attempt(
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
+                if room:
+                    if not appended_row or quota_episode.stage(conn, appended_row, room=room) is None:
+                        # Roll back the speculative mirror before direct delivery.
+                        raise RuntimeError("Room quota staging unavailable")
+                    return _MirrorCommit({**appended_row, "quota_staged": True})
                 if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
+                    if stage_quota:
+                        from storage import quota_episode
+
+                        effect = quota_episode.try_stage(conn, appended_row)
+                        if effect is not None:
+                            def after_quota_commit():
+                                if effect:
+                                    quota_episode.publish(engine, session_id, effect)
+
+                            return _MirrorCommit({**appended_row, "quota_staged": True}, after_quota_commit)
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
             # Both branches rejoin here: a chat row and a tool-call trace event are
             # equally proof the agent is working, and the session list ranked on
@@ -1067,6 +1091,16 @@ def _persist_agent_message_attempt(
                 activity_ranked = workbench_sessions_service.touch_session_agent_activity(
                     conn, row_session_id
                 )
+        if tool_event_row is not None or (appended_row and message_type in ("output", "result", "interim", "assistant")):
+            if _saved_progress(engine, context, row_session_id) and inbox_row is not None:
+                # The first saved step retired the waiting preview after the
+                # mirror commit. Never republish the earlier snapshot.
+                try:
+                    with engine.connect() as conn:
+                        inbox_row = messages_service.get_inbox_session(conn, row_session_id)
+                except Exception:
+                    inbox_row = None
+                    logger.warning("Could not refresh quota preview for Session=%s", row_session_id)
         # Only return publication work after commit; no subscriber runs in a retry.
         def publish() -> None:
             # Rank changes carry no message content and also announce hidden
@@ -1089,15 +1123,9 @@ def _persist_agent_message_attempt(
 
                     live = quota_notices.refresh_new(engine, live)
                 _publish_session_message(live)
-            if inbox_row is not None:
-                _publish_event("inbox.session.updated", inbox_row)
-                try:
-                    from core.web_push_notifications import maybe_notify_inbox_message
+            publish_inbox_answer(appended_row, inbox_row, presentation)
 
-                    if presentation is None or presentation.web_push:
-                        maybe_notify_inbox_message(appended_row, inbox_row)
-                except Exception:
-                    logger.debug("web push notification scheduling failed", exc_info=True)
+
 
         return _MirrorCommit(appended_row, publish)
     except Exception as err:
@@ -1108,14 +1136,6 @@ def _persist_agent_message_attempt(
 # transcript payload of a committed row) is never among them.
 _DISPLAY_CONTENT_KEYS = ("text", "kind", "quick_replies", "envelope", "result_footer", "citations")
 _FINAL_ROW_TYPES = ("result", "error")
-
-
-def _keep_close_result(previous: dict, content: Optional[dict]) -> None:
-    """A receipt promotion must not remeasure an already-applied close."""
-    old = previous.get("envelope")
-    new = (content or {}).get("envelope")
-    if isinstance(old, dict) and new and new.get("closes") == old.get("closes") and "closes_matched" in old:
-        content["envelope"] = {**new, "closes_matched": old["closes_matched"]}
 
 
 def _write_committed_row(
@@ -1177,10 +1197,8 @@ def _write_committed_row(
         and message_revisions.guard_replay(conn, row['session_id'])
     ):
         return None
-    _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
-    body.update({key: value for key, value in (content or {}).items() if key != "model"})
-    body["text"] = text
+    body.update({key: value for key, value in (content or {}).items() if key not in ("model", "text")})
     merged_metadata = {key: value for key, value in old_metadata.items() if key != "delivery_suppressed"}
     merged_metadata.update(metadata or {})
     if suppress_delivery:
@@ -1193,7 +1211,6 @@ def _write_committed_row(
     }
     if scope_id is not None:
         values.update(platform=platform, scope_id=scope_id)
-    # An envelope-only final has the same hidden display type as a silent final.
     if message_type in _FINAL_ROW_TYPES or (message_type == "assistant" and not text):
         if message_type != row["type"]:
             from storage.context_boundary import bump_display
@@ -1214,6 +1231,10 @@ def _write_committed_row(
         else:
             logger.warning("persist_agent_message: native id %s already belongs to row %s", native_message_id, holder["id"])
     conn.execute(update(messages).where(messages.c.id == row_id).values(**values))
+    if not suppress_delivery and (old_metadata.get('delivery_suppressed') or row['type'] != message_type):
+        from storage import room_numbers
+
+        room_numbers.promoted(conn, row_id)
     return messages_service.get_message(conn, row_id, include_local_error_detail=True)
 
 

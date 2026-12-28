@@ -10,14 +10,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
-
-import pytest
+import tempfile
+from unittest import mock
 
 import build_native_probe
 
+MODES = ("updater", "shell", "account", "update-consumers", "app-windows")
 
-@pytest.mark.parametrize("mode", ["updater", "shell", "account", "update-consumers", "app-windows"])
-def test_current_native_probe_source_assembles_before_cargo(tmp_path, monkeypatch, mode):
+
+def assert_mode_assembles_before_cargo(tmp_path: Path, mode: str) -> None:
     root = Path(__file__).resolve().parents[4]
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     bundle = tmp_path / "bundle.tar.gz"
@@ -39,7 +40,6 @@ def test_current_native_probe_source_assembles_before_cargo(tmp_path, monkeypatc
         arguments.append("--update-consumers")
     if mode == "app-windows":
         arguments.append("--app-windows")
-    monkeypatch.setattr(sys, "argv", arguments)
     run = subprocess.run
 
     class CargoReached(Exception):
@@ -53,6 +53,31 @@ def test_current_native_probe_source_assembles_before_cargo(tmp_path, monkeypatc
         assert command[:2] in (["git", "rev-parse"], ["git", "archive"])
         return run(command, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", before_build)
-    with pytest.raises(CargoReached):
-        build_native_probe.main()
+    with mock.patch.object(sys, "argv", arguments), mock.patch.object(subprocess, "run", before_build):
+        try:
+            build_native_probe.main()
+        except CargoReached:
+            return
+        raise AssertionError(f"build_native_probe.main() did not reach cargo build for mode {mode!r}")
+
+
+try:
+    import pytest
+except ModuleNotFoundError:
+    pytest = None
+
+if pytest is not None:
+    @pytest.mark.parametrize("mode", MODES)
+    def test_current_native_probe_source_assembles_before_cargo(tmp_path, mode):
+        assert_mode_assembles_before_cargo(tmp_path, mode)
+
+
+def main() -> None:
+    for mode in MODES:
+        with tempfile.TemporaryDirectory(prefix=f"probe-assembly-{mode}-") as raw:
+            assert_mode_assembles_before_cargo(Path(raw), mode)
+            print(f"native probe assembly ok: {mode}")
+
+
+if __name__ == "__main__":
+    main()

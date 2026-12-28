@@ -17,7 +17,9 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, AsyncIterator, Dict, Optional
+from weakref import WeakSet
 
 import aiohttp
 
@@ -29,17 +31,20 @@ from core.caller_context import (
     AVIBE_CALLER_REMOTE_ENV,
     AVIBE_CALLER_USER_ID_ENV,
     AVIBE_SESSION_ID_ENV,
+    AVIBE_SPEECH_CALL_ENV,
     caller_env_for_platform_payload,
     validated_caller_env_snapshot,
 )
 from core.agent_output import AgentError, TurnEnd, TurnOutcome, emit_output
 from core.message_output import terminal_output_for
+from core.folder_health import FolderTimeout, read_folder
 from core.managed_skills import (
     BUILTIN_SKILLS_ROOT_ENV,
     managed_skill_environment,
     managed_skill_project_base,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.speech_route import TURN as SPEAKS_IN_ITS_TURN
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     prewrite_user_stop_requested,
@@ -50,7 +55,7 @@ from core.resource_governance import (
     governor_from_controller,
     pids_failure_labels,
 )
-from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
+from core.run_settlement import SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from core.runtime_activation import RuntimeActivationIdentity
 from core.runtime_ownership import (
     RuntimeResourceTarget,
@@ -67,7 +72,9 @@ from core.services.agent_steering import (
 )
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
@@ -168,6 +175,22 @@ def _caller_context_path_for_server(server: object) -> str | None:
     except (TypeError, OSError):
         return None
     return value or None
+
+
+async def _bind_caller_context(session_id, payload, *, base_env, working_dir, **kwargs):
+    """Only prepare PATH on the folder worker. A late read must never publish a binding."""
+    from core.agent_path import prepend_managed_tools_to_path
+
+    def tool_path():
+        env = {}
+        prepend_managed_tools_to_path(env, base_env=base_env, working_dir=working_dir)
+        return env
+
+    tools = await read_folder(working_dir or ".", tool_path)
+    return await asyncio.to_thread(
+        bind_caller_context_session, session_id, payload, base_env=base_env, working_dir=working_dir,
+        tool_env=tools, **kwargs,
+    )
 
 
 def _binding_path_kwargs(path: str | None) -> dict[str, str]:
@@ -1207,8 +1230,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     continue
             try:
                 bound = bool(
-                    await asyncio.to_thread(
-                        bind_caller_context_session,
+                    await _bind_caller_context(
                         session_id,
                         payload,
                         base_env=os.environ,
@@ -1224,6 +1246,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 if not bound:
                     return
+            except FolderTimeout:
+                # The poll already exists. Keep renewing without a traceback on every retry.
+                bound = False
             except Exception:
                 logger.warning(
                     "Failed to republish OpenCode caller context for session %s",
@@ -1677,6 +1702,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # request already wait for it, so no successor shares its record.
             await asyncio.wait(cancelled, timeout=2.0)
 
+    @cached_property
+    def _stopped_request_tasks(self) -> WeakSet[asyncio.Task]:
+        # The reaction consumes the session intent. The stream release needs
+        # the exact task, even after Stop returns, without retaining old polls.
+        return WeakSet()
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
@@ -1736,7 +1767,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
                 if callable(_mark):
-                    _mark(request.context)
+                    # The first release wins, even if Stop's silent result is still pending.
+                    if task.cancelled() and task in self._stopped_request_tasks:
+                        _mark(request.context, settled_by=SETTLED_BY_STOPPED)
+                    else:
+                        _mark(request.context)
 
     async def _process_message(self, request: AgentRequest) -> None:
         turn = _TurnGeneration()
@@ -1780,6 +1815,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         caller_context_binding_renewal: asyncio.Task[None] | None = None
         active_poll_persisted = False
         active_poll_removal_pending = False
+        registered_poll = stopped_poll = None
         resource_failure: AgentResourceFailure | None = None
 
         def remove_active_poll() -> None:
@@ -1818,7 +1854,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
-                display_text=self._server_start_error_display_text(
+                cause=e,
+                display_text=None if isinstance(e, FolderTimeout) else self._server_start_error_display_text(
                     e,
                     resource_failure=resource_failure,
                 ),
@@ -1869,6 +1906,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
+                cause=e,
                 display_text=f"{message}{self._resource_failure_suffix(resource_failure)}",
                 request=request,
             )
@@ -2062,17 +2100,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
 
             project_base = managed_skill_project_base(request.context)
-            managed_skills_env = managed_skill_environment(
-                request.working_path,
-                project_base=project_base,
-            )
+            managed_skills_env = await read_folder(request.working_path, lambda: managed_skill_environment(
+                request.working_path, project_base=project_base,
+            ))
             binding_extra_env = {**caller_context_env, **managed_skills_env}
             binding_token = secrets.token_hex(16)
             binding_payload = request.context.platform_specific or {}
             binding_bound = False
             try:
-                binding_bound = await asyncio.to_thread(
-                    bind_caller_context_session,
+                binding_bound = await _bind_caller_context(
                     session_id,
                     binding_payload,
                     base_env=os.environ,
@@ -2087,6 +2123,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     message=request.context,
                     fallback_platform=platform,
                 )
+            except FolderTimeout:
+                # Do not dispatch a fresh Turn without its caller or Skill boundary.
+                raise
             except Exception:
                 logger.warning(
                     "Starting OpenCode turn without caller context for session %s",
@@ -2119,8 +2158,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 context=request.context,
                 fallback_platform=platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
-                skills_cwd=request.working_path if binding_bound else None,
-                skills_project_base=project_base,
+                names_topics=topics_have_names(),
+                **await native_prompt_folder(request.working_path if binding_bound else None, project_base),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model_str,
             )
@@ -2176,7 +2215,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # Persist the complete recovery address before the first native write.
             # A crash after OpenCode accepts the exact attempt part can now rebuild
             # the poll and Turn owner even if no post-prompt Python statement ran.
-            await run_owned_in_thread(
+            registered_poll = await run_owned_in_thread(
                 self.sessions.add_active_poll,
                 opencode_session_id=session_id,
                 base_session_id=request.base_session_id,
@@ -2198,6 +2237,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_key=request.session_key,
             )
             active_poll_persisted = True
+            getattr(self, "_pending_poll_deletes", {}).pop(session_id, None)  # new poll owns this native id
             prompt_text = self.render_input(prompt_text, getattr(request, "input_metadata", None))
             async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
                 if dispatch_fence is not None and dispatch_fence.stopped:
@@ -2290,6 +2330,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     and fences.get(request.base_session_id) is dispatch_fence
                 ):
                     fences.pop(request.base_session_id, None)
+            self.record_run_route(request.context, requested_model_str, reasoning_effort)
             self.mark_runtime_turn_started(
                 request.context,
                 activation_identity=activation_identity,
@@ -2350,6 +2391,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # thing that tells the user this turn ended on their command. Every
             # other cancellation (shutdown, clear_sessions, supersede) leaves the
             # plain removal, because none of those are the user's doing.
+            stopped_poll = registered_poll if request.base_session_id in self._user_stopped_sessions else None
             await self._remove_ack_reaction(
                 request,
                 terminal_emoji=(
@@ -2406,7 +2448,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error(f"OpenCode request failed: {error_text}", exc_info=True)
-            await self.record_model_hub_native_failure(request.context, error_text)
+            if not isinstance(e, FolderTimeout):
+                await self.record_model_hub_native_failure(request.context, error_text)
             if native_start_phase != "before_write" and not isinstance(e, OpenCodeHistoryContinuityError):
                 try:
                     abort_server = poll_server or server
@@ -2456,6 +2499,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 active_poll_persisted = not await self._retire_active_poll(
                     server,
                     session_id,
+                    stopped_poll=stopped_poll,
                 )
             elif active_poll_removal_pending and session_id:
                 await self._remove_active_poll_off_loop(session_id)
@@ -2480,9 +2524,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
 
     async def _retire_active_poll(
-        self,
-        server: Any,
-        session_id: str,
+        self, server: Any, session_id: str, *, stopped_poll: Any = None,
     ) -> bool:
         try:
             await server.mark_run_inactive(session_id)
@@ -2492,7 +2534,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_id,
             )
             return False
-        await self._remove_active_poll_off_loop(session_id)
+        if stopped_poll is None:
+            await self._remove_active_poll_off_loop(session_id)
+        else:
+            await self._remove_settled_poll(stopped_poll, stopped=True)
         # A retiring generation may have just drained.
         self._schedule_reap()
         return True
@@ -2945,6 +2990,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             claimed = False
 
         if claimed:
+            self._stopped_request_tasks.add(task)
             # Refresh req_info in case legacy pre-1.18.15 message-order repair
             # rebound the turn to a repaired session ID before abort settled.
             live_req_info = self._session_manager.get_request_session(request.base_session_id)
@@ -2988,10 +3034,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     base_session_id=request.base_session_id,
                     generation=generation,
                 ):
-                    should_retire = True
+                    should_retire = opencode_session_id not in getattr(self, "_pending_poll_deletes", {})
 
             if should_retire:
-                await self._retire_active_poll(generation, opencode_session_id)
+                await self._retire_active_poll(generation, opencode_session_id, stopped_poll=current_poll)
 
             # A user-initiated stop is terminal but intentional, so it carries NO
             # user-facing message: a single SILENT result settles the dot to idle +
@@ -3157,23 +3203,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     @staticmethod
     def _workbench_session_id_for_poll(poll_info) -> Optional[str]:
-        """Resolve the avibe workbench session id a restored poll belongs to, or
-        ``None`` for an IM poll.
-
-        Mirrors how the inbound chokepoint resolves it
-        (``Controller._session_id_from_context`` reads
-        ``platform_specific["agent_session_id"]``): for an avibe turn the dispatch
-        stamps ``agent_session_id`` = the workbench session PK, which equals the
-        session's anchor and therefore the OpenCode ``base_session_id`` the poll
-        ran under (see ``internal_server._build_session_context`` +
-        ``SessionHandler.get_base_session_id``). The persisted poll snapshot does
-        not carry ``agent_session_id``, so we recover it from ``base_session_id``
-        for avibe polls only — IM polls return ``None`` and get no status dot.
-        """
+        """Restore status by Session id. Only older polls need the anchor fallback."""
         if restored_platform_from_poll_info(poll_info) != "avibe":
             return None
-        base_session_id = poll_info.base_session_id or ""
-        return base_session_id or None
+        return restored_agent_session_id_from_poll_info(poll_info, platform="avibe")
 
     async def restore_active_polls(self, platforms: set[str] | None = None) -> int:
         """Restore active poll loops that were interrupted by vibe-remote restart.
@@ -3271,6 +3304,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             server: OpenCodeGeneration | None = None
             try:
                 try:
+                    # A surviving poll cannot reattach a terminal Turn after restart.
+                    read_status = getattr(turns, "read_turn_status_async", None)
+                    status = await read_status(logical_turn_id) if logical_turn_id and callable(read_status) else None
+                    if status and status[0] == "terminal":
+                        async with self._session_manager.get_session_lock(poll_info.base_session_id):
+                            await self._remove_settled_poll(poll_info, retry=True)
+                        continue
                     binding, can_reattach = await self._acquire_restored_poll_binding(poll_info)
                     server = binding.generation.runtime
                 except RuntimeUnitStopping:
@@ -3501,6 +3541,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
                 )
                 restored_context = restored_context_from_poll_info(poll_info)
+                if (restored_context.platform_specific or {}).get("speaks_by_send"):
+                    restored_caller_env[AVIBE_SPEECH_CALL_ENV] = SPEAKS_IN_ITS_TURN
                 if (
                     poll_platform == "avibe"
                     and str(restored_context.user_id or "").startswith("remote:")
@@ -3541,19 +3583,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     restored_catalog_root = restored_catalog.get("root")
                 elif catalog_present:
                     restored_catalog_root = ""
-                restored_managed_skills_env = managed_skill_environment(
-                    poll_info.working_path,
-                    project_base=restored_project_base,
-                    builtin_catalog_root=restored_catalog_root,
-                )
+                restored_managed_skills_env = await read_folder(poll_info.working_path, lambda: managed_skill_environment(
+                    poll_info.working_path, project_base=restored_project_base, builtin_catalog_root=restored_catalog_root,
+                ))
                 restored_bound = False
                 restored_bind_attempted = False
                 if server is not None:
                     restored_bind_attempted = True
                     for attempt in range(3):
                         try:
-                            restored_bound = await asyncio.to_thread(
-                                bind_caller_context_session,
+                            restored_bound = await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,
@@ -3606,6 +3645,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         caller_context_binding_generation_id=restored_generation_id,
                     )
                 )
+            except FolderTimeout:
+                self._polls_awaiting_restore.add(session_id)
+                await self._release_binding(binding)
+                continue
             except BaseException:
                 # Until the poll task owns the binding, nothing else releases it.
                 await self._release_binding(binding)
@@ -3732,8 +3775,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     active_binding_generation_id = resolved_generation_id
                     try:
                         active_binding_initially_bound = bool(
-                            await asyncio.to_thread(
-                                bind_caller_context_session,
+                            await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,
@@ -3964,11 +4006,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             snapshot.get("delivery_start_attempt_id"), steering.get("logical_turn_id"),
         )
 
-    async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False) -> None:
+    async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False, stopped: bool = False) -> None:
         """Retry only the delete after settlement and binding release, under admission."""
         sid = poll_info.opencode_session_id
         try:
             if retry:
+                # Admission holds the Session lock, but a request already
+                # registered can still publish a new poll outside that lock.
+                active = self._active_requests.get(poll_info.base_session_id)
+                if active is not None and not active.done():
+                    self._polls_awaiting_restore.add(sid)
+                    return
                 current = await asyncio.to_thread(self.sessions.get_active_poll, sid)
                 self._pending_poll_deletes.pop(sid, None)
                 if current is None:
@@ -3976,6 +4024,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if self._poll_owner(current) != self._poll_owner(poll_info):
                     self._polls_awaiting_restore.add(sid)
                     return
+            if stopped:
+                await run_owned_in_thread(self.sessions.remove_active_poll, sid, stopped=True)
+                return
             await self._remove_active_poll_off_loop(sid)
         except Exception:
             logger.exception("Deferring settled OpenCode poll deletion for %s", sid)

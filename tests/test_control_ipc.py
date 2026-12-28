@@ -6,12 +6,16 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import socket
+import stat
+import struct
 import subprocess
+import tempfile
 import threading
 from contextlib import suppress
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -580,6 +584,359 @@ def test_windows_unhandled_500_response_carries_instance_header():
             descriptor=descriptor,
         ),
     )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+async def test_unix_descriptor_lifetime_and_replacement():
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        first = control_ipc.PosixUnixSocketHost(path)
+        previous = await first.start()
+        file = first.descriptor_path
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(file.parent.stat().st_mode) == 0o700
+        before = internal_client.resolve_control_endpoint(path)
+        other = control_ipc.PosixUnixSocketHost(path)
+        # The service lease hands over before the old listener finishes cleanup.
+        bound = await other.start()
+        try:
+            first.cleanup(previous)
+            after = internal_client.resolve_control_endpoint(path)
+            assert after.descriptor is not None and after.descriptor != before.descriptor
+            assert after.descriptor.instance_id == other.instance_id
+            file.parent.chmod(0o755)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
+            assert stat.S_IMODE(file.parent.stat().st_mode) == 0o755
+            file.parent.chmod(0o700)
+            file.chmod(0o644)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
+            file.chmod(0o600)
+            file.write_text("not JSON")
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
+            file.unlink()
+            file.symlink_to(Path(root) / "absent")
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
+        finally:
+            other.cleanup(bound)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.parametrize(
+    "case", ["setgid", "restored", "readonly", "held", "socket", "full", "lock_error", "foreign", "wide"]
+)
+@pytest.mark.asyncio
+async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog, tmp_path):
+    import fcntl
+
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        directory = Path(f"{path}.ipc")
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(path))
+        controller = _controller_double()
+        controller._internal_server_listening = asyncio.Event()
+        if case in {"setgid", "restored", "held"}:
+            directory.mkdir(mode=0o700)
+            directory.chmod({"setgid": 0o2700, "restored": 0o755, "held": 0o700}[case])
+        if case == "readonly":
+            # The socket can be created, but this filesystem refuses subdirectories.
+            mkdir = Path.mkdir
+
+            def restricted(target, *args, **kwargs):
+                if target == directory:
+                    raise PermissionError(errno.EACCES, "private-path")
+                return mkdir(target, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "mkdir", restricted)
+        if case in {"foreign", "wide", "full"}:
+            from tests.test_cli_fast_dispatch import _seed_state
+
+            monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+            monkeypatch.delenv("TZ", raising=False)
+            monkeypatch.delenv("AVIBE_CLI_NO_FAST_PATH", raising=False)
+            _seed_state(tmp_path)
+            directory.mkdir(mode=0o700)
+        if case == "foreign":
+            original = os.fstat
+            identity = directory.stat()
+
+            def foreign(fd):
+                info = original(fd)
+                if os.path.samestat(identity, info):
+                    fields = list(info)
+                    fields[stat.ST_UID] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return info
+
+            monkeypatch.setattr(os, "fstat", foreign)
+        if case == "wide":
+            directory.chmod(0o755)
+            fchmod = os.fchmod
+            monkeypatch.setattr(
+                os, "fchmod", lambda fd, mode: None if stat.S_ISDIR(os.fstat(fd).st_mode) else fchmod(fd, mode)
+            )
+        if case == "full":
+            (directory / "endpoint.json").write_text("not JSON")
+            (directory / "endpoint.json").chmod(0o600)
+            monkeypatch.setattr(
+                control_ipc, "write_atomic", MagicMock(side_effect=OSError(errno.ENOSPC, "private-path"))
+            )
+        if case == "lock_error":
+            monkeypatch.setattr(fcntl, "flock", MagicMock(side_effect=OSError(errno.EBADF, "private-path")))
+        if case == "socket":
+            with socket.socket(socket.AF_UNIX) as previous:
+                previous.bind(str(path))
+            monkeypatch.setattr(socket.socket, "connect_ex", lambda *args: errno.EINVAL)
+        if case == "held":
+            lock = (directory / "endpoint.lock").open("wb")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        task = asyncio.create_task(internal_server.serve(controller))
+        try:
+            if case == "held":
+                try:
+                    await asyncio.sleep(1)
+                    assert not controller._internal_server_listening.is_set()
+                finally:
+                    lock.close()
+            await asyncio.wait_for(controller._internal_server_listening.wait(), 5)
+            if task.done():
+                await task
+            degraded = case in {"readonly", "full", "lock_error", "wide", "foreign"}
+            if case in {"foreign", "wide", "full"}:
+                from vibe import _fast_cli
+
+                assert await asyncio.to_thread(_fast_cli._try_fast_dispatch, ["who", "--json"]) == 0
+                if node := shutil.which("node"):
+                    await _show_caller(node, tmp_path)
+                if case == "wide":
+                    assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+                if case == "full":
+                    assert (directory / "endpoint.json").read_text() == "not JSON"
+            if case == "restored":
+                assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+            assert (internal_client.resolve_control_endpoint(path).descriptor is None) == degraded
+            assert await internal_client.health(path)
+            if not degraded:
+                assert not directory.stat().st_mode & 0o077
+            assert caplog.text.count("Controller IPC discovery unavailable") == int(degraded)
+            assert "private-path" not in caplog.text
+        finally:
+            await _stop_server(task)
+        assert not path.exists()
+
+
+async def _show_caller(node, tmp_path):
+    from core.show_vault import ShowVaultSnapshot
+
+    snapshot = ShowVaultSnapshot(tmp_path)
+    try:
+        snapshot.refresh()
+        # Ask the controller to validate the method, without making an upstream request.
+        script = """
+            const { vaultFetch } = await import(process.env.AVIBE_SHOW_SERVER_MODULE);
+            const { payload } = await vaultFetch({ method: 42, url: 'https://example.invalid' });
+            if (payload.code !== 'invalid_control_request' || payload.error !== 'Invalid Vault fetch arguments') {
+              process.exit(1);
+            }
+        """
+        child = await asyncio.create_subprocess_exec(
+            node, "--input-type=module", "-e", script, env=snapshot.environment()
+        )
+        assert await asyncio.wait_for(child.wait(), 10) == 0
+    finally:
+        snapshot.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+async def test_unix_earlier_listener_after_unclean_exit():
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        host = control_ipc.PosixUnixSocketHost(path)
+        previous = await host.start()
+        previous.listener.close()
+        path.unlink()
+        received = []
+
+        async def earlier(reader, writer):
+            request = await reader.readuntil(b"\r\n\r\n")
+            received.append(b"authorization:" in request.lower())
+            body = b'{"ok":true,"service":"vibe-remote-internal","version":1}'
+            writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_unix_server(earlier, path) as server:
+            path.chmod(0o600)
+            assert server.is_serving() and host.descriptor_path.exists()
+            assert await internal_client.health(path)
+            assert received == [False]
+            host.cleanup(previous)
+            assert path.is_socket() and not host.descriptor_path.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.parametrize(
+    "pid,name,uid_offset,version,accepted",
+    [
+        (123, "Python", 0, 0, True),
+        (123, ".node-wrapped", 0, 0, True),
+        (123, "curl", 0, 0, False),
+        (123, "node", 1, 0, False),
+        (123, "node", 0, 1, False),
+        (0, None, 0, 0, True),
+        (123, None, 0, 0, True),
+    ],
+)
+def test_earlier_macos_callers(monkeypatch, pid, name, uid_offset, version, accepted):
+    sock = MagicMock(family=socket.AF_UNIX)
+    sock.getsockopt.side_effect = [struct.pack("II", version, os.geteuid() + uid_offset), struct.pack("i", pid)]
+    monkeypatch.setattr(control_ipc.sys, "platform", "darwin")
+
+    def lookup(process, buffer, size):
+        assert process == pid and size == len(buffer)
+        if not name:
+            return 0
+        buffer.value = f"/bin/{name}".encode()
+        return len(buffer.value)
+
+    monkeypatch.setattr(control_ipc, "_proc_pidpath", lambda: lookup)
+    assert control_ipc.earlier_unix_caller(sock) is accepted
+
+
+@pytest.mark.asyncio
+async def test_control_auth_wraps_browser_channel_refusals(monkeypatch):
+    from core import device_channel_release
+    from core.mobile_health_contract import MobileError
+    from storage.browser_channel_lifecycle import ControllerLifetime
+
+    controller = _controller_double()
+    controller.browser_controller = ControllerLifetime(MagicMock(id="generation"), 1, "test")
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+    closed = MagicMock(side_effect=MobileError("authorization_unavailable", 503))
+    monkeypatch.setattr(device_channel_release, "require_browser_account_channel", closed)
+    app = internal_server.create_app(controller, instance_id="test", bearer_token="synthetic")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        path = "/internal/browser-channel/ticket"
+        assert (await client.post(path, headers={"Authorization": "Bearer wrong"})).status_code == 401
+        closed.assert_not_called()
+        reply = await client.post(path, headers={"Authorization": "Bearer synthetic"})
+        assert reply.status_code == 503 and reply.json() == {"code": "authorization_unavailable"}
+        assert reply.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] == "test"
+        closed.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_refused_callers_are_counted_in_one_line_an_hour_without_their_token(caplog):
+    app = internal_server.create_app(_controller_double(), instance_id="test", bearer_token="synthetic")
+    loop, timers = asyncio.get_running_loop(), []
+    with patch.object(loop, "call_later", lambda delay, run: timers.append((delay, run)) or MagicMock()):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            for headers in ({"Authorization": "Bearer guessed-secret"}, {}, {}):
+                assert (await client.get("/internal/health", headers=headers)).status_code == 401
+            assert (await client.get("/internal/health", headers={"Authorization": "Bearer synthetic"})).status_code == 200
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+
+    first = "Internal API: refused 1 call(s), the last one GET '/internal/health' with a wrong token"
+    assert lines() == [first] and [delay for delay, _ in timers] == [3600]
+    with patch.object(loop, "call_later", lambda delay, run: timers.append((delay, run)) or MagicMock()):
+        timers[0][1]()
+        assert lines() == [first, "Internal API: refused 2 call(s), the last one GET '/internal/health' with no token"]
+        timers[1][1]()  # A quiet hour writes nothing and ends it.
+    assert len(lines()) == len(timers) == 2 and "guessed-secret" not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.parametrize(
+    "name,owner,accepted",
+    [
+        ("Python", True, True),
+        (".python3.12-wrapped", True, True),
+        ("python3.13", True, True),
+        ("node", True, True),
+        ("curl", True, False),
+        (None, True, True),
+        (None, False, False),
+        ("python", False, False),
+    ],
+)
+def test_earlier_unix_callers(monkeypatch, name, owner, accepted):
+    sock = MagicMock(family=socket.AF_UNIX)
+    sock.getsockopt.return_value = struct.pack("iII", 123, os.getuid() + int(not owner), 0)
+    monkeypatch.setattr(control_ipc.sys, "platform", "linux")
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    executable = MagicMock(return_value=f"/bin/{name}", side_effect=None if name else PermissionError())
+    monkeypatch.setattr(os, "readlink", executable)
+    assert control_ipc.earlier_unix_caller(sock) is accepted
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+async def test_unix_same_check_as_on_windows(monkeypatch):
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(path))
+        controller = _controller_double()
+        classify = MagicMock(wraps=control_ipc.earlier_unix_caller)
+        monkeypatch.setattr(control_ipc, "earlier_unix_caller", classify)
+        controller._internal_server_listening = asyncio.Event()
+        task = asyncio.create_task(internal_server.serve(controller))
+        try:
+            await asyncio.wait_for(controller._internal_server_listening.wait(), 5)
+            if task.done():
+                await task
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(path)), base_url="http://localhost"
+            ) as client:
+                for value in ("Bearer wrong", "", "Basic other", "Bearer"):
+                    assert (await client.get("/internal/health", headers={"Authorization": value})).status_code == 401
+                classify.assert_not_called()
+                for _ in range(2):
+                    assert (await client.get("/internal/health")).status_code == 200  # earlier Python caller
+                classify.assert_called_once()
+                endpoint = internal_client.resolve_control_endpoint()
+                assert endpoint.descriptor is not None
+                reply = await client.get("/internal/health", headers=endpoint.headers)
+                assert reply.status_code == 200
+                assert reply.headers["X-Avibe-Control-Instance"] == endpoint.descriptor.instance_id
+                duplicate = list(endpoint.headers.items()) + [("Authorization", "Bearer wrong")]
+                assert (await client.get("/internal/health", headers=duplicate)).status_code == 401
+            if curl := shutil.which("curl"):
+                process = await asyncio.create_subprocess_exec(
+                    curl,
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "--unix-socket",
+                    str(path),
+                    "--max-time",
+                    "5",
+                    "-so",
+                    os.devnull,
+                    "-w",
+                    "%{http_code}",
+                    "http://localhost/internal/health",
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                assert (await process.communicate())[0] == b"401"
+            monkeypatch.setattr(control_ipc, "earlier_unix_caller", lambda sock: False)
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(path)), base_url="http://localhost"
+            ) as client:
+                assert (await client.get("/internal/health")).status_code == 401
+            assert await internal_client.health()
+            assert await asyncio.to_thread(internal_client.health_sync)
+            stream = internal_client.stream_events()
+            try:
+                assert await anext(stream) == ("connected", {})
+            finally:
+                await stream.aclose()
+        finally:
+            await _stop_server(task)
+        assert not path.exists()
+        assert not Path(f"{path}.ipc/endpoint.json").exists()
 
 
 def test_real_windows_loopback_auth_and_non_ascii_event_sse(monkeypatch, tmp_path):

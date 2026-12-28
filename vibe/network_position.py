@@ -32,11 +32,9 @@ def binding_state(config: V2Config | NetworkConfigSnapshot | None) -> BindingSta
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
     if cloud is None:
         return BindingState.UNAVAILABLE
-    if all((cloud.instance_id.strip(), cloud.instance_secret.strip(), cloud.backend_url.strip())):
+    if all((cloud.instance_id.strip(), cloud.has_credential('instance_secret'), cloud.backend_url.strip())):
         return BindingState.BOUND
-    if any((cloud.instance_id, cloud.instance_secret, cloud.tunnel_token, cloud.client_id, cloud.session_secret,
-            getattr(cloud, "instance_secret_ref", None), getattr(cloud, "tunnel_token_ref", None),
-            getattr(cloud, "session_secret_ref", None))):
+    if any((cloud.instance_id, cloud.client_id, cloud.has_any_credential())):
         return BindingState.UNAVAILABLE
     return BindingState.UNBOUND
 

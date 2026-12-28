@@ -6,6 +6,7 @@ import {
   isDetachedCompletionMessage,
   isNotifyMessageType,
   isRetryableFailureNotice,
+  isRetryDoneFailureNotice,
   isTerminalAgentMessage,
   isTranscriptMessage,
   shouldRefreshAgentActivityForMessage,
@@ -170,5 +171,31 @@ describe('shouldRefreshAgentActivityForMessage', () => {
   it('ignores non-boundary process and user rows', () => {
     expect(shouldRefreshAgentActivityForMessage({ author: 'agent', type: 'assistant' })).toBe(false);
     expect(shouldRefreshAgentActivityForMessage({ author: 'user', type: 'result' })).toBe(false);
+  });
+});
+
+describe('isRetryDoneFailureNotice', () => {
+  const failure = {
+    type: 'notify',
+    author: 'agent',
+    source: 'agent',
+    metadata: { event: 'backend_failure', failure_id: 'fail_1', turn_id: 'turn_1' },
+  };
+
+  it('returns true only when a backend failure notice carries strict content.retry_done === true', () => {
+    expect(isRetryDoneFailureNotice({ ...failure, content: { retry_done: true } })).toBe(true);
+  });
+
+  it('returns false when content.retry_done is absent, false, or non-boolean', () => {
+    for (const content of [undefined, null, 'true', {}, { retry_done: false }, { retry_done: 'true' }, { retry_done: 1 }]) {
+      expect(isRetryDoneFailureNotice({ ...failure, content })).toBe(false);
+    }
+  });
+
+  it('returns false on rows that are not backend failure notices', () => {
+    expect(isRetryDoneFailureNotice({ type: 'result', author: 'agent', source: 'agent', content: { retry_done: true } })).toBe(false);
+    expect(isRetryDoneFailureNotice({ type: 'notify', author: 'agent', source: 'agent', metadata: { event: 'progress' }, content: { retry_done: true } })).toBe(false);
+    expect(isRetryDoneFailureNotice({ ...failure, author: 'user', content: { retry_done: true } })).toBe(false);
+    expect(isRetryDoneFailureNotice({ ...failure, metadata: { event: 'backend_failure' }, content: { retry_done: true } })).toBe(false);
   });
 });

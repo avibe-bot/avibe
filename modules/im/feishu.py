@@ -5,7 +5,7 @@ long connection (``feishu_ws``) and are read by ``feishu_events``.
 """
 
 import asyncio
-from core.live_database_files import read_non_database_bytes, require_non_database_file
+from core.attachment_io import attachment_bytes
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, display_name_for_backend
 import io
 import json
@@ -772,7 +772,7 @@ class FeishuBot(BaseIMClient):
                 response.code,
                 response.msg,
             )
-            raise RuntimeError(f"Feishu send card failed: {response.msg}")
+            raise SendRejected(f"Feishu send card failed: {response.msg}")
 
         message_id = response.data.get("message_id")
         self._remember_message_text(message_id, text, subtext=subtext)
@@ -790,7 +790,7 @@ class FeishuBot(BaseIMClient):
         """Reply to a message with an interactive card (as topic)."""
         response = await self._api.reply_message(parent_id, "interactive", card_json, reply_in_thread=True)
         if not response.success():
-            raise RuntimeError(f"Feishu reply card failed: {response.msg}")
+            raise SendRejected(f"Feishu reply card failed: {response.msg}")
         return response.data.get("message_id")
 
     # ------------------------------------------------------------------
@@ -1123,7 +1123,7 @@ class FeishuBot(BaseIMClient):
         try:
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for file upload")
+                raise SendRejected("Failed to obtain tenant token for file upload")
 
             file_data = (content or "").encode("utf-8")
             # Upload via multipart form
@@ -1146,7 +1146,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu file upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu file upload failed: {result.get('msg')}")
                     file_key = result.get("data", {}).get("file_key", "")
 
             # Send file message to the chat
@@ -1160,7 +1160,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "file", file_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu file message failed: {response.msg}")
+                raise SendRejected(f"Feishu file message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading markdown to Feishu: %s", exc)
@@ -1174,11 +1174,10 @@ class FeishuBot(BaseIMClient):
     ) -> str:
         """Upload a local file to Feishu chat/thread."""
         try:
-            await asyncio.to_thread(require_non_database_file, file_path)
+            file_bytes = await attachment_bytes(file_path)
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for file upload")
-            file_bytes = await asyncio.to_thread(read_non_database_bytes, file_path)
+                raise SendRejected("Failed to obtain tenant token for file upload")
 
             filename = os.path.basename(file_path)
 
@@ -1201,7 +1200,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu file upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu file upload failed: {result.get('msg')}")
                     file_key = result.get("data", {}).get("file_key", "")
 
             file_content = json.dumps({"file_key": file_key})
@@ -1211,7 +1210,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "file", file_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu file message failed: {response.msg}")
+                raise SendRejected(f"Feishu file message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading file to Feishu: %s", exc)
@@ -1225,11 +1224,10 @@ class FeishuBot(BaseIMClient):
     ) -> str:
         """Upload a local image to Feishu as an image message."""
         try:
-            await asyncio.to_thread(require_non_database_file, file_path)
+            image_bytes = await attachment_bytes(file_path)
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for image upload")
-            image_bytes = await asyncio.to_thread(read_non_database_bytes, file_path)
+                raise SendRejected("Failed to obtain tenant token for image upload")
 
             filename = os.path.basename(file_path)
 
@@ -1251,7 +1249,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu image upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu image upload failed: {result.get('msg')}")
                     image_key = result.get("data", {}).get("image_key", "")
 
             image_content = json.dumps({"image_key": image_key})
@@ -1261,7 +1259,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "image", image_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu image message failed: {response.msg}")
+                raise SendRejected(f"Feishu image message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading image to Feishu: %s", exc)
@@ -1457,6 +1455,22 @@ class FeishuBot(BaseIMClient):
                 )
             )
 
+        elif msg_type == "audio":
+            file_key = str(msg_content.get("file_key") or "").strip()
+            url = (
+                f"{self.config.api_base_url}/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file"
+                if message_id and file_key
+                else None
+            )
+            attachments.append(
+                FileAttachment(
+                    name=f"{file_key}.opus" if file_key else "feishu-audio.opus",
+                    mimetype="audio/opus",
+                    url=url,
+                    size=None,
+                )
+            )
+
         return attachments if attachments else None
 
     # ------------------------------------------------------------------
@@ -1624,7 +1638,7 @@ class FeishuBot(BaseIMClient):
 
             # Extract file attachments
             file_attachments = None
-            if msg_type in ("file", "image", "media"):
+            if msg_type in ("file", "image", "media", "audio"):
                 file_attachments = self._extract_file_attachments(message_id, msg_content, msg_type)
             elif msg_type == "post":
                 file_attachments = self._extract_post_images(message_id, msg_content)
@@ -2932,7 +2946,7 @@ class FeishuBot(BaseIMClient):
 
         response = await self._api.create_message("chat_id", context.channel_id, "interactive", card_json)
         if not response.success():
-            raise RuntimeError(f"Feishu send card failed: {response.msg}")
+            raise SendRejected(f"Feishu send card failed: {response.msg}")
         return response.data.get("message_id")
 
     # ------------------------------------------------------------------

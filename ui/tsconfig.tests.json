@@ -15,7 +15,9 @@
     "src/components/onboarding/setupTargets.test.ts",
     "src/components/onboarding/setupTargets.ts",
     "src/components/onboarding/entryGate.test.ts",
-    "src/components/onboarding/entryGate.ts"
+    "src/components/onboarding/entryGate.ts",
+    "src/components/workbench/letters/**/*.ts",
+    "src/components/workbench/letters/**/*.tsx"
   ],
   "exclude": []
 }

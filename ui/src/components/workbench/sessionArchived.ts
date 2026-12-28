@@ -31,6 +31,11 @@ import { isBotSessionId } from '../../lib/bots';
  *  same answer from the same two tests. */
 export const WORKSPACE_NOTICE_SESSION_ID = 'ses-workspace-notices';
 
+/** A topic with a partner that was ended. Its box stays open: who writes in it brings it back. Only an archived
+ *  Project keeps it shut. */
+export const isEndedTopic = (session: WorkbenchSession | null): boolean =>
+  session?.status === 'archived' && session.visibility === 'topic' && session.restorable !== false;
+
 /** Why the chat surface is read-only, or ``null`` when it is writable.
  *
  *  ``archived`` is checked FIRST: it is the terminal lifecycle state, so it wins over
@@ -79,6 +84,62 @@ export const isSessionArchivedConflict = (status: number, body: unknown): boolea
 export const isSessionArchivedError = (err: unknown): boolean =>
   (err as { code?: unknown } | null | undefined)?.code === 'session_archived';
 
+/** The scope_id prefix for Avibe project-bound sessions (mirrors
+ *  ``storage/project_access_service.py`` ``PROJECT_SCOPE_PREFIX``). */
+export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
+
+/** Whether a session can be brought back after archiving (mirrors
+ *  ``storage/workbench_sessions_service.py`` ``restore_session``).
+ *
+ *  One predicate owns BOTH the archive-confirmation question (reversible vs
+ *  permanent wording) and the archived-chat Bring back button:
+ *  - ordinary foreground chats and partner topics (``visibility === 'topic'``)
+ *    in a Project or in no Project (``scope_id === null``) CAN come back;
+ *  - background sessions, runtime-owned ``system`` sessions, Bot main chats,
+ *    chat-app sessions (non-project ``scope_id``), and rows marked
+ *    ``restorable: false`` CANNOT come back. */
+export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null): boolean => {
+  if (!session) return false;
+  if (session.restorable === false) return false;
+  if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
+  if (
+    session.visibility !== undefined &&
+    session.visibility !== 'foreground' &&
+    session.visibility !== 'topic'
+  ) {
+    return false;
+  }
+  if (session.scope_id && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
+  return true;
+};
+
+/** Whether an archived session is structurally eligible for restore on the Web UI. */
+export const isSessionRestorableShape = (session: WorkbenchSession | null): boolean =>
+  Boolean(session && session.status === 'archived' && isSessionRestorableAfterArchive(session));
+
+/** Apply a server-confirmed restore to the loaded row.
+ *
+ *  Identity-stable when the row already says active or belongs to another
+ *  session, so a duplicate SSE after a local restore does not churn state. */
+export const markSessionRestored = (
+  prev: WorkbenchSession | null,
+  sessionId: string,
+  patch?: {
+    scope_id?: string | null;
+    project_id?: string | null;
+    visibility?: 'foreground' | 'background' | 'system' | 'topic';
+  },
+): WorkbenchSession | null => {
+  if (!prev || prev.id !== sessionId || prev.status !== 'archived') return prev;
+  return {
+    ...prev,
+    status: 'active',
+    ...(patch && 'scope_id' in patch ? { scope_id: patch.scope_id ?? null } : {}),
+    ...(patch && 'project_id' in patch ? { project_id: patch.project_id ?? null } : {}),
+    ...(patch?.visibility ? { visibility: patch.visibility } : {}),
+  };
+};
+
 /** Apply that server truth to the loaded row.
  *
  *  Identity-stable when the row already says archived (so it cannot spin a
@@ -120,9 +181,9 @@ export const transcriptSelectionActions = (
   readOnly: boolean,
 ): { quote: boolean; askInNew: boolean } => ({
   quote: !readOnly,
-  // "Ask in a new session" forks, and a Bot's conversation is not forked from the
-  // Web (docs/plans/bots.md D5, owner decision 2026-11-02).
-  askInNew: !readOnly && Boolean(session.native_session_id) && !isBotSessionId(session.id),
+  // "Ask in a new session" forks an ordinary chat. With a partner it begins a new topic
+  // instead, never a copy of it (owner, 2026-12-25); ChatPage offers that where topics are on.
+  askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.visibility === 'topic'),
 });
 
 /** Whether the chat surface is replaced by the session's framed Show Page.

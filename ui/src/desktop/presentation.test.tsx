@@ -49,3 +49,15 @@ it('AUTH-SETUP-177 drops malformed tokens rather than creating a correlated URL'
   ask({ view: 'updates', presentationToken: 7 });
   expect(presented.mock.calls).toEqual([['instances', undefined, 'en'], ['updates', undefined, 'en']]);
 });
+
+it('reports Workbench presentation readiness once after attaching the presentation listener', () => {
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const ready = vi.fn(() => {
+    const event = ask({ view: 'account', presentationToken: 'retry-1' });
+    expect(event.defaultPrevented).toBe(true);
+  });
+  vi.stubGlobal('__AVIBE_WORKBENCH_PRESENTATION_READY__', ready);
+  renderDirtyPage();
+  expect(ready).toHaveBeenCalledTimes(1);
+  expect(presented.mock.calls).toEqual([['account', 'retry-1', 'en']]);
+});

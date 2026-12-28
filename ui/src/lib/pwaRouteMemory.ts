@@ -11,10 +11,12 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/inbox',
   '/search',
   '/agents',
+  '/contacts',
   '/skills',
   '/harness',
   '/vaults',
   '/projects',
+  '/archived',
   '/apps/files',
   '/apps/terminal',
   '/apps/editor',
@@ -46,10 +48,14 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/settings/experimental/source-filter/log',
   '/settings/experimental/source-filter/context',
   '/settings/experimental/voicebox',
+  '/settings/experimental/topics',
 ]);
 
 const RESTORABLE_DYNAMIC_PATHS = [
   /^\/chat\/[^/]+$/,
+  /^\/contacts\/[^/]+$/,
+  /^\/balance\/[^/]+$/,
+  /^\/topics\/[^/]+$/,
   /^\/apps\/show\/[^/]+$/,
   /^\/settings\/experimental\/source-filter\/log\/[^/]+$/,
   /^\/settings\/experimental\/source-filter\/context\/[^/]+$/,

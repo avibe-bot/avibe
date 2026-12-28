@@ -21,6 +21,7 @@ export const shellApi = {
   '/api/macos/login-session': { ok: true, state: 'healthy' },
   // The Show Pages inventory the search and the Library read; a page frame overrides it.
   '/api/show-pages': { pages: [] },
+  '/api/archived-chats?limit=0': { total: 0, rows: [], next: null },
   '/api/workbench/prefs': { ok: true, background_work_banner_enabled: true, fast_mode_default: false },
   // Nothing waits on the reader: the shell reads this for the Inbox and its badge.
   '/api/vault/requests': { ok: true, requests: [] },

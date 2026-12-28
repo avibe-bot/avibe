@@ -115,6 +115,42 @@ def thread_history_path(thread_id: str) -> Path | None:
         return None
 
 
+def completed_answer(thread_id: str, turn_id: str) -> str | None:
+    """Read only Codex's terminal evidence, never the last assistant item.
+
+    The app-server writes a task_complete before notifying Avibe. A bounded
+    tail suffices for a freshly cut Turn; older/malformed history is not proof.
+    """
+    if not thread_id or not turn_id or not (path := thread_history_path(thread_id)):
+        return None
+    try:
+        with path.open('rb') as stream:
+            meta = json.loads(stream.readline(4 << 20))
+            if meta.get('type') != 'session_meta' or meta['payload']['id'] != thread_id:
+                return None
+            offset = max(0, stream.seek(0, 2) - (4 << 20))
+            stream.seek(offset)
+            if offset:
+                stream.readline(4 << 20)
+            answer = None
+            for line in stream.read(4 << 20).splitlines():
+                row = json.loads(line)
+                if row.get('type') != 'event_msg':
+                    continue
+                event = row['payload']
+                if event.get('turn_id') != turn_id:
+                    continue
+                if event.get('type') in ('turn_aborted', 'error'):
+                    return None
+                if event.get('type') in ('task_complete', 'turn_complete'):
+                    if event.get('error') is not None or answer is not None:
+                        return None
+                    answer = event.get('last_agent_message')
+            return answer if isinstance(answer, str) and answer.strip() else None
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
 @dataclass(frozen=True)
 class HistoryFingerprint:
     """What a thread's rollout file looked like at one moment.

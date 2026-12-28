@@ -5,8 +5,10 @@
 // handover's timer) made the rows jump (the project-order e2e, CI run 42192147306).
 import { useReducer, type ReactNode } from 'react';
 import { useDndMonitor } from '@dnd-kit/core';
-import { act, cleanup, fireEvent, render, renderHook } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
 
 import type { WorkbenchProject } from '../context/ApiContext';
 import { SortableOrderList } from '../components/settings/models/SortableOrderList';
@@ -137,4 +139,35 @@ describe.each([
       for (const style of displaced) expect(style).toMatch(/transition: transform 220ms ease/);
     });
   }
+
+  it('portals its drag live region to document.body so modal dialogs hide the list container cleanly', async () => {
+    const { getByTestId, rerender } = render(
+      <div data-testid="page-root">
+        <List monitor={() => null} />
+      </div>,
+    );
+    const liveRegion = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[id^="DndLiveRegion-"][aria-live]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    const pageRoot = getByTestId('page-root');
+    expect(pageRoot.contains(liveRegion)).toBe(false);
+    expect(liveRegion.parentElement).toBe(document.body);
+
+    rerender(
+      <div data-testid="page-root">
+        <List monitor={() => null} />
+        <Dialog open>
+          <DialogContent>
+            <DialogTitle>Modal over sortable list</DialogTitle>
+            <DialogDescription>Keeps the background list hidden from assistive tech.</DialogDescription>
+          </DialogContent>
+        </Dialog>
+      </div>,
+    );
+    await waitFor(() => {
+      expect(pageRoot.closest('[aria-hidden="true"]')).not.toBeNull();
+    });
+  });
 });

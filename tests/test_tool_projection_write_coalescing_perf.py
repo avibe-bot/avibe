@@ -23,6 +23,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event, select
@@ -308,11 +309,11 @@ async def test_multi_tool_turn_scales_at_one_dirty_commit_per_tool_call(
 
     # 10 tool calls in 1 response:
     # - 1 consume_input + 1 tool response + 10 tool_result (with folded metadata_json)
-    #   + 1 final response + 1 final display mirror + Turn lifecycle <= 18 dirty commits.
+    #   + 1 final response + 1 final display mirror + 1 seen sign (once a message) + Turn lifecycle <= 18 dirty commits.
     # Pre-fix would execute 20 extra standalone publish_tool_projection commits + 40 session touches!
     assert counter.update_messages_metadata == num_tools + 1  # 10 folded tool updates + 1 final result row
     assert counter.dirty_commits <= num_tools + 8
-    assert counter.commits <= num_tools + 10
+    assert counter.commits <= num_tools + 11
     assert counter.update_agent_sessions == 1  # only the final result message; 0 across all 10 tools!
 
 
@@ -620,20 +621,27 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
         assert herr_step["ended_at"] is not None
 
 
+@pytest.mark.parametrize(
+    ("platform", "show_activity", "suppressed", "streaming"),
+    [("avibe", True, False, True), ("avibe", False, False, False),
+     ("avibe", True, True, False), ("telegram", True, False, False)],
+)
 async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_archived(
-    shared_engine, session, tmp_path, published, monkeypatch
+    shared_engine, session, tmp_path, published, monkeypatch, platform, show_activity, suppressed, streaming,
 ):
-    """Read-only ``publish_tool_projection(facts=None)`` opens a write tx ONLY when
-    ``needs_session_agent_activity_touch`` is True (stale active session), and 0 write tx
-    when freshly ranked or archived."""
+    """Only project for live subscribers or to establish whether a stale session has a visible step."""
     engine = shared_engine
-    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: show_activity)
     store = await _init_store(engine)
+    text_only = await store.append_response(SESSION, assistant("no tools"), final=False, metadata=_mark())
     response = await store.append_response(
         SESSION, assistant("", calls=(ToolCallBlock("c1", "echo", {}),)), final=False, metadata=_mark(),
     )
-    harness = _Harness(engine, tmp_path, "avibe", [])
+    harness = _Harness(engine, tmp_path, platform, [])
     request = harness.request("rank check")
+    request.context.platform_specific["suppress_delivery"] = suppressed
+    project = Mock(wraps=tool_activity_service.response_steps)
+    monkeypatch.setattr(tool_activity_service, "response_steps", project)
 
     # Stale active session -> needs touch -> 1 commit + session.activity event
     stale = _stale_iso()
@@ -644,8 +652,15 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
             .values(status="active", last_active_at=stale, updated_at=stale)
         )
         assert needs_session_agent_activity_touch(conn, SESSION) is True
+        scope_id = conn.execute(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == SESSION)).scalar_one()
 
     published.clear()
+    with _WriteCounter(engine) as empty_counter:
+        for row_id, call_id in [("missing", None), (text_only.row_id, None), (response.row_id, "other")]:
+            await harness.controller.message_dispatcher.publish_tool_projection(request.context, row_id, call_id=call_id)
+    assert empty_counter.commits == 0
+    assert published == []
+
     with _WriteCounter(engine) as stale_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
             request.context, response.row_id, call_id="c1",
@@ -653,12 +668,15 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
     assert stale_counter.commits == 1
     assert stale_counter.dirty_commits == 1
     assert stale_counter.update_agent_sessions == 1
-    assert any(topic == "session.activity" for topic, _ in published)
+    rank_event = {"session_id": SESSION, "scope_id": scope_id, "event": "agent_activity"}
+    assert [p for t, p in published if t == "session.activity"] == ([rank_event] if platform == "avibe" else [])
+    assert [p["type"] for t, p in published if t == "message.new"] == (["tool_call"] if streaming else [])
 
     # Immediately after (within 60s) -> needs touch is False -> 0 commits
     with engine.connect() as conn:
         assert needs_session_agent_activity_touch(conn, SESSION) is False
 
+    project.reset_mock()
     published.clear()
     with _WriteCounter(engine) as fresh_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
@@ -667,7 +685,8 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
     assert fresh_counter.commits == 0
     assert fresh_counter.dirty_commits == 0
     assert fresh_counter.update_agent_sessions == 0
-    assert not any(topic == "session.activity" for topic, _ in published)
+    assert project.call_count == int(streaming)
+    assert [topic for topic, _ in published] == (["message.new"] if streaming else [])
 
     # Archived stale session -> never touched -> 0 commits
     with engine.begin() as conn:
@@ -678,6 +697,7 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
         )
         assert needs_session_agent_activity_touch(conn, SESSION) is False
 
+    project.reset_mock()
     published.clear()
     with _WriteCounter(engine) as archived_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
@@ -685,7 +705,8 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
         )
     assert archived_counter.commits == 0
     assert archived_counter.update_agent_sessions == 0
-    assert not any(topic == "session.activity" for topic, _ in published)
+    assert project.call_count == int(streaming)
+    assert [topic for topic, _ in published] == (["message.new"] if streaming else [])
 
 
 async def test_cancelled_tool_before_commit_projects_interrupted_on_terminal_turn(
@@ -1022,24 +1043,25 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
 async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_media_resolve(
     shared_engine, session, tmp_path, published, monkeypatch
 ):
-    """P2 regression: ``_persist_agent_message_attempt(existing_row_id=...)`` must acquire
-    ``reserve_write_lock(conn)`` right before ``_write_committed_row`` — AFTER
-    ``rewrite_agent_media``'s first filesystem ``Path.resolve()`` — so a final reply
-    with a ``file://`` link never holds SQLite's write lock across filesystem I/O."""
+    """A final reply must resolve the file before even entering its writer.
+
+    Probe the actual filesystem call, not a thread-local SQL connection: the
+    first resolve now runs on a different worker from the mirror transaction.
+    """
     from contextlib import closing
     from pathlib import Path
     import sqlite3
     import threading
 
-    from core import message_mirror, workbench_media
+    from core import message_mirror
 
     engine = shared_engine
     original_attempt = message_mirror._persist_agent_message_attempt
-    worker = threading.local()
+    attempts = []
 
     def track_attempt(ctx, canonical_type, body, **kw):
-        worker.row = kw.get("existing_row_id")
-        worker.kind = canonical_type
+        if kw.get('existing_row_id') and report.as_uri() in body:
+            attempts.append((bool(observations), str(report) in (kw.get('prepared') or {})))
         return original_attempt(ctx, canonical_type, body, **kw)
 
     monkeypatch.setattr(message_mirror, "_persist_agent_message_attempt", track_attempt)
@@ -1050,25 +1072,12 @@ async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(body))]])
 
     loop_tid = threading.get_ident()
-    observations: list[tuple[str, bool, bool, bool, str]] = []
-    orig_rewrite = workbench_media.rewrite_agent_media
-
-    def track_rewrite(conn, **kw):
-        worker.connection = conn
-        try:
-            return orig_rewrite(conn, **kw)
-        finally:
-            worker.connection = None
-
-    monkeypatch.setattr(workbench_media, "rewrite_agent_media", track_rewrite)
-
+    observations: list[tuple[bool, str]] = []
     orig_resolve = Path.resolve
     db_path = Path(engine.url.database).resolve(strict=True)
 
     def probe_resolve(self, *args, **kwargs):
-        conn = getattr(worker, "connection", None)
-        if self == report and conn is not None and not observations:
-            owns_tx = bool(conn.connection.driver_connection.in_transaction)
+        if self == report:
             with closing(sqlite3.connect(str(db_path), timeout=0)) as other:
                 try:
                     other.execute("BEGIN IMMEDIATE")
@@ -1076,16 +1085,13 @@ async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_
                     lock_result = "acquired"
                 except sqlite3.OperationalError as exc:
                     lock_result = str(exc)
-            observations.append(
-                (worker.kind, bool(worker.row), threading.get_ident() != loop_tid, owns_tx, lock_result)
-            )
+            observations.append((threading.get_ident() != loop_tid, lock_result))
         return orig_resolve(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", probe_resolve)
 
     await asyncio.wait_for(harness.agent.handle_message(harness.request("check")), timeout=10)
 
-    assert len(observations) == 1, observations
-    assert observations[0][1:3] == (True, True), observations
-    assert observations[0][3:] == (False, "acquired"), observations
+    assert observations and all(item == (True, 'acquired') for item in observations), observations
+    assert attempts == [(True, True)]
     assert "/api/media/" in harness.rows("result")[0]["content_text"]

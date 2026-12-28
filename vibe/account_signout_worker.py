@@ -62,6 +62,9 @@ def _retire_old_pairings(conn, epoch, now):
 
 
 def _claim(config, now):
+    from vibe.system_secrets import resolve_remote_access
+    if config is not None and resolve_remote_access(config)[1].error:
+        config = None
     epoch = pairing_epoch(config)
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
@@ -168,6 +171,9 @@ def _proven_config(config):
     # whole config. Recovery in another section does not obscure remote_access.
     if config is None or config.whole_config_recovery or 'remote_access' in config.recovered_sections:
         return None
+    from vibe.system_secrets import resolve_remote_access
+    if resolve_remote_access(config)[1].error:
+        return None
     return config
 
 
@@ -187,7 +193,7 @@ def _fresh_signout_config():
 
 
 def run_once(load_config, hint=None):
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from vibe.binding_admission import reset_in_progress
     # Retiring other epochs is destructive. Keep the config read and its DB
     # write on the same side of publication, never around the issuer request.
@@ -230,7 +236,8 @@ def notify_committed():
 
 def _binding(config):
     from vibe.remote_access import device_binding
-    if config is not None:
+    from vibe.system_secrets import resolve_remote_access
+    if config is not None and not resolve_remote_access(config)[1].error:
         return pairing_epoch(config) or '', device_binding(config), bool(config.remote_access.vibe_cloud.runtime_credentials())
     return None
 
@@ -250,8 +257,9 @@ class _BindingHint:
             stamp = (path, stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
             if stamp != self.stamp or monotonic() >= self.verify_at:
                 # In-place restore can preserve every stat field. Hash the exact snapshot
-                # at least once per fallback, parsing only if its contents changed.
-                digest, config = V2Config.load_if_changed(path, self.digest)
+                # at least once per fallback, parsing only if its contents changed. When no
+                # binding is proven (e.g. custody was locked), re-evaluate even on identical bytes.
+                digest, config = V2Config.load_if_changed(path, None if self.binding is None else self.digest)
                 if config is not None:
                     self.binding = _binding(_proven_config(config))
                 self.stamp, self.digest, self.verify_at = stamp, digest, monotonic() + _FALLBACK

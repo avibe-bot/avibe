@@ -110,6 +110,7 @@ DESKTOP_BOOTSTRAP_BUILD_FILES = frozenset({
     "ui/src/lib/agentBackends.ts",
     "ui/src/lib/applicationRoutes.ts",
     "ui/src/lib/desktopShell.ts",
+    "ui/src/lib/dragCursor.ts",
     "ui/src/lib/motion.ts",
     "ui/src/lib/platform.ts",
     "ui/src/lib/pwaNavigation.ts",

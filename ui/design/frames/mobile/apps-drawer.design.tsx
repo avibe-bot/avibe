@@ -106,6 +106,17 @@ const designFrames = frames([
     render: drawer,
   },
   {
+    name: 'more-language',
+    title: '手机 · 应用抽屉 · 更多：语言菜单打开，整张都在屏幕里',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: workbenchFixtures(showPagesApi()),
+    click: ['role=button[name="{t:nav.more}"]', 'button[aria-haspopup="listbox"]'],
+    render: drawer,
+  },
+  {
     name: 'more-disk-space-refusal',
     title: '手机 · 应用抽屉 · 更多 · 磁盘空间不足未启动（含启动按钮）',
     width: 390,

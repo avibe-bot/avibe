@@ -200,6 +200,43 @@ def test_published_3211_start(monkeypatch, tmp_path, code, stderr, attempts, suc
         assert call.args[0][1:] == ['-m', 'vibe', 'start', '--no-open-browser']
 
 
+@pytest.mark.parametrize('case, attempts, success', [
+    ('pid', 2, True), ('bind-then-index', 3, True), ('repeat', 2, False),
+    ('stale', 1, False), ('other-index', 1, False), ('other-pid', 1, False), ('other-error', 1, False),
+])
+def test_published_3211_service_exit_requires_a_new_known_failure(monkeypatch, tmp_path, case, attempts, success):
+    with closing(acceptance._Service(tmp_path, 0)) as service:
+        pid = service.avibe_home / 'runtime' / ('other.pid' if case == 'other-pid' else 'vibe.pid')
+        pid_error = ('ERROR:root:Failed to start: [WinError 32] The process cannot access the file because '
+                     f'it is being used by another process.: {str(pid)!r}')
+        index_error = ('2026-12-24 06:10:52,625 - root - ERROR - [service_main.py:323] - main() - Failed to start: '
+                       'compatible schema is missing required index ix_message_deliveries_turn')
+        log = service.avibe_home / 'logs/vibe_remote.log'
+        log.parent.mkdir(parents=True)
+        pid.parent.mkdir(parents=True)
+        if case == 'stale':
+            _write(log, index_error + '\n')
+
+        def start(*args, **kwargs):
+            if case == 'bind-then-index' and run.call_count == 1:
+                return subprocess.CompletedProcess([], 1, '', _BIND_FAILURE)
+            if success and run.call_count == attempts:
+                return subprocess.CompletedProcess([], 0, '', '')
+            if case in ('pid', 'other-pid'):
+                _write(pid.parent / 'service_stderr.log', pid_error + '\n')
+            elif case != 'stale':
+                with log.open('a', encoding='utf-8') as stream:
+                    stream.write(index_error + ('_other' if case == 'other-index' else '') + '\n')
+            error = 'RuntimeError: Vibe service process pid=9668 exited before acquiring the service lock'
+            return subprocess.CompletedProcess([], 1, '', 'other' if case == 'other-error' else error + '\n')
+
+        run = Mock(side_effect=start)
+        monkeypatch.setattr(acceptance.subprocess, 'run', run)
+        with nullcontext() if success else pytest.raises(AssertionError):
+            acceptance._start_published_3211(service)
+        assert run.call_count == attempts
+
+
 def test_await_device_ready_waits_for_consistent_ready_pair_and_reports_first_channel_one(monkeypatch):
     clock = [100.0]
 

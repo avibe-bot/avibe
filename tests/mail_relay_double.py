@@ -102,18 +102,22 @@ class Connection:
         pass
 
     def request(self, method, path, data, headers):
-        _, api, version, instances, caller, mail, action = path.split("/")
+        _, api, version, instances, caller, mail, action = path.split("/", 6)
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
+        assert headers.pop("X-Avibe-Mail-Client") == "3"
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
             assert not data
         else:
             assert headers.pop("Content-Type") == "application/json"
-            assert len(data) <= {"send": 98_304, "ack": 16_384, "refuse": 16_384, "notes": 16_384}.get(action, 2048)
+            assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
+                                 "refuse": 16_384, "notes": 16_384}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
+        elif action == "friends":
+            assert method == "PUT"
         else:
             assert method == "POST"
         status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
@@ -139,6 +143,9 @@ class Connection:
 
 
 class RelayDouble:
+    pull_cap = 64
+    poll_after_seconds = 30
+
     def __init__(self, monkeypatch):
         self.now = NOW
         self.devices = {}
@@ -153,8 +160,16 @@ class RelayDouble:
         self.registered = {}
         self.keys = {}
         self.state = {}
+        self.marks = {}
+        self.friends_state = {}
         self.rows = {}
         self.notes = {}
+        self.receipts = {}
+        self.strangers = {}
+        self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
+        self.taking = set()
+        self.older = False  # A build that knows nothing of strangers.
+        self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -196,6 +211,8 @@ class RelayDouble:
         account = self.accounts.get(name, name)
         scopes = ((account, name), (account,))
         changes = {}
+        limits["friends"] = limits["key"]
+        limits["strangers/piece"] = ((60, 1), (300, 5))
         for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
             key = (bucket, scope)
             when, remaining = self.buckets.get(key, (self.now, cap))
@@ -219,6 +236,7 @@ class RelayDouble:
             for key, row in list(self.rows.items()):
                 if row.to == name:
                     self.note(key, "key_replaced")
+            self.strangers = {key: row for key, row in self.strangers.items() if name not in (row.to, row.sender)}
         if transfer:
             self.barred[name] = self.devices[name]
             self.state[name] = uuid4().hex
@@ -233,6 +251,79 @@ class RelayDouble:
             if row.sender == name and row.expires <= self.now < row.expires + timedelta(days=7):
                 yield dict(id=key, letter_id=row.row["letter_id"], reason="expired")
 
+    def mail(self, to, sealed, letter_id):
+        """What the gateway leaves for one Avibe."""
+        key = uid()
+        self.strangers[key] = SimpleNamespace(to=to, sender=None, lease=self.now, expires=self.now + timedelta(days=7),
+            row=dict(id=key, letter_id=letter_id, key_id=self.keys[to].key_id, sealed=sealed, outside=True))
+        return key
+
+    def stranger(self, name, action, body):
+        """Rules of avibe-backend's lib/mail/strangers.ts. The row never names who wrote it."""
+        if self.older:
+            return 404, {"error": "not_found"}
+        if action == "lookup":
+            return self.apply_lookup(body)
+        if name not in self.keys or body["key_id"] != self.keys[name].key_id or (action != "ack" and not self.live(name)):
+            return 409, {"error": "state_changed"}
+        if action == "piece":
+            assert body.keys() == {"key_id", "place", "letter_id"}
+            sealed = self.pieces.get((name, body["place"], body["letter_id"]))
+            return (200, dict(letter_id=body["letter_id"], key_id=body["key_id"], sealed=sealed)) if sealed else (404, {"error": "gone"})
+        if action == "pieces/done":
+            assert body.keys() == {"key_id", "place", "letter_ids"} and 0 < len(body["letter_ids"]) <= 64
+            for letter_id in body["letter_ids"]:
+                self.pieces.pop((name, body["place"], letter_id), None)
+            return 200, {"done": True}
+        if action == "send":
+            assert body.keys() == {"key_id", "recipient_id", "recipient_key_id", "letter_id", "sealed"}
+            to = body["recipient_id"]
+            if not self.live(to) or to not in self.taking:
+                return 404, {"error": "no_mailbox"}
+            if self.keys[to].key_id != body["recipient_key_id"]:
+                return 409, {"error": "key_changed"}
+            if any((r.to, r.row["letter_id"]) == (to, body["letter_id"]) for r in self.strangers.values()):
+                return 200, {"accepted": True}
+            if sum(r.to == to for r in self.strangers.values()) >= 100:
+                return 409, {"error": "mailbox_full"}
+            key = uid()
+            self.strangers[key] = SimpleNamespace(to=to, sender=name, lease=self.now, expires=self.now + timedelta(days=14),
+                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
+            return 200, {"accepted": True}
+        if action == "pull":
+            assert {"key_id"} <= body.keys() <= {"key_id", "outside"}
+            if "outside" in body and self.outside is None:
+                return 400, {"error": "invalid_request"}  # A build that knows no ordinary mail.
+            word = (self.outside if body["outside"] else "closed") if "outside" in body else None
+            self.taking.add(name)
+            letters = []
+            for row in self.strangers.values():
+                if row.row.get("outside") and word != "open":
+                    continue
+                if row.to == name and row.row["key_id"] == body["key_id"] and row.lease <= self.now < row.expires:
+                    row.row = dict(row.row, lease_token=uid())
+                    row.lease = self.now + timedelta(seconds=120)
+                    letters.append(row.row)
+            return 200, dict(letters=letters[:64], poll_after_seconds=300, **({"outside": word} if word else {}))
+        assert action == "ack" and 0 < len(body["rows"]) <= 64
+        results = []
+        for item in body["rows"]:
+            assert item.keys() == {"id", "lease_token"}
+            row = self.strangers.get(item["id"])
+            if row and row.to == name and row.row.get("lease_token") != item["lease_token"]:
+                results.append(dict(id=item["id"], status=409, error="lease_expired"))
+                continue
+            if row and row.to == name:
+                del self.strangers[item["id"]]
+            results.append(dict(id=item["id"], status=200))
+        return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+    def apply_lookup(self, body):
+        for other, peer in self.keys.items():
+            if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
+                return 200, asdict(peer)
+        return 404, {"error": "no_mailbox"}
+
     def apply(self, name, action, body):
         if self.barred.get(name) == self.devices[name]:
             return 409, {"error": "rebind_required"}
@@ -245,6 +336,8 @@ class RelayDouble:
 
         if action == "get":
             return 200, record()
+        if action.startswith("strangers/"):
+            return self.stranger(name, action.partition("/")[2], body)
         if action in ("put", "delete"):
             if action == "put":
                 x, a = body["seal_key"], body["sign_key"]
@@ -273,25 +366,55 @@ class RelayDouble:
                 self.registered.pop(name, None)
             self.state[name] = uuid4().hex
             return 200, record()
+        if action == "friends":
+            assert self.live(name)
+            state = self.friends_state.get(name, "none")
+            if body["state"] != state:
+                return 409, dict(error="state_changed", state=state)
+            current = self.marks.get(name, set())
+
+            def marks(field):
+                values = {(row["instance_id"], row["key_id"]) for row in body[field]}
+                assert len(values) == len(body[field]) <= 5000 and all(i != name for i, _ in values)
+                return values
+
+            if "all" in body:
+                assert set(body) == {"state", "all"}
+                wanted = marks("all")
+                return 200, dict(state=state, unknown=[dict(instance_id=i, key_id=k) for i, k in wanted - current],
+                                 unsent=[dict(instance_id=i, key_id=k) for i, k in current - wanted])
+            assert set(body) == {"state", "add", "remove"}
+            add, remove = marks("add"), marks("remove")
+            assert not (add & remove)
+            updated = (current - remove) | add
+            gone = {i for i, _ in current} - {i for i, _ in updated}
+            for key, row in list(self.rows.items()):
+                if (row.to == name and row.sender in gone) or (row.sender == name and row.to in gone):
+                    del self.rows[key]
+            self.marks[name] = updated
+            self.friends_state[name] = uuid4().hex
+            return 200, dict(state=self.friends_state[name])
         if action == "lookup":
-            for other, peer in self.keys.items():
-                if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
-                    return 200, asdict(peer)
-            return 404, {"error": "no_mailbox"}
+            return self.apply_lookup(body)
         if action == "notes":
-            assert len(body["kept"]) <= 64
+            assert len(body["kept"]) <= 128
             for key in body["kept"]:
+                if key in self.receipts and self.receipts[key][0] == name:
+                    del self.receipts[key]
                 if key in self.notes and self.notes[key][0] == name:
                     del self.notes[key]
                 if key in self.rows and self.rows[key].sender == name and self.rows[key].expires <= self.now:
                     del self.rows[key]
-            return 200, {"notes": list(self.visible(name))[:64]}
+            receipts = [item for owner, item, expires in self.receipts.values() if owner == name and expires > self.now]
+            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64]}
         if (name not in self.keys or body["key_id"] != self.keys[name].key_id
                 or (action in ("send", "pull") and not self.live(name))):
             return 409, {"error": "state_changed"}
         if action == "send":
             to = body["recipient_id"]
-            if not self.live(to):
+            request = body.get("request", False)
+            assert "request" not in body or request is True
+            if not self.live(to) or (not request and (name, body["key_id"]) not in self.marks.get(to, set())):
                 return 404, {"error": "no_mailbox"}
             if self.keys[to].key_id != body["recipient_key_id"]:
                 return 409, {"error": "key_changed"}
@@ -310,12 +433,22 @@ class RelayDouble:
             for group, cap, mib in ((waiting, 500, 16), ([r for r in waiting if r.account == account], 100, 4)):
                 if len(group) >= cap or sum(r.size for r in group) + size > mib * 1024**2:
                     return 409, {"error": "mailbox_full"}
+            if request:
+                assert size == 4144
+                if any(r.sender == name and r.row["request"] for r in waiting):
+                    return 200, {"accepted": True}
             key = uid()
+            source = (dict(same_owner=account == self.accounts.get(to, to)) if request else
+                      dict(sender=dict(instance_id=name, key_id=body["key_id"])))
             self.rows[key] = SimpleNamespace(sender=name, to=to, lease=self.now, next=self.now, delay=120, size=size,
                 account=account, expires=self.now + timedelta(days=14),
-                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
+                row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"],
+                         request=request, **source))
             return 200, {"accepted": True}
         if action == "pull":
+            state = self.friends_state.get(name, "none")
+            if body["friends_state"] != state:
+                return 409, dict(error="friends_changed", friends_state=state)
             letters = []
             for row in self.rows.values():
                 left = (row.expires - self.now).total_seconds()
@@ -323,17 +456,18 @@ class RelayDouble:
                         or left <= 120 or (row.next > self.now and left > 600)):
                     continue
                 item = dict(row.row, lease_token=uid())
-                if len(letters) >= 64 or len(json.dumps(letters + [item])) + 38 > 1_572_864:
+                if len(letters) >= self.pull_cap or len(json.dumps(letters + [item])) + 38 > 1_572_864:
                     break
                 row.row = item
                 row.lease = self.now + timedelta(seconds=120)
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, poll_after_seconds=30)
+            return 200, dict(letters=letters, friends_state=state, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:
+            assert item.keys() == {"id", "lease_token", "reason" if action == "refuse" else "receipt"}
             key = item["id"]
             row = self.rows.get(key)
             if row and row.to == name:
@@ -344,6 +478,10 @@ class RelayDouble:
                 if action == "refuse":
                     self.note(key, item["reason"])
                 else:
+                    if item["receipt"] is not None:
+                        custody.decode_field(item["receipt"], 32)
+                        receipt = dict(id=key, letter_id=row.row["letter_id"], receipt=item["receipt"])
+                        self.receipts[key] = row.sender, receipt, self.now + timedelta(days=21)
                     del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}

@@ -1898,11 +1898,14 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
 
     # Persist the result before the swap. If publishing it fails, do not use the
     # candidate, and do not let an earlier verification stand in for this attempt.
+    from storage.browser_publication import note_restore
+
     try:
         # Check the image being promoted. If that image is bad, do not open
         # live SQLite at all: even a read-only open can initialize its shm.
         _check_restore_boundaries(staged, target)
         _record_restore_verification(source_db.parent, status="passed")
+        note_restore(target)
     except Exception:
         for stale in staged_paths:
             stale.unlink(missing_ok=True)

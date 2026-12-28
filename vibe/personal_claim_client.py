@@ -17,8 +17,6 @@ import secrets
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from vibe import remote_access
-
 
 class ClaimError(Exception):
     """Only local, allowlisted codes may cross the caller boundary."""
@@ -203,6 +201,8 @@ class ClaimsClient:
                 raise OtherAccountRefusal(email)
 
     def __init__(self, backend_url: str):
+        from vibe import remote_access
+
         self._target, error = remote_access._normalize_pairing_backend_url(backend_url)
         if self._target is None:
             raise ClaimError("control_plane_unreachable" if error == "pairing_backend_unresolvable" else "invalid_backend", 5)
@@ -212,6 +212,8 @@ class ClaimsClient:
 
     def _post(self, suffix: str, payload: dict, *, accepting: bool = False):
         """Try each pinned address at connect time. Never duplicate an ambiguous start POST."""
+        from vibe import remote_access
+
         target = self._target
         url = self.base + "/api/v1/claims" + suffix
         connection = None

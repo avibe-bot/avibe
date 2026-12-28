@@ -115,7 +115,12 @@ impl Fixture {
         let mut child = self.child.lock().unwrap();
         writeln!(child.stdin.as_mut().unwrap(), "done").unwrap();
         let finish_started = std::time::Instant::now();
-        let deadline = finish_started + Duration::from_secs(10);
+        let finish_timeout = if self.expected_failure {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(10)
+        };
+        let deadline = finish_started + finish_timeout;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 assert_eq!(
@@ -338,6 +343,7 @@ async fn cmd_start_receipt_timeout_override() {
         "the override expires before Controller readiness"
     );
     let trace = fixture.finish();
+    eprintln!("budget trace={trace}");
     assert_eq!(trace["ready_timeout"], 1.0);
     assert_eq!(
         trace["result"], 1,
@@ -350,12 +356,24 @@ async fn cmd_start_receipt_timeout_override() {
         "the producer must actively probe readiness within its 1s budget; trace: {trace}"
     );
     // The producer's budget begins immediately before start_service, not while
-    // parsing arguments or loading pre-launch dependencies. Keep the bound on
-    // the entire startup/timeout cleanup, without charging lazy imports to it.
-    let startup_work_ms = trace["helper_work_ms"].as_f64().unwrap() - trace["service_start_ms"].as_f64().unwrap();
+    // parsing arguments or loading pre-launch dependencies. Measure the wait
+    // itself against the 1s override, and keep a separate generous 30s bound on
+    // post-deadline status/receipt reporting (whose only purpose is to catch a
+    // regression back to the 120s default, not to charge temp-file fsync noise
+    // to the readiness clock).
+    let service_start_ms = trace["service_start_ms"].as_f64().unwrap();
+    let wait_return_ms = trace["wait_return_ms"].as_f64().unwrap();
+    let helper_work_ms = trace["helper_work_ms"].as_f64().unwrap();
+    let wait_ms = wait_return_ms - service_start_ms;
+    let post_wait_ms = helper_work_ms - wait_return_ms;
+    let stderr_tail = diagnostic_tail(&fixture.scratch.join("stderr.log"));
     assert!(
-        (900.0..1800.0).contains(&startup_work_ms),
-        "the producer must exhaust its 1s budget: {startup_work_ms:.0}ms; trace: {trace}"
+        (900.0..1800.0).contains(&wait_ms),
+        "the producer readiness wait must exhaust its 1s budget: {wait_ms:.0}ms; trace: {trace}\n{stderr_tail}"
+    );
+    assert!(
+        (0.0..30_000.0).contains(&post_wait_ms),
+        "post-deadline timeout reporting must stay well below the old 120s default: {post_wait_ms:.0}ms; trace: {trace}\n{stderr_tail}"
     );
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
 }

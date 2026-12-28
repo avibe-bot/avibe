@@ -52,8 +52,9 @@ let mockShowPages: {
   icon_version: string | null;
 }[] = [];
 
+let mockShowPagesLoaded = true;
 vi.mock('../components/useShowPages', () => ({
-  useShowPages: () => ({ pages: mockShowPages, loading: false, error: null, refresh: vi.fn() }),
+  useShowPages: () => ({ pages: mockShowPages, loading: false, loaded: mockShowPagesLoaded, error: false, reload: vi.fn() }),
 }));
 vi.mock('../components/ShowPagesPage', () => ({
   ShowPagesView: () => <div data-testid="show-pages-view" />,
@@ -67,6 +68,7 @@ beforeEach(() => {
   dockState.builtinIds = undefined;
   dockState.canEdit = undefined;
   mockShowPages = [];
+  mockShowPagesLoaded = true;
   authState.capabilities = { can_manage_instance: true };
   modelHubEnabled = true;
   vi.clearAllMocks();
@@ -160,5 +162,12 @@ describe('LibraryApp Model Hub integration', () => {
     expect(screen.queryByRole('button', { name: /library\.tab\.apps/ })).toBeNull();
     expect(screen.getByRole('button', { name: /library\.tab\.ai/ })).toBeTruthy();
     expect(screen.getByTestId('show-pages-view')).toBeTruthy();
+  });
+
+  it('hides the AI tab count before Show Pages have loaded', () => {
+    mockShowPagesLoaded = false;
+    render(<LibraryApp />);
+    const aiTab = screen.getByRole('button', { name: /library\.tab\.ai/ });
+    expect(aiTab.textContent).not.toContain('0');
   });
 });

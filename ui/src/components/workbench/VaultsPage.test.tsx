@@ -201,7 +201,7 @@ describe('VaultsPage remote audit history', () => {
 
     await user.click(history);
 
-    await waitFor(() => expect(api.getVaultAudit).toHaveBeenCalledWith({ limit: 50 }));
+    await waitFor(() => expect(api.getVaultAudit).toHaveBeenCalledWith({ limit: 50 }, { quiet: true }));
     expect(await screen.findByText('Recent activity')).toBeTruthy();
     expect(await screen.findByText('grant_created')).toBeTruthy();
     expect(await screen.findByText('alpha')).toBeTruthy();
@@ -629,6 +629,46 @@ describe('VaultsPage list discovery', () => {
     await screen.findByText(en.vaults.envImport.emptyTitle);
     expect(screen.getByRole('button', { name: en.vaults.envImport.emptyImportCta })).toBeTruthy();
     expect(screen.queryByText('No matching secrets')).toBeNull();
+  });
+
+  it('never calls a list empty that could not be read, and shows no exception', async () => {
+    const user = userEvent.setup();
+    const broken = new Error("'utf-8' codec can't encode characters in position 76584-76585: surrogates not allowed");
+    let answer: (error: Error) => void = () => {};
+    api.listVaultSecrets.mockImplementation(() => new Promise((_resolve, reject) => { answer = reject; }));
+    renderPage();
+    // Not for a moment before the answer either.
+    expect(screen.getByText(en.vaults.loading)).toBeTruthy();
+    expect(count()).toBe('');
+    await act(async () => answer(broken));
+
+    expect(screen.getByRole('alert').textContent).toContain(en.waits.loadErrorInitial);
+    expect(screen.queryByText(en.vaults.envImport.emptyTitle)).toBeNull();
+    expect(screen.queryByText(/codec/)).toBeNull();
+    expect(count()).toBe('');
+
+    api.listVaultSecrets.mockResolvedValue({ secrets: inventory });
+    await user.click(screen.getByRole('button', { name: en.common.retry }));
+    await waitFor(() => expect(names()).toHaveLength(3));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // A later read fails: what was read stays, with a word that it is older.
+    api.listVaultSecrets.mockRejectedValue(broken);
+    await user.click(screen.getByRole('button', { name: en.vaults.refresh }));
+    expect((await screen.findByRole('alert')).textContent).toContain(en.waits.loadError);
+    expect(names()).toHaveLength(3);
+  });
+
+  it('says that the history could not be read, not that there is none', async () => {
+    const user = userEvent.setup();
+    api.getVaultAudit.mockRejectedValue(new Error('surrogates not allowed'));
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: en.vaults.history }));
+    expect((await screen.findByRole('alert')).textContent).toContain(en.waits.loadErrorInitial);
+    expect(screen.queryByText(en.vaults.audit.empty)).toBeNull();
+    api.getVaultAudit.mockResolvedValue({ events: [] });
+    await user.click(screen.getByRole('button', { name: en.common.retry }));
+    expect(await screen.findByText(en.vaults.audit.empty)).toBeTruthy();
   });
 
   // WebKit/iOS Pinyin IME composition: React Router v7 runs setSearchParams inside
@@ -1456,6 +1496,26 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     const confirm = screen.getByRole('button', { name: zh.vaults.standardUpgrade.confirm }) as HTMLButtonElement;
     expect(confirm.disabled).toBe(false);
   });
+
+  it.each([
+    ['en', 'passkey_wrong_credential', en.errors.passkey_wrong_credential],
+    ['zh', 'passkey_wrong_credential', zh.errors.passkey_wrong_credential],
+    ['en', 'passkey_uv_missing', en.errors.passkey_uv_missing],
+    ['zh', 'passkey_uv_missing', zh.errors.passkey_uv_missing],
+    ['en', 'passkey_prf_mismatch', en.errors.passkey_prf_mismatch],
+    ['zh', 'passkey_prf_mismatch', zh.errors.passkey_prf_mismatch],
+  ] as const)(
+    'shows verbatim %s passkey unlock copy in the Standard-upgrade dialog on %s',
+    async (lng, reason, expected) => {
+      await testI18n.changeLanguage(lng);
+      upgradeStandardSecret.mockResolvedValue({ ok: false, reason });
+      await moveToProtected(lng);
+
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toBe(expected);
+      expect(showToast).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['factor_unavailable', 'legacy_registration'] as const)(
     'drops staged signing-key state and calls cancelStandardKeyUpgrade when Phase 2 fails with %s',

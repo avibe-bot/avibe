@@ -15,6 +15,8 @@ export interface ResetConversationDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   botName: string;
+  /** Topics are on, so the question names them too. */
+  topics?: boolean;
   busy?: boolean;
   confirmDisabled?: boolean;
   error?: string | null;
@@ -30,6 +32,7 @@ export function ResetConversationDialog({
   open,
   onOpenChange,
   botName,
+  topics = false,
   busy = false,
   confirmDisabled = false,
   error = null,
@@ -43,7 +46,7 @@ export function ResetConversationDialog({
         <DialogHeader>
           <DialogTitle>{t('bots.conversation.reset')}</DialogTitle>
           <DialogDescription>
-            {t('bots.conversation.resetConfirmBody', { name: botName })}
+            {t(topics ? 'bots.conversation.resetConfirmBodyTopics' : 'bots.conversation.resetConfirmBody', { name: botName })}
           </DialogDescription>
         </DialogHeader>
 

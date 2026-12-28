@@ -11,7 +11,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1270,6 +1270,249 @@ def test_runtime_recovery_does_not_wait_for_the_engine_download(tmp_path, ending
     else:
         assert adapter.start_calls == 0
         assert adapter.calls == ["download_done", "adapter_stop"]
+
+
+class _StartingAdapter(FakeAdapter):
+    """The first install owns the engine; concurrent preparation would fail."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        from vibe.model_hub_runtime.admission import EngineAdmission
+
+        self.admission = EngineAdmission()
+        self.withdrawn = self.admission.withdrawn
+        self.busy = True
+
+    async def ensure_installed(self, **kwargs):
+        if not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        elif self.busy and not self.release.is_set():
+            raise RuntimeError("engine busy")
+        return await super().ensure_installed(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["ready", "timeout", "cancel", "shutdown", "runtime_stop", "withdrawal", "failed"])
+async def test_model_demand_during_startup(tmp_path, monkeypatch, caplog, ending):
+    """MH-RUNTIME-011: only model demand waits, not readiness, Start, Stop or the startup owner."""
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    if ending == "ready":
+        vibey = store.config.agents["vibey"]
+        vibey.models = [ModelHubBackendModelConfig(id=model)]
+        vibey.sources.order = ["src_first0001"]
+        vibey.routes[model] = store.config.agents["claude"].routes[model]
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    resume = service._runtime_resume_task
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    waiting = asyncio.Queue()
+    real_wait = asyncio.wait
+
+    async def observe(tasks, *, timeout=None, **kwargs):
+        if resume in tasks:
+            waiting.put_nowait(timeout)
+            if ending == "timeout":
+                timeout = 0
+        return await real_wait(tasks, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", observe)
+
+    async def demand(backend="claude"):
+        task = asyncio.create_task(service.resolve(backend=backend, model_id=model, request={}))
+        timeout = await asyncio.wait_for(waiting.get(), 1)
+        assert not service._mutation_lock.locked() and not service._runtime_lifecycle_lock.locked()
+        return task, timeout
+
+    first, budget = await demand()
+    assert budget == pytest.approx(10, abs=0.1)
+    if ending == "ready":
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        monkeypatch.setattr(loop, "time", lambda: now() + 4)
+        second, remaining = await demand("vibey")
+        assert 0 < remaining <= 6
+        adapter.release.set()
+        for result in await asyncio.wait_for(asyncio.gather(first, second), 1):
+            assert result.outcome.http_status == 200
+        assert adapter.start_calls == 1
+        assert caplog.text.count("outcome=ready") == 2
+        return
+    if ending == "failed":
+        async def fail():
+            raise RuntimeError("do-not-log-this-failure")
+
+        adapter.start = fail
+        adapter.release.set()
+        assert (await asyncio.wait_for(first, 1)).outcome.http_status == 200
+        assert caplog.text.count("outcome=failed") == 1
+        assert "cause=RuntimeError" in caplog.text and "do-not-log-this-failure" not in caplog.text
+        return
+    if ending == "cancel":
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        adapter.busy = False
+        await asyncio.wait_for(service.runtime_start(), 1)
+    else:
+        if ending == "shutdown":
+            shutdown = asyncio.create_task(service.stop())
+        elif ending == "runtime_stop":
+            for name in ("claude", "codex", "opencode"):
+                store.config.agents[name].mode = "direct"
+            await asyncio.wait_for(service.runtime_stop(), 1)
+        elif ending == "withdrawal":
+            adapter.admission.close("engine_withdrawn")
+        with pytest.raises(ModelHubError) as caught:
+            await asyncio.wait_for(first, 1)
+        assert caught.value.status == 503
+        assert caught.value.code == ("engine_withdrawn" if ending == "withdrawal" else "engine_down")
+    assert not resume.done()
+    assert caplog.text.count("outcome=timed_out" if ending == "timeout" else "outcome=stopped") == 1
+    adapter.release.set()
+    await asyncio.wait_for(resume, 1)
+    if ending == "shutdown":
+        await asyncio.wait_for(shutdown, 1)
+
+
+@pytest.mark.asyncio
+async def test_source_add_waits_for_a_routine_engine_swap_to_take_orders(tmp_path, monkeypatch):
+    """A first Source added during startup activation waits for admission instead of 503."""
+    import vibe.model_hub_runtime.admission as admission_module
+    from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+
+    monkeypatch.setattr(admission_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 2.0)
+
+    class GatedAdapter(FakeAdapter):
+        lifecycle = None
+
+        def __init__(self):
+            super().__init__()
+            self._engine_admission = EngineAdmission()
+            self.withdrawn = self._engine_admission.withdrawn
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def provision_transient_credential(self, vendor, secret, base_url):
+            return await super().provision_transient_credential(vendor, secret, base_url)
+
+    service, store, adapter = _service(tmp_path, GatedAdapter())
+    adapter._engine_admission.close("engine_updating")
+    task = asyncio.create_task(
+        service.create_source(
+            {
+                "kind": "api_key",
+                "vendor": "custom",
+                "display_name": "Relay",
+                "base_url": "https://relay.example/v1",
+                "key": "sk-test-orders-wait",
+            }
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert not task.done() and store.config.sources == []
+    adapter._engine_admission.reopen()
+    created = await asyncio.wait_for(task, 1)
+    assert created["source"]["vendor"] == "custom"
+    assert len(store.config.sources) == 1
+
+
+@pytest.mark.asyncio
+async def test_source_add_wait_for_a_routine_engine_swap_is_bounded(tmp_path, monkeypatch):
+    import vibe.model_hub_runtime.admission as admission_module
+    from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
+
+    monkeypatch.setattr(admission_module, "ENGINE_OPERATION_ORDERS_WAIT_SECONDS", 0.05)
+
+    class GatedAdapter(FakeAdapter):
+        lifecycle = None
+
+        def __init__(self):
+            super().__init__()
+            self._engine_admission = EngineAdmission()
+            self.withdrawn = self._engine_admission.withdrawn
+
+        def engine_release(self):
+            return "fixture-release"
+
+        @engine_operation
+        async def provision_transient_credential(self, vendor, secret, base_url):
+            return await super().provision_transient_credential(vendor, secret, base_url)
+
+    service, store, adapter = _service(tmp_path, GatedAdapter())
+    adapter._engine_admission.close("engine_updating")
+    with pytest.raises(ModelHubError) as error:
+        await asyncio.wait_for(
+            service.create_source(
+                {
+                    "kind": "api_key",
+                    "vendor": "custom",
+                    "display_name": "Relay",
+                    "base_url": "https://relay.example/v1",
+                    "key": "sk-test-orders-timeout",
+                }
+            ),
+            1,
+        )
+    assert (error.value.code, error.value.status) == ("engine_down", 503)
+    assert store.config.sources == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["off", "withdrawn"])
+async def test_no_wait_for_disabled_or_withdrawn_engine(tmp_path, caplog, state):
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    if state == "off":
+        store.config.enabled = False
+    else:
+        adapter.admission.close("engine_withdrawn")
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    with pytest.raises(ModelHubError, match="engine_down"):
+        await asyncio.wait_for(service.resolve(backend="claude", model_id=model, request={}), 1)
+    assert "startup wait" not in caplog.text
+    adapter.release.set()
+    await service._runtime_resume_task
+
+
+@pytest.mark.asyncio
+async def test_startup_failure_cause_and_no_wait_after_failure(tmp_path, caplog):
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    adapter.busy = False
+    await service.runtime_ensure_dependency()
+
+    async def fail(*args, **kwargs):
+        raise EngineUnavailableError("secret text", reason="model_hub_engine_install_already_running")
+
+    adapter.start = fail
+
+    async def broken(**kwargs):
+        raise OSError(13, "secret text")
+
+    adapter.ensure_installed = broken
+    adapter.release.set()
+    await asyncio.wait_for(service._runtime_resume_task, 1)
+    assert "cause=model_hub_engine_install_already_running" in caplog.text
+    assert "cause=PermissionError:13" in caplog.text and "secret text" not in caplog.text
+    with pytest.raises(ModelHubError, match="engine_down"):
+        await asyncio.wait_for(service.resolve(backend="claude", model_id=model, request={}), 1)
+    assert "startup wait" not in caplog.text
 
 
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):
@@ -3964,19 +4207,12 @@ def test_builtin_reconcile_records_generation_and_applies_a_changed_snapshot(
             "models": [{"id": existing}],
         }
     }
-    from unittest.mock import patch
-    from core.handlers.model_hub import service as hub_service
-
     applies = []
     original_apply = service._apply_builtin_reconcile
 
     def apply(config, snapshots):
         applies.append(tuple(snapshots))
-        # One admission menu per generation, even when it contains many rows.
-        with patch.object(hub_service, "_builtin_model_ids", wraps=hub_service._builtin_model_ids) as menu:
-            changed = original_apply(config, snapshots)
-            menu.assert_called_once_with("claude")
-            return changed
+        return original_apply(config, snapshots)
 
     monkeypatch.setattr(service, "_builtin_snapshots", lambda _backends: snapshot)
     monkeypatch.setattr(service, "_apply_builtin_reconcile", apply)
@@ -6250,6 +6486,7 @@ def test_ui_model_hub_rpc_preserves_structured_guard_data():
             entry.get("exercises", [entry.get("exercise")])[0]["path"],
         )
         for entry in API_RESPONSE_ROUTES
+        if entry["path"] != "/api/models/bots"  # Roster stays readable; see test_model_hub_bot_supply.
     ],
 )
 def test_disabled_model_hub_rest_surface_returns_feature_disabled_without_runtime_work(
@@ -8138,8 +8375,9 @@ def test_native_reauth_route_requires_ack_before_oauth_and_returns_reauth_tail(
         # The old reader stays stable; re-read to observe the committed edit.
         assert persisted.state.status == "standby"
         committed = store.load().sources[0]
+        # The state stops the models; the names are the user's and outlast the sign-in.
         assert committed.state.status == "needs_action"
-        assert committed.models == []
+        assert [model.id for model in committed.models] == ["claude-opus-4-6"]
         return await original_start_reauth(source_id, vendor)
 
     adapter.start_reauth = assert_source_unavailable_before_logout
@@ -8154,7 +8392,7 @@ def test_native_reauth_route_requires_ack_before_oauth_and_returns_reauth_tail(
     assert flow["intent"] == "reauth"
     assert adapter.oauth_start_calls == [(native.id, "anthropic")]
     assert store.config.sources[0].state.status == "needs_action"
-    assert store.config.sources[0].models == []
+    assert [model.id for model in store.config.sources[0].models] == ["claude-opus-4-6"]
 
     adapter.native_account_label = "claude@example.test"
     adapter.flows[flow["flow_id"]] = OAuthFlowState(
@@ -8302,7 +8540,7 @@ def test_native_reauth_registry_failure_keeps_irreversible_state_honest(
 
     assert exc_info.value.code == "engine_down"
     assert adapter.oauth_start_calls == [(source.id, "anthropic")]
-    assert store.config.sources[0].models == []
+    assert [model.id for model in store.config.sources[0].models] == ["claude-opus-4-6"]
     assert store.config.sources[0].state.status == "needs_action"
     assert adapter.cancelled == [next(iter(adapter.flows))]
 
@@ -8522,10 +8760,10 @@ async def test_manual_pass_owns_grant_across_restart_and_snapshots(tmp_path, ini
     snapshot = store.config.to_payload()
     service, store, _ = _service(tmp_path, adapter)
     store.config = ModelHubConfig.from_payload(snapshot)
-    for report in (None, SignInRequired("refresh_token_expired", datetime.now(timezone.utc))):
+    for report in (None, SignInRequired("refresh_token_expired", service.now() - timedelta(minutes=1))):
         row, = await service.read_sources()
         assert row["state"]["status"] == "standby" and "manual_test_identity" not in row
-    assert len(reads) == int(initially_blocked)  # No Test admission or later inventory read.
+    assert len(reads) == int(initially_blocked) + 2  # Both views check for dated terminal evidence.
     assert len([e for e in service.events.list() if e["kind"] == "recover"]) == int(initially_blocked)
     service._mark_source_unverified(store.config.sources[0])  # Same credential_ref, different generation.
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8562,7 +8800,7 @@ async def test_manual_pass_save_refusal_then_retry(tmp_path, monkeypatch, error)
     service._mark_source_unverified(source)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8624,7 +8862,7 @@ async def test_unchanged_inventory_poll_between_admission_and_pass_does_not_fenc
     service, store, adapter, source = _v8_renewal_fixture(tmp_path)
 
     async def read(_bindings):
-        return {source.id: SignInRequired("invalid_grant", None)}
+        return {source.id: SignInRequired("invalid_grant", service.now() - timedelta(minutes=1))}
 
     adapter.subscription_sign_in_required = read
     assert (await service.read_sources())[0]["state"]["status"] == "needs_action"
@@ -8879,7 +9117,7 @@ async def test_cold_catalog_fetch_cannot_hold_up_a_renewal(tmp_path, monkeypatch
         await asyncio.wait_for(ready.wait(), 2)
         # The descriptions reader used inside supply mutations must not join
         # the foreground loader's cache lock either.
-        descriptions = asyncio.to_thread(service._models_dev_descriptions, ["claude-opus-4-6"])
+        descriptions = asyncio.to_thread(service._models_dev_descriptions, ["claude-opus-4-6"], ())
         assert await asyncio.wait_for(descriptions, 2) == {}
         await asyncio.wait_for(service.oauth_status(flow), 2)
         assert store.load().sources[0].credential_ref == "cred_renewed"
@@ -11262,6 +11500,9 @@ def test_native_source_configuration_does_not_require_l1_engine(tmp_path):
     assert source["supply_channel"] == "native_cli"
     assert any(model["id"] == "claude-opus-4-6" for model in source["models"])
     assert {model["origin"] for model in source["models"]} == {"discovered"}
+    # Nobody answered for this sign-in yet: the release's own list is a guess and carries no date.
+    assert source["last_discovered_at"] is None
+    assert {model["discovered_at"] for model in source["models"]} == {None}
     assert store.config.effective_source_order("claude") == [source["id"]]
     resolved = asyncio.run(service.resolve(backend="claude", model_id="claude-opus-4-6", request={}))
     assert resolved.source_id == source["id"]

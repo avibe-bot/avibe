@@ -249,7 +249,7 @@ def test_direct_pairing_fences_source_before_config_publication(pairing_host, mo
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
     monkeypatch.setattr(custody, "provision", lambda *args: pytest.fail("Retired epoch reached avault"))
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
-        identity.register_browser_identity()
+        identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
 
 
 def test_replacing_an_off_pairing_keeps_it_off_across_recovery(pairing_host, monkeypatch):

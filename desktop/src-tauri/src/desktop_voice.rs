@@ -1648,7 +1648,7 @@ mod tests {
         assert!(built("tauri://localhost/").is_none());
         assert!(built("file:///tmp/index.html").is_none());
 
-        // IPv6 hosts escape colons so RemoteUrlPattern parses without panic and
+        // IPv6 hosts escape colons so UrlPattern parses without panic and
         // matches only the exact literal IPv6 host (never wildcard groups).
         for (raw, expected_pattern, allowed, rejected) in [
             (
@@ -1673,7 +1673,7 @@ mod tests {
             let cap = built(raw).unwrap();
             let pattern_str = cap["remote"]["urls"][0].as_str().unwrap();
             assert_eq!(pattern_str, expected_pattern);
-            let parsed: tauri::utils::acl::RemoteUrlPattern = pattern_str.parse().unwrap();
+            let parsed: tauri::utils::url::UrlPattern = pattern_str.parse().unwrap();
             assert!(parsed.test(&url::Url::parse(allowed).unwrap()), "{allowed}");
             assert!(!parsed.test(&url::Url::parse(rejected).unwrap()), "{rejected}");
         }

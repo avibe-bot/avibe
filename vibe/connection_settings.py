@@ -21,7 +21,8 @@ from typing import Any, Callable
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe.device_metadata import binding_key
 
 FIELDS = {
@@ -70,7 +71,7 @@ class Actor:
 
 
 def binding(config: V2Config) -> str:
-    cloud = config.remote_access.vibe_cloud
+    cloud = require_remote_access(config)
     return binding_key(cloud.instance_id or "", cloud.session_secret or "")
 
 
@@ -84,7 +85,7 @@ def _record_enrollment(pairing: str | None) -> None:
 
 def relay_pairing(config: V2Config) -> str | None:
     """Neither cookie rotation, master off/on, nor a hostname change is a re-pair."""
-    cloud = config.remote_access.vibe_cloud
+    cloud, _ = resolve_remote_access(config)
     if not cloud.instance_id or not cloud.instance_secret:
         return None
     return hmac.digest(cloud.instance_secret.encode(), b"relay-host-enrollment:v1:" + cloud.instance_id.encode(), "sha256").hex()
@@ -111,6 +112,8 @@ def adopt_host_enrollment() -> None:
         return
     with config_file_lock():
         config = V2Config.load()
+        if resolve_remote_access(config)[1].error:
+            return
         if relay_enrollment_status(config) == 'absent':
             cloud = config.remote_access.vibe_cloud
             _record_enrollment(relay_pairing(config) if cloud.public_relay_trial is True else None)
@@ -139,6 +142,8 @@ def relay_enrollment_status(config: V2Config) -> str:
         if bound is None:
             return 'nonmatch'  # the host's explicit first-start tombstone
         if not isinstance(bound, str) or not re.fullmatch(r'[0-9a-f]{64}', bound):
+            return 'unknown'
+        if resolve_remote_access(config)[1].error:
             return 'unknown'
         return 'match' if bound == relay_pairing(config) else 'nonmatch'
     except (OSError, UnicodeError, ValueError, RecursionError):

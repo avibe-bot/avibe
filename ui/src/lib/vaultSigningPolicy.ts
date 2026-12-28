@@ -23,6 +23,9 @@ export {
 export type PolicyTurnOffFailure =
   | 'cancelled' // the user closed the popup or the Passkey prompt: nothing to say
   | 'popup_blocked'
+  | 'passkey_wrong_credential'
+  | 'passkey_uv_missing'
+  | 'passkey_prf_mismatch'
   | 'unavailable' // this sandbox build, or the instance, cannot do it
   | 'setup_required' // no Passkey yet (never set up)
   | 'factor_unavailable' // the Passkey on record is disabled or otherwise unusable for this
@@ -53,6 +56,9 @@ const SANDBOX_REASONS: Record<string, PolicyTurnOffFailure> = {
   // The user closed the confirmation window: an ordinary cancel, said nothing about.
   authorization_window_closed: 'cancelled',
   passkey_cancelled: 'cancelled',
+  passkey_wrong_credential: 'passkey_wrong_credential',
+  passkey_uv_missing: 'passkey_uv_missing',
+  passkey_prf_mismatch: 'passkey_prf_mismatch',
   sandbox_reset: 'cancelled',
   authorization_popup_blocked: 'popup_blocked',
   // The window never connected in time: the neutral timed-out line, as for an expired context.

@@ -11,9 +11,10 @@ import logging
 import sqlite3
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -306,7 +307,87 @@ def test_the_census_reports_new_sites_once_and_ranks_the_summary(census, caplog)
     assert "tests/test_loop_writers.py:" in summaries[0]
 
 
-def test_a_commit_that_fails_counts_its_transaction_once(census) -> None:
+@pytest.fixture
+def advance(monkeypatch, caplog):
+    now = 0.0
+
+    def tick(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(loop_writers, "_hold_warnings", {})
+    monkeypatch.setattr(loop_writers, "time", SimpleNamespace(perf_counter=lambda: now, monotonic=lambda: now))
+    caplog.set_level(logging.WARNING, logger=loop_writers.__name__)
+    return tick
+
+
+def test_writer_warning_times_only_the_hold_and_limits_each_site(census, advance, caplog) -> None:
+    @event.listens_for(census, "before_cursor_execute")
+    def simulate_wait(conn, cursor, statement, *args):
+        if statement == "BEGIN IMMEDIATE":
+            advance(5)
+
+    def write(seconds):
+        with census.begin() as conn:
+            reserve_write_lock(conn)
+            conn.exec_driver_sql("INSERT INTO notes (body) VALUES (?) /* private */", ("secret",))
+            advance(seconds)
+
+    def caller():
+        write(1.2)
+
+    write(1.0)
+    assert not caplog.messages
+    caller()
+    [message] = caplog.messages
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "SQLite writer held 1.200 s" in message
+    assert "in write <- " in message and "in caller" in message
+    assert not any(value in message for value in ("INSERT", "private", "secret"))
+    caller()
+    assert caplog.messages == [message]
+    write(1.2)  # another caller, same transaction helper
+    assert len(caplog.messages) == 2
+    advance(60)
+    caller()
+    assert len(caplog.messages) == 3 and "suppressed=1" in caplog.messages[-1]
+
+
+def test_implicit_writer_warning_bounds_a_rollback_not_a_snapshot(census, advance, caplog) -> None:
+    with census.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        conn.exec_driver_sql("SELECT * FROM notes").all()
+        advance(3)
+        conn.rollback()
+        assert not caplog.messages
+        advance(0.2)
+        conn.exec_driver_sql("INSERT INTO notes DEFAULT VALUES")
+        advance(1)
+        conn.rollback()
+    [message] = caplog.messages
+    assert "SQLite writer held at most 1.200 s" in message
+
+
+@pytest.mark.asyncio
+async def test_web_worker_warns_without_a_bound_loop(census, advance, caplog) -> None:
+    from vibe.ui_server import _projects_engine, _session_db
+
+    loop_writers.unbind_loop_thread()
+    main = threading.get_ident()
+
+    def hold(conn):
+        assert threading.get_ident() != main
+        reserve_write_lock(conn)
+        advance(1.2)
+
+    await _session_db(lambda: _projects_engine().begin(), hold)
+    [message] = [line for line in caplog.messages if line.startswith("SQLite writer held")]
+    assert "held 1.200 s by ui_server.py:" in message and "in run" in message
+    assert "/" not in message and "\\" not in message
+    assert loop_writers._totals == {}
+
+
+def test_a_commit_that_fails_counts_its_transaction_once(census, advance, caplog) -> None:
     """A commit can fail with the transaction still open, as a deferred constraint
     does. The rollback that follows ends that transaction, and it is counted once."""
 
@@ -324,9 +405,12 @@ def test_a_commit_that_fails_counts_its_transaction_once(census) -> None:
         with pytest.raises(IntegrityError):
             with census.begin() as conn:
                 conn.execute(text("INSERT INTO children (parent_id) VALUES (42)"))
+                advance(1.2)
 
     _deferred_violation()
 
+    [message] = caplog.messages
+    assert "held at most 1.200 s" in message and "in _deferred_violation" in message
     assert {name: int(totals[0]) for name, totals in _sites().items()} == {"_deferred_violation": 1}
 
 

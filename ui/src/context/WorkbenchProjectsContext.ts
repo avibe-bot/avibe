@@ -7,6 +7,8 @@ import { useLatestRef } from '../lib/useLatestRef';
 // reads. `WorkbenchProjectsProvider.tsx` owns the cache, the SSE subscription
 // and the writes; keeping the handle in its own component-free module lets the
 // provider hot-reload on its own.
+export { UNSCOPED_SESSIONS_KEY } from '../lib/unscopedSessionsKey';
+
 export interface ProjectSessionsState {
   /** null = not loaded yet. [] = loaded-but-empty (or a first-page failure, with `error`). */
   sessions: WorkbenchSession[] | null;
@@ -18,6 +20,11 @@ export interface ProjectSessionsState {
   cursor: string | null;
   /** The last first-page fetch failed — any rows are kept so the user can retry. */
   error: boolean;
+  /** With the topic list on: open topics in this place, held here or not. */
+  total?: number;
+  /** With the topic list on: these rows were not read with the list's last answer
+   *  (their project was closed), so opening the project reads them again. */
+  stale?: boolean;
 }
 
 /** The WRITE half of the tree, split out so that reading it and writing it are
@@ -38,7 +45,8 @@ export interface WorkbenchProjectsActions {
   /** Creates a session under a project (optimistic prepend + expand) and RETURNS it;
    *  the caller navigates (this provider is mounted outside the router). null on failure.
    *  `overrides` lets the create surfaces pin an agent/backend; omit for the server default. */
-  createSessionForProject: (projectId: string, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
+  /** `null` creates a chat in no Project (a topic at the root of the one list). */
+  createSessionForProject: (projectId: string | null, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
   /** Fork an existing session, prepend the new row to the source project, and return it for navigation.
    *  `projectId` is a CACHE address, not a permission: a standalone session (`project_id: null`,
    *  i.e. no project-bound scope) forks with `null` and simply has no row to place. */
@@ -64,7 +72,7 @@ export interface WorkbenchProjectsActions {
   isSavingDefaultAgent: (projectId: string) => boolean;
   archiveProject: (projectId: string) => Promise<void>;
   /** Throws on failure so the row's inline editor can fall back; patches title on success. */
-  renameSession: (projectId: string, sessionId: string, title: string) => Promise<void>;
+  renameSession: (projectId: string | null, sessionId: string, title: string) => Promise<void>;
   /** Persist pin state and keep the session in the project's pinned-first order.
    *  `null` project = standalone session: the write still happens, only the
    *  project-scoped re-ordering is skipped. */
@@ -101,6 +109,12 @@ export interface WorkbenchProjectsTree extends WorkbenchProjectsActions {
    *  that renders it is mounted — an admin route mounts none. Consumers get
    *  this for free from ``useWorkbenchProjectsTree``. */
   activate: () => () => void;
+  /** Refcounted activation for the legacy "Not in a Project" group (owners and
+   *  members only, while the topic-list switch is off). Callers pass
+   *  ``{ unscoped: !topicListEnabled && capabilities.can_manage_instance }`` to
+   *  ``useWorkbenchProjectsTree`` so viewers and topic-list-ON views issue zero
+   *  ``unscoped=1`` reads. */
+  activateUnscoped?: () => () => void;
 
   sessionsOf: (projectId: string) => ProjectSessionsState;
   expanded: ReadonlySet<string>;

@@ -13,7 +13,7 @@ import logging
 import mimetypes
 import secrets
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -88,6 +88,32 @@ def _probe_image_dimensions(
     return None, None
 
 
+def _fingerprint(local_path):
+    if is_mobile_private_path(local_path):
+        raise ValueError("Private mobile storage is unavailable to media")
+    require_non_database_file(local_path)
+    path = Path(local_path)
+    try:
+        if path.is_file():
+            stat = path.stat()
+            return stat.st_size, stat.st_mtime_ns
+    except OSError:
+        pass
+    return None, None
+
+
+def prepare_reply_file(local_path, kind, *, keep_unread=False):
+    """Filesystem half of registration. The proxy revalidates at open."""
+    safe = str(Path(local_path).resolve())
+    size, mtime = _fingerprint(safe)
+    if size is None:
+        if keep_unread:
+            return [safe, None, None, None, None]
+        raise ValueError('Not a regular file')
+    mime = mimetypes.guess_type(safe)[0]
+    return [safe, size, mtime, *_probe_image_dimensions(kind, mime, safe)]
+
+
 def register(
     conn: Connection,
     *,
@@ -99,6 +125,8 @@ def register(
     file_name: Optional[str] = None,
     content_type: Optional[str] = None,
     message_id: Optional[str] = None,
+    prepared=None,
+    on_create: Callable[[str], None] | None = None,
 ) -> str:
     """Register *local_path* under a token and return it, reusing an existing
     token for the same file so its proxy URL is stable + cacheable.
@@ -109,25 +137,14 @@ def register(
     change detector: a rewritten file (new size/mtime) mints a fresh token,
     busting the cache. ``content_type`` / ``file_ext`` / ``size_bytes`` are
     derived from the path when not supplied so the proxy response and UI card
-    don't re-compute them.
+    don't re-compute them. ``on_create`` may bind additional metadata inside
+    the transaction only when minting, never when reusing a historical token.
     """
-    if is_mobile_private_path(local_path):
-        raise ValueError("Private mobile storage is unavailable to media")
-    require_non_database_file(local_path)
     path = Path(local_path)
     name = file_name or path.name
     ext = (path.suffix.lower().lstrip(".") or None)
     ctype = content_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    size: Optional[int] = None
-    mtime_ns: Optional[int] = None
-    try:
-        if path.is_file():
-            stat = path.stat()
-            size = stat.st_size
-            mtime_ns = stat.st_mtime_ns
-    except OSError:
-        size = None
-        mtime_ns = None
+    size, mtime_ns = prepared[1:3] if prepared else _fingerprint(local_path)
 
     # Reuse an existing live token for the same fingerprint (stable, cacheable
     # URL). Only when both size + mtime are known — an unstattable file can't be
@@ -153,7 +170,7 @@ def register(
 
     # Read image dimensions only for a freshly-minted row (a dedup hit above
     # already carries them) so the UI can reserve the image's box before it loads.
-    width_px, height_px = _probe_image_dimensions(kind, ctype, str(local_path))
+    width_px, height_px = prepared[3:] if prepared else _probe_image_dimensions(kind, ctype, str(local_path))
 
     token = _new_token()
     created_at = utc_now_iso_z(timespec="seconds")
@@ -184,6 +201,8 @@ def register(
         session_id=session_id,
         created_at=created_at,
     )
+    if on_create is not None:
+        on_create(token)
     return token
 
 

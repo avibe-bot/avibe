@@ -320,7 +320,7 @@ async def test_audit_rows_are_kept_outside_the_context(backend):
     store = backend.store
     before = [await _started(backend)]
     attempt = {"version": 1, "usage": {"input_tokens": 5, "output_tokens": 2}, "error": "rate_limit: busy"}
-    turn = {"version": 1, "reason": "threshold", "mode": "normal", "messages": []}
+    turn = {"version": 1, "reason": "threshold", "mode": "normal"}
     ids = [await store.append_audit(SESSION, "attempt", attempt), await store.append_audit(SESSION, "fork_turn", turn)]
     assert all(isinstance(row_id, str) and row_id for row_id in ids) and len(set(ids)) == 2
     with pytest.raises(ValueError):

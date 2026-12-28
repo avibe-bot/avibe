@@ -10,7 +10,7 @@ All calls doing storage IO are synchronous: call off the event loop.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -45,6 +45,23 @@ class Snapshot:
     models: tuple[PickerModel, ...]
     # None means unknown (or a static fallback in read_menu), not a confirmed empty inventory.
     observed_at: str | None
+
+
+def concrete_name(row: PickerModel) -> str:
+    """The model behind a Claude Code selector (``opus``), or the row's own ID. ``[1m]`` is a context choice."""
+    return (row.resolved_model or "").removesuffix("[1m]").strip() or row.id
+
+
+def stated_efforts(rows: Sequence[PickerModel]) -> dict[str, tuple[str, ...]]:
+    """What each selector and each model behind one is stated to take. An omission states nothing."""
+    stated = {row.id: row.reasoning_efforts for row in rows if row.reasoning_efforts is not None}
+    for row in rows:
+        if row.id in stated:
+            stated.setdefault(concrete_name(row), stated[row.id])
+    for row in rows:
+        if concrete_name(row) in stated:
+            stated.setdefault(row.id, stated[concrete_name(row)])
+    return stated
 
 
 def _check_id(value: object) -> None:
@@ -99,11 +116,22 @@ def read_menu(
     *,
     fallback: Sequence[PickerModel] = (),
     removed: bool = False,
+    recommends: bool = False,
     db_path: Path | None = None,
 ) -> Snapshot:
-    """Normal picker, or only restorable rows for the Owner. Fallback must be public/static."""
+    """Normal picker, or only restorable rows for the Owner. Fallback must be public/static.
+
+    ``recommends``: the backend's answer is a selection, not all the account may run, so it adds to ``fallback``.
+    """
     inventory = read_inventory(backend, identity, db_path=db_path)
     rows = inventory.models if inventory.observed_at is not None else fallback
+    if recommends and inventory.observed_at is not None:
+        stated, known = stated_efforts(rows), {row.id for row in fallback}
+        names = dict.fromkeys(map(concrete_name, rows))
+        rows = (
+            *(PickerModel(name, reasoning_efforts=stated.get(name)) for name in names if name not in {"default", *known}),
+            *(replace(row, reasoning_efforts=stated.get(row.id)) for row in fallback),
+        )
     hidden = set(get_state_meta(_prefix(backend) + "removed", db_path=db_path) or ())
     return Snapshot(tuple(row for row in rows if (row.id in hidden) == removed), inventory.observed_at)
 

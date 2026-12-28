@@ -16,6 +16,29 @@ from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
 _CURRENT: ContextVar[tuple[EngineAdmission, EngineLease] | None] = ContextVar("engine_admission", default=None)
 
+# How long a source/credential operation waits for a routine engine swap (the
+# startup activation window included) to reopen admission before refusing.
+ENGINE_OPERATION_ORDERS_WAIT_SECONDS = 10.0
+# Source and credential operations wait out a routine swap: a source added in
+# the first seconds after a start must not see a transient engine_updating as
+# engine_down. Transcript-time and cancellation operations keep their immediate
+# refusal.
+_ENGINE_OPERATION_WAITS_FOR_ORDERS = frozenset({
+    "activate_oauth_credential",
+    "check_api_key_models",
+    "credential_address",
+    "credential_auth_scheme",
+    "credential_supports_refresh",
+    "discover_models",
+    "observe_source",
+    "provision_oauth_credential",
+    "provision_transient_credential",
+    "retarget_api_key_credential",
+    "start_oauth",
+    "validate_oauth_credential",
+    "_provision_engine_credential",
+})
+
 
 @dataclass(eq=False)
 class EngineLease:
@@ -32,8 +55,10 @@ class EngineAdmission:
         self.reason: str | None = None
         self.leases: set[EngineLease] = set()
         self._closures: set[asyncio.Task] = set()
+        self.withdrawn = asyncio.Event()
         self.idle = asyncio.Event()
         self.idle.set()
+        self._changed = asyncio.Event()
 
     def acquire(self, continuation: EngineLease | None = None) -> tuple[EngineLease, bool]:
         inherited = _CURRENT.get()
@@ -77,9 +102,37 @@ class EngineAdmission:
 
     def close(self, reason: str) -> None:
         self.reason = reason
+        if reason == "engine_withdrawn":
+            self.withdrawn.set()
+        self._changed.set()
 
     def reopen(self) -> None:
         self.reason = None
+        self.withdrawn.clear()
+        self._changed.set()
+
+    async def wait_until_open(self, timeout: float) -> bool:
+        """Wait, bounded, for a routine swap to reopen admission.
+
+        Only ``engine_updating`` is transient. A withdrawal or another closed
+        state returns at once so the caller still refuses it.
+        """
+        if self.reason is None:
+            return True
+        if self.reason != "engine_updating":
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while self.reason == "engine_updating":
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            self._changed.clear()
+            try:
+                await asyncio.wait_for(self._changed.wait(), remaining)
+            except asyncio.TimeoutError:
+                return False
+        return self.reason is None
 
     async def interrupt(self) -> None:
         """One terminal signal per admitted unit, never an upstream replay."""
@@ -152,7 +205,17 @@ def engine_operation(function):
             self._gate_known_withdrawal()
         if function.__name__ == "oauth_status" and flow is not None and flow.state in {"success", "failed", "cancelled"}:
             return flow.snapshot()  # withdrawal may have settled it during recovery
-        lease, owned = gate.acquire(getattr(flow, "lease", None))
+        continuation = getattr(flow, "lease", None)
+        inherited = _CURRENT.get()
+        held = continuation or (inherited[1] if inherited and inherited[0] is gate else None)
+        already_leased = held is not None and held.active and held in gate.leases
+        if (
+            function.__name__ in _ENGINE_OPERATION_WAITS_FOR_ORDERS
+            and gate.reason == "engine_updating"
+            and not already_leased
+        ):
+            await gate.wait_until_open(ENGINE_OPERATION_ORDERS_WAIT_SECONDS)
+        lease, owned = gate.acquire(continuation)
         task = asyncio.current_task()
         already_present = task in lease.tasks
         lease.tasks.add(task)

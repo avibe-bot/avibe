@@ -137,7 +137,7 @@ export function MainBotVoiceLayer({ hold }: { hold: Partial<HoldView> }) {
     dismiss: () => {},
     cancelSettling: () => {},
     ...hold,
-    level: hold.level ?? meterFor(hold.phase ?? 'idle'),
+    level: hold.level ?? meterFor(hold.micStarting ? 'starting' : (hold.phase ?? 'idle')),
   };
   const bot = { name: displayName(mainBot), avatar: mainBot.avatar };
   return (

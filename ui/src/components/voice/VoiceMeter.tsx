@@ -3,9 +3,10 @@ import clsx from 'clsx';
 
 import { voiceLevelHeight, type VoiceLevelSource } from '@/lib/voiceLevel';
 
-/** What the meter shows: the take as it is heard, a take a release would cancel, a take being
- *  finished (the microphone closed), or frozen flat (finger over a target, or cut off). */
-export type VoiceMeterMode = 'live' | 'armed' | 'settling' | 'still';
+/** What the meter shows: the microphone still starting up (waiting for its first real audio),
+ *  the take as it is heard, a take a release would cancel, a take being finished (the microphone
+ *  closed), or frozen flat (finger over a target, or cut off). */
+export type VoiceMeterMode = 'starting' | 'live' | 'armed' | 'settling' | 'still';
 
 /** Bars in the meter; the newest loudness is the rightmost, older ones move left. */
 export const VOICE_METER_BARS = 24;
@@ -40,6 +41,7 @@ const prefersReducedMotion = () => (
 );
 
 const BAR_TONE: Record<VoiceMeterMode, string> = {
+  starting: 'bg-mint/45',
   live: 'bg-mint',
   armed: 'bg-destructive',
   settling: 'bg-mint/55',
@@ -152,7 +154,7 @@ function LiveBars({
         let target: number;
         if (current === 'armed' || current === 'still') {
           target = ARMED_HEIGHT;
-        } else if (current === 'settling') {
+        } else if (current === 'starting' || current === 'settling') {
           const at = ((now % SWEEP_MS) / SWEEP_MS) * 1.4 - 0.2;
           const distance = index / (count - 1) - at;
           target = SWEEP_BASE + (SWEEP_PEAK - SWEEP_BASE) * Math.exp(-(distance * distance) / 0.012);

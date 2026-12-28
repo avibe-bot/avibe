@@ -11,8 +11,10 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from modules.agents.acp.trial import TrialResult
+if TYPE_CHECKING:
+    from modules.agents.acp.trial import TrialResult
 
 
 def _windows_argv(command: str) -> list[str]:

@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   BeforeCommit,
+  HEAD_ATTRIBUTE,
   ITEM_KEY_ATTRIBUTE,
   REVEAL_ATTRIBUTE,
   SUMMARY_ATTRIBUTE,
+  WORKING_ATTRIBUTE,
   useTranscriptMotion,
 } from './transcriptMotion';
 
@@ -486,5 +488,430 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
     // Opacity fade still runs under reduced motion.
     expect(records.some((record) => record.target === panel && record.keyframes.some((frame) => 'opacity' in frame))).toBe(true);
+  });
+
+  it('fades working bubble in place (fast, exit) before gliding (350ms, move) when leaving alone, also with switch off', () => {
+    function WorkingLeaveHarness({
+      working,
+      replyIds = [],
+      rowTop,
+    }: {
+      working: boolean;
+      replyIds?: string[];
+      rowTop: number;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots',
+        reviseLatestEnabled: false,
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const rows = column.querySelectorAll<HTMLElement>('[data-message-id]');
+        rows.forEach((row, index) => {
+          row.getBoundingClientRect = () => rect(rowTop + index * 80, 80);
+        });
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous reply</div>
+            {replyIds.map((id) => (
+              <div key={id} data-message-id={id}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>New reply {id}</div>
+              </div>
+            ))}
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>...</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<WorkingLeaveHarness working rowTop={400} />);
+    records.length = 0;
+
+    // 1. Working bubble leaves alone (e.g. after Stop or silent Turn end): row shifts down by 56px.
+    rerender(<WorkingLeaveHarness working={false} rowTop={456} />);
+
+    const fadeRec = records.find((r) => r.keyframes.some((k) => 'opacity' in k) && r.options.duration === 160);
+    expect(fadeRec).toBeDefined();
+    expect(fadeRec!.options.easing).toBe('cubic-bezier(0.4, 0, 1, 1)');
+
+    const glideRec = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(glideRec).toBeDefined();
+    expect(glideRec!.options.duration).toBe(350);
+    expect(glideRec!.options.easing).toBe('cubic-bezier(0.32, 0.72, 0, 1)');
+    expect(glideRec!.options.fill).toBe('backwards');
+    // Glide waits until the fade is down to 10% (about 145 ms into 160 ms exit curve).
+    const clearAt = Number(glideRec!.options.delay ?? 0);
+    expect(clearAt).toBeGreaterThan(130);
+    expect(clearAt).toBeLessThan(160);
+
+    // 2. A reply arrives in between (at 60 ms into the fade): cancels delayed glide, takes over from remaining fade.
+    fadeRec!.animation.currentTime = 60;
+    records.length = 0;
+    rerender(<WorkingLeaveHarness working={false} replyIds={['m1']} rowTop={336} />);
+
+    expect(glideRec!.animation.playState).toBe('idle');
+    const takeoverGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(takeoverGlide).toBeDefined();
+    expect(Number(takeoverGlide!.options.delay ?? 0)).toBe(0);
+
+    const replyFade = records.find(
+      (r) => r.target.getAttribute('data-message-id') === 'm1' && r.keyframes.some((k) => 'opacity' in k),
+    );
+    expect(replyFade).toBeDefined();
+    expect(Number(replyFade!.options.delay ?? 0)).toBeCloseTo(clearAt - 60, 1);
+
+    // 3. When a reply takes the working bubble's place in the SAME commit: unchanged (100 ms instant fade, 0 glide delay).
+    nowMs = 2000;
+    rerender(<WorkingLeaveHarness working replyIds={['m1']} rowTop={280} />);
+    nowMs = 3000;
+    records.length = 0;
+    rerender(<WorkingLeaveHarness working={false} replyIds={['m1', 'm2']} rowTop={220} />);
+    const sameCommitFade = records.find((r) => r.keyframes.some((k) => 'opacity' in k) && r.options.duration === 100);
+    expect(sameCommitFade).toBeDefined();
+    const sameCommitGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(sameCommitGlide).toBeDefined();
+    expect(Number(sameCommitGlide!.options.delay ?? 0)).toBe(0);
+  });
+
+  it('keeps pinned glide for a growing row with no new item (streamed growth), while skipping glide for a read-raised revision', () => {
+    function GrowingRowHarness({
+      reviseLatest,
+      rowTop,
+      revision,
+      isLiveRev = false,
+    }: {
+      reviseLatest: boolean;
+      rowTop: number;
+      revision?: number;
+      isLiveRev?: boolean;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-grow',
+        reviseLatestEnabled: reviseLatest,
+      });
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const row = column.querySelector<HTMLElement>('[data-message-id="m1"]');
+        if (row) row.getBoundingClientRect = () => rect(rowTop, 100);
+        motion.afterCommit(
+          () => true,
+          false,
+          (_id, rev) => isLiveRev && rev === revision,
+        );
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m1" data-message-revision={revision}>
+              Streaming or revised row
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // 1. Switch OFF: existing row grows (no new item arrived) -> MUST still glide (M3).
+    const viewOff = render(<GrowingRowHarness reviseLatest={false} rowTop={400} />);
+    records.length = 0;
+    viewOff.rerender(<GrowingRowHarness reviseLatest={false} rowTop={340} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(true);
+    viewOff.unmount();
+
+    // 2. Switch ON: same-revision streamed growth (no new item) -> MUST still glide (M3).
+    const viewOn = render(<GrowingRowHarness reviseLatest rowTop={400} revision={1} />);
+    records.length = 0;
+    viewOn.rerender(<GrowingRowHarness reviseLatest rowTop={340} revision={1} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(true);
+
+    // 3. Switch ON: revision raised by a READ (isLiveRev=false) -> MUST NOT glide.
+    nowMs = 2000;
+    records.length = 0;
+    viewOn.rerender(<GrowingRowHarness reviseLatest rowTop={280} revision={2} isLiveRev={false} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(false);
+    viewOn.unmount();
+  });
+
+  it('(P2-2) does not delay glide when working dots leave while a column glide is already running', () => {
+    function DotsDuringGlideHarness({
+      working,
+      replyIds = [],
+      rowTop,
+    }: {
+      working: boolean;
+      replyIds?: string[];
+      rowTop: number;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots-mid-glide',
+        reviseLatestEnabled: false,
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const rows = column.querySelectorAll<HTMLElement>('[data-message-id]');
+        rows.forEach((row, index) => {
+          row.getBoundingClientRect = () => rect(rowTop + index * 80, 80);
+        });
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous</div>
+            {replyIds.map((id) => (
+              <div key={id} data-message-id={id}>Reply {id}</div>
+            ))}
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>...</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<DotsDuringGlideHarness working rowTop={400} />);
+    records.length = 0;
+
+    // 1. A reply arrives while dots are still shown -> column starts gliding up immediately.
+    rerender(<DotsDuringGlideHarness working replyIds={['m1']} rowTop={320} />);
+    const replyGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(replyGlide).toBeDefined();
+    expect(replyGlide!.animation.playState).toBe('running');
+
+    // 2. Turn ends in the next commit while that glide is STILL running: dots leave alone,
+    //    but MUST NOT pause the running glide for 150 ms -> replacing glide starts with delay 0.
+    records.length = 0;
+    rerender(<DotsDuringGlideHarness working={false} replyIds={['m1']} rowTop={376} />);
+    const replacingGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(replacingGlide).toBeDefined();
+    expect(Number(replacingGlide!.options.delay ?? 0)).toBe(0);
+  });
+
+  it('freezes departing working dots at their live opacity and transform so the ghost does not restart their pulse', () => {
+    function DotsFreezeHarness({ working }: { working: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots-freeze',
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous</div>
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>
+                  <span className="vr-typing-dot" style={{ opacity: '0.85', transform: 'translateY(-1.5px)' }} />
+                  <span className="vr-typing-dot" style={{ opacity: '0.4', transform: 'translateY(-0.5px)' }} />
+                  <span className="vr-typing-dot" style={{ opacity: '0.25', transform: 'translateY(0px)' }} />
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<DotsFreezeHarness working />);
+    rerender(<DotsFreezeHarness working={false} />);
+
+    const ghostDots = Array.from(container.querySelectorAll<HTMLElement>('.vr-typing-dot'));
+    expect(ghostDots).toHaveLength(3);
+    expect(ghostDots.map((d) => d.style.animation)).toEqual(['none', 'none', 'none']);
+    expect(ghostDots.map((d) => d.style.opacity)).toEqual(['0.85', '0.4', '0.25']);
+    expect(ghostDots.map((d) => d.style.transform)).toEqual([
+      'translateY(-1.5px)',
+      'translateY(-0.5px)',
+      'translateY(0px)',
+    ]);
+  });
+
+  it('clears will-change: transform and inline transform on the column when a swap glide takes over an ordinary glide and finishes', async () => {
+    vi.stubGlobal('CSS', { escape: (s: string) => s });
+    try {
+      const pendingLiveRevs = new Map<string, number>();
+
+      function GlideTakeoverHarness({
+        hasReply,
+        replyRev,
+        rowTop,
+        replyHeight,
+      }: {
+        hasReply: boolean;
+        replyRev: number;
+        rowTop: number;
+        replyHeight: number;
+      }) {
+        const scrollRef = useRef<HTMLDivElement>(null);
+        const columnRef = useRef<HTMLDivElement>(null);
+        const pinnedRef = useRef(true);
+        const motion = useTranscriptMotion({
+          scrollRef,
+          columnRef,
+          pinnedRef,
+          sessionId: 's-glide-takeover',
+          reviseLatestEnabled: true,
+          getPendingLiveRevisions: () => pendingLiveRevs,
+        });
+        useLayoutEffect(() => {
+          const scroller = scrollRef.current;
+          const column = columnRef.current;
+          if (!scroller || !column) return;
+          Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+          scroller.getBoundingClientRect = () => rect(0, 600);
+          column.getBoundingClientRect = () => rect(0, 600);
+          const m0 = column.querySelector<HTMLElement>('[data-message-id="m0"]');
+          if (m0) m0.getBoundingClientRect = () => rect(rowTop, 80);
+          const m1 = column.querySelector<HTMLElement>('[data-message-id="m1"]');
+          if (m1) {
+            m1.getBoundingClientRect = () => rect(rowTop + 90, replyHeight);
+            const bubble = m1.querySelector<HTMLElement>('[data-message-bubble]');
+            if (bubble) bubble.getBoundingClientRect = () => rect(rowTop + 90, replyHeight, 300);
+            const block = m1.querySelector<HTMLElement>('[data-rev-block-key]');
+            if (block) block.getBoundingClientRect = () => rect(rowTop + 100, replyHeight - 20, 280);
+          }
+          motion.afterCommit(
+            () => true,
+            false,
+            (id, rev) => pendingLiveRevs.get(id) === rev,
+          );
+        });
+        return (
+          <div ref={scrollRef}>
+            <div ref={columnRef} data-testid="col">
+              <BeforeCommit onBefore={motion.capture} />
+              <div data-message-id="m0">Previous</div>
+              {hasReply ? (
+                <div data-message-id="m1" data-message-revision={replyRev}>
+                  <div data-message-bubble="">
+                    <div className="vr-markdown">
+                      <p data-rev-block-key={replyRev === 1 ? 'rb-0' : 'rb-1'}>
+                        {replyRev === 1 ? 'v1' : 'v2 taller'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+      }
+
+      const { container, rerender } = render(
+        <GlideTakeoverHarness hasReply={false} replyRev={1} rowTop={420} replyHeight={80} />,
+      );
+      const column = container.querySelector<HTMLElement>('[data-testid="col"]')!;
+      records.length = 0;
+
+      // 1. Live reply arrives -> starts an ordinary glide setting `will-change: transform`.
+      rerender(<GlideTakeoverHarness hasReply replyRev={1} rowTop={330} replyHeight={80} />);
+      const ordinaryGlide = records.find((r) => r.animation.id === 'transcript-glide');
+      expect(ordinaryGlide).toBeDefined();
+      expect(column.style.willChange).toBe('transform');
+
+      // 2. While that ordinary glide is still running, a live rewrite swap takes over the column glide.
+      records.length = 0;
+      pendingLiveRevs.set('m1', 2);
+      rerender(<GlideTakeoverHarness hasReply replyRev={2} rowTop={270} replyHeight={140} />);
+      pendingLiveRevs.clear();
+
+      expect(ordinaryGlide!.animation.playState).toBe('idle');
+      expect(column.style.willChange).toBe('');
+      const swapGlide = records.find((r) => r.animation.id === 'transcript-glide');
+      expect(swapGlide).toBeDefined();
+      expect(swapGlide!.keyframes.some((frame) => '--transcript-rewrite-y' in frame)).toBe(true);
+      expect(column.style.transform).toBe('translateY(var(--transcript-rewrite-y, 0px))');
+
+      // 3. Swap glide finishes -> nothing left on the column (`will-change` and `transform` both empty).
+      swapGlide!.animation.finish();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(column.style.willChange).toBe('');
+      expect(column.style.transform).toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

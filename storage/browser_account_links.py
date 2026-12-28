@@ -14,6 +14,7 @@ from storage import device_channel_registry as registry
 from storage.models import browser_account_links
 
 _KIND = "browser_extension"
+BROWSER_DEVICE_ID_PREFIX = "browser_"
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ def install(conn, owner: registry.Owner, evidence: BrowserInstallation, now: int
     reservation = conn.execute(insert(registry.digests).values(digest=candidate, state="open").on_conflict_do_nothing())
     if not reservation.rowcount:
         raise MobileError("credential_reused", 409)
-    device = {"device_id": "browser_" + secrets.token_hex(16), "display_name": None}
+    device = {"device_id": BROWSER_DEVICE_ID_PREFIX + secrets.token_hex(16), "display_name": None}
     epoch = registry._persist_link(conn, owner, evidence.subject, device, candidate, now, _KIND, None)
     conn.execute(browser_account_links.insert().values(
         link_epoch=epoch, binding_id=evidence.binding_id, account_session_id=evidence.account_session_id,

@@ -26,6 +26,7 @@ import {
   onContextRewriteSettingChanged,
 } from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
+import { TopicListExperimentRow } from './SettingsTopicListPage';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
@@ -285,11 +286,12 @@ function useContextRewriteSetting(owner: boolean) {
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
-  // Voice hardware, Restore points, and Context rewrite are the instance Owner's alone; gate on capability, never role name.
+  // Voice hardware stays the instance Owner's; Restore points, Context rewrite, and Topics are Member-managed.
   const { capabilities, provisional } = useInstanceAuthorization();
+  const canManage = capabilities.can_manage_instance && !provisional;
   const owner = capabilities.is_instance_owner && !provisional;
-  const restorePoints = useRestorePointsSetting(owner);
-  const contextRewrite = useContextRewriteSetting(owner);
+  const restorePoints = useRestorePointsSetting(canManage);
+  const contextRewrite = useContextRewriteSetting(canManage);
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -323,7 +325,7 @@ export const SettingsExperimentalPage: React.FC = () => {
           </span>
           <ChevronRight className="size-4 shrink-0 text-muted" />
         </Link>
-        {owner && (
+        {canManage && (
           <div
             data-experiment="restore-points"
             className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
@@ -345,7 +347,7 @@ export const SettingsExperimentalPage: React.FC = () => {
             />
           </div>
         )}
-        {owner && (
+        {canManage && (
           <div
             data-experiment="context-rewrite"
             className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
@@ -378,8 +380,9 @@ export const SettingsExperimentalPage: React.FC = () => {
           </div>
         )}
         {owner && <VoiceboxExperimentRow />}
+        {canManage && <TopicListExperimentRow />}
       </div>
-      {owner && restorePoints.errorKind && (
+      {canManage && restorePoints.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">
           {t(
             restorePoints.errorKind === 'save'
@@ -388,7 +391,7 @@ export const SettingsExperimentalPage: React.FC = () => {
           )}
         </p>
       )}
-      {owner && contextRewrite.errorKind && (
+      {canManage && contextRewrite.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">
           {t(
             contextRewrite.errorKind === 'save'
@@ -563,8 +566,8 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
 }) => {
   const { t } = useTranslation();
   const { capabilities, provisional } = useInstanceAuthorization();
-  const owner = capabilities.is_instance_owner && !provisional;
-  const contextRewrite = useContextRewriteSetting(owner);
+  const canManage = capabilities.can_manage_instance && !provisional;
+  const contextRewrite = useContextRewriteSetting(canManage);
   const contextRewriteEnabled = contextRewrite.enabled === true;
   const {
     status,

@@ -91,7 +91,16 @@ def _make_scope_id(native_id: str) -> str:
     return f"{PROJECT_PLATFORM}::{PROJECT_SCOPE_TYPE}::{native_id}"
 
 
-def _resolve_folder(folder_path: str) -> Path:
+class CheckedProjectFolder:
+    """A server-side folder check completed before opening the write transaction."""
+
+    def __init__(self, path: str):
+        self.path = _resolve_folder(path)
+
+
+def _resolve_folder(folder_path: str | CheckedProjectFolder) -> Path:
+    if isinstance(folder_path, CheckedProjectFolder):
+        return folder_path.path
     folder = Path(folder_path).expanduser().resolve()
     if not folder.exists():
         raise FileNotFoundError(f"Folder does not exist: {folder}")
@@ -316,13 +325,12 @@ def _project_for_context(
 ) -> dict[str, Any]:
     """Return the Project fields and capabilities safe for this caller."""
 
+    effective_role = project_access_service.get_effective_project_role(conn, context, str(project.get("id") or ""))
+    return _with_role(project, effective_role)
+
+
+def _with_role(project: Mapping[str, Any], effective_role: str | None) -> dict[str, Any]:
     payload = dict(project)
-    project_id = str(project.get("id") or "")
-    effective_role = project_access_service.get_effective_project_role(
-        conn,
-        context,
-        project_id,
-    )
     payload["capabilities"] = {
         "can_chat": project_access_service.role_allows(effective_role, "editor"),
         "has_folder": bool(payload.get("folder_path")),
@@ -394,6 +402,10 @@ def list_projects(
     if navigation_order:
         positions = {project_id: index for index, project_id in enumerate(_saved_project_order(conn))}
         out.sort(key=lambda project: positions.get(project["id"], len(positions)))
+    if not include_archived:
+        roles = project_access_service.active_project_roles(conn, context, [project["id"] for project in out])
+        return [_with_role(project, roles[project["id"]]) for project in out
+                if project_access_service.role_allows(roles[project["id"]], "viewer")]
     return [
         _project_for_context(conn, context, project)
         for project in project_access_service.filter_accessible_projects(conn, context, out)
@@ -495,7 +507,7 @@ def get_project_workdir(
 
 def create_project(
     conn: Connection,
-    folder_path: str,
+    folder_path: str | CheckedProjectFolder,
     display_name: Optional[str] = None,
     description: Any = _UNSET,
     *,
@@ -595,7 +607,7 @@ def update_project(
     project_id: str,
     *,
     display_name: Optional[str] = None,
-    folder_path: Optional[str] = None,
+    folder_path: Optional[str | CheckedProjectFolder] = None,
     description: Any = _UNSET,
     agent_id: Any = _UNSET,
     expected_agent_id: Any = _UNSET,
@@ -868,6 +880,9 @@ def make_directory(path: str) -> str:
     a different folder when the user supplies an existing name.
     """
 
+    from core.file_browser_work import step
+
     folder = Path(path).expanduser().resolve()
+    step(publish=True)
     folder.mkdir(parents=True, exist_ok=False)
     return str(folder)

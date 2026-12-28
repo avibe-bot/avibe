@@ -359,7 +359,7 @@ turn runs inside the caller's run, in these steps:
    exit except an abort. The row holds:
    - its purpose, policy, point, and `detail` (required: the purpose's own fields, checked when the side turn is
      built);
-   - every attempt's message, from the ledger, the turn's tool results, and a repair's follow-up;
+   - in memory only, every attempt's message, the turn's tool results, and a repair's follow-up;
    - its usage, rounds, outcome, error, the problem a repair named and optional Session-local checkpoint length
      action, timestamp and window key (C-9 §10; never inherited by a fork Session);
    - the id of the folded row.
@@ -578,7 +578,7 @@ already provide, plus work outside fork.
 | F4 | A fork Session owns nothing an ancestor started: jobs, Watches, Tasks, runs, scratch stay with the Session that started them. A side turn starts nothing: its calls have no call instance | vibey, service, agent | a child of a source with a live job Watch neither lists it nor receives its follow-up, and its first input carries the notice; a side turn's `bash` call starts no job even when a policy allowed it |
 | F5 | A fork Session never writes a row of its source. A side turn writes only its audit row and, after the reply, what its fold commits | agent, storage | the source's rows before and after a child's Turns; the caller's rows after a failed and after a successful side turn |
 | F6 | A side turn has no capability its caller lacks; a fork Session runs an Agent the requesting caller may select, on the source's backend | agent, service | a side turn's call to every tool its policy does not allow is denied and never runs; a reservation without editor on the source, chat in the destination, or selection authority for the Agent (inherited or `--agent`) is refused, as is an Agent on another backend |
-| F7 | One `fork_turn` audit per side turn, on every exit except an abort, with its purpose, point, policy, messages, usage, outcome, and folded row | agent | each exit path of the turn, as C-9 §10 invariant 4 tests it today |
+| F7 | One `fork_turn` audit per side turn, on every exit except an abort, with its purpose, point, policy, usage, outcome, and folded row | agent | each exit path of the turn, as C-9 §10 invariant 4 tests it today |
 | F8 | No context row is deleted while a live descendant's prefix includes it | storage | holds today because no path deletes a context row (§4); Phase 1a adds a contract test that every deletion path keeps `visibility = 'context'` rows and the `messages` rows of a Session with context; any later retention adds its own proof |
 
 ## 15. API sketch
@@ -695,7 +695,9 @@ The `ForkTurn` audit (`agent_events.event_type = 'fork_turn'`, `visibility = 'au
 | `point` | `{as_of, units}` |
 | `detail` | for `checkpoint`: `{reason, mode}` |
 | `outcome` | `completed` or `failed` |
-| `messages` | as in `CheckpointTurn` |
+
+The loop also supplies `messages` from its in-memory attempt ledger. Older SQLite audits contain that
+array; new ones omit it. It is never a resume source.
 
 Its optional fields are `error`, `folded_event_id`, `rounds`, `usage`, `repair` (the problem the corrective
 follow-up named, §7 step 4) and `checkpoint_lengths` (`{key, action: lower|grow|cool, at}`; `at` in epoch seconds).

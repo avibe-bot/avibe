@@ -138,6 +138,7 @@ export const DESKTOP_CLAIM_VIEW = 'claim';
 declare global {
   interface Window {
     __AVIBE_ACCOUNT_PRESENTATION_READY__?: () => void;
+    __AVIBE_WORKBENCH_PRESENTATION_READY__?: () => void;
     readonly __AVIBE_DESKTOP_CODE_PASTE__?: boolean;
     readonly __AVIBE_DESKTOP_CLIENT_VERSION__?: number;
     readonly __AVIBE_DESKTOP_CLIENT_STATE__?: DesktopClientProjection | DesktopClientState;
@@ -194,6 +195,12 @@ export function presentDesktopClient(view: DesktopClientView | 'updates', presen
  * installation, never an account action, generation, or navigation approval. */
 export function accountPresentationReady(): void {
   if (hasDesktopClient()) window.__AVIBE_ACCOUNT_PRESENTATION_READY__?.();
+}
+
+/** Only native Workbench webviews install this callback. It reports listener
+ * installation after initial document load, never navigation approval. */
+export function workbenchPresentationReady(): void {
+  if (hasDesktopClient()) window.__AVIBE_WORKBENCH_PRESENTATION_READY__?.();
 }
 
 /** Normalize absent metadata from older shells without inferring identity or ownership. */

@@ -29,7 +29,7 @@ import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
-import { heldRevisionForMessage, latestHeldBotRevision } from '@/lib/messageRevision';
+import { heldRevisionForMessage, latestHeldBotRevision, revisionOf } from '@/lib/messageRevision';
 import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 import { PetAvatar, type PetPose } from './PetAvatar';
@@ -193,16 +193,44 @@ const PetSetupPending: React.FC<{ recheck: () => void }> = ({ recheck }) => {
 
 function useVisibleActivityActions(enabled: boolean, epoch: PetSurfaceEpoch, sessionIds: string, cancellableIds: string) {
   const api = useApi();
-  const [value, setValue] = useState<{ epoch: PetSurfaceEpoch; sessionIds: string; cancellableIds: string; requests: VaultRequest[]; stoppable: string[] } | null>(null);
-  const source = useMemo(() => new FencedSource<PetSurfaceEpoch, { requests: VaultRequest[]; stoppable: string[] }>({
+  const [value, setValue] = useState<{
+    epoch: PetSurfaceEpoch;
+    sessionIds: string;
+    cancellableIds: string;
+    requestsBySession: Record<string, VaultRequest[]>;
+    requests: VaultRequest[];
+    stoppable: string[];
+  } | null>(null);
+  const source = useMemo(() => new FencedSource<
+    PetSurfaceEpoch,
+    {
+      groups: Array<
+        | { id: string; status: 'ok'; requests: VaultRequest[] }
+        | { id: string; status: 'refused' }
+        | { id: string; status: 'failed' }
+      >;
+      stoppable: string[];
+    }
+  >({
     read: async () => {
       const ids: string[] = JSON.parse(sessionIds);
       const groups = await Promise.all(ids.map(async (id) => {
-        const result = await api.getVaultRequests({ status: 'pending', session: id }, { handleError: false }).catch(() => ({ requests: [] }));
-        return (result.requests ?? []).map((request) => ({
-          ...request,
-          session: request.session ?? { id, title: null, label: null, platform: null, scope_kind: null, is_workbench: false },
-        }));
+        try {
+          const result = await api.getVaultRequests({ status: 'pending', session: id }, { quiet: true });
+          if (!Array.isArray(result?.requests)) return { id, status: 'failed' as const };
+          const requests = result.requests
+            .map((request) => ({
+              ...request,
+              session: request.session ?? { id, title: null, label: null, platform: null, scope_kind: null, is_workbench: false },
+            }))
+            .filter((request) => vaultRequestType(request) !== 'other');
+          return { id, status: 'ok' as const, requests };
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            return { id, status: 'refused' as const };
+          }
+          return { id, status: 'failed' as const };
+        }
       }));
       const candidates: string[] = JSON.parse(cancellableIds);
       const stoppable = await Promise.all(candidates.map(async (id) => {
@@ -211,12 +239,32 @@ function useVisibleActivityActions(enabled: boolean, epoch: PetSurfaceEpoch, ses
           return turn.in_flight === true ? id : null;
         } catch { return null; }
       }));
-      return { requests: groups.flat(), stoppable: stoppable.filter((id): id is string => id !== null) };
+      return { groups, stoppable: stoppable.filter((id): id is string => id !== null) };
     },
-    apply: (key, { requests, stoppable }) => {
-      if (key.isCurrent()) setValue({ epoch: key, sessionIds, cancellableIds, stoppable, requests: requests.filter((request) => vaultRequestType(request) !== 'other') });
+    apply: (key, { groups, stoppable }) => {
+      if (!key.isCurrent()) return;
+      setValue((prev) => {
+        const sameEpoch = prev?.epoch === key;
+        const requestsBySession: Record<string, VaultRequest[]> = {};
+        const requests: VaultRequest[] = [];
+        for (const group of groups) {
+          const next = group.status === 'ok'
+            ? group.requests
+            : group.status === 'refused'
+              ? []
+              : sameEpoch
+                ? (prev.requestsBySession[group.id] ?? [])
+                : [];
+          requestsBySession[group.id] = next;
+          requests.push(...next);
+        }
+        return { epoch: key, sessionIds, cancellableIds, requestsBySession, requests, stoppable };
+      });
     },
-    fail: (key) => { if (key.isCurrent()) setValue(null); },
+    fail: (key) => {
+      if (!key.isCurrent()) return;
+      setValue((prev) => (prev?.epoch === key ? prev : null));
+    },
   }), [api, sessionIds, cancellableIds]);
   const initiallyRead = useRef(false);
   useEffect(() => {
@@ -284,7 +332,7 @@ const PetSurface: React.FC = () => {
         agent.session_id
         && agent.session_id !== binding
         && agent.session_id !== 'ses_main'
-        && agent.visibility === 'foreground'
+        && (agent.visibility === 'foreground' || agent.visibility === 'topic')
         && agent.openable_in_chat
       ))
   ), [binding, runningAgents, repliedAgents]);
@@ -625,6 +673,13 @@ const PetSurface: React.FC = () => {
     }
   }, [api, binding, canChat, data, draftReferences, epoch, setComposing, setDetailOpen, setPanel, setUncertain]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const { refreshTail } = data;
+  const prevReviseLatestRef = useRef(reviseLatestEnabled);
+  useEffect(() => {
+    const prev = prevReviseLatestRef.current;
+    prevReviseLatestRef.current = reviseLatestEnabled;
+    if (!prev && reviseLatestEnabled) refreshTail();
+  }, [refreshTail, reviseLatestEnabled]);
   const submit = async () => {
     const submitted = draft;
     // Dictated and sent as it was heard: the Agent is told it may hold recognition errors.
@@ -1978,6 +2033,26 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
     || (seenResult?.epoch === props.epoch && seenResult.key === resultKey));
   usePetMarkRead(props.epoch, props.binding, props.exchange, props.markRead, props.onRead, resultVisible);
   const lastResult = props.exchange.results.at(-1);
+  const lastResultId = lastResult?.id ?? null;
+  const lastResultRev = lastResult ? revisionOf(lastResult) : null;
+  const [seenLastRev, setSeenLastRev] = useState<{ id: string | null; rev: number | null; raised: boolean }>(() => ({
+    id: lastResultId,
+    rev: lastResultRev,
+    raised: false,
+  }));
+  let lastRevisionRaised = seenLastRev.raised;
+  if (seenLastRev.id !== lastResultId) {
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised: false });
+    lastRevisionRaised = false;
+  } else if (seenLastRev.rev !== lastResultRev) {
+    const raised =
+      lastResultId !== null &&
+      lastResultRev !== null &&
+      lastResultRev > 1 &&
+      (seenLastRev.rev === null || lastResultRev > seenLastRev.rev);
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised });
+    lastRevisionRaised = raised;
+  }
   return (
     <div ref={innerRef} className="pet-mini-detail-inner">
       {props.running && <p className="pet-mini-detail-muted">{t('pet.thinking')}</p>}
@@ -1997,7 +2072,18 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
       {/* The pinned Open in Avibe button is where the rest of the tail lives. */}
       {!props.exchange.unreadComplete && <p className="pet-mini-detail-muted">{t('pet.moreInAvibe')}</p>}
       {props.vaultRequestIds.map((id) => <Button key={id} variant="outline" size="sm" className="h-auto max-w-full justify-start gap-2 whitespace-normal text-left" onClick={() => void petBridge.open(vaultRequestLink(id))}><KeyRound className="size-3.5" />{t('pet.vaultRequest')}</Button>)}
-      {props.canChat && !props.uncertain && props.quickReplies && <QuickReplies key={props.quickReplies.message.id} options={props.quickReplies.options} chosen={null} onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)} />}
+      {props.canChat && !props.uncertain && props.quickReplies && (
+        <QuickReplies
+          key={props.quickReplies.message.id}
+          messageId={props.quickReplies.message.id}
+          revision={revisionOf(props.quickReplies.message)}
+          surfaceVisible={props.visible}
+          initialHold={lastRevisionRaised && props.quickReplies.message.id === lastResultId}
+          options={props.quickReplies.options}
+          chosen={null}
+          onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)}
+        />
+      )}
       {props.uncertain && <div className="pet-mini-detail-notice" role="status"><p>{t('newSession.sendUncertain')}</p><Button variant="link" size="sm" className="px-0" onClick={props.onInspect}>{t('pet.openInAvibe')}</Button></div>}
     </div>
   );

@@ -18,7 +18,10 @@ import { said } from './testText';
 
 vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 const fetched = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/apiFetch', () => ({ apiFetch: fetched }));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return { ...actual, apiFetch: fetched };
+});
 
 const host = 'max-app.avibe.bot';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body }) as unknown as Response;

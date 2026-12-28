@@ -723,9 +723,21 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
 
         manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "done"})
         manager.on_terminal_delivery_complete(ctx)
-        await asyncio.to_thread(tx_entered.wait, 2.0)
+        assert await asyncio.to_thread(tx_entered.wait, 2.0)
+        barrier = manager._inflight_terminals[turn_id].done
+        wait, arrived = barrier.wait, asyncio.Event()
+        waiters = set()
 
-        # Launch deliver, send_now, recovery, and reset-drain while off-loop terminal is paused.
+        async def observe():
+            waiters.add(asyncio.current_task())
+            if len(waiters) == 4:
+                arrived.set()
+            return await wait()
+
+        monkeypatch.setattr(barrier, "wait", observe)
+        # Release recovery first. The barrier and snapshot must be one step:
+        # it must not bind the P1 which a later waiter is about to claim.
+        recover_task = asyncio.create_task(manager.recover_durable_delivery_state(session_id="ses_barriers"))
         deliver_task = asyncio.create_task(
             manager.deliver(
                 DeliveryRequest(session_id="ses_barriers", priority="p1", content="after-terminal"),
@@ -733,9 +745,9 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
             )
         )
         send_now_task = asyncio.create_task(manager.send_now("ses_barriers"))
-        recover_task = asyncio.create_task(manager.recover_durable_delivery_state(session_id="ses_barriers"))
         reset_drain_task = asyncio.create_task(manager._drain_session_pending_terminals("ses_barriers"))
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(arrived.wait(), 2)
+        assert waiters == {deliver_task, send_now_task, recover_task, reset_drain_task}
         assert not deliver_task.done()
         assert not send_now_task.done()
         assert not recover_task.done()

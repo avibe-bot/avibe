@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 from config.v2_config import AudioAsrConfig, RemoteAccessConfig, VibeCloudRemoteAccessConfig
@@ -480,6 +482,53 @@ def _paired_asr(monkeypatch):
         ),
     )
     monkeypatch.setattr(AudioAsrService, "is_available", lambda _self: True)
+
+
+@pytest.mark.parametrize("fields", [{"name": 7}, {"mime": []}, {"finalize_only": 1}, {"dictation_id": False}])
+def test_asr_transcribe_rejects_wrong_field_types(monkeypatch, fields):
+    _paired_asr(monkeypatch)
+    monkeypatch.setattr(AudioAsrService, "transcribe_voice_segment", lambda *_a, **_kw: pytest.fail("sent invalid fields"))
+    client = app.test_client()
+    response = client.post("/api/asr/transcribe", json={"data": "YQ==", **fields}, headers=csrf_headers(client))
+    assert response.status_code == 422
+    assert response.get_json() == {"error": "invalid_dictation"}
+
+
+@pytest.mark.asyncio
+async def test_asr_transcribe_checks_size_before_decode(monkeypatch):
+    from vibe import ui_asr_routes
+
+    monkeypatch.setattr(ui_asr_routes, "_MAX_AUDIO_BYTES", 4, raising=False)
+    monkeypatch.setattr(base64, "b64decode", lambda *_a, **_kw: pytest.fail("decoded oversized audio"))
+    for data in ("AAAAAAAAAAAA", "data:audio/webm;base64,YWFhYWE="):
+        with app.test_request_context("/api/asr/transcribe", method="POST", json={"data": data}):
+            response, status = await ui_asr_routes.asr_transcribe()
+        assert status == 413
+        assert b"file_too_large" in response.body
+
+
+@pytest.mark.asyncio
+async def test_asr_transcribe_cleans_partial_write_off_loop(monkeypatch, tmp_path):
+    from vibe import ui_asr_routes
+
+    _paired_asr(monkeypatch)
+    monkeypatch.setattr(ui_asr_routes, "_MAX_AUDIO_BYTES", 4, raising=False)
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    writes = []
+    write = Path.write_bytes
+
+    def interrupted(path, data):
+        write(path, data[:1])
+        writes.append((path, threading.get_ident()))
+        raise OSError("write interrupted")
+
+    monkeypatch.setattr(Path, "write_bytes", interrupted)
+    with app.test_request_context("/api/asr/transcribe", method="POST", json={"data": "YWJjZA=="}):
+        with pytest.raises(OSError, match="write interrupted"):
+            await ui_asr_routes.asr_transcribe()
+    [(path, writer)] = writes
+    assert not path.exists()
+    assert writer != threading.get_ident()
 
 
 def test_voice_consent_is_asked_answered_and_enforced_per_account(monkeypatch):

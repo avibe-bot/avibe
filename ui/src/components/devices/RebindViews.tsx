@@ -194,7 +194,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
               <KeptTail text={t('devices.rebind.asNewCloud.intro', { host: domain })} />
             </DialogDescription>
           </DialogHeader>
-          <UnbindConsequences healthConnected={dialog.healthConnected} nameLine={nameLine} />
+          <UnbindConsequences healthConnected={dialog.healthConnected} hasOpenMailbox={dialog.hasOpenMailbox} nameLine={nameLine} />
           <p className="rounded-lg bg-field/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
             <KeptTail fill text={t('devices.rebind.asNewCloud.next')} />
           </p>
@@ -222,7 +222,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
             <DialogTitle className="text-balance">{t('devices.rebind.asNewLocal.title')}</DialogTitle>
             <DialogDescription><KeptTail text={t('devices.rebind.asNew.refusedLead')} /></DialogDescription>
           </DialogHeader>
-          <UnbindConsequences healthConnected={dialog.healthConnected} />
+          <UnbindConsequences healthConnected={dialog.healthConnected} hasOpenMailbox={dialog.hasOpenMailbox} />
           <p className="text-[13px] font-medium leading-relaxed text-foreground"><KeptTail fill text={t('devices.rebind.asNewLocal.untouched')} /></p>
           <p className="rounded-lg bg-field/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
             <KeptTail fill text={t('devices.rebind.asNewLocal.next')} />

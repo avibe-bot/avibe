@@ -38,6 +38,10 @@ def set_enabled(conn: Connection, value: bool) -> None:
 
 
 def target(conn: Connection, sid: str, *, writable: bool = False):
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+    if is_partner_topic(sid):
+        raise PointError(TOPIC_NOT_RUNNABLE)
     if not enabled(conn):
         raise PointError("feature_off")
     session = conn.execute(select(agent_sessions).where(agent_sessions.c.id == sid)).mappings().first()

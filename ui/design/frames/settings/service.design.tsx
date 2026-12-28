@@ -24,6 +24,29 @@ const browserLanConfig = {
   capabilities: { ...boundConfig.capabilities, browser_lan: true },
 };
 
+const browserExtensionSetting = (setting: {
+  enabled: boolean;
+  activation: 'applied' | 'restart_required' | 'unknown' | 'off';
+  can_enable?: boolean;
+  closure?: 'closed';
+  blocked?: 'config';
+}) => settingsFixtures({
+  '/api/config': {
+    ...boundConfig,
+    capabilities: { ...boundConfig.capabilities, browser_channel_settings: true, browser_lan: false },
+  },
+  '/api/settings/browser-extension': {
+    can_enable: true, ...(setting.enabled ? { decision_id: 'a'.repeat(32) } : {}), ...setting,
+  },
+});
+const browserLanSettings = settingsFixtures({
+  '/api/config': {
+    ...browserLanConfig,
+    capabilities: { ...browserLanConfig.capabilities, browser_channel_settings: true },
+  },
+  '/api/settings/browser-extension': { enabled: true, activation: 'applied' },
+});
+
 const diskSpaceRefusal = {
   kind: 'insufficient_disk_space' as const,
   need_bytes: 2_100_000_001,
@@ -83,13 +106,103 @@ const designFrames = frames([
     render: page,
   },
   {
+    name: 'browser-extension',
+    title: 'Settings · Service · Browser extension access',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-phone',
+    title: 'Settings · Service · Browser extension access · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-pending',
+    title: 'Settings · Service · Browser extension change awaiting restart',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'restart_required' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-pending-phone',
+    title: 'Settings · Service · Browser extension change awaiting restart · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'restart_required' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-closed',
+    title: 'Settings · Service · Browser access closed',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', closure: 'closed' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-release-hidden',
+    title: 'Settings · Service · First enable hidden until release readiness',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', can_enable: false }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-closed-phone',
+    title: 'Settings · Service · Browser access closed · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', closure: 'closed', can_enable: false }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-unknown-phone',
+    title: 'Settings · Service · Browser extension status unknown · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'unknown' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-repair-phone',
+    title: 'Settings · Service · Browser extension setting needs configuration repair · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'unknown', blocked: 'config', can_enable: false }),
+    render: page,
+  },
+  {
     name: 'browser-lan',
     title: 'Settings · Service · Browser LAN consent',
     width: 1440,
     height: 900,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
+    fixtures: browserLanSettings,
     render: page,
   },
   {
@@ -99,7 +212,7 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
+    fixtures: browserLanSettings,
     render: page,
   },
   {

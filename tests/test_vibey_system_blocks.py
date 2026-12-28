@@ -28,7 +28,7 @@ from core.managed_skills import ManagedSkill
 from core.prompt_registry import join_prompt_blocks
 from core.system_prompt_injection import AgentPromptInfo, BotPromptInfo, build_system_prompt_blocks
 from modules.agents.vibey.instructions import InstructionFile, project_context
-from modules.agents.vibey.prompt import system_prompt
+from modules.agents.vibey.prompt import split_avibe_blocks, system_prompt
 from modules.agents.vibey.prompt_snapshot import SnapshotStore, candidate_prefix, decide
 from modules.agents.vibey.system_blocks import split_system
 from storage import context_rewrite, migrations
@@ -64,25 +64,30 @@ def _shape(monkeypatch, case):
 
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
-# 0c0c037758, with fixed inputs, route and clock; repinned in #5507, whose only
-# prompt change is the project-context and bot-memory lines about AGENTS.md; repinned again for the one
-# `vibe who` sentence of the roster block (the redesign of `vibe who`), and for `--title` in the fresh-Session lines
-# of the roster block and the Bot block, and for the quoted-heredoc `--message-file -` shape of every message the
-# roster block and the Bot block teach.
+# 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
+# #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, and for live disk-precedence wording in PRECEDENCE
+# and bot-memory.md.
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "db3dacb9ff914f9b4dbb9805e4acd6f3a62c27fe7b0c2162901af533d3e96570",
-     "2fa7318e9b595b9478c595902276f0c4700893bfc88d1a983d41727168728ce4"),
-    ("main", "abaf6f6eedcb308034a9bc3e1d78ea4053ee2a30842910c704ad0c4e74626df2",
-     "efe868407e4bea71f1f1007b9c3ad79898519168e9d64ad6f4107c56501a3bcd"),
-    ("gpt", "ad950fdb51519f0d2777e388f3916356bb23fb4bc2e76c3006e1f2385cbbfb7b",
-     "f275066aa4424553658ad6c055c28abd9f6a260856af7c00eb0b937d9806413b"),
-    ("truncated", "06a64f82705c7eb196fb14c74ab6fcb34be8d52a224dfa5bb5913cf547bf29c2",
-     "b5e34bc1327012ad315c83cac96d3cb8c7052dfba0acdddefe8794e094512b25"),
+    ("web", "027c995f52706ef451cb53401eb395e6d508587e70b227c46f4bad702c2e1a37",
+     "84b5e5c128657f71f396bfb7e7792aa8866aeab9b5032131fa70e3809aca8391"),
+    ("main", "2381162e5c5f8a0aa19929846270050629385555f94a10703adbdbe57a3806be",
+     "2e3f8661bf8ec2c2ad3b805d53525634c740ab170635d993549a6ed322f25ff7"),
+    ("gpt", "f803fb683b4d1aba0c40f8198b46d9fd9d2f42a670887baf289da26b2f21df96",
+     "bd4594e294699466379319699802f8c9bbdba9b80c03e78be4a23053382e931d"),
+    ("truncated", "513a60682181321f868a9e6341ff0227a930564be9b9b6267040af66e7891070",
+     "3c326a9bc926d80e342ea16f85854e5267007b5b0f65243df0601ebb3ebaf8d1"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
-    system = system_prompt([t.spec.name for t in tools], join_prompt_blocks(sections), builtin_agent=True,
-                           rg=True, project_context=project_context(files))
+    leading, trailing = split_avibe_blocks(sections)
+    system = system_prompt(
+        [t.spec.name for t in tools],
+        join_prompt_blocks(trailing),
+        builtin_agent=True,
+        rg=True,
+        project_context=project_context(files),
+        leading_sections=join_prompt_blocks(leading),
+    )
     prefix = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections, files, builtin_agent=True, rg=True)
     state = decide(None, prefix, now=1., route=("route",), checkpoint_seq=0, cold=False).state
     snapshots = SnapshotStore(tmp_path)
@@ -102,8 +107,11 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
     for key, item in person.items():
         if key.startswith("file:"):
             assert item.source_kind == "instruction_file" and item.source_path == key[5:]
+    block_ids = [i.id for i in blocks]
+    assert block_ids.index("agent-working-principles") < block_ids.index("instruction-contract")
+    assert "available-tools" not in block_ids
     if case == "web":
-        assert not person and len(blocks) == 13
+        assert not person and len(blocks) == 12
         # A new local file on the next warm Turn changes only pending.json.
         fresh = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections,
                                  [InstructionFile("/w/AGENTS.md", "changed")], builtin_agent=True, rg=True)
@@ -112,7 +120,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "3c4e41bb2d07e4b5ddcd079d4e81091856fc8e0ca53d06efe90242b272febde2"
+            "c49dbdcaa60df7a65b438c59d3a10dcf0626480a5c78f8fb6bab8c4c5fa1cdcf"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -130,13 +138,14 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert ("gpt-reporting-prompt" in {i.id for i in blocks}) == (case == "gpt")
 
 
-# Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507
-# for the same two prompt lines, again for the `vibe who` sentence, for the `--title` lines, for the heredoc message shape, and for the room wording of the reply rule and tool description (main only).
+# Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
+# #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
+# wording in PRECEDENCE and bot-memory.md, and for partner-topic media/quick-reply support in ReplyTool.spec.description.
 @pytest.mark.parametrize("case,digest", [
-    ("web", "9d9a10327743ec562b8dd9b535027a7221e6d6afe82930f8efffc0d2c8937adf"),
+    ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "31e1c26a15dc66a9d7f76c7a4bb5f7bac689bd9a102fd58537b74f812a052c59"),
-    ("truncated", "fc480fed607b502dff48fcfdb730eb0ce2d401c492c85cbab47c6b4aa2513747"),
+    ("main", "49c5a38a6df4020c8bbc29a8fbf5aad8585b6c3fa067ddfeed92dd22614406b2"),
+    ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)
@@ -158,7 +167,7 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             h.controller.hub_limits["context_window"] = 64_000
         launch = await h.controller._resolve("vibey", "test-model")
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=launch)
-        monkeypatch.setattr(h.agent, "_avibe_sections", AsyncMock(return_value=(sections, None)))
+        monkeypatch.setattr(h.agent, "_avibe_sections", lambda *a, **k: (sections, None))
         monkeypatch.setattr(h.agent, "_turn_environment", lambda *a: {"PATH": ""})
         monkeypatch.setattr("modules.agents.vibey.agent.load_instruction_files", lambda *a, **k: files)
         monkeypatch.setattr("modules.agents.vibey.agent.current_environment", lambda *a, **k: {"os": "fixture OS", "shell": "/bin/sh"})

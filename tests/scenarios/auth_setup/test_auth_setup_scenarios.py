@@ -2222,15 +2222,42 @@ def test_personal_remote_session_slides_without_interactive_reauthorization(
     )
 
 
-def test_organization_remote_session_recovers_and_revokes_without_oauth(
+@pytest.mark.parametrize("kind", ["organization", "personal"])
+def test_remote_session_recovers_and_revokes_without_oauth(
     monkeypatch,
     tmp_path,
+    kind,
 ):
     """Scenario: AUTH-SETUP-403."""
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_remote_session_authorization_config("organization")
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", lambda *a, **kw: None)
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    config = _save_remote_session_authorization_config(kind)
     mode = {"value": "unavailable", "revision": 2}
+
+    def claims(revision):
+        grant = {
+            "vibe_instance_id": "inst_123",
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "organization_group",
+            "vibe_instance_authorization_revision": revision,
+        }
+        if kind == "personal":
+            grant["vibe_instance_access_source"] = "email"
+            grant["vibe_instance_role"] = "member" if revision == 1 else "viewer"
+        else:
+            grant.update({
+                "vibe_organization_id": "org-1",
+                "vibe_organization_member_id": "member-1",
+                "vibe_organization_role": "member",
+                "vibe_group_ids": ["group-1"],
+                "vibe_membership_version": f"v{revision}",
+            })
+        return grant
 
     def device_request(_config, method, suffix, payload=None, *, timeout=8.0):
         assert (method, suffix, timeout) == ("POST", "authorization-context", 8.0)
@@ -2241,16 +2268,8 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         return {
             "sub": payload["sub"],
             "email": payload["email"],
-            "instance_kind": "organization",
-            "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "editor",
-            "vibe_instance_access_source": "organization_group",
-            "vibe_instance_authorization_revision": mode["revision"],
-            "vibe_organization_id": "org-1",
-            "vibe_organization_member_id": "member-1",
-            "vibe_organization_role": "member",
-            "vibe_group_ids": ["group-1"],
-            "vibe_membership_version": f"v{mode['revision']}",
+            "instance_kind": kind,
+            **claims(mode["revision"]),
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", device_request)
@@ -2258,17 +2277,7 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         config,
         "member@example.com",
         "member-1",
-        session_claims={
-            "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "editor",
-            "vibe_instance_access_source": "organization_group",
-            "vibe_instance_authorization_revision": 1,
-            "vibe_organization_id": "org-1",
-            "vibe_organization_member_id": "member-1",
-            "vibe_organization_role": "member",
-            "vibe_group_ids": ["group-1"],
-            "vibe_membership_version": "v1",
-        },
+        session_claims=claims(1),
     )
     client = app.test_client()
     client.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
@@ -2276,12 +2285,14 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
     runner = ScenarioRunner(harness)
 
     def enter_control_plane_grace(current):
-        now = int(time.time())
+        nonlocal now
+        now += 3600  # The last matching check, not sign-in, starts grace.
         assert remote_access_authorization_service.mark_matching_revision_checked(
             instance_id="inst_123",
             authorization_revision=1,
             checked_at=now,
         ) == 1
+        now += 6 * 3600
         remote_access._replace_authorization_revision(current.config, 2)
         session = current.client.get(
             "/api/session",
@@ -2289,6 +2300,19 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         ).get_json()
         assert session["authenticated"] is True
         assert session["authorization_state"] == "current"
+        assert session["authorization_policy"] == session["instance_kind"] == kind
+        assert session["instance_role"] == "member"
+
+    def expire_during_backoff(current):
+        nonlocal now
+        now += 1
+        protected = current.client.get("/api/config", base_url="https://alex.avibe.bot")
+        assert protected.status_code == 503
+        assert protected.get_json()["error"] == "remote_access_authorization_unavailable"
+        session = current.client.get("/api/session", base_url="https://alex.avibe.bot").get_json()
+        assert session["authenticated"] is True
+        assert session["authorization_state"] == "unavailable"
+        assert session["instance_kind"] == kind
 
     def recover_silently(current):
         remote_access._AUTHORIZATION_REFRESH_FAILURES.clear()
@@ -2299,8 +2323,9 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         ).get_json()
         assert session["authenticated"] is True
         assert session["authorization_state"] == "current"
-        # Legacy wire "editor" claims normalize to "member".
-        assert session["instance_role"] == "member"
+        assert session["authorization_policy"] == session["instance_kind"] == kind
+        # The guest was downgraded; the Organization's legacy "editor" still means member.
+        assert session["instance_role"] == ("viewer" if kind == "personal" else "member")
 
     def enforce_confirmed_revocation(current):
         mode.update(value="revoked", revision=3)
@@ -2321,13 +2346,14 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
     asyncio.run(
         runner.run(
             ScenarioStep("enter_control_plane_grace", enter_control_plane_grace),
+            ScenarioStep("expire_during_backoff", expire_during_backoff),
             ScenarioStep("recover_silently", recover_silently),
             ScenarioStep("enforce_confirmed_revocation", enforce_confirmed_revocation),
         )
     )
     ScenarioExpect.step_history(
         runner,
-        ["enter_control_plane_grace", "recover_silently", "enforce_confirmed_revocation"],
+        ["enter_control_plane_grace", "expire_during_backoff", "recover_silently", "enforce_confirmed_revocation"],
     )
 
 
@@ -2772,6 +2798,8 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_remote_session_authorization_config("personal")
+    remote_access_authorization_service.reconcile_instance_binding(instance_id="inst_123", instance_kind="personal")
+    proof_name = "__Host-avibe_device_proof"
     ui_dist = tmp_path / "dist"
     ui_dist.mkdir()
     (ui_dist / "index.html").write_text("<!doctype html><title>Avibe</title>", encoding="utf-8")
@@ -2822,6 +2850,7 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
         assert response.status_code == 200
         assert _remote_session_set_cookie(response) is None
         assert expiry(current) == current.expires_at
+        assert proof_name not in current.client._client.cookies
 
     def the_page_load_renews_on_its_own_response(current):
         response = current.client.get("/inbox", base_url=base_url, headers=page_load)
@@ -2829,6 +2858,7 @@ def test_remote_page_load_renews_the_session_on_its_own_response(monkeypatch, tm
         assert response.headers["Content-Type"].startswith("text/html")
         renewed = _remote_session_set_cookie(response)
         assert renewed is not None
+        assert proof_name in current.client._client.cookies
         assert renewed[1] == idle
         current.expires_at = clock["now"] + idle
         assert expiry(current) == current.expires_at
@@ -3477,7 +3507,7 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
             harness.store.config.sources[0].state.detail_key,
             "models.source.needs_action.oauth_expired",
         )
-        self.assertEqual(harness.store.config.sources[0].models, [])
+        self.assertEqual([model.id for model in harness.store.config.sources[0].models], ["claude-opus-4-6"])
 
         harness.agent_auth.timeout(flow_id)
         failed = await harness.service.oauth_status(flow_id)
@@ -3542,7 +3572,7 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
         flow_id = first["flow"]["flow_id"]
         self.assertEqual(harness.agent_auth.start_calls, [("claude", True)])
         self.assertEqual(harness.store.config.sources[0].state.status, "needs_action")
-        self.assertEqual(harness.store.config.sources[0].models, [])
+        self.assertEqual([model.id for model in harness.store.config.sources[0].models], ["claude-opus-4-6"])
 
         reused = await harness.service.reauth_source(source.id, ack)
         self.assertEqual(reused["flow"]["flow_id"], flow_id)
@@ -3564,7 +3594,7 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
             [("claude", True), ("claude", True)],
         )
         self.assertEqual(harness.store.config.sources[0].state.status, "needs_action")
-        self.assertEqual(harness.store.config.sources[0].models, [])
+        self.assertEqual([model.id for model in harness.store.config.sources[0].models], ["claude-opus-4-6"])
 
         # 3. The same call against a FINISHED flow is not a cancel at all: it
         #    materializes the re-auth. Nothing polls the status first, so this call
@@ -5987,6 +6017,177 @@ def test_hub_oauth_loopback_callback_signs_in_without_a_paste(monkeypatch, tmp_p
     ScenarioExpect.step_history(runner, [name for name, _ in steps])
 
 
+@pytest.mark.parametrize("offers_models", [True, False], ids=["offers_models", "offers_no_model"])
+def test_hub_sign_in_beside_a_broken_record_refuses_its_account_and_takes_another(monkeypatch, tmp_path, offers_models):
+    """Scenario: AUTH-SETUP-958, a new Source beside the broken one, which may not even be projected."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending=None, offers_models=offers_models)
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "cannot_be_saved"])
+def test_hub_reauth_over_a_broken_credential_record_reaches_an_honest_terminal(monkeypatch, tmp_path, saved):
+    """Scenario: AUTH-SETUP-958, the owner of the broken record signs in again."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending="saved" if saved else "cannot_be_saved")
+
+
+def _broken_hub_credential_scenario(monkeypatch, tmp_path, *, ending, offers_models=True):
+    """Both AUTH-SETUP-958 tests.
+
+    The stored record of one subscription has broken contents; another subscription
+    is intact. The broken one's account cannot be taken by a new Source, while any
+    other account can sign in. Its owner signs in to it again with the same account, so the engine rewrites the
+    same grant file. A saved replacement retires the broken record. One that cannot
+    be saved leaves the Source, the broken record and the grant file as they were.
+    """
+    from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _refresh_fixture_routes, _service
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_store = EngineStateStore(tmp_path / "engine-state")
+    saved = ending == "saved"
+    grants = {"src_brokenplan1": "codex-alice.json", "src_intactplan1": "codex-bob.json"}
+    accounts = [*grants.values(), "codex-carol.json"]
+    engine = SimpleNamespace(states=0, signed_in=set(), revision={}, deleted=[])
+
+    def grant_file(name):
+        return state_store.auth_dir / name
+
+    def management_request(method, path, *, query=None, payload=None, **_kwargs):
+        if (method, path) == ("GET", "/auth-files"):
+            return {"files": [
+                {
+                    "id": name, "auth_index": f"index-{name}", "name": name, "provider": "codex",
+                    "account": f"{name}@example.test", "id_token": {"chatgpt_account_id": f"account-{name}"},
+                    "last_refresh": engine.revision.get(name, 0),
+                }
+                for name in accounts if grant_file(name).exists()
+            ]}
+        if path == "/codex-auth-url":
+            engine.states += 1
+            state = f"browser-state-{engine.states}"
+            return {"state": state, "url": f"https://auth.openai.com/oauth/authorize?state={state}"}
+        if path == "/get-auth-status":
+            return {"status": "ok" if query["state"] in engine.signed_in else "wait"}
+        if (method, path) == ("PATCH", "/auth-files/fields"):
+            current = json.loads(grant_file(payload["name"]).read_text())
+            state_store._secure_write_json(grant_file(payload["name"]), {**current, "prefix": payload["prefix"]})
+            return {"status": "ok"}
+        if (method, path) == ("DELETE", "/auth-files"):
+            engine.deleted.append(query["name"])
+            return {"status": "ok"}
+        raise AssertionError((method, path))
+
+    def signs_in(name):
+        # CLIProxyAPI saves a repeated login over the account's file and keeps its other fields.
+        engine.revision[name] = engine.revision.get(name, 0) + 1
+        current = json.loads(grant_file(name).read_text()) if grant_file(name).exists() else {"type": "codex"}
+        state_store._secure_write_json(grant_file(name), {**current, "access_token": f"test-{engine.revision[name]}"})
+        engine.signed_in.add(f"browser-state-{engine.states}")
+
+    client = Mock()
+    client.management_request.side_effect = management_request
+    supervisor = Mock(lifecycle=None, _published_release=None)
+    supervisor.client.return_value = client
+    supervisor.with_engine_excluded.side_effect = lambda operation: operation(client)
+    transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=state_store)
+    service, store, adapter = _service(tmp_path)
+    for method in (
+        "start_oauth", "oauth_status", "submit_oauth", "cancel_oauth", "revoke_credential",
+        "cleanup_orphaned_oauth_material",
+    ):
+        monkeypatch.setattr(adapter, method, getattr(transport, method))
+    refused = set()
+
+    async def sync_sources(bindings):
+        if any(binding.credential_ref in refused for binding in bindings):
+            raise EngineCredentialStorageError("credential_storage_unavailable")
+        await asyncio.to_thread(state_store.sync_sources, bindings)
+
+    monkeypatch.setattr(adapter, "sync_sources", sync_sources)
+    refs = {}
+    for source_id, name in grants.items():
+        refs[source_id] = state_store.bind_oauth_credential(source_id, "openai", name)
+        state_store.write_oauth_auth_file(name, {
+            "type": "codex", "prefix": state_store.credential_metadata(refs[source_id])["prefix"],
+        })
+        store.config.sources.append(ModelHubSourceConfig(
+            id=source_id, kind="subscription", vendor="openai", display_name=name, protocol="openai_responses",
+            supply_channel="hub", billing="monthly", state=ModelHubSourceStateConfig(status="standby"),
+            models=(
+                [ModelHubModelConfig(id="gpt-5.6-sol", provenance="discovered")]
+                if offers_models or source_id != "src_brokenplan1" else []
+            ),
+            credential_ref=refs[source_id],
+        ))
+    _refresh_fixture_routes(store.config)
+    asyncio.run(service._sync_sources(store.config))
+    assert (state_store.get_source("src_brokenplan1") is not None) is offers_models
+    broken = state_store.root / "credentials" / f"{refs['src_brokenplan1']}.json"
+    intact = state_store.root / "credentials" / f"{refs['src_intactplan1']}.json"
+    untouched = intact.read_bytes(), grant_file("codex-bob.json").read_bytes()
+    broken.write_text("{not-json")
+    runner = ScenarioRunner(SimpleNamespace())
+
+    async def account_of_the_broken_record_is_still_taken(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-alice.json")
+        flow = (await service.oauth_status(started["flow"]["flow_id"]))["flow"]
+        assert (flow["state"], flow["error_key"]) == ("failed", "models.oauth.account_already_added")
+        assert [source.id for source in store.config.sources] == list(grants)
+        assert broken.exists() and grant_file("codex-alice.json").exists()
+
+    async def another_account_signs_in(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-carol.json")
+        terminal = await service.oauth_status(started["flow"]["flow_id"])
+        assert terminal["flow"]["state"] == "success"
+        assert terminal["source"]["credential_ref"] == state_store.oauth_credential_ref("codex-carol.json")
+        assert [source.id for source in store.config.sources][:2] == list(grants)
+        assert broken.read_text() == "{not-json"
+
+    async def owner_signs_in_again(h):
+        started = await service.reauth_source("src_brokenplan1", {"acknowledge_irreversible": True})
+        h.flow_id = started["flow"]["flow_id"]
+        signs_in("codex-alice.json")
+
+    async def terminal_is_honest(h):
+        if not saved:
+            bind = state_store.bind_oauth_credential
+
+            def bind_unsavable(*args):
+                refused.add(bind(*args))
+                return bind(*args)
+
+            monkeypatch.setattr(state_store, "bind_oauth_credential", bind_unsavable)
+            with pytest.raises(ModelHubError):
+                await service.oauth_status(h.flow_id)
+            assert store.config.sources[0].credential_ref == refs["src_brokenplan1"]
+            assert broken.read_text() == "{not-json"
+            assert not any((broken.parent / f"{ref}.json").exists() for ref in refused)
+        else:
+            terminal = await service.oauth_status(h.flow_id)
+            replacement = terminal["source"]["credential_ref"]
+            assert terminal["flow"]["state"] == "success" and terminal["source"]["id"] == "src_brokenplan1"
+            assert replacement == state_store.oauth_credential_ref("codex-alice.json") != refs["src_brokenplan1"]
+            assert not broken.exists()
+
+    async def every_grant_is_still_there(h):
+        assert engine.deleted == [] and service.revocations.list() == []
+        assert grant_file("codex-alice.json").exists()
+        assert (intact.read_bytes(), grant_file("codex-bob.json").read_bytes()) == untouched
+
+    steps = [
+        ("account_of_the_broken_record_is_still_taken", account_of_the_broken_record_is_still_taken),
+        ("another_account_signs_in", another_account_signs_in),
+        *([("owner_signs_in_again", owner_signs_in_again), ("terminal_is_honest", terminal_is_honest)] if ending else []),
+        ("every_grant_is_still_there", every_grant_is_still_there),
+    ]
+    asyncio.run(runner.run(*(ScenarioStep(name, action) for name, action in steps)))
+    ScenarioExpect.step_history(runner, [name for name, _ in steps])
+
+
 def test_hub_oauth_mispaste_stays_recoverable_and_schemeless_address_signs_in(monkeypatch, tmp_path):
     """Scenario: AUTH-SETUP-127
 
@@ -7133,10 +7334,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
 
     initial_health = client.get("/api/health")
     assert initial_health.status_code == 200
-    assert initial_health.get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
-    }
+    initial_body = initial_health.get_json()
+    assert initial_body["ok"] is True
+    assert initial_body["system_credentials"]["state"] == "needs_mac_approval"
+    assert initial_body["system_credentials"]["affected_platforms"] == ["slack"]
+    assert initial_body["system_credentials"]["remote_access"] == "ok"
     status = client.get("/api/vault/avault-authorization").get_json()
     assert status["required"] is True and status["attempt"] is None
     assert "key authorize" not in avault.calls()
@@ -7157,10 +7359,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
     assert denied_attempt["reason"] == "not_completed"
     asyncio.run(controller._recover_platform_credentials())
     assert "slack" not in controller.im_clients
-    assert client.get("/api/health").get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
-    }
+    denied_health = client.get("/api/health").get_json()
+    assert denied_health["ok"] is True
+    assert denied_health["system_credentials"]["state"] == "needs_mac_approval"
+    assert denied_health["system_credentials"]["affected_platforms"] == ["slack"]
+    assert denied_health["system_credentials"]["remote_access"] == "ok"
 
     # Approved dialog: attempt succeeds, controller reconciles Slack online, health clears.
     avault.flag("deny", False)
@@ -7172,10 +7375,11 @@ def test_avault_keychain_authorization_recovers_paused_platform_credentials(monk
     assert controller.im_clients["slack"].config.bot_token == "xoxb-scenario-recovery-token"
     assert controller.im_clients["discord"] is discord_client
     assert controller.im_clients["avibe"] is web_client
-    assert client.get("/api/health").get_json() == {
-        "ok": True,
-        "system_credentials": {"state": "ok", "affected_platforms": []},
-    }
+    recovered_health = client.get("/api/health").get_json()
+    assert recovered_health["ok"] is True
+    assert recovered_health["system_credentials"]["state"] == "ok"
+    assert recovered_health["system_credentials"]["affected_platforms"] == []
+    assert recovered_health["system_credentials"]["remote_access"] == "ok"
     assert avault.calls().count("key authorize") == 2
     assert store.config_path.read_bytes() == persisted_before
 

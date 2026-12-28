@@ -812,10 +812,10 @@ class SessionsStore:
         self._service.upsert_active_poll(poll_info)
         self.state.active_polls[poll_info.opencode_session_id] = poll_info.to_dict()
 
-    def remove_active_poll(self, opencode_session_id: str) -> bool:
+    def remove_active_poll(self, opencode_session_id: str, *, stopped: bool = False) -> bool:
         """Remove an active poll."""
         self._ensure_service()
-        removed = self._service.delete_active_poll(opencode_session_id)
+        removed = self._service.delete_active_poll(opencode_session_id, stopped=stopped)
         if opencode_session_id in self.state.active_polls:
             del self.state.active_polls[opencode_session_id]
             removed = True

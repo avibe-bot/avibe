@@ -54,10 +54,12 @@ package to distribute.
 
 The operator must configure the same Chrome ID in `BROWSER_EXTENSION_CHROME_ID`,
 the `https://<id>.chromiumapp.org/account` OAuth callback, and the instance's
-exact `chrome-extension://<id>` browser channel origin. Preparing the package
-does not enable the account service or the instance release switch. For
-isolated acceptance use separate staging keys, a test account/instance, and
-the Chrome ID derived from the staging public key.
+exact `chrome-extension://<id>` browser channel origin. Once the account
+service is ready, the instance owner can turn on **Allow the Avibe browser
+extension to connect** in **Settings → Service** and restart Avibe using the
+**Restart** button in Runtime control. The setting defaults to off. For
+isolated acceptance use separate staging keys, a test account and instance,
+and the Chrome ID derived from the staging public key.
 
 ## Fixtures and local acceptance
 
@@ -89,7 +91,8 @@ The encrypted integration exercises the instance transport, Noise responder,
 and browser-channel IPC against an isolated extension. The test supplies the
 account service, keys, page, and active Turn. The `staging` case builds the
 release code path with separate synthetic keys and no fixture build settings.
-It verifies OAuth, a signed loopback connection even when the directory reports
+It uses the persisted instance setting and verifies OAuth, a signed loopback
+connection even when the directory reports
 the tunnel unavailable, Chrome's toolbar grant, a page read, pause, recovery
 of the same handover, and take-back. The encrypted fixture case retains its
 separate permissions, trust root, and HTTPS fallback to test the tunnel path.

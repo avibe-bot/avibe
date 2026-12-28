@@ -201,7 +201,7 @@ def test_model_change_clears_an_effort_the_new_model_does_not_offer(monkeypatch,
         ("vibey", ["--model", "not-on-menu"], "session_model_unavailable"),
         ("vibey", ["--reasoning-effort", "xhigh"], "session_effort_unavailable"),
         ("vibey", ["--model", "grok/grok-4.6", "--speed", "fast"], "fast_unavailable"),
-        ("claude", ["--model", "gpt-6.1-sol"], "model_family_unsupported"),
+        ("claude", ["--model", "gpt-6.1-sol"], "session_model_unavailable"),
     ],
 )
 def test_update_refuses_what_the_menu_does_not_offer(monkeypatch, tmp_path, capsys, backend, flags, code):
@@ -213,6 +213,24 @@ def test_update_refuses_what_the_menu_does_not_offer(monkeypatch, tmp_path, caps
     assert status == 1 and payload["code"] == code
     assert payload["hint"]
     assert _row(engine, "sesaaa") == ("claude-opus-5-5", "high", None)
+
+
+@pytest.mark.parametrize(("model", "code"), [("gpt-6.1-sol", "model_family_unsupported"), ("claude-opus-9-9", None),
+                                             ("zephyr-1", None)])
+def test_a_direct_catalog_that_may_lag_accepts_a_new_name_and_refuses_another_vendors(
+    monkeypatch, tmp_path, capsys, model, code,
+):
+    engine = _setup(monkeypatch, tmp_path)
+    _seed(engine, "sesaaa", backend="claude")
+    monkeypatch.setitem(HUB, "claude", {"mode": "direct", "catalog_models": []})
+
+    status, payload = _update(capsys, "sesaaa", "--model", model)
+
+    if code:
+        assert status == 1 and payload["code"] == code
+    else:
+        assert status == 0 and _row(engine, "sesaaa")[0] == model
+        assert any("newer than the catalog" in note for note in payload["notes"])
 
 
 @pytest.mark.parametrize(
@@ -238,6 +256,32 @@ def test_a_bot_session_changes_only_for_its_user_or_itself(monkeypatch, tmp_path
         assert status == 0 and payload["changeable"] is False and payload["reason"] == "bot_model_is_users"
 
 
+def test_cli_session_and_agent_updates_share_the_bot_route(monkeypatch, tmp_path, capsys):
+    from core.bots import BotService
+
+    engine = _setup(monkeypatch, tmp_path)
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Writer", model="claude-opus-5-5", reasoning_effort="low")
+        status, payload = _update(capsys, bot.session_id, "--model", "gpt-6.1-sol", "--reasoning-effort", "high")
+        assert status == 0, payload
+        agent = bots.store.require(bot.agent.name)
+        assert (agent.model, agent.reasoning_effort) == ("gpt-6.1-sol", "high")
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "claude-opus-5-5", "--clear-reasoning-effort"], capsys)
+        assert status == 0, payload
+        assert _row(engine, bot.session_id) == ("claude-opus-5-5", None, None)
+        monkeypatch.setenv("AVIBE_SESSION_ID", "sesother")
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "gpt-6.1-sol"], capsys)
+        assert status == 1 and payload["code"] == "bot_model_is_users"
+        assert bots.store.require(bot.agent.name).model == "claude-opus-5-5"
+        monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "gpt-6.1-sol"], capsys)
+        assert status == 0, payload
+        assert _row(engine, bot.session_id)[0] == "gpt-6.1-sol"
+
+
 def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_path, capsys):
     engine = _setup(monkeypatch, tmp_path)
     _seed(engine, "sesaaa", backend="claude", effort=None, speed="fast", running=True)
@@ -253,19 +297,13 @@ def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_pat
     assert [(entry["value"], entry.get("fast")) for entry in payload["models"]] == [
         ("claude-opus-5-5", "offered"), ("claude-sonnet-5-5", None),
     ]
-    assert any("only Claude models" in note for note in payload["notes"])
+    # A Hub menu speaks for itself; which family a CLI runs by default is no limit on it.
+    assert not any("only Claude models" in note for note in payload["notes"])
     assert payload["pagination"]["returned"] == 2
 
 
-def test_agent_run_speed_applies_only_to_a_new_session(monkeypatch, tmp_path, capsys):
+def test_a_new_session_gets_a_speed_its_model_has(monkeypatch, tmp_path, capsys):
     _setup(monkeypatch, tmp_path)
-
-    args = cli.build_parser().parse_args(
-        ["agent", "run", "--session-id", "sesaaa", "--speed", "fast", "--message", "hi"]
-    )
-    with pytest.raises(cli.TaskCliError) as refused:
-        cli._validate_run_session_policy(args, help_command="vibe agent run --help")
-    assert refused.value.code == "model_override_with_existing_session"
 
     with pytest.raises(cli.TaskCliError) as refused:
         cli._new_session_model_overrides(
@@ -382,7 +420,7 @@ def test_agent_run_model_change_clears_only_inherited_incompatible_effort(
     flags = ["--reasoning-effort", default_effort] if explicit_effort else []
     with patch.object(lent, "model_hub_service", SimpleNamespace(read_agent_sources=_read_agent_sources)):
         code, payload = _run(cli.cmd_agent_run, [
-            "agent", "run", "--agent", agent.name, "--model", model, *flags, "--no-callback", "--message", "hello",
+            "agent", "run", "--agent", agent.name, "--model", model, *flags, "--message", "hello",
         ], capsys)
 
     incompatible = default_effort not in offered
@@ -496,7 +534,7 @@ def test_saved_effort_alias_stays_valid_across_agent_models_and_session_checks(m
     with patch.object(lent, "model_hub_service", SimpleNamespace(read_agent_sources=_read_agent_sources)):
         code, run_payload = _run(
             cli.cmd_agent_run,
-            ["agent", "run", "--agent", "sol-alias", "--model", "gemini-4-carbon", "--no-callback", "--message", "hi"],
+            ["agent", "run", "--agent", "sol-alias", "--model", "gemini-4-carbon", "--message", "hi"],
             capsys,
         )
     assert code == 0, run_payload

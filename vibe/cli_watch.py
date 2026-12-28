@@ -11,6 +11,7 @@ import argparse
 import sys
 from typing import TYPE_CHECKING, Optional
 
+from core.watch_protocol import DONE_EXIT_CODE
 from storage.pagination import PageRequest
 
 if TYPE_CHECKING:
@@ -129,10 +130,12 @@ async def _wait_for_watch_startup(
         # NO_EVENT_EXIT_CODE is a clean finish too: a once watch whose first cycle
         # already decided there is nothing to report has completed, not hung.
         if (
-            watch.mode == "once"
-            and watch.last_finished_at
+            watch.last_finished_at
             and not watch.last_error
-            and watch.last_exit_code in (0, cli.NO_EVENT_EXIT_CODE)
+            and (
+                (watch.mode == "once" and watch.last_exit_code in (0, cli.NO_EVENT_EXIT_CODE))
+                or (watch.mode == "forever" and watch.retired_at and watch.last_exit_code == DONE_EXIT_CODE)
+            )
         ):
             return watch, runtime_entry
         if runtime_entry and runtime_entry.get("running"):
@@ -526,6 +529,9 @@ def _watch_update(args, invocation: _ServiceInvocation) -> dict:
                 help_command="vibe watch update --help",
                 example_command=f"vibe watch update {args.watch_id}",
             )
+            from core.session_plans import reworded
+
+            reworded(metadata, watch.session_id, by=caller_context.session_id if caller_context else None)
         else:
             message = getattr(watch, "message", None) or watch.prefix
         # Same three durable Agent-authority states ``vibe task update`` keeps, on the

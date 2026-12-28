@@ -1,5 +1,4 @@
 import gc
-import os
 import sys
 import time
 import timeit
@@ -13,7 +12,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core.reply_enhancer as reply_enhancer
-from core.controller import Controller
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from core.system_prompt_injection import build_system_prompt_injection
@@ -83,19 +81,18 @@ def test_automatic_attachments_preserve_reply_choices_and_content(body, count, c
 ])
 def test_envelopes_inside_nested_markdown_containers_remain_visible(body):
     parsed = process_reply(body)
-    assert parsed.envelope is None and parsed.text == body
+    assert parsed.text == body
 
 
 def test_envelope_parser_rejects_unknown_attributes_and_strips_invisible_controls():
     unknown = '<envelope subject="New" replaces="Old"/>'
-    assert process_reply(unknown).envelope is None
     assert process_reply(unknown).text == unknown
 
     parsed = process_reply(
         '<envelope subject="A\\u202eB\\u200bC\\u200cD\\u200dE\\ue200F"/>'
         .encode("utf-8").decode("unicode_escape")
     )
-    assert parsed.envelope["subject"] == "ABC\u200cD\u200dEF"
+    assert not parsed.text.strip()
 
 
 def test_generated_attachments_are_inserted_before_buttons_after_an_envelope():
@@ -103,7 +100,7 @@ def test_generated_attachments_are_inserted_before_buttons_after_an_envelope():
     composed = reply_enhancer.add_reply_attachments(body, _AUTHORED_IMAGE)
     parsed = process_reply(composed, keep_file_links=True)
     assert [button.text for button in parsed.buttons] == ["Keep", "Revise"]
-    assert parsed.envelope["subject"] == "Choose"
+    assert "<envelope" not in parsed.text
     assert [file.path for file in parsed.files] == ["/tmp/comparison.jpg"]
 _GROWTH_STEP = 8
 # Linear work grows about ``_GROWTH_STEP`` times across the step and quadratic
@@ -231,7 +228,7 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         prompt = build_system_prompt_injection(include_quick_replies=False)
 
         self.assertIn("## Silent replies", prompt)
-        self.assertIn("<silent>reason not shown to the user</silent>", prompt)
+        self.assertIn("<silent>reason</silent>", prompt)
         # One positive trigger, so its complement does the excluding and there is
         # no carve-out list to erode: `logs`/`runtime` keep read-only inspection
         # gated (that is where agents learn to read logs through the API and treat
@@ -254,23 +251,11 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("If you generate an image with Codex", prompt)
         self.assertNotIn("## Quick-reply buttons", prompt)
         self.assertIn("## Project Context and History", prompt)
-        self.assertIn("keep only the current state there", prompt)
+        self.assertIn("as current state only", prompt)
         self.assertIn("make good use of `vibe data query`", prompt)
         # The shared preferences file is retired: the prompt neither names it nor routes notes to it.
         self.assertNotIn("user_preferences.md", prompt)
         self.assertNotIn("preferences file", prompt)
-
-    def test_prompt_can_include_codex_generated_image_instructions(self):
-        with patch.dict(os.environ, {"CODEX_HOME": "/Users/test/.codex"}):
-            prompt = build_system_prompt_injection(
-                include_quick_replies=False,
-                include_codex_generated_images=True,
-            )
-
-        self.assertIn("## Codex-generated images", prompt)
-        self.assertIn("If you generate an image with Codex", prompt)
-        self.assertIn("file:///Users/test/.codex/generated_images/thread-id/image-file.png", prompt)
-        self.assertIn("Never emit variables, placeholder paths, or sandbox paths like `/mnt/data/...`", prompt)
 
     def test_prompt_routes_vault_work_to_builtin_skill(self):
         with patch("core.managed_skills.resolve_skills", return_value=_resolved_core_skills()):

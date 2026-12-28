@@ -7,7 +7,7 @@ import logging
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping
@@ -291,6 +291,7 @@ class RecoveryPolicy:
         # them only while a failed save leaves that same cooldown on disk.
         self._retired_cooldowns: dict[tuple[str, str], tuple] = {}
         self.changed = asyncio.Event()
+        self.unreadable: Callable[[], frozenset[str]] = frozenset  # Credential refs the engine runs without.
 
     def notify(self) -> None:
         # Replacing the event avoids lost wakeups and lets all current waiters wake.
@@ -362,10 +363,21 @@ class RecoveryPolicy:
                 )
         return state
 
-    def annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
+    def inspection_snapshot(self) -> RecoveryPolicy:
+        """Isolate annotations: reconciling a worker's config must not change live deadlines or wake waiters."""
+        snapshot = RecoveryPolicy(now=self.now, monotonic=self.monotonic)
+        snapshot._sources = {key: replace(state) for key, state in self._sources.items()}
+        snapshot._retired_cooldowns = self._retired_cooldowns.copy()
+        snapshot.unreadable = self.unreadable
+        return snapshot
+
+    def annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         self.reconcile(config)
-        result = {}
         sources = {s.id: s for s in config.sources if s.supply_channel == "hub"}
+        result = {
+            (source.id, None): SourceRecoveryAnnotation(reason="credential_unreadable")
+            for source in sources.values() if source.credential_ref in self.unreadable()
+        }
         keys = self._sources.keys() | self._retired_cooldowns.keys()
         for source in sources.values():
             keys.update((source.id, target) for target in source.model_states)

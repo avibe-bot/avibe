@@ -9,7 +9,7 @@ the live candidate. A warm Session can still show earlier file or catalog
 content until the prefix refreshes. Listing adds no prompt copy or tool grants.
 
 `await VibeyAgent.list_system_blocks(session_id, language=...)` is for trusted
-controller callers under Owner authority. It reuses detached request preparation,
+controller callers under Member-floor (Owner or Member) authority. It reuses detached request preparation,
 not dispatch, export or a provider call. In order, concatenate each block's `text` with
 **no delimiter** to get the exact selected `system`. `chars` counts code points;
 `estimated_tokens` rounds UTF-8 bytes / 4 up per span, not a provider count.
@@ -33,12 +33,12 @@ All rows below are **locked**, and built-in unless marked **person**.
 
 | Stable ID(s), in order | When and what |
 | --- | --- |
-| `agent-identity`, `available-tools`, `coding-rules` | Always. Vibey for the built-in Agent, neutral otherwise; offered coding-tool snippets, shell and ripgrep rules, parallel calls, paths, instruction updates and final response (including `reply` if offered). |
+| `agent-identity`, `coding-rules` | Always. Vibey partner preamble for the built-in Agent, neutral otherwise; concise tool, ripgrep, parallel call, session-id, and final response guidelines (including `reply` if offered). Tool schemas are declared structurally without a duplicate `available-tools` prose list. |
+| `base-capabilities-intro`, `agent-working-principles` | Always; placed before `<project_context>`. |
+| `gpt-reporting-prompt` | Resolved model vendor is OpenAI; placed before `<project_context>`. |
 | `instruction-contract` | Always. Opens project context, with precedence when files apply; without files the subtree rule and closing tag are together here. |
 | `file:<absolute path>` **person** | One per included file: global Avibe home `AGENTS.md`, then root through cwd, including a Bot's own home instructions. First readable of `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD` per directory; realpath deduplication, worktree shadowing and blank filtering apply. The shared 65,536-byte budget goes to global then nearest first. Truncation notice stays in the cut span; omitted files have no separate row. |
 | `instruction-close` | After rendered files: any omitted-file notice and the closing tag. |
-| `base-capabilities-intro`, `agent-working-principles` | Always. |
-| `gpt-reporting-prompt` | Resolved model vendor is OpenAI. |
 | `bot-identity-prompt`, `bot-memory-prompt`, `bot-main-prompt`, `bot-harness-prompt` | Bot Agent in its own directory, including forks. Main guidance only for the built-in Bot. Identity fields are part of the locked template. No automatic loading of memory directories. |
 | `base-capabilities-body` | Always. |
 | `skills-prompt` | Advertisable Skills page present. |
@@ -54,7 +54,7 @@ All rows below are **locked**, and built-in unless marked **person**.
 | `agent-instructions` **person** | Nonempty custom instructions from the Agent record. |
 
 For example the non-GPT Web test with quick replies, a roster and no files,
-Skills, MCP or custom instructions has **13 locked spans** (3 + 1 + 9).
+Skills, MCP or custom instructions has **12 locked spans** (2 + 2 + 1 + 7).
 Counts are not a product constant. Vibey does not add the other backends'
 snapshot wrappers, Codex modules, Session-start or fork-correction modules.
 
@@ -78,7 +78,7 @@ edits. The decoder verifies the stored bytes first, then ignores an unexpected
 
 Web refusals keep `code` and may add a fixed English `message` for Agents; `feature_off` and `needs_restore_points` also name the `switch` (`context-rewrite` and `restore-points`, respectively).
 
-The Owner's boolean opt-in is `GET` or `PUT`
+The manager (Owner or Member) boolean opt-in is `GET` or `PUT`
 `/api/settings/experimental/context-rewrite` with `{enabled: bool}`. An absent
 `state_meta` key `experimental.context_rewrite.enabled` is off. No migration,
 no setting read on the Turn path. Restore points are independent of these

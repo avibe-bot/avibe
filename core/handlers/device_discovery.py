@@ -7,7 +7,7 @@ import time
 
 from sqlalchemy import select, literal
 
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core.handlers import devices, device_schedule as service
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links

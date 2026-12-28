@@ -1422,6 +1422,14 @@ pre,
   inherits: false;
   initial-value: 0px;
 }
+/* Typed length custom property animated by src/lib/transcriptMotion.ts for live rewrite swaps
+   via `transform: translateY(var(--transcript-rewrite-y, 0px))`, keeping vertical travel on
+   the same main-thread frame clock as the travelling outline box's width/height. */
+@property --transcript-rewrite-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .motion-disclose-leaving { pointer-events: none; }
 .motion-disclose-chrome-out {
   pointer-events: none;
@@ -1525,8 +1533,6 @@ pre,
    - `motion-appear`: fades in on `fast` (the inline error).
    - `motion-rise-in`: a message entering a list it is not the tail of (a queued
      message): rises `--motion-offset` while fading in, as a sent message does.
-   - `motion-morph-in`: a control trading places with another (Send and Stop):
-     grows from `--motion-scale-morph` on `spring-snappy` while fading in.
    - `motion-pop-in`: a control appearing over the conversation (jump to the
      latest): fades and grows from `--motion-scale-enter` on `fast`.
    Reduced motion: a `fast` fade. */
@@ -1538,11 +1544,6 @@ pre,
     motion-rise var(--motion-spring-smooth-duration) var(--motion-spring-smooth) backwards,
     motion-fade-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
 }
-.motion-morph-in {
-  animation:
-    motion-morph var(--motion-spring-snappy-duration) var(--motion-spring-snappy) backwards,
-    motion-fade-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
-}
 .motion-pop-in {
   animation: motion-grow-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
 }
@@ -1551,7 +1552,6 @@ pre,
 }
 @media (prefers-reduced-motion: reduce) {
   .motion-rise-in,
-  .motion-morph-in,
   .motion-pop-in,
   .motion-find-in {
     animation: motion-fade-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
@@ -1559,7 +1559,6 @@ pre,
 }
 @keyframes motion-rise { from { translate: 0 var(--motion-offset); } }
 @keyframes motion-drop-in { from { opacity: 0; translate: 0 calc(var(--motion-offset-sm) * -1); } }
-@keyframes motion-morph { from { scale: var(--motion-scale-morph); } }
 
 /* On the individual `translate` and `scale` properties, so they add to whatever
    transform a surface is placed with (a dialog centred by its own transform)
@@ -1783,6 +1782,23 @@ pre,
   border-left: 3px solid var(--border-strong);
   color: var(--muted);
 }
+/* A sentence of this chat that an answer quotes: a line one can tap, no bar at its side. */
+.vr-markdown .vr-quoted-sentence {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.375rem;
+  margin: 0 0 0.35em;
+  padding: 0;
+  border: none;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  cursor: pointer;
+}
+/* Words of another message within his own text. */
+.vr-markdown .vr-passage { color: var(--muted); cursor: pointer; }
+.vr-markdown .vr-passage:hover { color: var(--foreground); }
+.vr-markdown :not(.vr-quoted-sentence) + .vr-quoted-sentence { margin-top: 1em; }
+.vr-markdown .vr-quoted-sentence p { display: inline; margin: 0; }
 .vr-markdown hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
 /* Tables are wrapped in a .vr-table-scroll div (see markdown.tsx) that is the
    horizontal scroll viewport. The table sizes to its own content width — columns
@@ -1951,6 +1967,41 @@ pre,
 }
 .vr-pdf-links > a:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
 
+/* lib/fingerHold: while a finger holds something that opens under it. The page takes it from the
+   root by inheritance; only what says otherwise is named. A field keeps its own text selectable,
+   because iOS gives no focus to one whose text is not. */
+html[data-finger-held],
+html[data-finger-held] :where(.select-text, .select-all, .vr-pdf-text :is(span, br)) {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+html[data-finger-held] :is(input, textarea, [contenteditable="true"], [contenteditable="true"] *) {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
+
+/* One drag-handle cursor rule (lib/dragCursor.ts): open hand while draggable, closed hand while
+   held, default arrow when disabled, and closed hand across the entire window during any drag. */
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]) {
+  cursor: grab;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-drag-handle]:not(:disabled):not([aria-disabled="true"]):active {
+  cursor: grabbing;
+}
+[data-drag-handle]:is(:disabled, [aria-disabled="true"]) {
+  cursor: default;
+}
+html[data-dragging],
+html[data-dragging] * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
 /* The project header remains a scroll/tap target until a touch hold activates. */
 .project-drag-header {
   cursor: pointer;
@@ -1958,9 +2009,6 @@ pre,
   -webkit-touch-callout: none;
   user-select: none;
 }
-.project-drag-header[aria-describedby] .project-drag-icon { cursor: grab; }
-.project-drag-header[aria-pressed="true"],
-.project-drag-header[aria-pressed="true"] .project-drag-icon { cursor: grabbing; }
 .project-drag-preview { animation: project-pickup 140ms ease-out; }
 @keyframes project-pickup {
   from { opacity: 0.75; transform: scale(0.98); }
@@ -2295,6 +2343,19 @@ pre,
   -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
+/* Desktop sidebar topic row without resting right-edge marks: fade the title's right edge
+   behind the hover/focus/open ⋯ trigger instead of painting a backdrop over the row ground. */
+@media (hover: hover) and (pointer: fine) {
+  .group\/sess:hover .topic-row-title-hover-fade,
+  .group\/sess:focus-within .topic-row-title-hover-fade {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  }
+}
+.topic-row-title-hover-fade[data-menu-open='true'] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+}
 
 /* Loading without a spinner (ui/design: system/skeleton/*). A list that knows
    nothing yet draws skeleton blocks the size of its rows; the `skeleton-shimmer`
@@ -2323,6 +2384,30 @@ pre,
   @media (forced-colors: active) {
     outline: 1px solid Highlight;
     outline-offset: -1px;
+  }
+}
+
+/* A selected row inside a rounded card: the fill alone. The inset line of `session-row-selected` has the row's own
+   square corners, so the card cut it off at its corners and it stood beside the card's edge. */
+@utility card-row-selected {
+  background: var(--session-selected-bg);
+  background-clip: padding-box;
+  @media (forced-colors: active) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+
+/* On a card (`rounded-xl` with a 1px border) that holds rows: its first and last row take the card's corners, so the
+   keyboard's ring on them stays inside. */
+@utility card-rows {
+  & > :first-child {
+    border-top-left-radius: calc(var(--radius-xl) - 1px);
+    border-top-right-radius: calc(var(--radius-xl) - 1px);
+  }
+  & > :last-child {
+    border-bottom-left-radius: calc(var(--radius-xl) - 1px);
+    border-bottom-right-radius: calc(var(--radius-xl) - 1px);
   }
 }
 
@@ -2474,6 +2559,19 @@ pre,
 @utility swipe-action-face {
   background-color: color-mix(in oklab, var(--color-mint) calc(var(--swipe-armed) * 100%), var(--color-mint-soft));
   color: color-mix(in oklab, var(--color-primary-foreground) calc(var(--swipe-armed) * 100%), var(--color-mint-ink));
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-move),
+    color var(--motion-duration-fast) var(--motion-ease-move);
+  & svg {
+    transition: scale var(--motion-spring-snappy-duration) var(--motion-spring-snappy);
+    @media (prefers-reduced-motion: no-preference) {
+      scale: calc(1 + var(--swipe-armed) * (var(--motion-scale-arm) - 1));
+    }
+  }
+}
+@utility swipe-action-face-quiet {
+  background-color: color-mix(in oklab, var(--color-field-hover) calc(var(--swipe-armed) * 100%), var(--color-wash));
+  color: color-mix(in oklab, var(--color-foreground) calc(var(--swipe-armed) * 100%), var(--color-muted));
   transition:
     background-color var(--motion-duration-fast) var(--motion-ease-move),
     color var(--motion-duration-fast) var(--motion-ease-move);

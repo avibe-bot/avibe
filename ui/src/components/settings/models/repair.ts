@@ -68,6 +68,7 @@ export type RepairKind = 'reauth' | 'replace_key' | 'retest' | 'reenable';
 const CREDENTIAL_CAUSES: ReadonlySet<SourceDetailKey> = new Set<SourceDetailKey>([
   'models.source.needs_action.oauth_expired',
   'models.source.needs_action.credential_revoked',
+  'models.source.needs_action.credential_unreadable',
 ]);
 
 /** 「The last sign-in produced nothing usable」 — the whole of `ErrorDetailKey`,
@@ -110,7 +111,7 @@ export function repairAction(source: Source): RepairKind | null {
       : null;
   }
   if (canRetest(source)) return 'retest';
-  // Native has no recovery refresh — `refresh_source` refuses `native_cli` outright — so
+  // A native refresh asks the CLI for model names and proves nothing about its sign-in, so
   // rules 1 and 2 together leave a stopped native row with no tap at all, its
   // remedy surviving only in the overflow menu. Rule 3 covers the one cause where
   // signing in again is the answer rather than a guess, and the cause matters

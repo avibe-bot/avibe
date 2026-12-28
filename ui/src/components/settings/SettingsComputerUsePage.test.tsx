@@ -910,9 +910,241 @@ describe('SettingsComputerUsePage on a Windows host', () => {
     expect(screen.queryByTestId('computer-use-steps')).toBeNull();
   });
 
+  it('renders the full-desktop row last after the status banner on Windows for an Owner and toggles it on', async () => {
+    enterSwitchShell();
+    let fullDesktopEnabled = false;
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/computer-use/full-desktop') {
+        if (init?.method === 'PUT') {
+          fullDesktopEnabled = JSON.parse(String(init.body)).enabled === true;
+        }
+        return statusResponse({ supported: true, available: true, enabled: fullDesktopEnabled, reason: null });
+      }
+      return statusResponse({ ...windowsHost, enabled: true, status: 'ready', reason: null });
+    });
+
+    const { container } = render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const toggle = await screen.findByRole('switch', { name: 'settings.computerUse.desktopControl.title' });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect((toggle as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByTestId('computer-use-steps')).toBeNull();
+
+    const statusBanner = screen.getByTestId('computer-use-guide-status');
+    const fullDesktop = screen.getByTestId('computer-use-full-desktop');
+    expect(statusBanner.nextElementSibling?.contains(fullDesktop)).toBe(true);
+    expect(statusBanner.parentElement?.lastElementChild?.contains(fullDesktop)).toBe(true);
+    const sections = container.querySelectorAll('section');
+    expect(sections[sections.length - 1]?.contains(fullDesktop)).toBe(true);
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
+      '/api/settings/computer-use/full-desktop',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
+    ));
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+  });
+
+  it.each([
+    ['in the desktop app when already enabled', true, false, true],
+    ['for a remote browser owner', false, true, false],
+  ])('shows the Windows full-desktop row after the status banner %s', async (_label, inShell, remote, enabled) => {
+    if (inShell) enterSwitchShell();
+    apiFetch.mockImplementation(async (path: string) => statusResponse(
+      path === '/api/settings/computer-use/full-desktop'
+        ? { supported: true, available: true, enabled, reason: null }
+        : { ...windowsHost, enabled: true, status: 'ready', reason: null },
+    ));
+
+    const { container } = render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const toggle = await screen.findByRole('switch', { name: 'settings.computerUse.desktopControl.title' });
+    expect(toggle.getAttribute('aria-checked')).toBe(String(enabled));
+    expect((toggle as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByTestId('computer-use-steps')).toBeNull();
+    if (!inShell) expect(screen.getByTestId('computer-use-remote-notice')).toBeTruthy();
+
+    const statusBanner = screen.getByTestId('computer-use-guide-status');
+    const fullDesktop = screen.getByTestId('computer-use-full-desktop');
+    expect(statusBanner.nextElementSibling?.contains(fullDesktop)).toBe(true);
+    expect(statusBanner.parentElement?.lastElementChild?.contains(fullDesktop)).toBe(true);
+    const sections = container.querySelectorAll('section');
+    expect(sections[sections.length - 1]?.contains(fullDesktop)).toBe(true);
+  });
+
+  it.each([
+    ['non-owner', 'member' as const, false, true, false],
+    ['provisional owner', 'owner' as const, true, true, false],
+    ['unsupported backend response', 'owner' as const, false, false, true],
+  ])('hides the Windows full-desktop row when %s', async (_label, role, provisional, supported, expectsFetch) => {
+    enterSwitchShell();
+    apiFetch.mockImplementation(async (path: string) => statusResponse(
+      path === '/api/settings/computer-use/full-desktop'
+        ? { supported, available: false, enabled: false, reason: null }
+        : { ...windowsHost, enabled: true, status: 'ready', reason: null },
+    ));
+
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: true, instanceKind: 'personal', instanceRole: role, capabilities: capabilitiesFor(role), provisional,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await waitFor(() => expect(
+      screen.getByTestId('computer-use-guide-status').getAttribute('data-computer-use-status'),
+    ).toBe('ready'));
+    if (expectsFetch) {
+      await waitFor(() => expect(
+        apiFetch.mock.calls.some(([path]) => path === '/api/settings/computer-use/full-desktop'),
+      ).toBe(true));
+      await act(async () => {});
+    } else {
+      expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/computer-use/full-desktop')).toBe(false);
+    }
+    expect(screen.queryByTestId('computer-use-full-desktop')).toBeNull();
+  });
+
+  it.each([
+    [
+      'computer_use_off',
+      { enabled: false, status: 'off', reason: 'never_enabled' },
+      'settings.computerUse.desktopControl.availability.computerUseOff',
+    ],
+    [
+      'session_locked',
+      { enabled: true, status: 'unavailable', reason: 'session_locked' },
+      'settings.computerUse.desktopControl.availability.unavailable',
+    ],
+    [
+      'computer_use_state_unverified',
+      { enabled: null, status: 'unavailable', reason: 'invalid_state_file' },
+      'settings.computerUse.desktopControl.availability.computerUseStateUnverified',
+    ],
+  ])('shows Windows full-desktop availability copy for %s without macOS steps', async (reason, hostStatus, expectedKey) => {
+    enterSwitchShell();
+    apiFetch.mockImplementation(async (path: string) => statusResponse(
+      path === '/api/settings/computer-use/full-desktop'
+        ? { supported: true, available: false, enabled: false, reason }
+        : { ...windowsHost, ...hostStatus },
+    ));
+
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const fullDesktop = await screen.findByTestId('computer-use-full-desktop');
+    const toggle = within(fullDesktop).getByRole('switch', { name: 'settings.computerUse.desktopControl.title' });
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(within(fullDesktop).getByRole('status').textContent).toBe(expectedKey);
+    expect(screen.queryByTestId('computer-use-steps')).toBeNull();
+  });
+
+  it('re-reads the full-desktop row when Windows Computer Use transitions from off to ready without remounting', async () => {
+    enterSwitchShell();
+    let computerUseReady = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/computer-use/full-desktop') {
+        return statusResponse(
+          computerUseReady
+            ? { supported: true, available: true, enabled: false, reason: null }
+            : { supported: true, available: false, enabled: false, reason: 'computer_use_off' },
+        );
+      }
+      return statusResponse(
+        computerUseReady
+          ? { ...windowsHost, enabled: true, status: 'ready', reason: null }
+          : { ...windowsHost, enabled: false, status: 'off', reason: 'never_enabled' },
+      );
+    });
+
+    const user = userEvent.setup();
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const rowBefore = await screen.findByTestId('computer-use-full-desktop');
+    const fullDesktopSwitch = within(rowBefore).getByRole('switch', {
+      name: 'settings.computerUse.desktopControl.title',
+    });
+    expect((fullDesktopSwitch as HTMLButtonElement).disabled).toBe(true);
+    expect(within(rowBefore).getByRole('status').textContent)
+      .toBe('settings.computerUse.desktopControl.availability.computerUseOff');
+
+    // Flip the Computer Use switch above to ON -> ready; full-desktop row should re-read and unlock in place.
+    computerUseReady = true;
+    await user.click(screen.getByTestId('computer-use-switch'));
+
+    await waitFor(() => expect((fullDesktopSwitch as HTMLButtonElement).disabled).toBe(false), { timeout: 4_000 });
+    expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowBefore);
+    expect(within(rowBefore).queryByRole('status')).toBeNull();
+  });
+
+  it('re-reads the full-desktop row when Recheck is clicked even if host status stays ready', async () => {
+    enterSwitchShell();
+    let fullDesktopAvailable = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/computer-use/full-desktop') {
+        return statusResponse(
+          fullDesktopAvailable
+            ? { supported: true, available: true, enabled: false, reason: null }
+            : { supported: true, available: false, enabled: false, reason: 'desktop_profile_unavailable' },
+        );
+      }
+      return statusResponse({ ...windowsHost, enabled: true, status: 'ready', reason: null });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const rowBefore = await screen.findByTestId('computer-use-full-desktop');
+    const toggle = within(rowBefore).getByRole('switch', { name: 'settings.computerUse.desktopControl.title' });
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(within(rowBefore).getByRole('status').textContent)
+      .toBe('settings.computerUse.desktopControl.availability.desktopProfileUnavailable');
+
+    fullDesktopAvailable = true;
+    await user.click(screen.getByRole('button', { name: /settings\.computerUse\.recheck/ }));
+
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowBefore);
+    expect(within(rowBefore).queryByRole('status')).toBeNull();
+  });
+
   it('ships the Windows copy in both locales without macOS permission guidance', () => {
     expect(en.settings.computerUse.windows.limitations).toContain('multiple monitors');
     expect(zh.settings.computerUse.windows.limitations).toContain('多显示器');
+    expect(en.settings.computerUse.desktopControl.availability.computerUseStateUnverified)
+      .toBe('Avibe could not verify the Computer Use state on this computer.');
+    expect(zh.settings.computerUse.desktopControl.availability.computerUseStateUnverified)
+      .toBe('Avibe 无法确认这台电脑上的电脑操作状态。');
     for (const locale of [en, zh]) {
       const { switch: switchCopy, ...copy } = locale.settings.computerUse.windows;
       for (const text of [

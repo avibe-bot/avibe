@@ -58,6 +58,8 @@ EXPECTED_MODEL_HUB_ROUTES = {
     ("GET", "/api/models/usage"),
     ("GET", "/api/models/quota"),
     ("POST", "/api/models/quota/refresh"),
+    ("GET", "/api/models/balance"),
+    ("POST", "/api/models/balance/refresh"),
     ("POST", "/api/models/sources/{source_id}/reset-cards/use"),
     ("GET", "/api/models/hosted-tools"),
     ("GET", "/api/settings/experimental/source-filter"),
@@ -286,7 +288,7 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     registered_pairs = set(api_counts)
     missing = ALL_EXTRACTED_ROUTES - registered_pairs
     assert not missing, f"Missing extracted routes: {sorted(missing)}"
-    assert len(EXPECTED_MODEL_HUB_ROUTES) == 59
+    assert len(EXPECTED_MODEL_HUB_ROUTES) == 61
     assert len(EXPECTED_WORKSPACE_ROUTES) == 28
     assert len(EXPECTED_FILES_ROUTES) == 15
     assert len(EXPECTED_HARNESS_ROUTES) == 12
@@ -295,7 +297,7 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     assert len(EXPECTED_WEB_PUSH_ROUTES) == 18
     assert len(EXPECTED_ASR_ROUTES) == 8
     assert len(EXPECTED_MEDIA_PREVIEW_ROUTES) == 2
-    assert len(ALL_EXTRACTED_ROUTES) == 192
+    assert len(ALL_EXTRACTED_ROUTES) == 194
 
     spa_indices = [idx for idx, _m, path, _ep in rows if path == "/{path:path}"]
     assert spa_indices, "SPA catch-all route /{path:path} must exist"
@@ -479,8 +481,8 @@ def test_backend_runtime_trusted_author_seam_works_via_ui_server(monkeypatch):
 def test_agents_and_bots_monkeypatch_seams_work_via_ui_server(monkeypatch):
     monkeypatch.setattr(
         ui_server,
-        "_bot_owner_context",
-        lambda: (_ for _ in ()).throw(PermissionError("owner required")),
+        "_bot_manager_context",
+        lambda: (_ for _ in ()).throw(PermissionError("a manager required")),
     )
 
     client = ui_server.app.test_client()
@@ -490,7 +492,7 @@ def test_agents_and_bots_monkeypatch_seams_work_via_ui_server(monkeypatch):
     assert response.get_json() == {
         "ok": False,
         "error": "instance_access_forbidden",
-        "required_role": "owner",
+        "required_role": "member",
     }
 
     seen: list[str] = []

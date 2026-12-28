@@ -366,7 +366,7 @@ async def test_explicit_sign_in_supersedes_abandoned_web_flow(surface, owner) ->
         flow_id="abandoned", backend="claude", state="awaiting_code",
         source_id=owner if surface == "web" else None, process=process, native_cli=True,
     )
-    old.native_lease = service._acquire_native_lease("claude")
+    old.native_lease = await service._acquire_native_lease("claude")
     service._flow_registry.put(old)
 
     async def start(_context, **_kwargs):

@@ -6,12 +6,18 @@ import logging
 import threading
 
 from config import paths
-from vibe.desktop_bound_observation import service_generation
 from vibe.personal_claim_client import ClaimError
 
 
 _lifecycle = threading.Lock()
 _current = None
+
+
+def service_generation(root, root_id) -> bytes | None:
+    # Only reconciliation needs the desktop observer and its remote-access stack.
+    from vibe import desktop_bound_observation
+
+    return desktop_bound_observation.service_generation(root, root_id)
 
 
 class _Observer:

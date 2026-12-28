@@ -19,7 +19,7 @@ from config.v2_config import (
     ModelHubSourceConfig,
     ModelHubSourceStateConfig,
 )
-from core.os_errors import format_os_errno, local_error_detail
+from core.os_errors import format_os_errno, local_error_detail, local_os_errno
 from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, messages
 from vibe.i18n import t as i18n_t
 
@@ -36,6 +36,7 @@ from .adapter import (
     SignInRequired,
 )
 from .async_owner import await_owned_task, run_owned_in_thread
+from .balance import BalanceError, BalanceSourceRef
 from .classification import ResolutionDecision
 from .config_store import (
     EngineUnavailableError,
@@ -52,7 +53,7 @@ from .identifiers import (
     normalized_model_id,
 )
 from .relay_families import relay_families
-from .member_declarations import record_listing
+from .member_declarations import record_context, record_listing
 from .migration import (
     MigrationConflictError,
     MigrationCredentialsInvalidError,
@@ -269,6 +270,18 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
     }
 
 
+def _resume_cause(error: Exception) -> str:
+    # The public error suppresses its engine exception. Never log either one's text.
+    cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
+    reason = getattr(cause, "reason", None) or (cause.args[0] if cause.args else None)
+    if type(reason) is str and reason in {
+        "model_hub_engine_install_already_running", "engine_owner_busy", "engine_recovery_waiting_for_idle",
+        "engine_recovery_pending", "engine_withdrawn", "engine_updating", "previous_engine_alive"}:
+        return reason
+    code = local_os_errno(cause)
+    return type(cause).__name__ + (f":{code}" if code is not None else "")
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -369,7 +382,7 @@ class _ModelHubUsageAndProbeMixin:
                 name="model-hub-runtime-resume",
             )
 
-    async def _resume_runtime_intent(self) -> None:
+    async def _resume_runtime_intent(self) -> bool | None:
         while True:
             self._runtime_resume_retry_requested = False
             self._runtime_resume_failed = False
@@ -381,7 +394,7 @@ class _ModelHubUsageAndProbeMixin:
                 # Preparing may download the engine. Like every demand path, it
                 # holds no lifecycle lock, so an explicit start or stop is served
                 # meanwhile instead of after the download.
-                await self._prepare_engine_for_demand()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
                 async with self._runtime_lifecycle_lock:
                     # An explicit stop clears the intent; `stop()` retires this
                     # resume. Either way it must not start the engine.
@@ -395,8 +408,8 @@ class _ModelHubUsageAndProbeMixin:
                     self._runtime_resume_deferred = (
                         getattr(status, "health", None) is EngineHealth.INSTALLING
                     )
-                return
-            except Exception:
+                return getattr(status, "health", None) is EngineHealth.OK
+            except Exception as exc:
                 if (
                     self._runtime_resume_retry_requested
                     and not self._runtime_resume_stopped
@@ -404,7 +417,7 @@ class _ModelHubUsageAndProbeMixin:
                     and self.store.load().enabled
                 ):
                     logger.info(
-                        "Model Hub runtime resume retrying after startup dependency reconcile"
+                        "Model Hub runtime resume retrying after startup dependency reconcile cause=%s", _resume_cause(exc)
                     )
                     continue
                 if (
@@ -413,7 +426,7 @@ class _ModelHubUsageAndProbeMixin:
                     and self.store.load().enabled
                 ):
                     self._runtime_resume_failed = True
-                logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", _resume_cause(exc))
                 return
 
     async def _ensure_runtime_dependency(
@@ -429,7 +442,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     def start_background_discovery(self) -> None:
-        """Keep Hub Source inventories current until `stop()` retires the schedule."""
+        """Keep Source inventories current until `stop()` retires the schedule."""
 
         task = self._background_discovery_task
         if task is not None and not task.done():
@@ -450,7 +463,35 @@ class _ModelHubUsageAndProbeMixin:
                 return
             except asyncio.TimeoutError:
                 pass
+            if check := self._request_subscription_check():
+                await asyncio.shield(check)
+            if stopping.is_set():
+                return
+            await self._restore_readable_credentials_logged()
+            await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
+
+    async def _restore_readable_credentials_logged(self) -> None:
+        if not self.recovery.unreadable():
+            return
+        try:
+            if await self.adapter.restore_readable_credentials():
+                async with self._mutation_lock:
+                    await self._sync_sources(await asyncio.to_thread(self.store.load))
+            self.recovery.notify()  # A request that waits for another Source may use this one now.
+        except Exception as exc:
+            logger.warning("Model Hub left-out credential check failed: %s", type(exc).__name__)
+
+    async def _notify_expired_subscriptions_logged(self) -> None:
+        try:
+            config = await asyncio.to_thread(self.store.load)
+            if not config.enabled:
+                return
+            from .auth_expired_notices import deliver_expired_subscription_notices
+
+            await deliver_expired_subscription_notices(config.sources, now=self.now())
+        except Exception as exc:
+            logger.warning("Model Hub expired sign-in notice failed: %s", type(exc).__name__)
 
     async def _refresh_due_sources_logged(self, *, max_age: timedelta | None = None) -> None:
         try:
@@ -502,7 +543,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     async def _refresh_due_sources(self, *, max_age: timedelta | None = None) -> None:
-        """Refresh, one at a time, each Hub Source whose background listing is due.
+        """Refresh, one at a time, each Source whose background listing is due.
 
         ``max_age`` tightens the period for a viewer's pass; backoff still holds.
         """
@@ -536,10 +577,9 @@ class _ModelHubUsageAndProbeMixin:
 
     @staticmethod
     def _background_discovery_eligible(source: ModelHubSourceConfig) -> bool:
-        # A native CLI keeps its own catalog.
+        # A native Source holds no credential: its CLI answers for its own sign-in.
         return (
-            source.supply_channel == "hub"
-            and bool(source.credential_ref)
+            (source.supply_channel == "native_cli" or bool(source.credential_ref))
             and source.state.detail_key not in _service()._UNDISCOVERABLE_SOURCE_DETAILS
         )
 
@@ -617,6 +657,12 @@ class _ModelHubUsageAndProbeMixin:
         )
         if observed is None or not self._background_discovery_eligible(observed):
             return
+        if observed.supply_channel == "native_cli":
+            try:
+                await self._refresh_native_source(observed)
+            except Exception as exc:
+                self._record_background_discovery_failure(observed, exc)
+            return
         basis = (source_identity(observed), observed.last_discovered_at)
         marked: frozenset[str] | None = None
         try:
@@ -647,6 +693,7 @@ class _ModelHubUsageAndProbeMixin:
                 source = self._source(updated, source_id)
                 await run_owned_in_thread(record_listing, source, discovered)
                 overrides = self._merge_discovered_models(source, discovered)
+                await run_owned_in_thread(record_context, source, discovered)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }
@@ -790,7 +837,12 @@ class _ModelHubUsageAndProbeMixin:
         reader = getattr(self.adapter, "subscription_quota", None)
         if not callable(reader):
             raise SubscriptionQuotaError("unavailable")
-        return await reader(source_id, vendor, credential_ref)
+        try:
+            return await reader(source_id, vendor, credential_ref)
+        except SubscriptionQuotaError as error:
+            if error.reason == "auth_expired":
+                self._request_subscription_check()
+            raise
 
     def _quota_sources_and_identities(self) -> tuple[list[QuotaSourceRef], list[SourceIdentity]]:
         config = self.store.load()
@@ -885,6 +937,66 @@ class _ModelHubUsageAndProbeMixin:
             for source in summary["sources"]:
                 source.pop("value", None)
         return summary
+
+    async def _recognize_relay(self, root: str) -> Optional[str]:
+        reader = getattr(self.adapter, "recognize_relay", None)
+        if not callable(reader):
+            raise BalanceError("unavailable", host_wide=True)
+        return await reader(root)
+
+    async def _fetch_balance(self, ref: BalanceSourceRef, site: str, root: str) -> Mapping[str, Any]:
+        reader = getattr(self.adapter, "api_key_balance", None)
+        if not callable(reader):
+            raise BalanceError("unavailable", host_wide=True)
+        return await reader(ref.credential_ref, site, root)
+
+    def _balance_sources(self) -> list[BalanceSourceRef]:
+        from vibe.model_hub_runtime.api_key_vendors import official_api_key_base_url
+
+        return [
+            BalanceSourceRef(
+                source_id=source.id,
+                vendor=source.vendor.strip().lower(),
+                display_name=source.display_name,
+                credential_ref=source.credential_ref,
+                credential_generation=source.credential_generation,
+                base_url=source.base_url or official_api_key_base_url(source.vendor),
+            )
+            for source in self.store.load().sources
+            if source.kind == "api_key" and source.supply_channel == "hub"
+            and source.protocol != "search" and source.credential_ref
+        ]
+
+    async def balance_summary(self, *, force: bool = False) -> dict:
+        """Report what is left on every API-key Source whose host tells its ordinary key.
+
+        Kept apart from ``quota_summary`` on purpose: that report's forced read
+        resumes paused Sources, and a balance must never do so.
+        """
+
+        return await self.balance.summary(await asyncio.to_thread(self._balance_sources), force=force)
+
+    def exhausted_balance_sources(self) -> dict[str, Optional[str]]:
+        """Sources with nothing left at their last reading, each with its reset time or None; asks no vendor."""
+
+        return self.balance.exhausted_sources()
+
+    def start_balance_readings(self) -> None:
+        """Read each balance once an hour, so its fall can be told, until `stop()`."""
+
+        if self._balance_task is None or self._balance_task.done():
+            self._balance_task = asyncio.create_task(self._balance_loop(), name="model-hub-balance-readings")
+
+    async def _balance_loop(self) -> None:
+        while True:
+            # A short tick, not an hour's sleep: a laptop that slept is read soon after it wakes.
+            await asyncio.sleep(_service()._BALANCE_TICK.total_seconds())
+            try:
+                config = await asyncio.to_thread(self.store.load)
+                if config.enabled:
+                    await self.balance.sample(await asyncio.to_thread(self._balance_sources))
+            except Exception as exc:  # noqa: BLE001 - the next tick tries again
+                logger.warning("Model Hub balance reading failed: %s", type(exc).__name__)
 
     async def _resume_accounts_with_quota(self, summary: Mapping[str, Any]) -> None:
         """Lift the quota or rate pause of each account the vendor no longer reports as used up.
@@ -1166,16 +1278,48 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
-    async def route_eligible_for_held_trial(self, backend: str, model_id: str) -> bool:
-        """Admission only: claiming the half-open hop is still the inference owner's job."""
-        route = await self._managed_recovery_route(backend, model_id)
-        return route is not None and any(hop.runnable for hop in route.inspected_hops)
+    async def route_eligible_for_held_trial(
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+    ) -> bool | Callable[[dict | None], bool]:
+        """True for an open route; on a terminal route only due quota cuts share its FIFO."""
+        try:
+            route = await self._managed_recovery_route(backend, model_id)
+            if not route or not route.inspected_hops:
+                return False
+            if any(hop.runnable for hop in route.inspected_hops):
+                return True
+            if not quota_cut or not all(
+                hop.source and hop.model_id and hop.source.state_for(hop.model_id).status == "needs_action"
+                for hop in route.inspected_hops
+            ):
+                return False
+            ids = {hop.source_id for hop in route.inspected_hops}
+            now = self.now()
+
+            def due(cut):
+                return bool(cut and cut.get("source_id") in ids and (
+                    not cut.get("reset_at") or parse_model_hub_timestamp(cut["reset_at"]) <= now
+                ))
+
+            if not due(quota_cut):
+                return False
+            await asyncio.to_thread(self._ensure_config_writable)
+            return due if (await self.adapter.status()).health is EngineHealth.OK else False
+        except Exception:
+            return False
 
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
             raise ModelHubError("mapping_target_unavailable", status=409)
         config = self.store.load()
         return self._agent_chain(config, backend, model_id, live_recovery=self.recovery.annotations(config))
+
+    async def bot_supply(self) -> list[dict]:
+        from .bot_supply import read_bot_supply
+
+        return await asyncio.to_thread(
+            read_bot_supply, self, self.recovery.inspection_snapshot(), self.exhausted_balance_sources(),
+        )
 
     def agent_chains(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
@@ -1558,14 +1702,22 @@ class _ModelHubUsageAndProbeMixin:
             else "needs_action"
         )
         saved = source.state_for(target_model_id) if target_model_id is not None else source.state
-        if saved.status == status and saved.detail_key == detail_key:
+        unchanged = saved.status == status and saved.detail_key == detail_key
+        if unchanged and (renewal is None or "blocked_at" in source.subscription_times):
             return False
         state = ModelHubSourceStateConfig(status=status, detail_key=detail_key)
+        if renewal is not None:
+            times = {"blocked_at": self.now().isoformat()}
+            if renewal.access_token_expires_at is not None:
+                times["expires_at"] = renewal.access_token_expires_at.isoformat()
+            source = replace(source, subscription_times=times, manual_test_identity=None)
         updated = self._replace_source(
             config, source.with_model_state(target_model_id, state) if target_model_id is not None
             else replace(source, state=state),
         )
         persisted = await self._save_runtime_config(config, updated)
+        if unchanged:
+            return False  # Backfill an older mark without a second transition or event.
         if persisted and target_model_id is not None:
             self.recovery.succeeded(source, target_model_id)
         if persisted and (target_model_id is None or not any(
@@ -1979,7 +2131,7 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            await self._prepare_engine_for_demand()
+            await self._prepare_engine_for_demand(wait_for_resume=False)
             status = await self._engine_call(self.adapter.start())
             self._runtime_resume_failed = False
             self._runtime_resume_deferred = (
@@ -2014,6 +2166,7 @@ class _ModelHubUsageAndProbeMixin:
                 updated.enabled = False
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
+                self._startup_wait_stopped.set()
                 self._runtime_resume_failed = False
                 self._runtime_resume_deferred = False
                 self._runtime_resume_retry_requested = False

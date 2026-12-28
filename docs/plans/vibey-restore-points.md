@@ -33,7 +33,7 @@ an idle, settled boundary, without writing a preview cache or running a Turn.
 
 ## Delivery and validation
 
-1. Default-off owner API and storage only. Save under the admission fence and
+1. Default-off manager (Owner or Member) API and storage only. Save under the admission fence and
    non-waiting adapter lock. Check the physical head and carry under the writer.
    Limit labels to 20 per Session and stored payloads plus a label allowance to
    300 MB instance-wide. Only evict oldest automatic labels. Disabling access
@@ -131,9 +131,9 @@ Web refusals keep `code` and may add a fixed English `message` for Agents; `feat
 
 `POST /api/sessions/{session_id}/restore-points/return` accepts only
 `{"point_id":"…","save_present":true}` (or an explicit `false`). It uses the
-same Owner, Experimental and Vibey checks as create. The Web handler and the
+same Member-floor (Owner or Member), Experimental and Vibey checks as create. The Web handler and the
 controller both check the **same** literal in `core/handlers/restore_points.py`.
-With it off, even an Owner with Experimental on gets `feature_off`. With it
+With it off, even an Owner or Member with Experimental on gets `feature_off`. With it
 on, the response identifies the chosen point, the optional automatic point,
 the new physical sequence and updated summaries. Neither response has bodies.
 

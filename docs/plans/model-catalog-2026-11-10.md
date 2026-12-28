@@ -100,7 +100,7 @@ remain unchanged.
 - Native catalogs advertise choices, not account entitlement. OpenCode and
   Vibey inventories remain source/user owned; adding a built-in row does not
   silently enroll a user in a model or change a route.
-- `choose-model` already uses version-free family guidance and live model
+- `delegate-work` already uses version-free family guidance and live model
   lists. Recommendations stay unchanged.
 - Image-only `gpt-image-2.5-{sunburst,flare}` and
   `gpt-image-2.6-{sunburst,flare}` are a separate image-tool update, not Agent

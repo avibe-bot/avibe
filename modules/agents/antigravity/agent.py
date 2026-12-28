@@ -31,12 +31,13 @@ from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
 )
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -59,7 +60,9 @@ from core.services.session_fork import (
 from core.session_titles import persist_and_publish_session_title
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from modules.agents.acp import (
     ACP_AUTH_REQUIRED,
@@ -382,6 +385,7 @@ class _RuntimeSession:
     workdir: str
     spec: AntigravityLaunchSpec
     client: AcpClient
+    pinned_agent_session_id: str | None = None
     native_session_id: str | None = None
     config_options: tuple[dict[str, Any], ...] = ()
     current_model: str | None = None
@@ -430,6 +434,14 @@ def _specs_compatible(existing: _RuntimeSession, desired: AntigravityLaunchSpec)
     return False
 
 
+def _pinned_agent_session_id(request: AgentRequest) -> str | None:
+    from core.agent_session_context import resolve_context_agent_session_target
+
+    target = resolve_context_agent_session_target(request.context)
+    pinned = target.get("id") if isinstance(target, Mapping) else None
+    return str(pinned).strip() or None if pinned else None
+
+
 class AntigravityAgent(AcpRuntimeBase):
     """Avibe agent adapter directly composing ``AcpClient`` for ``agy acp``."""
 
@@ -465,6 +477,11 @@ class AntigravityAgent(AcpRuntimeBase):
         runtime_key: str,
         resolved_model: str,
     ) -> tuple[AntigravityLaunchSpec, dict[str, str], dict[str, Any] | None]:
+        from config.workdirs import ensure_workdir
+        from core.folder_health import read_folder
+
+        if request.working_path:
+            await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
         cli_path = await asyncio.to_thread(
             resolve_antigravity_cli_path,
             _config_cli_path(self.antigravity_config),
@@ -477,32 +494,33 @@ class AntigravityAgent(AcpRuntimeBase):
 
         caller_env = self._caller_env(request)
         skills_project_base = managed_skill_project_base(request.context)
-        managed_skills_env = await asyncio.to_thread(
-            managed_skill_environment,
-            request.working_path,
-            project_base=skills_project_base,
-        )
-        launch_env = await asyncio.to_thread(
-            build_antigravity_env,
-            self.antigravity_config,
-            cli_path=cli_path,
-            working_dir=request.working_path,
-            caller_env=caller_env,
-            managed_skills_env=managed_skills_env,
-        )
+        def environment():
+            skills = managed_skill_environment(request.working_path, project_base=skills_project_base)
+            return skills, build_antigravity_env(
+                self.antigravity_config, cli_path=cli_path, working_dir=request.working_path,
+                caller_env=caller_env, managed_skills_env=skills,
+            )
+
+        managed_skills_env, launch_env = await read_folder(request.working_path, environment)
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
+        names_topics = await asyncio.to_thread(topics_have_names)
+        platform = (
+            request.context.platform
+            or (request.context.platform_specific or {}).get("platform")
+            or getattr(self.controller, "primary_platform", None)
+        )
         skill_catalog_sink: list[dict[str, Any]] = []
         prompt_text = await asyncio.to_thread(
             build_system_prompt_injection,
             agent_instructions=request.vibe_agent_system_prompt or "",
             backend=self.name,
-            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)),
+            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)) and platform != "wechat",
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,
-            skills_cwd=request.working_path,
-            skills_project_base=skills_project_base,
+            names_topics=names_topics,
+            **await native_prompt_folder(request.working_path, skills_project_base),
             skill_catalog_sink=skill_catalog_sink,
             model=resolved_model,
         )
@@ -656,6 +674,7 @@ class AntigravityAgent(AcpRuntimeBase):
                     and _specs_compatible(existing, spec)
                 ):
                     existing.agent_session_id = agent_session_id or existing.agent_session_id
+                    existing.pinned_agent_session_id = _pinned_agent_session_id(request)
                     existing.session_key = request.session_key
                     existing.last_activity = time.monotonic()
                     return existing
@@ -673,6 +692,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 base_session_id=request.base_session_id,
                 session_key=request.session_key,
                 agent_session_id=agent_session_id,
+                pinned_agent_session_id=_pinned_agent_session_id(request),
                 workdir=request.working_path,
                 spec=spec,
                 client=client,
@@ -819,6 +839,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 # Only the transport changed. Keep the original binding, fork handoff
                 # and effort baseline; a fresh client must explicitly set the model.
                 session.agent_session_id = refresh.agent_session_id
+                session.pinned_agent_session_id = refresh.pinned_agent_session_id
                 session.persist_selection_to_db = refresh.persist_selection_to_db
                 session.pending_fork_handoff = refresh.pending_fork_handoff
                 session.default_efforts.update(refresh.default_efforts)
@@ -1115,10 +1136,10 @@ class AntigravityAgent(AcpRuntimeBase):
             self._maybe_backfill_session_title(turn.request, session.native_session_id)
 
     async def _flush_partial_reply(self, turn: _ActiveTurn) -> None:
-        text = "".join(turn.reply_chunks).strip()
+        text = strip_cut_controls("".join(turn.reply_chunks)).strip()
         turn.reply_chunks.clear()
         if text and not is_antigravity_verification_required_reply(text):
-            await emit_output(self.controller, turn.request.context, Narration(text=text))
+            await emit_output(self.controller, turn.request.context, Narration(text=text, unfinished=True))
 
     async def _settle_turn_incomplete(
         self, session: _RuntimeSession, turn: _ActiveTurn, *, stop_reason: str,
@@ -1166,8 +1187,10 @@ class AntigravityAgent(AcpRuntimeBase):
         diagnostic, display_text, _ = self._classify_failure(error, language=self._language())
         # The chat text omits protocol detail (ACP code, capability name); keep it in the log.
         logger.warning("Antigravity turn failed: %s", diagnostic)
+        output = terminal_output_for(request)
         if session is not None and not session.client.is_alive:
             session.exit_failure = (diagnostic, display_text)
+            output = process_ended(output) if session.client.exited else output
             await self._close_session(session, intentional=False, retire_activation=True)
         await emit_backend_failure(
             self.controller,
@@ -1176,6 +1199,7 @@ class AntigravityAgent(AcpRuntimeBase):
             diagnostic,
             display_text=display_text,
             request=request,
+            output=output,
             cause=error,
         )
         await self._remove_ack_reaction(request)
@@ -1381,6 +1405,7 @@ class AntigravityAgent(AcpRuntimeBase):
         turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
 
         mark_backend_dispatch_attempted(request.context)
+        self.record_run_route(request.context, applied.model, applied.effort)
         self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
 
         if skill_catalog is not None:
@@ -1491,6 +1516,8 @@ class AntigravityAgent(AcpRuntimeBase):
         except Exception as exc:
             if turn.prompt_accepted:
                 await _mark_fork_handoff_delivered()
+            if turn.cancelled:  # Asked before the reclaim, which sets it too: a stopped answer leaves no half.
+                turn.reply_chunks.clear()
             await self._reclaim_orphaned_prompts(session, turn)
             await self._settle_turn_failure(session, turn, request, exc)
         finally:

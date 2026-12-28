@@ -14,7 +14,7 @@ from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
 from core.agent_core.tools.base import CallInstance, ToolContext, ToolResult
 from core.bots import BotService
-from core.handlers.im_delivery import reserve_bot_input
+from core.handlers.im_delivery import RemovedBotNotice, reserve_bot_input
 from core.im_input import admit_bot_im_input
 from core.im_reply import Refused, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
@@ -54,6 +54,128 @@ def bind(engine, room, *, handle="research", enabled=True, chat=""):
         ))
 
 
+def test_removed_bot_claim_uses_the_effective_binding_and_removal(engine, bot):
+    from modules.im.base import FileAttachment
+    from storage.models import media_objects, message_deliveries as deliveries, session_turns, state_meta
+
+    service = BotService(bot[1])
+    for room in ("telegram::channel::C", "telegram::thread::C/7", "telegram::user::A", "slack::channel::C"):
+        bind(engine, room)
+    service.remove_bot("research")
+
+    def claim(mid, thread=None, *, dm=False, platform="telegram"):
+        context = MessageContext("A", "D" if dm else "C", platform, thread, mid, {"is_dm": dm})
+        return reserve_bot_input(context, "research", "not retained", "Pat", [
+            FileAttachment("a", "text/plain", local_path="a"),
+        ])
+
+    first = claim("1", "8")
+    assert first == RemovedBotNotice("Research")
+    assert claim("2", "9") is claim("3") is None  # Both topics inherit the group.
+    assert claim("4", "7") == claim("5", dm=True) == claim("6", platform="slack") == first
+    assert claim("7", "7") is claim("8", dm=True) is claim("9", platform="slack") is None
+    service.set_bot("research", display_name="Scholar")
+    service.remove_bot("research")
+    assert claim("10") == RemovedBotNotice("Scholar")
+    assert claim("11") is None
+    with engine.connect() as conn:
+        for table in (deliveries, session_turns, media_objects):
+            assert conn.execute(select(table).limit(1)).first() is None
+        marks = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key.startswith("im_removed_bot:")))
+        values = [json.loads(mark) for mark in marks.scalars()]
+        assert len(values) == 4 and all(handle == "research" for handle, _ in values)
+        assert len({stamp for _, stamp in values}) == 2
+
+
+def test_removed_bot_claim_only_after_authorization(engine, bot):
+    bind(engine, "slack::channel::C")
+    with engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "slack::channel::C").values(
+            settings_json=json.dumps({"routing": {"bot_handle": "research"}, "require_bind": True})))
+    BotService(bot[1]).remove_bot("research")
+    context = MessageContext("A", "C", "slack", None, "M")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is None
+    bind(engine, "slack::user::A")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is not None
+
+
+@pytest.mark.parametrize("state", ["disabled", "archived", "hidden", "missing_record", "rebound"])
+def test_removed_bot_claim_fails_closed(engine, bot, state):
+    from storage.models import agent_sessions
+
+    research, store = bot
+    bind(engine, "slack::channel::C", handle="other" if state == "rebound" else "research")
+    if state != "disabled":
+        BotService(store).remove_bot("research")
+    with engine.begin() as conn:
+        if state == "hidden":
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == research.session_id).values(
+                visibility="background"))
+        elif state != "rebound":
+            changes = {"disabled": {"enabled": False}, "archived": {"archived_at": "today"},
+                       "missing_record": {"metadata_json": "{}"}}
+            conn.execute(agents.update().where(agents.c.id == research.agent.id).values(**changes[state]))
+    context = MessageContext("A", "C", "slack", None, "M")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is None
+
+
+def test_removed_bot_claim_rollback_cannot_escape_as_a_notice(engine, bot):
+    from sqlalchemy.exc import IntegrityError
+
+    bind(engine, "slack::channel::C")
+    BotService(bot[1]).remove_bot("research")
+    context = MessageContext("A", "C", "slack", None, "M")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER refuse_mark AFTER INSERT ON state_meta "
+                             "BEGIN SELECT RAISE(ABORT, 'mark refused'); END")
+    # The existing IM error boundary logs the failure without sending anything.
+    with pytest.raises(IntegrityError, match="mark refused"):
+        reserve_bot_input(context, "research", "hello", "Pat", [])
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER refuse_mark")
+    assert reserve_bot_input(context, "research", "again", "Pat", []) == RemovedBotNotice("Research")
+
+
+def test_removed_bot_claim_looks_up_only_the_retained_home(engine, bot, monkeypatch):
+    bind(engine, "slack::channel::C")
+    monkeypatch.setattr("core.handlers.im_delivery.get_cached_sqlite_engine", lambda: engine)
+    lookups = []
+
+    def capture(conn, cursor, sql, args, *rest):
+        if sql.startswith("SELECT agents.metadata_json"):
+            lookups.append((sql, args))
+
+    context = MessageContext("A", "C", "slack", None, "M")
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert isinstance(reserve_bot_input(context, "research", "hello", "Pat", []), dict)
+        assert not lookups
+        BotService(bot[1]).remove_bot("research")
+        lookups.clear()
+        context.message_id = "M2"
+        assert reserve_bot_input(context, "research", "again", "Pat", []) == RemovedBotNotice("Research")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    [(sql, args)] = lookups
+    with engine.connect() as conn:
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+    for table in ("agent_sessions", "agents"):
+        assert any(f"SEARCH {table} " in step and "(id=?)" in step for step in plan), plan
+
+
+def test_removed_bot_claim_single_winner(engine, bot):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bind(engine, "slack::channel::C")
+    BotService(bot[1]).remove_bot("research")
+
+    def claim(mid):
+        return reserve_bot_input(MessageContext("A", "C", "slack", None, mid), "research", "hello", "Pat", [])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(result is not None for result in pool.map(claim, ["M1", "M2"])) == 1
+
+
 def test_authorization_uses_exact_live_scope(engine, bot):
     research, _ = bot
     def resolve(room):
@@ -76,7 +198,8 @@ def test_authorization_uses_exact_live_scope(engine, bot):
                  "slack::channel::A", "slack::channel::A::thread::T", "slack::user::B", "slack::user::C"):
         with pytest.raises(Refused, match="not_bound"):
             resolve(room)
-    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A"):
+    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A",
+                 "avibe::channel::top_" + "0" * 26):  # A room of the first topics, still in a partner's memory.
         with pytest.raises(Refused, match="invalid_room"):
             resolve(room)
     with engine.begin() as conn:
@@ -150,33 +273,27 @@ async def send(bot, engine, tmp_path, published):
     return invoke, client, h.controller
 
 
-async def test_reply_tool_mirrors_valid_envelope_and_strips_it_before_native_send(send, engine, bot):
+async def test_reply_tool_strips_a_declaration_without_mirroring_it(send, engine, bot):
     invoke, client, _ = send
     room = "discord::channel::C"
     bind(engine, room)
     receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
     assert receipt["ok"]
     assert client.send_message.await_args.args[1] == "Please answer."
-    from storage import envelopes, session_digest, messages_service
-    from vibe.authorization import instance_owner_context
-
-    with engine.begin() as conn:
-        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
-        sid = bot[0].session_id
-        session_digest.update_settings(conn, {'enabled': True})
-        # A storage-only assertion misses the board's filter; publishing as output would leak into chat.
-        page = envelopes.open_for_sessions(conn, [sid], context=instance_owner_context())
-        assert [item['message_id'] for item in page[sid]] == [row['message_id']]
-        assert messages_service.get_message(conn, row['message_id'])['type'] not in messages_service.TRANSCRIPT_TYPES
-    assert row["subject"] == "Need a decision" and row["expects"] == "reply" and row["when_"] == "today"
+    with engine.connect() as conn:
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
-async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
+async def test_reply_tool_refuses_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
     invoke, client, _ = send
     harness = invoke.harness
     room = "discord::channel::C"
     bind(engine, room)
-    await invoke(room, "Initial question.\n<envelope subject=\"Need a decision\"/>")
+    with engine.begin() as conn:
+        conn.execute(session_envelopes.insert().values(message_id='old', session_id=bot[0].session_id,
+                                                       subject='Need a decision', subject_key='need a decision',
+                                                       expects='reply', when_='today', created_at='2026-01-01'))
+    await invoke(room, "Initial question.\n<envelope closes=\"Need a decision\"/>")
     sent_before = client.send_message.await_count
 
     async def invoke_new(body, call_id):
@@ -189,17 +306,14 @@ async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_mar
         )
 
     closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
-    assert json.loads(closed.content[0].text)["ok"]
-    unmatched = await invoke_new('<envelope closes="Never opened"/>', 'miss')
-    assert json.loads(unmatched.content[0].text)['ok']
+    assert json.loads(closed.content[0].text)['code'] == 'unsupported'
     assert client.send_message.await_count == sent_before
     malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
     malformed_receipt = json.loads(malformed.content[0].text)
     assert malformed_receipt["ok"]
     assert client.send_message.await_args.args[1] == 'Visible <envelope subject="broken"'
     with engine.connect() as conn:
-        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
-    assert row["closed_at"] and row["closed_by"] == "author"
+        assert conn.execute(select(session_envelopes.c.message_id, session_envelopes.c.closed_at)).one() == ('old', None)
 
 
 async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
@@ -405,9 +519,9 @@ async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, c
     room = "discord::channel::C"
     bind(engine, room)
     call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
+    # Explicit <silent> is honored without forced retry on both IM and Web turns,
+    # while turn_last_reply remains empty because the IM reply tool does not count as a Web reply.
     scripts = [[Done(assistant("", calls=(call,)))], [Done(assistant("<silent>done</silent>"))]]
-    if web:
-        scripts.append([Done(assistant("Web answer"))])
     h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
     h.controller.vibe_agent_store = store
     send = AsyncMock(return_value="out")
@@ -418,11 +532,37 @@ async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, c
     request.working_path = str(research.directory)
     await h.agent.handle_message(request)
     send.assert_awaited_once()
-    assert [r["content_text"] for r in h.rows("result")] == (["Web answer"] if web else [])
-    assert len(h.provider.requests) == (3 if web else 2)
+    assert [r["content_text"] for r in h.rows("result")] == []
+    assert len(h.provider.requests) == 2
     assert not h.controller.terminals[-1]["is_error"]
     with engine.connect() as conn:
         assert not message_deliveries.turn_last_reply(conn, _turn(request.context))
+
+
+async def test_im_call_followed_by_blank_stop_still_recovers_web_answer(engine, bot, tmp_path, published, continuation_policy):
+    research, store = bot
+    continuation_policy(initial_delay_s=0)
+    room = "discord::channel::C"
+    bind(engine, room)
+    call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
+    scripts = [
+        [Done(assistant("", calls=(call,)))],
+        [Done(assistant(""))],
+        [Done(assistant("Web answer"))],
+    ]
+    h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
+    h.controller.vibe_agent_store = store
+    send = AsyncMock(return_value="out")
+    h.controller.im_clients = {"avibe": h.controller.im_client, "discord": SimpleNamespace(send_message=send)}
+    h.controller.is_im_transport_ready = lambda _: True
+    request = h.request("please answer")
+    _as_agent(request, research.agent)
+    request.working_path = str(research.directory)
+    await h.agent.handle_message(request)
+    send.assert_awaited_once()
+    assert [r["content_text"] for r in h.rows("result")] == ["Web answer"]
+    assert len(h.provider.requests) == 3
+    assert not h.controller.terminals[-1]["is_error"]
 
 
 def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, bot):
@@ -439,9 +579,20 @@ def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, b
     bind(engine, "wechat::user::B", chat=None)
     BotService(store).update_bot("research", display_name="Renamed")
     assert has_bound_room(engine, sid)
+    from core.im_reply import bound_room_counts
+
+    bind(engine, "telegram::channel::G")
+    bind(engine, "telegram::thread::G/3")
+    def counts():
+        with engine.connect() as conn:
+            return bound_room_counts(conn, ["research"])["research"]
+
+    # Only an explicit enabled topic counts separately from its group.
+    assert counts() == {"groups": 2, "direct": 1}
     with engine.begin() as conn:
         conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
     assert not has_bound_room(engine, sid)
+    assert counts() == {"groups": 2, "direct": 1}
 
 
 def test_reply_offer_searches_settings_by_room_key(engine, bot):
@@ -681,3 +832,12 @@ async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
     with pytest.raises(RoomNotBound, match="recipient"):
         await client.send_message(context, "hello")
     target.send.assert_not_awaited()
+
+
+def test_reply_tool_description_keeps_safety_rules():
+    desc = ReplyTool.spec.description
+    assert desc.startswith(
+        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included),"
+    )
+    assert "After `uncertain`, or `failed` with `parts_sent`, some text may have arrived: do not resend." in desc
+    assert "After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do not guess another address." in desc
