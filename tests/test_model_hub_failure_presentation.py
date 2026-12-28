@@ -634,6 +634,21 @@ async def test_the_name_of_an_account_never_offers_the_sign_in_of_a_program(tmp_
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
+async def test_the_status_a_provider_answered_is_no_word_about_the_programs_sign_in(tmp_path, backend):
+    """The sentence of a refusal found out just now can end with the provider's own 401."""
+    projection = replace(
+        _refused_by_the_hub(tmp_path, backend, "Work account", "credential_revoked"), outcome="exhausted",
+        discriminator="final_supply_state",
+        last_upstream_failure=TurnUpstreamFailure(source="Work account", http_status=401, detail="invalid API key"),
+    )
+    sentence = render_turn_outcome_copy(projection, "en")
+    assert "HTTP 401" in sentence and classify_auth_error(backend, sentence)
+    controller, auth, context = _with_real_sign_in_recognition(projection, "en")
+    assert await emit_backend_failure(controller, context, backend, sentence) is False
+    auth._send_message_with_button.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex"])
 async def test_a_programs_own_failed_sign_in_still_offers_it(backend):
     controller, auth, context = _with_real_sign_in_recognition(None, "en")
     assert await emit_backend_failure(controller, context, backend, "OAuth token expired: unauthorized") is True

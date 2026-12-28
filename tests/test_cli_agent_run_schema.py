@@ -1327,6 +1327,23 @@ def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, ca
     assert answer["payload"]["error"].split("`")[0] == line.split("`")[0]
 
 
+@pytest.mark.parametrize("who, source, itself", [
+    ("sesabc", None, True), ("sesabc", "watch", False), ("sesabc", "scheduled_task", False), ("ses_main", None, False), ("sesother", None, False)])
+def test_an_ordinary_session_that_woke_itself_is_not_sent_to_its_user(who, source, itself):
+    """Its own id is the address of its chat: the new command would say to the user what it meant for itself."""
+    from vibe.cli_agent import old_form, old_note
+
+    env = {"AVIBE_SESSION_ID": who, **({"AVIBE_CALLER_SOURCE": source} if source else {})}
+    to = "sesabc" if who == "sesother" else who
+    args = _parse_agent_run(["--session-id", to, "--message", "x"])
+    note = old_note(args, env)
+    assert note == ("Old command, gone from 3.2.17. " + (
+        "To wake yourself, use `vibe task add --name again --at TIME --message '...'`: `vibe send` to your own id is for your user."
+        if itself else f"This is now `vibe send {to}`, with the text on standard input."))
+    refused = old_form(_parse_agent_run(["--session-id", to, "--sync", "--message", "x"]), env)
+    assert refused.startswith("Not sent: to wake yourself, use `vibe task add " if itself else f"Not sent: this is now `vibe send {to}`")
+
+
 @pytest.mark.parametrize(("argv", "note"), [
     (["--agent", "worker", "--no-callback", "--message", "x"], "--no-callback does nothing any more: whoever you bring in answers with a letter."),
     (["--agent", "worker", "--callback", "--callback-session-id", "sesabc", "--message", "x"],
