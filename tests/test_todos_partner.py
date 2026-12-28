@@ -255,6 +255,8 @@ async def test_an_earlier_version_passes_its_entries_by(talk, turn, clock):  # n
     with engine.connect() as conn:
         assert [each[2] for each in message_reactions.owed(conn)] == ["owner"]
         assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"]
+        # What stands under "reaction:" it reads as people and their emojis, also for the ones at hand in the menu.
+        assert not conn.exec_driver_sql("SELECT 1 FROM runtime_records WHERE id LIKE 'reaction:%' AND record_type LIKE 'todo%'").first()
     assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": None}).status_code == 200
     with engine.connect() as conn:
         assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"] and not list(message_reactions.owed(conn))
