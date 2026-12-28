@@ -5272,7 +5272,7 @@
       "headerCount": "{{unread}} 条未读 · {{total}} 条全部",
       "markAllRead": "全部已读",
       "allMarkedRead": "已全部标为已读",
-      "markRead": "标记已读",
+      "markRead": "标为已读",
       "markUnread": "标为未读",
       "swipeRead": "已读",
       "viewAll": "查看完整收件箱",

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Fragment, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
+import { CheckCheck, ChevronLeft, ChevronRight, FolderInput, Loader2, Mail } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
@@ -9,6 +9,7 @@ import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicList, TopicPlace, TopicRowData } from '@/lib/topicList/types';
+import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 import type { SessionActionDescriptor } from '../sessionActions';
 import { isSessionReadOnly } from '../sessionArchived';
@@ -18,6 +19,7 @@ import { MoveSharedConfirmDialog } from './MoveSharedConfirmDialog';
 import { TopicFace } from './TopicFace';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
+import { topicMark, useMarkTopic } from './useMarkTopic';
 import { useSheetBackClose } from './useSheetBackClose';
 
 function escapeTopicSelector(id: string): string {
@@ -218,12 +220,25 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [archiveDialogOpen, onClose, restoreFocusToRow, step]);
 
-  // Product's order: end a partner's topic, 移到…, rename, pin, archive; under a hairline fork and hide,
+  const mark = topicMark(topic, useTopicUnread().of(topic.id));
+  const markTopic = useMarkTopic();
+
+  // Product's order: read or unread, end a partner's topic, 移到…, rename, pin, archive; under a hairline fork and hide,
   // which the row's menu had before the one list. The rest stays under ⋯ inside the chat.
   const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
     const byId = new Map(sessionActions.map((action) => [action.id, action]));
     const end = byId.get('end');
-    const entries: SessionActionDescriptor[] = end ? [end] : [];
+    const entries: SessionActionDescriptor[] = [];
+    if (mark) {
+      entries.push({
+        id: 'mark',
+        group: 'organize',
+        icon: mark === 'read' ? CheckCheck : Mail,
+        label: t(mark === 'read' ? 'workbench.inbox.markRead' : 'workbench.inbox.markUnread'),
+        onSelect: () => markTopic(topic, mark),
+      });
+    }
+    if (end) entries.push(end);
     if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
       entries.push({
         id: 'move',
@@ -241,7 +256,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
 
     for (const entry of [rename, pin, archive, fork, visibility]) if (entry) entries.push(entry);
     return entries;
-  }, [sessionActions, t, topic]);
+  }, [mark, markTopic, sessionActions, t, topic]);
 
   const handleSelectAction = useCallback(
     (entry: SessionActionDescriptor) => {
@@ -256,7 +271,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onClose();
         return;
       }
-      if (entry.id === 'end' || entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
+      if (entry.id === 'mark' || entry.id === 'end' || entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
         entry.onSelect();
         closeMenu();
         return;
