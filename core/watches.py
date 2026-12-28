@@ -3065,7 +3065,7 @@ class ManagedWatchService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if not await self._admit():
+                if not self._owns_service_instance():
                     return
                 if monitor and watch.cwd and await monitor.interrupted(watch.cwd):
                     continue
@@ -3088,7 +3088,7 @@ class ManagedWatchService:
                     timed_out=False,
                 )
 
-            if not await self._admit():
+            if not self._owns_service_instance():
                 return
 
             if monitor and watch.cwd and result.exit_code and (

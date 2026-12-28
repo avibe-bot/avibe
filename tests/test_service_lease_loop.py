@@ -124,6 +124,84 @@ async def test_completed_waiter_still_reports_once_across_pause(tmp_path, mode, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['pause', 'resume', 'edit', 'remove'])
+async def test_reconcile_during_finished_waiter_does_not_lose_cursor(service_lock, tmp_path, monkeypatch, change):
+    """A pause may cancel the Watch task, not prevent submission of its completed event."""
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    store, runs = ManagedWatchStore(), TaskExecutionStore()
+    definition = dict(name='cursor', session_key='slack::channel::C1', session_id=None, command=['unused'],
+                      shell_command=None, prefix=None, cwd=None, mode='once', timeout_seconds=0,
+                      lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=1,
+                      post_to=None, deliver_key=None)
+    watch = store.add_watch(**definition)
+    service = ManagedWatchService(SimpleNamespace(), store, runs, WatchRuntimeStateStore(tmp_path / 'rt.json'))
+    assert service._requires_service_lease
+    loop = asyncio.get_running_loop()
+    parked, submitted, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release, finished = threading.Event(), threading.Event()
+    original, commit = runtime.current_process_owns_service_instance, service._commit_success_cycle
+    cycles, probes = [], []
+
+    def ownership(*, cached=False):
+        if not cached and finished.is_set() and not release.is_set():
+            loop.call_soon_threadsafe(parked.set)
+            release.wait(5)
+        return original(cached=cached)
+
+    def write(*args, **kwargs):
+        loop.call_soon_threadsafe(submitted.set)
+        release.wait(5)
+        try:
+            return commit(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(settled.set)
+
+    async def finish(current, **kwargs):
+        cycles.append(current.id)
+        finished.set()
+        # An independent fresh probe parks; no new probe may precede submission.
+        probes.append(loop.create_task(runtime.check_service_lease(lambda: service._running)))
+        return _CycleResult(0, 'cursor advanced', '', False)
+
+    monkeypatch.setattr(runtime, 'current_process_owns_service_instance', ownership)
+    monkeypatch.setattr(service, '_commit_success_cycle', write)
+    service._run_cycle = finish
+    service._running = True
+    service.reconcile_watches()
+    task = service._active_tasks[watch.id]
+    try:
+        await asyncio.wait_for(parked.wait(), 3)
+        await asyncio.wait_for(submitted.wait(), 2)
+        if change == 'remove':
+            assert store.remove_watch(watch.id)
+        elif change == 'edit':
+            store.update_watch(watch.id, **{**definition, 'name': 'edited'})
+        else:
+            store.set_enabled(watch.id, False)
+        service.reconcile_watches()
+        if change == 'resume':
+            store.set_enabled(watch.id, True)
+            service.reconcile_watches()
+        release.set()
+        await asyncio.wait_for(settled.wait(), 3)
+        await asyncio.gather(task, return_exceptions=True)
+        assert cycles == [watch.id]
+        current = ManagedWatchStore().get_watch(watch.id)
+        if change == 'remove':
+            assert current is None and not runs.list_pending()
+        else:
+            [report] = runs.list_pending()
+            assert 'cursor advanced' in report.prompt and not current.enabled
+            assert current.name == ('edited' if change == 'edit' else 'cursor')
+    finally:
+        release.set()
+        await asyncio.gather(*probes)
+        await service.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('during_recovery', [False, True])
 async def test_stop_abandons_only_the_lease_read(service_lock, tmp_path, monkeypatch, during_recovery):
     service, _ = _watches(tmp_path, [])
