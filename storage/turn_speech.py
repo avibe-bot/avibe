@@ -214,7 +214,8 @@ def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> 
     from storage import message_deliveries as store
 
     without = _without_address(conn, [row['id'] for row in store.deliveries_for_turn(conn, turn_id)], 'delivery_id')
-    return speaks_otherwise(conn, session_id) and not (without and posted(conn, without))
+    # Of a Turn that has heard only a topic nobody is shown the final message, whatever holds its way.
+    return speaks_otherwise(conn, session_id) and not (without and posted(conn, without)) and not store.topic_only(conn, turn_id)
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:

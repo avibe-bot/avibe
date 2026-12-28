@@ -257,11 +257,11 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('asked, seen', [('a person, before topics were on', True), ('a script', True), ('a script that posts it elsewhere', False)])
-async def test_where_the_user_reads_its_final_message_every_way_of_speaking_says_so(talk, vibe, asked, seen):  # noqa: F811
+async def test_where_the_user_reads_its_final_message_every_way_of_speaking_says_so(talk, vibe, monkeypatch, asked, seen):  # noqa: F811
     """What the partner reads, not what the service answers: the words came back to it as a letter, and he saw nothing (test machine, 2026-12-28)."""
     engine, owner, _ = talk
     mine = create(owner, 'main')
-    tid, *_ = await _call(talk, marked=False, main=True)
+    tid, _, _, call = await _call(talk, marked=False, main=True)
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
         if asked != 'a person, before topics were on':
@@ -269,13 +269,30 @@ async def test_where_the_user_reads_its_final_message_every_way_of_speaking_says
                 "INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, post_to, created_at, updated_at, metadata_json) "
                 "SELECT 'run_script', 'agent_run', 'running', 'ses_main', initial_delivery_id, 'cli', ?, 'n', 'n', '{}' FROM session_turns WHERE id=?",
                 (None if seen else 'channel', tid))
-    said = 'in this Turn the user sees your final message, in main. Write it there.\nThe words that were not sent:\nThe disk is full.'
+    said = 'in this Turn the user sees your final message, in main. Say it in that message.\nThe words that were not sent:\nThe disk is full.'
     if not seen:  # It is read somewhere else, by whoever is there. So the words stay a letter to itself, which wakes it and can speak.
         assert 'final message' not in await vibe('send', 'main', words='The disk is full.')
         return
     assert await vibe('send', 'main', words='The disk is full.') == f'Not sent: {said}'
     assert await vibe('send', mine, words='The disk is full.') == f'Not sent: {said}'
     assert await vibe('topic', 'new', '--title', 'Disk', words='The disk is full.') == f'Not opened: {said}'
+    # The shell of a partner that has rooms of chat apps speaks in those alone, and is told the same.
+    with shell_call({}, tid, call, to_user=False) as env:
+        monkeypatch.setenv(ENV, env[ENV])
+        assert await vibe('send', 'main', words='The disk is full.') == f'Not sent: {said}'
+        assert await vibe('topic', 'new', '--title', 'Disk', words='The disk is full.') == f'Not opened: {said}'
+
+
+@pytest.mark.asyncio
+async def test_no_final_message_is_promised_where_only_a_topic_was_heard(talk, vibe, monkeypatch):  # noqa: F811
+    """Work of another program in the background holds the old way, but what such a Turn says in the end is shown to nobody."""
+    from storage import turn_speech
+
+    monkeypatch.setattr(turn_speech, 'snapshot', lambda *_, **__: '{}')
+    await _call(talk, marked=False)
+    with talk[0].begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+    assert 'final message' not in await vibe('send', 'main', words='The disk is full.')
 
 
 @pytest.mark.asyncio

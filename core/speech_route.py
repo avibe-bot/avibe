@@ -259,6 +259,8 @@ async def carry(controller, answer: dict) -> dict:
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
     """``vibe topic new``: the topic and its first words, or neither."""
     token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if token and token.startswith(ROOMS_ONLY):
+        token = call = None  # A shell that speaks in rooms of chat apps alone, as in ``send_room``.
     if not call or call.session_id != sid:
         with engine.connect() as conn:
             return _denial(conn, sid, handle, own=True) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}

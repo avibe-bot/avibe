@@ -123,7 +123,7 @@ async def test_a_partner_that_speaks_with_a_command_is_told_when_its_final_messa
     line = metadata.render(run["prompt"], SimpleNamespace(include_time_info=False)).splitlines()[0]
     number = run["metadata"]["message_number"]
     owed = ", no reply needed" if no_reply else ""
-    told = ", in this Turn the user sees your final message" + ("" if no_reply else "; it is also the answer to this")
+    told = ", in this Turn the user sees your final message" + ("" if no_reply else ", and it is also the answer to this")
     if sender:
         assert "final message" not in line
     else:
