@@ -566,7 +566,7 @@ def caller_env_for(base_env: dict[str, str], session_id: str) -> dict[str, str]:
 
 
 def parse_sent_number(stdout: str) -> int:
-    m = re.search(r"/(\d+)\b", stdout)
+    m = re.search(r"(?:/|\bas\s+)(\d+)\b", stdout)
     if not m:
         raise RuntimeError(f"Could not parse message number from vibe send output: {stdout!r}")
     return int(m.group(1))
