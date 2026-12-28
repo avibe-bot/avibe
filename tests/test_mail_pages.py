@@ -2,6 +2,7 @@
 import json
 import random
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event, select
@@ -548,3 +549,36 @@ def test_each_of_ours_says_the_address_it_went_out_from(out, come):
     _write(out.homes, models.mail_letters.update().where(c.id == _last(out.homes).id).values(to_addr="office@two"))
     thread = _open(out.homes, ours.id)
     assert thread["partner"]["address"] == "office@two" and [letter.get("from") for letter in thread["letters"]] == ["bob@two", None]
+
+
+@pytest.mark.parametrize("what", ["all of this writer", "its file"])
+def test_a_letter_that_goes_between_two_looks_is_no_fault(homes, post, what):  # noqa: F811
+    """Deleted after the first question and before each later one: what he hears is that it changed, or he gets it whole."""
+    post()
+    uid = _last(homes).id
+    engine = homes.use("Two").engine
+
+    def ask(gone):
+        with engine.connect() as conn:
+            asked = []
+
+            def before(connection, cursor, sql, *rest):
+                asked.append(sql)
+                if len(asked) == gone:
+                    cursor.execute("DELETE FROM mail_letters WHERE id = ?", (uid,))
+
+            event.listen(conn, "before_cursor_execute", before)
+            try:
+                if what == "its file":
+                    mail_list._whole(conn, SimpleNamespace(scope=SCOPE), uid, True)
+                else:
+                    mail_list._like(conn, SCOPE, "strangers", uid, True)
+                return "whole", len(asked)
+            except mail.MailError as refused:
+                return refused.code, len(asked)
+            finally:
+                conn.rollback()
+
+    said, looks = ask(None)
+    assert said == "whole" and looks > 1
+    assert {ask(n)[0] for n in range(1, looks + 1)} == {"changed"}

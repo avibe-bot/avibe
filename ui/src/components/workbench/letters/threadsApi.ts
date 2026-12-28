@@ -51,6 +51,8 @@ export type OpenThread = { available: true; thread: MailThread } | { available: 
 const BOXES: ReadonlySet<unknown> = new Set<MailBox>(['all', 'strangers', 'junk']);
 const KINDS: ReadonlySet<unknown> = new Set<MailParty['kind']>(['friend', 'person', 'stranger', 'address']);
 
+const ASKS_WHY = ['stranger', 'automatic', 'complained'] as const;
+
 /** A state of a version this one does not know is said to be unknown, never as gone out. */
 const sendState = (raw: unknown): SendState => (typeof raw === 'string' && Object.hasOwn(SEND_STATE_KEYS, raw) ? (raw as SendState) : 'uncertain');
 
@@ -92,8 +94,12 @@ function parseLetter(raw: unknown): MailLetter | null {
   const id = nonEmptyStr(raw.id), who = parseParty(raw.who);
   if (!id || !who) return null;
   const { cut, files, later, laterUntil, missing, moreMissing } = parseLetterAttachments(raw);
+  const why = ASKS_WHY.find((word) => word === raw.asksWhy);
+  const like = isRecord(raw.lookalike) ? nonEmptyStr(raw.lookalike.address) : null;
   return {
-    ...(raw.mine ? { from: nonEmptyStr(raw.from) } : {}),
+    ...(why ? { asksWhy: why, first: raw.first === true, digest: nullableStr(raw.digest) } : {}),
+    ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
+    ...(raw.mine ? { from: nonEmptyStr(raw.from), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
     id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text), files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),
   };
@@ -133,9 +139,9 @@ export async function getThreads({ tab, card, name, bot, like, q = '' }: Threads
   return { available: true, threads: parseItems(body.threads, parseThreadRow), more: body.more === true, strangers: isRecord(body.tabs) && body.tabs.strangers === true, of: nonEmptyStr(body.of) };
 }
 
-/** By any of its letters. `before`: the letters that stand above this one. */
-export async function getThread(id: string, before: string | null, signal?: AbortSignal): Promise<OpenThread> {
-  const body = await read(`/api/mail/threads/thread?${new URLSearchParams({ id, ...(before ? { before } : {}) })}`, signal);
+/** By any of its letters. `before`: the letters that stand above this one. `alone`: this letter and the one it answers, however many came since. */
+export async function getThread(id: string, before: string | null, signal?: AbortSignal, alone = false): Promise<OpenThread> {
+  const body = await read(`/api/mail/threads/thread?${new URLSearchParams({ id, ...(before ? { before } : {}), ...(alone ? { alone: '1' } : {}) })}`, signal);
   if (body.available === false) return unavailable(body);
   const thread = parseThread(body);
   if (!thread) throw makeError(200, { error: 'later' }, 'Invalid response from /api/mail/threads/thread', true);
@@ -145,4 +151,9 @@ export async function getThread(id: string, before: string | null, signal?: Abor
 /** He has read it up to this letter. */
 export async function seenThread(letterId: string): Promise<void> {
   await postLettersJson('/api/mail/threads/seen', { id: letterId }, makeError, parseFriendsRefusal);
+}
+
+/** His answer to a letter of ours that waits, for exactly the words he saw (`digest`). `changed`: they are not these any more. */
+export async function decideLetter(id: string, answer: 'send' | 'decline', digest: string): Promise<void> {
+  await postLettersJson('/api/mail/sending/decide', { id, answer, digest }, makeError, parseFriendsRefusal);
 }

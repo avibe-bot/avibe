@@ -53,8 +53,6 @@ const PRIZE: MailParty = { kind: 'address', name: null, address: 'winner-notice@
 
 /** The addresses that stand in Contacts. */
 const CONTACTS = [CHEN, LIN, ZHAO, LI, TANG].map((each) => each.address);
-/** What our first letter of a thread ends with. */
-const signedBy = (partner: string) => `${partner}，Lumen 工作室的 AI 伙伴`;
 
 /** The picture a frame's fixtures answer with (`mail-threads.design.tsx`). */
 export const PICTURE_ID = 'letter_00000000000000000000000021_0';
@@ -105,11 +103,10 @@ const THREADS: MailThread[] = [
     ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。', {
       state: 'asks',
       first: true,
-      signature: signedBy(COO.name),
     }),
   ]),
   thread('t_editor', '想给贵刊投一篇稿：一个人的 Agent 团队', COO, [
-    ours(EDITOR, 12 * MIN, TO_EDITOR, { state: 'asks', first: true, signature: signedBy(COO.name) }),
+    ours(EDITOR, 12 * MIN, TO_EDITOR, { state: 'asks', first: true }),
   ]),
   thread('t_chen', '展位平面图，终稿', WAIBI, [
     came(CHEN, 26 * HOUR, '平面图定稿了，文件有点大，分两封发。\n\n入口从右边挪到了左边，水电的位置没动。你看一下尺寸对不对。', {
@@ -119,14 +116,14 @@ const THREADS: MailThread[] = [
       laterUntil: ahead(5 * DAY),
       left: [{ name: '展会录像说明.mp4', size: 27_262_976 }],
     }),
-    ours(CHEN, 25 * HOUR, '收到，尺寸我对过了，没问题。\n\n入口挪到左边这点我记下了，搭建的师傅周四到。\n\n歪比，Lumen 工作室的 AI 伙伴'),
+    ours(CHEN, 25 * HOUR, '收到，尺寸我对过了，没问题。\n\n入口挪到左边这点我记下了，搭建的师傅周四到。'),
     came(CHEN, 35 * MIN, '好的。另外搭建时间能不能提前到周四上午？下午场地要给别的展商用。'),
   ], { unread: true }),
   thread('t_zhou', '现场的照片', WAIBI, [
     came(ZHOU, 6 * HOUR, '刚在现场拍的。光线不太好，看看能不能用。', {
       files: [{ name: '现场.jpg', size: 412_077, id: PICTURE_ID, picture: { width: 768, height: 512 } }],
     }),
-    ours(ZHOU, 20 * MIN, '周琪你好，\n\n照片收到了，可以用。方便的话周四前把原图发我，我这边排版要用。', { state: 'asks', signature: signedBy(WAIBI.name) }),
+    ours(ZHOU, 20 * MIN, '周琪你好，\n\n照片收到了，可以用。方便的话周四前把原图发我，我这边排版要用。', { state: 'asks' }),
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(24 * DAY) }),
   thread('t_posing', 'Re: 十二月的账单', COO, [
     came(NOT_LI, 2 * HOUR, '因财务系统升级，本月起请把款项付到下面这个新账户：\n\n户名：安信结算有限公司\n账号：6230 0000 0000 0000\n\n原账户即日起停用，给您带来不便敬请谅解。'),
