@@ -146,6 +146,7 @@ from storage.agent_transcript import (
     MESSAGE_TURN_ID_SQL,
     RESPONSE_TYPES,
     SQLiteTranscriptStore,
+    TranscriptError,
     call_instance_result,
     committed_final,
     final_outcome,
@@ -830,7 +831,15 @@ class VibeyAgent(BaseAgent):
         async with self._held(session_id, wait=False) as runtime:
             if runtime is None:
                 return {"ok": False, "code": "session_reset_busy"}
-            if not await self._settle_left_open(runtime):
+            try:
+                settled = await self._settle_left_open(runtime, resetting=True)
+            except TranscriptError as error:
+                # Never infer that T2/T3 are empty from a failed read. Storage
+                # must prove both independently before it can accept this cut.
+                if error.model_row is None:
+                    return {"ok": False, "code": "session_reset_busy"}
+                return await self.store.reset_conversation(session_id, notice=notice, unreadable=error)
+            if not settled:
                 return {"ok": False, "code": "session_reset_busy"}
             # An accepted input may not have entered the old transcript yet (T3). It belongs before the cut.
             for item in await self._recovered_inputs(session_id):
@@ -1529,6 +1538,12 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
+    async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
+        """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
+        from core.closing_slip import for_people
+
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
+
     def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
@@ -1926,6 +1941,7 @@ class VibeyAgent(BaseAgent):
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
             if run.committed_display is not None and citations is None:
                 body = run.committed_display
+            body = await self._for_people(run.session_id, body, final, final=True)
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
@@ -2167,7 +2183,7 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not rebuild sender facts for input %s", delivery.get("id"))
             return None
 
-    async def _settle_left_open(self, runtime: _SessionRuntime) -> bool:
+    async def _settle_left_open(self, runtime: _SessionRuntime, *, resetting: bool = False) -> bool:
         """T2 as soon as a run ends without completing (a Stop, a failure), not at the Session's next resume.
 
         The calls the run was executing then carry what their jobs recorded, such as a
@@ -2176,7 +2192,9 @@ class VibeyAgent(BaseAgent):
         try:
             if await self._settle_open_calls(runtime) is True:
                 return True
-        except Exception:
+        except Exception as exc:
+            if resetting and isinstance(exc, TranscriptError) and exc.model_row is not None:
+                raise
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
             logger.exception("Vibey could not settle the calls a run left open in Session %s", runtime.session_id)
         self._schedule_recovery()
@@ -2963,6 +2981,8 @@ class VibeyAgent(BaseAgent):
             from core.closing_slip import read
 
             body = read(body).prose
+        elif body:
+            body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():
             return
         event: Reply | Narration

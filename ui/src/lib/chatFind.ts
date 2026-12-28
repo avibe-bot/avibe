@@ -12,6 +12,7 @@ import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
+import { isBrokeOffNotice, stripBrokeOffLeadingCross } from './brokeOffNotice';
 import { isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
 import { isUnshownInput } from './chatTrigger';
@@ -498,7 +499,10 @@ function visibleTranscriptBlocks(
   const footerParts = resultFooterParts(message);
   const body = footerParts.body;
   if (!body) return [];
-  if (row.kind === 'notify') return [body];
+  if (row.kind === 'notify') {
+    const visible = isBrokeOffNotice(message) ? stripBrokeOffLeadingCross(body) : body;
+    return visible ? [visible] : [];
+  }
 
   const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
   const cached = renderedBlocksCache.get(message);

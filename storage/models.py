@@ -539,7 +539,7 @@ mail_sending = Table(
     Column("refs_json", Text, nullable=False),
     Column("files_json", Text, nullable=False),
     Column("digest", String, nullable=False),
-    # Who writes, in one line, where his user wants that said. Apart from the text, for he can leave it out.
+    # Always empty: nothing is put under a mail. They go once nobody can go back to a version that names them.
     Column("signature", Text),
     Column("signed", Boolean),
     Column("state", String, nullable=False),
@@ -551,6 +551,8 @@ mail_sending = Table(
     Column("until", String, nullable=False),
     # When his user said yes to this very mail. Null where nobody had to be asked.
     Column("approved_at", String),
+    # The topic its card stands in, where its user spoke last before it was written. NULL: the partner's main chat.
+    Column("topic", String),
     Index("ix_mail_sending_until", "until"),
 )
 

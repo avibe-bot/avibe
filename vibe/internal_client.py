@@ -1966,7 +1966,7 @@ async def surface_socket(credential: str):
         raise InternalServerUnavailable("Surface control endpoint unavailable")
     uri = endpoint.base_url.replace("http://", "ws://", 1) + wire.IPC_CONVERSATIONS
     options = {"additional_headers": {**endpoint.headers, wire.IPC_SURFACE_AUTH: "Bearer " + credential},
-               "max_size": wire.MAX_FRAME_BYTES, "max_queue": 1, "compression": None, "proxy": None,
+               "max_size": None, "max_queue": 1, "compression": None, "proxy": None,
                "open_timeout": 3, "close_timeout": 2, "ping_interval": None}
     if endpoint.socket_path is not None:
         connection = unix_connect(path=str(endpoint.socket_path), uri=uri, **options)

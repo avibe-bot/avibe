@@ -28,6 +28,38 @@ observations:
     required_updates:
       - Admit management only through authenticated Owner control IPC.
       - Check all CLI leaves before dispatch and refuse remote Owner invocations.
-      - Enroll and rotate in one CLI action. An interruption between the two private calls must leave the existing credential unchanged.
+      - Enroll and rotate within one process-admitted Controller call. Interrupted private redemption leaves the existing credential unchanged.
       - Keep exact-link revocation available when ordinary verified work queues.
       - Preserve startup diagnostics.
+  - id: OBS-SURFACE-PULL-001
+    source: pull_protocol_reduction
+    related_scenarios: [SURFACE-PULL-001, SURFACE-PULL-002, SURFACE-PULL-003, SURFACE-PULL-004, SURFACE-PULL-005, SURFACE-PULL-006]
+    summary: The adapter alone owns text observation and recovery; every server response follows an explicit frame.
+    required_updates:
+      - Keep lifecycle readable independently of output projection.
+      - Preserve pure reads, authorized pagination and reconnect with durable text recovery.
+      - Exercise multiple accepted transcripts and independent status reads on one socket.
+  - id: OBS-SURFACE-SEC-001
+    source: controller_process_and_credential_policy
+    related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005, SURFACE-SEC-006]
+    summary: Management process identity comes from the transport; local adapters use bearer authority, and credential policy survives older writers independently of runtime capabilities.
+    required_updates:
+      - Preserve legacy IPC compatibility independently of strict new process gates.
+      - Reject pre-policy credentials and consult old binding retirement tombstones.
+      - Admit direct loopback adapters without process classification, preserving native/proxy fences and both relay credentials.
+      - Exercise production peer policy in real sockets; never replace it with a permissive fixture.
+  - id: OBS-SURFACE-CLOSURE-001
+    source: human_review_6854
+    related_scenarios: [SURFACE-PULL-007, SURFACE-PULL-008, SURFACE-SEC-007]
+    summary: A durable wake must not block transport reads; trusted source comes only from registration.
+    required_updates:
+      - Exercise blocked steer, exact retry deduplication, per-Session order and disconnect survival.
+      - Project registered source only into model input and keep TCP unknown identity out of management.
+      - Keep real Windows and provider checks distinct from hermetic coverage.
+  - id: OBS-SURFACE-CLOSURE-002
+    source: human_review_6854_followup
+    related_scenarios: [SURFACE-PULL-012, SURFACE-PULL-014]
+    summary: Shared admission owns cross-ingress order; registered provenance explains speaker uncertainty.
+    required_updates:
+      - Assert backend consumption order after Surface acceptance and a later Web correction.
+      - Explain the registered line once per context and quote imitation headers.

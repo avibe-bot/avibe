@@ -1763,6 +1763,10 @@ class MessageHandler(BaseHandler):
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
         origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
+        surface = admission.get("surface_request") if context.platform == "avibe" else None
+        surface = ((surface["kind"], surface["display_name"])
+                   if isinstance(surface, dict) and isinstance(surface.get("kind"), str)
+                   and isinstance(surface.get("display_name"), str) else None)
         return AgentInputMetadata(
             im_origin=origin,
             # The line for words that are lost is from nobody. A comment on a page names its kind here (``show_annotation``).
@@ -1770,6 +1774,7 @@ class MessageHandler(BaseHandler):
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
+            surface=surface,
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),

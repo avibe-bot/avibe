@@ -11,7 +11,6 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
-import { Switch } from '@/components/ui/switch';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
@@ -20,7 +19,7 @@ import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../f
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
-import { PartyFace } from './ThreadsPageView';
+import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
   NOT_GONE,
@@ -34,7 +33,6 @@ import {
   nameList,
   partyName,
   threadPeople,
-  wholeText,
   type MailBox,
   type MailLetter,
   type MailParty,
@@ -71,7 +69,7 @@ export interface ThreadViewProps {
   onFilesChanged?: () => void;
   /** Whether an address stands in Contacts now. */
   inContacts?: (address: string) => boolean;
-  /** His answer to a letter of ours that waits, with the signature left in or out. */
+  /** His answer to a letter of ours that waits. */
   onDecide?: SendAnswer;
   /** The partner this thread belongs to is no partner any more: nothing can be handed over to it. */
   partnerGone?: boolean;
@@ -81,7 +79,7 @@ export interface ThreadViewProps {
   changedLetterId?: string | null;
 }
 
-export type SendAnswer = (letterId: string, answer: 'send' | 'decline', signed: boolean) => void;
+export type SendAnswer = (letterId: string, answer: 'send' | 'decline') => void;
 type Partner = MailThread['partner'];
 
 /** What a button does, said when the pointer rests on it. Nothing for a finger: it has the ⓘ. */
@@ -249,7 +247,7 @@ function LetterHead({
 function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
   const [whole, setWhole] = useState(!clamp);
-  const text = sanitizeDisplayText(wholeText(letter));
+  const text = sanitizeDisplayText(letter.text);
   const lines = text.split('\n');
   const SHOWN = 10;
   const cut = !whole && lines.length > SHOWN + 2;
@@ -339,7 +337,6 @@ function SendDecision({
   changed,
   onAddPerson,
   onDecide,
-  onSign,
 }: {
   letter: MailLetter;
   partner: string;
@@ -352,13 +349,11 @@ function SendDecision({
   changed: boolean;
   onAddPerson?: (address: string) => void;
   onDecide?: SendAnswer;
-  onSign: (on: boolean) => void;
 }) {
   const { t } = useTranslation();
   const state = letter.state ?? 'asks';
   const warning = letter.lookalike ?? null;
   const stranger = addsHere && (letter.asksWhy ?? 'stranger') === 'stranger';
-  const signed = letter.signed !== false;
   if (state !== 'asks') {
     const tone = stateTone(letter);
     return (
@@ -376,13 +371,6 @@ function SendDecision({
           {t('contacts.mail.send.changed')}
         </p>
       ) : null}
-      {letter.signature ? (
-        // The signature is part of the text above; here he leaves it in or out.
-        <label data-send-signature="" className="flex min-w-0 items-center gap-2.5 text-xs text-muted">
-          <Switch size="sm" checked={signed} disabled={deciding !== null} onCheckedChange={onSign} label={t('contacts.mail.send.signature')} />
-          <span className="shrink-0 font-medium text-foreground">{t('contacts.mail.send.signature')}</span>
-        </label>
-      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {/* A page that warns pushes no answer: under a warning both answers are plain. */}
         <Button
@@ -392,11 +380,11 @@ function SendDecision({
           className={CARD_BUTTON}
           data-send="send"
           disabled={deciding !== null}
-          onClick={() => onDecide?.(letter.id, 'send', signed)}
+          onClick={() => onDecide?.(letter.id, 'send')}
         >
           {t('contacts.mail.send.send')}
         </Button>
-        <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} data-send="decline" disabled={deciding !== null} onClick={() => onDecide?.(letter.id, 'decline', signed)}>
+        <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} data-send="decline" disabled={deciding !== null} onClick={() => onDecide?.(letter.id, 'decline')}>
           {t('contacts.mail.send.dontSend')}
         </Button>
         {stranger ? <span aria-hidden="true" className="mx-1 h-5 w-px bg-border" /> : null}
@@ -412,6 +400,7 @@ function SendDecision({
             size="sm"
             className={clsx('text-muted', CARD_BUTTON)}
             data-send="add"
+            disabled={deciding !== null}
             title={t('contacts.mail.send.addHint')}
             onClick={() => onAddPerson?.(letter.who.address)}
           >
@@ -426,7 +415,7 @@ function SendDecision({
 }
 
 function OpenLetter({
-  letter: read,
+  letter,
   thread,
   now,
   finePointer,
@@ -457,9 +446,7 @@ function OpenLetter({
   onDecide?: SendAnswer;
 }) {
   const { t } = useTranslation();
-  // The signature lies on the page until he answers: left in or out, the words above follow, and it goes with his answer.
-  const [signed, setSigned] = useState(read.signed !== false);
-  const letter = read.signature ? { ...read, signed } : read;
+  // Once it is decided the letter says itself how it went, whoever decided it and wherever.
   const state = letter.mine ? letter.state ?? null : null;
   // Only a letter that asks waits for him. One that is being sent is a letter like the others, with its line.
   const waits = state === 'asks';
@@ -484,6 +471,12 @@ function OpenLetter({
         <LetterHead letter={letter} partner={thread.partner} box={thread.box} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
       </div>
       {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
+      {letter.mine && letter.otherSubject && letter.subject ? (
+        // The thread's subject stands on top. This one goes out under another, and that is part of what he says yes to.
+        <h3 data-letter-subject="" className="break-words text-sm font-semibold leading-snug text-foreground">
+          <bdi>{sanitizeDisplayText(letter.subject).trim()}</bdi>
+        </h3>
+      ) : null}
       {state && !waits && state !== 'sent' ? (
         <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone ?? 'text-muted')}>
           {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
@@ -507,7 +500,6 @@ function OpenLetter({
           changed={changed}
           onAddPerson={onAddPerson}
           onDecide={onDecide}
-          onSign={setSigned}
         />
       ) : null}
       {/* What one does after reading a letter stands under it, and is about this one: also one of ours, once it
@@ -867,10 +859,9 @@ export interface SendLetterCardProps {
 
 /** The same letter as a card in the partner's chat, where approvals stand: there the thread is not around it, so
  *  the card names the subject and which letter it answers. */
-export function SendLetterCard({ letter: read, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
+export function SendLetterCard({ letter, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
   const { t } = useTranslation();
-  const [signed, setSigned] = useState(read.signed !== false);
-  const letter = read.signature ? { ...read, signed } : read;
+  // Once it is decided the letter says itself how it went, whoever decided it and wherever.
   const state = letter.state ?? 'asks';
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (
@@ -906,7 +897,6 @@ export function SendLetterCard({ letter: read, partner, subject: rawSubject, ans
           changed={changed}
           onAddPerson={onAddPerson}
           onDecide={onDecide}
-          onSign={setSigned}
         />
       </div>
     </div>

@@ -101,6 +101,11 @@ UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {comma
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
 UNHEARD_IN_A_ROOM = "[Nobody reads the final message. To say this where you were asked, for everyone there to read: {command}]"
 
+#: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
+#: the memory, and the next Turn is the other way.
+FINAL_IS_SEEN = "in this Turn the user sees your final message"
+FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
+
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
 T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI. It has no address, so it cannot be answered."

@@ -46,9 +46,11 @@ def _heads(conn, sources, keys) -> dict[str, list]:
     c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
     stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
+    asks = select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists()
     rows = conn.execute(select(
         _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
         case((c.route == "outgoing", stands), else_=False).label("ours"),
+        case((c.route == "outgoing", asks), else_=False).label("asks"),
         (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
     ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
@@ -64,6 +66,72 @@ def _other(row) -> str:
 
 def _ours(row) -> str:
     return (row.from_addr if row.route == "outgoing" else row.to_addr).removesuffix(mail._SUFFIX)
+
+
+#: What stands before the last part of a domain without being anybody's name.
+_SHELVES = frozenset({"co", "com", "net", "org", "gov", "edu", "ac"})
+
+
+def _skeleton(text: str) -> str:
+    """What an eye makes of it at a glance."""
+    for pair, one in (("rn", "m"), ("vv", "w"), ("cl", "d"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("-", ""), ("_", ""), (".", "")):
+        text = text.replace(pair, one)
+    return text
+
+
+def _house(domain: str) -> str:
+    """Whose domain it is, as somebody reads it: acme in acme.example, in mail.acme.example and in acme.co.uk."""
+    parts = domain.split(".")[:-1]
+    while len(parts) > 1 and parts[-1] in _SHELVES:
+        parts.pop()
+    return parts[-1] if parts else domain
+
+
+def _words(domain: str) -> set[str]:
+    """Every name that somebody reads in it."""
+    return {_skeleton(word) for part in domain.split(".")[:-1] for word in (part, *part.split("-"))}
+
+
+def _slip(a: str, b: str) -> bool:
+    """One letter added, left out or changed, or two that changed places."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    at = next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return any(a[at + x:] == b[at + y:] for x, y in ((1, 1), (1, 0), (0, 1))) or a[at:at + 2] == b[at:at + 2][::-1] and a[at + 2:] == b[at + 2:]
+
+
+def _alike(mine: str, there: str) -> int:
+    """How easily one is taken for the other: 0 not at all, 2 at a glance. Two people of one company are nobody's trap, however short their names."""
+    (a, _, at), (b, _, bt) = mine.rpartition("@"), there.rpartition("@")
+    same_name = _skeleton(a) == _skeleton(b)
+    slip = min(len(a), len(b)) > 4 and _slip(a, b)
+    if at == bt:
+        return 2 if same_name else 1 if slip else 0
+    one, other = _house(at), _house(bt)
+    if _skeleton(one) == _skeleton(other):
+        return 2 if same_name else 1 if slip else 0
+    # acme-pay.example and acme.example.evil.com beside acme.example, whoever of the two stands in Contacts.
+    borrowed = len(other) > 3 and _skeleton(other) in _words(at) or len(one) > 3 and _skeleton(one) in _words(bt)
+    return 1 if same_name and (borrowed or min(len(one), len(other)) > 3 and _slip(one, other)) else 0
+
+
+def _lookalike(conn, scope, address: str) -> dict | None:
+    """Somebody in his Contacts whose address this could be taken for, and is not."""
+    mine, best = address.lower(), (0, None)
+    for entry in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.slot)).all():
+        if entry.slot == mine:
+            return None  # It is he himself.
+        if (alike := _alike(mine, entry.slot)) > best[0]:
+            best = alike, json.loads(entry.payload_json)
+    data = best[1]
+    return data and dict(name=data.get("nickname") or data.get("name") or data["address"], address=data["address"])
+
+
+def _question(conn, scope, row) -> dict:
+    """What he has to know before he says yes to a mail of ours that waits. Asked anew each time: he may have added him since."""
+    c, address = letters.c, row.to_addr
+    before = conn.scalar(select(c.id).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id).limit(1))
+    return dict(asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
 
 
 def _box(rows) -> str:
@@ -141,7 +209,8 @@ def _rows(conn, scope, names, threads) -> list[dict]:
             reason=full[last.id]["reason"] if last and last.id in full and box != "all" else None,
             deleteOn=max(ends[row.id] for row in came[key]) if last and box != "all" and all(row.id in ends for row in came[key]) else None,
             unread=bool(last and box != "junk" and (last.date, last.id) > marks[key]),
-            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest)), asks=None))
+            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest)),
+            asks=next((row.id for row in reversed(rows) if row.asks), None)))
     return result
 
 
@@ -173,8 +242,9 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     raise MailError("changed")
 
 
-def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
-    """One matter, open: the newest letters whole, oldest first. By any of its letters, so that every place may name one."""
+def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) -> dict:
+    """One matter, open: the newest letters whole, oldest first. By any of its letters, so that every place may name one.
+    `alone`: this letter, however many came after it, and the one before it that it answers. So its card in a chat shows it."""
     scope, c, s = book.scope, letters.c, sending.c
     key, rows = _find(conn, scope, uid, strangers)
     summary = _rows(conn, scope, names, [(key, rows)])
@@ -182,9 +252,13 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         raise MailError("changed")
     place = next((n for n, row in enumerate(rows) if row.id == before), 0) if before else len(rows)
     some = [row.id for row in rows[max(0, place - SHOWN):place]]
+    if alone:  # What it answers is written on it. That need not be the newest that came before it.
+        answered = select(c.in_reply_to).where(c.id == uid).scalar_subquery()
+        some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
     result = []
-    for row in conn.execute(select(c.id, c.body, c.outside, c.from_addr, c.peer_instance_id, s.files_json).outerjoin(
+    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.reason.label("why"),
+                                   (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
             continue
@@ -193,13 +267,15 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         result.append(dict(
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
-            # Of ours, the address it went out from: a partner may have several names.
-            **({"from": row.from_addr.removesuffix(mail._SUFFIX)} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+            **(_question(conn, scope, row) if head["state"] == "asks" else {}),
+            # Of ours, under which address and which subject it goes: neither need be that of the thread.
+            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "subject": row.subject,
+                "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
-    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] else None, last=last.id if last else None, blockable=blockable,
+    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable,
                 addable=not last or last.peer_instance_id != NOBODY)
 
 

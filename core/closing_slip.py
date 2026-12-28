@@ -10,14 +10,17 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+import logging
 import re
 from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text as sql
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from core.reply_enhancer import strip_silent_blocks
 from storage.models import MESSAGE_TURN_ID_SQL
+
+logger = logging.getLogger(__name__)
 
 KEYS = ("doing", "did", "next")
 DID_LIMIT = 2000
@@ -27,6 +30,12 @@ NET = "closing_net"
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
 _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
+#: Where one may begin that a text ends with.
+_HABIT = re.compile(r'\{\s*"(?:doing|did|next)"\s*:')
+_JSON = json.JSONDecoder(strict=False)
+_FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
+#: The end of a sentence, in bold or in brackets too. Words that end otherwise point at what follows: "like this:", "### Example".
+_SENTENCE = re.compile(r"""[.!?。！？][*_~)\]}）】》」』"'”’]*\Z""")
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -89,9 +98,8 @@ def read(said: str) -> Slip:
             words.append(inside)
         else:
             try:
-                # Models write line breaks in a string, and halves of an emoji that nothing can store.
-                whole = json.loads(said[start:end], strict=False)
-                slips.append(_known(json.loads(json.dumps(whole, ensure_ascii=False).encode("utf-8", "replace"))))
+                # Models write line breaks in a string.
+                slips.append(_known(json.loads(said[start:end], strict=False)))
             except (ValueError, RecursionError):
                 broken = True
             if fenced and (closing := _FENCED_END.match(said, end)):
@@ -107,7 +115,8 @@ def read(said: str) -> Slip:
 
 
 def _known(value: dict) -> dict:
-    """What can be used of it. A broken key takes nothing else with it."""
+    """What can be used of it. A broken key takes nothing else with it, nor half an emoji, which nothing can store."""
+    value = json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
     facts: dict[str, Any] = {key: " ".join(value[key].split()) for key in ("doing", "did") if isinstance(value.get(key), str)}
     if "doing" in value and value["doing"] is None:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
@@ -127,6 +136,95 @@ def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     if plans:
         facts["next"] = plans
     return facts
+
+
+def _strictly(value: dict) -> bool:
+    """A slip has our keys alone, each in its own shape, and says something of the Session. Whatever else opens with one of
+    them is somebody's answer, ``{"next": null}`` too."""
+
+    def words(of: Mapping[str, Any], *keys: str) -> bool:
+        return all(isinstance(of.get(key), (str, type(None))) for key in keys)
+
+    plans = {} if value.get("next") is None else value["next"]
+    return (set(value) <= set(KEYS) and words(value, "doing", "did") and isinstance(plans, dict)
+            and all(plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values())
+            and ("doing" in value or "did" in value or any(plans.values())))
+
+
+def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
+    """The words of a text that ends with a slip, its quick replies, and what the slip said. None when it ends with none.
+
+    ``read`` is for a Turn that was asked for a slip, and nobody is shown its words. Here somebody reads them, so a doubt
+    leaves the text whole: a slip shown is a blemish, an answer lost is a loss. Of 1,263 last texts that real models ended
+    with a slip none had two, was broken or had another key. 26 had words before it, and these ended a sentence, or were
+    buttons. One that the words before it point at is shown on purpose: the owner asked what a slip looks like (2026-12-28).
+    """
+    from core.reply_enhancer import button_block
+
+    if not (signs := [sign.start() for sign in _HABIT.finditer(said)]):
+        return None
+    buttons = button_block(said)
+    end = _back(said, len(said) - len(buttons))
+    fence = said.endswith("```", 0, end)
+    for start in reversed(signs[-9:]):  # A plan may be called like a key of ours, so the last sign need not be the slip.
+        try:
+            value, stop = _JSON.raw_decode(said, start)
+        except (ValueError, RecursionError):
+            continue
+        if stop != (_back(said, end - 3) if fence else end) or not _strictly(value):
+            continue
+        lead = _back(said, start)
+        if fence:
+            if not (opening := _FENCE.search(said, max(0, lead - 40), lead)):
+                return None
+            lead = _back(said, opening.start())
+        if lead and not _SENTENCE.search(said, max(0, lead - 12), lead) and not (said[lead - 1] in "]|｜" and button_block(said[:lead])):
+            return None
+        return said[:lead], buttons, _known(value)
+    return None
+
+
+def _back(text: str, end: int) -> int:
+    """Where the text ends without the space at its end."""
+    while end and text[end - 1].isspace():
+        end -= 1
+    return end
+
+
+def for_people(engine: Engine, session_id: str, said: str, message: Any, *, final: bool) -> str:
+    """What a person sees of this text of a message in a Turn that was asked for no slip.
+
+    A Session writes one there out of habit: the switch is off again, or a script's letter began the Turn and its final
+    message is read (test machine, 2026-12-29). Only one that was ever asked for slips does; elsewhere such an object is
+    the answer. Of a final message that is nothing else, what the slip says in words is left, if it did not choose silence.
+    The record is asked only where a text ends with one, and before the writer's lock is taken: it goes through all the Session wrote.
+    """
+    from storage.agent_transcript import render_text
+
+    if (found := by_habit(said)) is None:
+        return said
+    try:
+        with engine.connect() as conn:
+            if not _writes_slips(conn, session_id):
+                return said
+    except Exception:  # One damaged row is no reason to lose the answer.
+        logger.warning("Could not look for old slips of Session=%s", session_id, exc_info=True)
+        return said
+    words, buttons, facts = found
+    if not words and final and "<silent" not in render_text(message).lower():
+        words = facts.get("did") or facts.get("doing") or ""
+    return words and words + buttons
+
+
+def _writes_slips(conn: Connection, session_id: str) -> bool:
+    """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
+    from storage.agent_transcript import _ancestry
+    from storage.turn_speech import slip_enabled
+
+    return slip_enabled(conn) or any(conn.execute(sql(
+        f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
+        "AND (:until IS NULL OR context_seq <= :until) LIMIT 1"), {"sid": member, "until": until}).first()
+        for member, until in _ancestry(conn, session_id))
 
 
 def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:

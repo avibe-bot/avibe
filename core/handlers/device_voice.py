@@ -38,8 +38,8 @@ def _failure(controller, code: str, key: str) -> dict:
     return failure(code, t("device." + key, language))
 
 
-def speech_projection(text: str) -> str:
-    """Speak up to two complete plain sentences; never synthesize code/URLs."""
+def speech_prose(text: str) -> str:
+    """Project complete plain prose without code, HTML or addresses."""
     class HTMLScope(HTMLParser):
         """Track HTML across inline tokens/paragraphs without rendering it."""
 
@@ -120,7 +120,12 @@ def speech_projection(text: str) -> str:
                         parts.append(" ")
             if not html.tags and not html.invalid and not ambiguous_indent:
                 prose.append("".join(parts))
-    text = " ".join(" ".join(prose).split())
+    return " ".join(" ".join(prose).split())
+
+
+def speech_projection(text: str) -> str:
+    """Speak up to two complete plain sentences; never synthesize code/URLs."""
+    text = speech_prose(text)
     sentences = re.findall(r"[^。！？.!?]+[。！？.!?]", text)
     chosen: list[str] = []
     for sentence in sentences[:2]:

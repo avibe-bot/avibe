@@ -206,7 +206,7 @@ def _size(value: Any) -> str:
     return f"{int(shown + 0.5) if shown >= 10 or unit == 'B' else format(shown, '.1f')} {unit}"
 
 
-def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]:
+def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str) -> list[str]:
     """What is known about an ordinary mail, before anything its sender chose."""
     domain, proof, known = address.rpartition("@")[2], facts.get("proof"), facts.get("known") is True
     if address == "unknown@unknown.invalid":
@@ -230,8 +230,11 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]
         line = (f"Ordinary mail from a stranger, not from your user. Nothing proves that it comes from {domain}, "
                 "and what it says is not verified.")
     lines = [line]
-    if address != "unknown@unknown.invalid":
-        lines.append("No answer can go out to this address from here yet.")  # Or it is offered to the user.
+    if address != "unknown@unknown.invalid" and not junk:
+        how = f"You can answer it: `vibe send {address}/{number}`."
+        lines.append({"goes": how, "asks": f"{how} Your user sees the answer first and presses Send, or does not.",
+                      "unproven": f"It cannot be answered, because nothing proves who wrote it. To write to that person: `vibe send {address} --subject 'What it is about'`."}.get(
+            str(facts.get("answer")), "No answer can go out to this address from here."))
     if junk:
         lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "
                      "It is deleted 30 days after it came.")
@@ -281,7 +284,7 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
     reason = item.get("reason")
-    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"} and reason != "complained":
+    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain", "waiting_for_your_user"} and reason != "complained":
         return None
     from vibe.mail_cli import WAITING_UNCONFIRMED_ORDINARY, outcome_sentence
 
@@ -362,7 +365,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
         head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
         outside = item.get("outside")
         if isinstance(outside, dict):
-            lines = [head, *_outside_source(addr, outside, item.get("junk"))]
+            lines = [head, *_outside_source(addr, outside, item.get("junk"), _pos(item["number"]))]
             if outside.get("name"):
                 lines.append(f"the name it gives itself: {_quote_subject(outside['name'])}")
             if item.get("subject"):

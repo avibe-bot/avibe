@@ -5,18 +5,18 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ChevronLeft, Filter, Mail, Paperclip, QuestionMark, UserX, X } from 'lucide-react';
+import { ChevronLeft, Filter, Mail, Paperclip, X } from 'lucide-react';
 import clsx from 'clsx';
 
-import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { SearchBox } from '@/components/ui/search-box';
 import { CONVERSATION_ROW_SURFACE_CLASS } from '@/lib/conversationRowSummary';
 
 import { ConversationRowBody } from '../../ConversationRowContent';
 import { ContactsListSkeleton } from '../contactsPrimitives';
-import { monogramInitial, sanitizeStrangerName, senderReasonKey } from '../friendsModel';
+import { sanitizeStrangerName, senderReasonKey } from '../friendsModel';
 import { EXCHANGED_STATE_KEYS, LETTERS_TAB_KEYS, NOT_DELIVERED, ON_ITS_WAY } from '../lettersListModel';
+import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
   NOT_GONE,
@@ -26,7 +26,6 @@ import {
   rowTime,
   threadHead,
   type MailBox,
-  type MailParty,
   type MailThreadRow,
 } from './threadsModel';
 
@@ -61,41 +60,6 @@ export interface ThreadsPageViewProps {
 }
 
 const BOXES: readonly MailBox[] = ['all', 'strangers', 'junk'];
-
-/** The face of the other side: a friend's partner has its own; an address, its initial; one that uses a name he
- *  knows without proof, a question mark in gold; a mail without a sender, nobody's. */
-export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; size?: number; inList?: boolean }) {
-  if (who.nobody) {
-    return (
-      <span aria-hidden="true" data-party-face="nobody" style={{ width: size, height: size }} className="grid shrink-0 place-items-center rounded-full bg-field text-muted">
-        <UserX className={size > 28 ? 'size-4' : 'size-3'} />
-      </span>
-    );
-  }
-  if (who.known && !who.proven) {
-    return (
-      <span
-        aria-hidden="true"
-        data-party-face="unproven"
-        style={{ width: size, height: size }}
-        className="grid shrink-0 place-items-center rounded-full bg-gold/15 text-gold-ink"
-      >
-        <QuestionMark className={size > 28 ? 'size-4' : 'size-3'} strokeWidth={2.5} />
-      </span>
-    );
-  }
-  if (who.avatar) return <BotAvatar avatar={who.avatar} name={partyName(who)} size={size} inList={inList} />;
-  return (
-    <span
-      aria-hidden="true"
-      data-party-face=""
-      style={{ width: size, height: size }}
-      className={clsx('grid shrink-0 place-items-center rounded-full bg-field font-semibold text-muted', size > 28 ? 'text-base' : 'text-scope-badge')}
-    >
-      {monogramInitial(partyName(who))}
-    </span>
-  );
-}
 
 function ThreadRowItem({
   thread,

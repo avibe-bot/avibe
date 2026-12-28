@@ -316,7 +316,7 @@ def test_a_program_reads_how_far_a_letter_has_come_as_a_partner_does(send_invoke
 def test_the_help_of_a_partner_with_a_mailbox_names_the_outcomes():
     from vibe.cli_send import _HELP, _HELP_MAILBOX
 
-    assert "outcome: accepted, taken, waiting or not_certain" in _HELP_MAILBOX and "outcome" not in _HELP
+    assert "outcome: accepted, taken, waiting, waiting_for_your_user or not_certain" in _HELP_MAILBOX and "outcome" not in _HELP
 
 
 def test_an_outcome_of_a_later_version_is_an_error_for_both(send_invoke):

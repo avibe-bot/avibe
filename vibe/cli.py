@@ -19759,6 +19759,7 @@ def _mail_operation(args, invocation: _ServiceInvocation):
         invocation.stores.session_engine,
         _default_session_id_from_caller(caller) or "",
         args,
+        begun=caller.message_id if caller else None,
         exchange=invocation.stores.mail_exchange,
         defer_remote=True,
         send_executor=invocation.stores.acquire_mail_send_executor,

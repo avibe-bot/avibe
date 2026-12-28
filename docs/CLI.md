@@ -1364,7 +1364,7 @@ vibe topic restore topk7m2x9qf4c
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
-- When a Bot asks for a secret, an approval or a browser tab, the card stands
+- When a Bot asks for a secret, an approval, a browser tab or the Send of a mail, the card stands
   where the user spoke to it last in the running Turn, or in its main chat.
   `--topic ADDRESS` on the `vibe vault` command or on `vibe device tab request`
   names another of its topics. The answer says where the card stands.
@@ -1414,9 +1414,13 @@ vibe inbox fetch li@acme.example/50414
   partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
 - Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
-  sends one, to somebody in the user's contacts only. `vibe outbox` shows what became
-  of it: that it is out, that it came back and why, never that it was read. It is never
-  sent twice; one whose fate nobody knows is shown as not certain.
+  sends one. To somebody in the user's contacts it goes at once; to any other address, in
+  answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
+  the user sees that very mail first, in the partner's chat, and presses Send or does not
+  (`"outcome": "waiting_for_your_user"`). At most five may wait, for seven days.
+  `vibe outbox` shows what became of a mail: that it waits for the user, that it is out,
+  that it came back and why, never that it was read. It is never sent twice; one whose fate
+  nobody knows is shown as not certain.
 - Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
   `vibe inbox read` says first what is proven about its sender, then the name it
   gives itself, its subject and its text, and last its files with the path of
