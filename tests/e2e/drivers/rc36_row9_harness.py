@@ -223,7 +223,7 @@ with engine.begin() as conn:
 
 print(json.dumps({
     "project_id": proj_id,
-    "project_name": proj["name"] if proj else "Smoke Workspace",
+    "project_name": (proj.get("display_name") or proj.get("name") or "Smoke Workspace") if proj else "Smoke Workspace",
     "top_root_id": top_root,
     "top_root_title": "Swipe Partner Root Topic",
     "top_proj_id": top_proj,
@@ -348,10 +348,26 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 if cfg_path.exists():
                     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                     cfg.setdefault("ui", {})["setup_port"] = self.ui_port
-                    cfg.setdefault("remote_access", {})["public_url"] = f"https://{self.public_host}:{self.tls_proxy.port}"
-                    cfg.setdefault("remote_access", {})["oidc_issuer"] = self.idp.issuer
-                    cfg.setdefault("remote_access", {})["oidc_client_id"] = self.client_id
+                    cfg.setdefault("remote_access", {})["vibe_cloud"] = {
+                        "enabled": True,
+                        "public_url": self.origin,
+                        "redirect_uri": f"https://{self.public_host}/auth/callback",
+                        "instance_id": self.instance_id,
+                        "instance_kind": "personal",
+                        "client_id": self.client_id,
+                        "issuer": self.idp.issuer,
+                        "authorization_endpoint": f"{self.idp.issuer}/oauth/authorize",
+                        "token_endpoint": f"{self.idp.issuer}/oauth/token",
+                        "jwks_uri": f"{self.idp.issuer}/oauth/jwks",
+                        "session_secret": self._session_secret,
+                        "backend_url": self.idp.issuer,
+                        "instance_secret": self._instance_secret,
+                        "auto_recovery": False,
+                    }
+                    # Keep Model Hub disabled when running rc33/rc36-up read-only checks (no external gateway!)
+                    cfg["model_hub"] = {"enabled": False}
                     cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                    os.chmod(cfg_path, 0o600)
                 self.seed_meta = {"reused_avibe_home": str(self.avibe_home), "preserve_state": True}
                 return
 

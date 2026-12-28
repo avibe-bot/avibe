@@ -1,7 +1,7 @@
 /**
  * rc36 Row 9 — Point G:
  *   1. 智能 (#6808): the privacy eye hides & shows accounts/addresses, survives reload, and holds in 模型网关 (/settings/models).
- *   2. FONTS (#6825): no computed font-family on five pages (/inbox, /projects, /contacts, /intelligence, /settings/models)
+ *   2. FONTS (#6825): no computed font-family on five pages (/inbox, /projects, /contacts, /agents, /settings/models)
  *      names `Inter` or `JetBrains Mono`.
  */
 
@@ -51,7 +51,7 @@ test('Row 9 Point G: Intelligence privacy eye (#6808) syncs with Model Hub + rel
     await setUiLanguage(page, 'zh', harness as unknown as Parameters<typeof setUiLanguage>[2]);
 
     // 1. FONTS (#6825): check computed font-family across 5 real pages
-    const fivePages = ['/inbox', '/projects', '/contacts', '/intelligence', '/settings/models'];
+    const fivePages = ['/inbox', '/projects', '/contacts', '/agents', '/settings/models'];
     const badFonts: Array<{ page: string; tag: string; fontFamily: string }> = [];
     for (const p of fivePages) {
       await gotoWithRetry(page, `${origin}${p}`, 25_000, issues);
@@ -75,7 +75,7 @@ test('Row 9 Point G: Intelligence privacy eye (#6808) syncs with Model Hub + rel
       faults.push(`R9 G [#6825 fonts]: found forbidden Inter / JetBrains Mono in computed font-family: ${JSON.stringify(badFonts.slice(0, 5))}`);
     }
 
-    // 2. 智能 (#6808): stub deterministic quota + balance accounts on /intelligence so the eye is visibly rendered
+    // 2. 智能 (#6808): stub deterministic quota + balance accounts on /agents so the eye is visibly rendered
     //    (real page + real localStorage/preference persistence + real /settings/models privacy state!)
     await page.route('**/api/models/quota**', (route) =>
       route.fulfill({
@@ -112,7 +112,7 @@ test('Row 9 Point G: Intelligence privacy eye (#6808) syncs with Model Hub + rel
       }),
     );
 
-    await gotoWithRetry(page, `${origin}/intelligence`, 25_000, issues);
+    await gotoWithRetry(page, `${origin}/agents`, 25_000, issues);
     await expect(page.locator('main')).toContainText('lin@example.com', { timeout: 12_000 });
     const eyeBtn = page.getByRole('button', { name: /隐藏账号和 API 连接信息|显示账号和 API 连接信息|Hide account|Show account/i }).first();
     await expect(eyeBtn).toBeVisible({ timeout: 10_000 });
@@ -128,7 +128,7 @@ test('Row 9 Point G: Intelligence privacy eye (#6808) syncs with Model Hub + rel
     await reloadWithRetry(page, 25_000, issues);
     await expect(page.getByRole('button', { name: /显示账号和 API 连接信息|Show account/i }).first()).toBeVisible({ timeout: 12_000 });
     if ((await page.locator('main').innerText()).includes('lin@example.com')) {
-      faults.push('R9 G [#6808]: hidden choice did not survive reload on /intelligence');
+      faults.push('R9 G [#6808]: hidden choice did not survive reload on /agents');
     }
 
     // Open 模型网关 (/settings/models) -> SAME hidden state holds there!
@@ -138,9 +138,9 @@ test('Row 9 Point G: Intelligence privacy eye (#6808) syncs with Model Hub + rel
     });
     shots.push(await saveShot(page, outDir, 'desktop-models-hidden-sync.png'));
 
-    // Toggle back to shown -> verify shown again on /intelligence!
+    // Toggle back to shown -> verify shown again on /agents!
     await page.getByRole('button', { name: /显示账号和 API 连接信息|Show account/i }).first().click();
-    await gotoWithRetry(page, `${origin}/intelligence`, 25_000, issues);
+    await gotoWithRetry(page, `${origin}/agents`, 25_000, issues);
     await expect(page.locator('main')).toContainText('lin@example.com', { timeout: 12_000 });
 
     await page.close().catch(() => {});

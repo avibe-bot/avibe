@@ -66,19 +66,24 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
 
     const dialog = page.getByRole('dialog').last();
     await expect(dialog).toBeVisible({ timeout: 10_000 });
-    // 1. Check SearchApi is LAST of the search service regions in the dialog!
-    const regionLabels = await dialog.locator('[role="region"]').evaluateAll((els) =>
-      els.map((el) => el.getAttribute('aria-label') ?? (el.textContent ?? '').trim().slice(0, 40)),
+    // 1. Check SearchApi is LAST of the search service regions (<section aria-label=...>) in the dialog!
+    const allSections = await dialog.locator('section[aria-label]').evaluateAll((els) =>
+      els.map((el) => ({
+        label: el.getAttribute('aria-label') ?? '',
+        text: (el.textContent ?? '').trim().slice(0, 80),
+      })),
     );
-    observations['search-service-regions'] = regionLabels;
-    if (regionLabels.length === 0 || !/SearchApi/i.test(regionLabels[regionLabels.length - 1])) {
-      faults.push(`R9 H [#6195]: SearchApi is not last in Add search service dialog: ${JSON.stringify(regionLabels)}`);
+    const searchSections = allSections.filter((s) => !/仅网页读取|Fetch only/i.test(s.text) && !/本地读取|Local fetch|Jina/i.test(s.label));
+    observations['all-dialog-sections'] = allSections.map((s) => s.label);
+    observations['search-service-regions'] = searchSections.map((s) => s.label);
+    if (searchSections.length === 0 || !/SearchApi/i.test(searchSections[searchSections.length - 1].label)) {
+      faults.push(`R9 H [#6195]: SearchApi is not last among search services in dialog: ${JSON.stringify(observations['search-service-regions'])} (all=${JSON.stringify(observations['all-dialog-sections'])})`);
     }
     await waitAllVisibleImagesLoaded(page);
     shots.push(await saveShot(page, outDir, 'desktop-add-search-service-dialog.png'));
 
     // Click Add SearchApi -> opens AddApiKeyDialog
-    const searchApiRegion = dialog.locator('[role="region"]').filter({ hasText: /SearchApi/i }).last();
+    const searchApiRegion = dialog.locator('section[aria-label]').filter({ hasText: /SearchApi/i }).last();
     await searchApiRegion.getByRole('button', { name: /添加|Add/i }).first().click();
 
     // 2. Try made-up invalid key -> peer returns 401 -> refused, nothing saved!
