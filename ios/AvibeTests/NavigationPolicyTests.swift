@@ -3226,6 +3226,396 @@ final class NavigationPolicyTests: XCTestCase {
     }
 
     @MainActor
+    private func screenEdgePanRecognizers(
+        in rootView: UIView,
+        includeSubviews: Bool
+    ) -> [(view: UIView, recognizer: UIScreenEdgePanGestureRecognizer)] {
+        var result: [(view: UIView, recognizer: UIScreenEdgePanGestureRecognizer)] = []
+        func collect(from view: UIView) {
+            for recognizer in view.gestureRecognizers ?? [] {
+                if let edgePan = recognizer as? UIScreenEdgePanGestureRecognizer {
+                    result.append((view, edgePan))
+                }
+            }
+            if includeSubviews {
+                for subview in view.subviews {
+                    collect(from: subview)
+                }
+            }
+        }
+        collect(from: rootView)
+        return result
+    }
+
+    @MainActor
+    private func describeScreenEdgePanRecognizers(in webView: WKWebView) -> String {
+        let all = screenEdgePanRecognizers(in: webView, includeSubviews: true)
+        if all.isEmpty {
+            return "none"
+        }
+        return all.map { entry in
+            let owner = entry.view === webView
+                ? "webView"
+                : "subview(\(type(of: entry.view)))"
+            return "\(owner):edges=\(entry.recognizer.edges.rawValue):enabled=\(entry.recognizer.isEnabled)"
+        }.joined(separator: ", ")
+    }
+
+    @MainActor
+    private func assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+        in webView: WKWebView,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let summary = describeScreenEdgePanRecognizers(in: webView)
+        XCTAssertTrue(
+            webView.allowsBackForwardNavigationGestures,
+            "\(context): expected allowsBackForwardNavigationGestures == true (\(summary))",
+            file: file,
+            line: line
+        )
+        let direct = screenEdgePanRecognizers(in: webView, includeSubviews: false)
+            .map(\.recognizer)
+        let leftDirect = direct.filter { $0.edges == .left }
+        let rightDirect = direct.filter { $0.edges == .right }
+        XCTAssertFalse(
+            leftDirect.isEmpty,
+            "\(context): expected WebKit left-edge UIScreenEdgePanGestureRecognizer on webView (\(summary))",
+            file: file,
+            line: line
+        )
+        // On iOS 27.2 WebKit attaches two left-edge recognizers (the active edge
+        // swipe and a disabled content-swipe recognizer), so require at least one
+        // enabled left-edge recognizer rather than every one enabled.
+        XCTAssertTrue(
+            leftDirect.contains(where: \.isEnabled),
+            "\(context): expected an enabled left-edge Back recognizer (\(summary))",
+            file: file,
+            line: line
+        )
+        // Fail loudly if WebKit stops attaching a right-edge UIScreenEdgePanGestureRecognizer
+        // directly on WKWebView so any WebKit change is caught immediately.
+        XCTAssertFalse(
+            rightDirect.isEmpty,
+            "\(context): expected WebKit right-edge UIScreenEdgePanGestureRecognizer on webView (\(summary))",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            rightDirect.allSatisfy { !$0.isEnabled },
+            "\(context): expected every right-edge Forward recognizer on webView to be disabled (\(summary))",
+            file: file,
+            line: line
+        )
+        let allEnabledRight = screenEdgePanRecognizers(in: webView, includeSubviews: true)
+            .map(\.recognizer)
+            .filter { $0.edges == .right && $0.isEnabled }
+        XCTAssertTrue(
+            allEnabledRight.isEmpty,
+            "\(context): found enabled right-edge recognizer in webView hierarchy (\(summary))",
+            file: file,
+            line: line
+        )
+    }
+
+    @MainActor
+    func testPrimaryBackGestureDisablesRightEdgeForwardAcrossHistoryAuthNewDocumentAndRestart() async throws {
+        let instanceServer = try LocalHTTPServer { request in
+            let title: String
+            switch request.path {
+            case "/returned":
+                title = "Instance returned"
+            case "/second":
+                title = "Instance second"
+            case "/third":
+                title = "Instance third"
+            default:
+                title = "Instance start"
+            }
+            return LocalHTTPResponse.html(
+                "<!doctype html><title>\(title)</title><p>\(request.path)</p>"
+            )
+        }
+        let authServer = try LocalHTTPServer { _ in
+            LocalHTTPResponse.html(
+                "<!doctype html><title>Consent</title>"
+            )
+        }
+        let instanceBaseURL = try await instanceServer.start()
+        let authBaseURL = try await authServer.start()
+        defer {
+            instanceServer.stop()
+            authServer.stop()
+        }
+        let instanceOrigin = try XCTUnwrap(
+            WebOrigin(url: instanceBaseURL, requiresHTTPS: false)
+        )
+        let authOrigin = try XCTUnwrap(
+            WebOrigin(url: authBaseURL, requiresHTTPS: false)
+        )
+        let policy = NavigationPolicy(
+            instanceOrigins: [instanceOrigin],
+            authenticationOrigins: [authOrigin]
+        )
+        let controller = makeRuntimeController(
+            instanceOrigin: instanceOrigin,
+            navigationPolicy: policy
+        )
+        let window = host(controller)
+        defer {
+            window.isHidden = true
+        }
+        let webView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Instance start", in: webView)
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+        XCTAssertTrue(
+            screenEdgePanRecognizers(in: webView, includeSubviews: true)
+                .map(\.recognizer)
+                .filter(\.isEnabled)
+                .isEmpty
+        )
+
+        // 1. Eligible SPA back item, then Back so a live forward item exists.
+        _ = try await webView.evaluateJavaScript(
+            """
+            history.pushState({idx: 1}, "", "/inbox");
+            history.pushState({idx: 2}, "", "/chat/ses_1");
+            """
+        )
+        try await waitUntil("SPA back item enabled gesture") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/inbox"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "eligible SPA back item"
+        )
+
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Back returned to /inbox with live forward item") {
+            webView.url?.path == "/inbox"
+                && webView.backForwardList.forwardItem?.url.path == "/chat/ses_1"
+                && webView.backForwardList.backItem?.url.path == "/"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after Back with live forward item"
+        )
+
+        // 2. Blocked by authentication history and forced Back, then allowed again.
+        webView.load(
+            URLRequest(url: authBaseURL.appendingPathComponent("consent"))
+        )
+        try await waitForTitle("Consent", in: webView)
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("returned"))
+        )
+        try await waitForTitle("Instance returned", in: webView)
+        try await waitUntil("Auth back item recorded") {
+            WebOrigin(
+                url: webView.backForwardList.backItem?.url
+                    ?? URL(fileURLWithPath: "/"),
+                requiresHTTPS: false
+            ) == authOrigin
+        }
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Refused auth back returned to instance") {
+            webView.url.flatMap { WebOrigin(url: $0, requiresHTTPS: false) } == instanceOrigin
+        }
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+
+        _ = try await webView.evaluateJavaScript(
+            "history.pushState({idx: 3}, '', '/returned-topic')"
+        )
+        try await waitUntil("Gesture re-enabled after blocked auth back") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/returned"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "re-enabled after blocked auth back"
+        )
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Back worked after blocked auth back recovery") {
+            webView.url?.path == "/returned"
+        }
+
+        // 3. New documents.
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("second"))
+        )
+        try await waitForTitle("Instance second", in: webView)
+        try await waitUntil("New document /second enabled gesture") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/returned"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after new document /second"
+        )
+
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("third"))
+        )
+        try await waitForTitle("Instance third", in: webView)
+        try await waitUntil("New document /third kept gesture enabled") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/second"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after new document /third (true -> true)"
+        )
+
+        // 4. After a web content process restart.
+        controller.webViewWebContentProcessDidTerminate(webView)
+        try await waitForTitle("Instance start", in: webView)
+        try await waitUntil("Restarted document kept eligible back item") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/third"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after web content process restart"
+        )
+        XCTAssertNotNil(webView.goBack())
+        try await waitForTitle("Instance third", in: webView)
+        try await waitUntil("Back after restart settled on /third") {
+            webView.url?.path == "/third"
+                && webView.backForwardList.backItem?.url.path == "/second"
+                && webView.allowsBackForwardNavigationGestures
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after Back following web content process restart"
+        )
+    }
+
+    @MainActor
+    func testWebKitAttachesEdgeRecognizersImmediatelyAndChildWindowKeepsBothOff() async throws {
+        // Establish where and when WebKit attaches its back/forward recognizers on this SDK.
+        let rawWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        XCTAssertFalse(rawWebView.allowsBackForwardNavigationGestures)
+        rawWebView.allowsBackForwardNavigationGestures = true
+        let immediateSummary = describeScreenEdgePanRecognizers(in: rawWebView)
+        let directImmediate = screenEdgePanRecognizers(in: rawWebView, includeSubviews: false)
+            .map(\.recognizer)
+        let immediateLeft = directImmediate.filter { $0.edges == .left }
+        let immediateRight = directImmediate.filter { $0.edges == .right }
+        print("[WEBKIT_GESTURE_PROBE] immediate=\(immediateSummary)")
+        XCTAssertFalse(
+            immediateLeft.isEmpty,
+            "Expected immediate left-edge recognizer on WKWebView (\(immediateSummary))"
+        )
+        XCTAssertTrue(
+            immediateLeft.contains(where: \.isEnabled),
+            "Expected an enabled immediate left-edge recognizer (\(immediateSummary))"
+        )
+        XCTAssertFalse(
+            immediateRight.isEmpty,
+            "Expected immediate right-edge recognizer on WKWebView (\(immediateSummary))"
+        )
+        XCTAssertTrue(
+            immediateRight.contains(where: \.isEnabled),
+            "Expected an enabled immediate right-edge recognizer before shell disables it (\(immediateSummary))"
+        )
+
+        // Verify toggling false -> true attaches recognizers synchronously too.
+        immediateRight.forEach { $0.isEnabled = false }
+        rawWebView.allowsBackForwardNavigationGestures = false
+        rawWebView.allowsBackForwardNavigationGestures = true
+        let afterToggleSummary = describeScreenEdgePanRecognizers(in: rawWebView)
+        let afterToggleRight = screenEdgePanRecognizers(in: rawWebView, includeSubviews: false)
+            .map(\.recognizer)
+            .filter { $0.edges == .right }
+        print("[WEBKIT_GESTURE_PROBE] afterToggle=\(afterToggleSummary)")
+        XCTAssertFalse(
+            afterToggleRight.isEmpty,
+            "Expected right-edge recognizer on WKWebView after false -> true toggle (\(afterToggleSummary))"
+        )
+
+        // Verify a child window keeps both recognizers off even with SPA history.
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/child":
+                return LocalHTTPResponse.html("<!doctype html><title>Child</title>")
+            default:
+                return LocalHTTPResponse.html(
+                    """
+                    <!doctype html>
+                    <title>Workbench</title>
+                    <button id="open-child" onclick="window.open('/child', '_blank')">Open child</button>
+                    """
+                )
+            }
+        }
+        let baseURL = try await server.start()
+        defer {
+            server.stop()
+        }
+        let instanceOrigin = try XCTUnwrap(
+            WebOrigin(url: baseURL, requiresHTTPS: false)
+        )
+        let controller = makeRuntimeController(instanceOrigin: instanceOrigin)
+        let window = host(controller)
+        defer {
+            window.isHidden = true
+        }
+        let primary = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primary)
+
+        _ = try await primary.evaluateJavaScript(
+            "document.querySelector('#open-child').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Child popup presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        defer {
+            popupNavigation?.dismiss(animated: false)
+        }
+        let popupController = try XCTUnwrap(popupNavigation?.topViewController)
+        var childWebView: WKWebView?
+        try await waitUntil("Child WebView mounted") {
+            guard
+                let popupView = popupController.viewIfLoaded,
+                popupView.window != nil,
+                let child = popupView.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            childWebView = child
+            return true
+        }
+        let child = try XCTUnwrap(childWebView)
+        try await waitForTitle("Child", in: child)
+        _ = try await child.evaluateJavaScript(
+            """
+            history.pushState({idx: 1}, "", "/child-step-1");
+            history.pushState({idx: 2}, "", "/child-step-2");
+            """
+        )
+        try await waitUntil("Child history updated") {
+            child.backForwardList.backItem?.url.path == "/child-step-1"
+        }
+        XCTAssertFalse(child.allowsBackForwardNavigationGestures)
+        let childEnabledEdges = screenEdgePanRecognizers(in: child, includeSubviews: true)
+            .map(\.recognizer)
+            .filter(\.isEnabled)
+        XCTAssertTrue(
+            childEnabledEdges.isEmpty,
+            "Child window must keep both edge gestures off (\(describeScreenEdgePanRecognizers(in: child)))"
+        )
+    }
+
+    @MainActor
     func testAccountBridgeTransitionDoesNotRecreateReleasedRuntimeWebView() async throws {
         for (method, params) in [
             ("app.showAccount", "{}"),
